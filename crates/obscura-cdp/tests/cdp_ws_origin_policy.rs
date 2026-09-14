@@ -76,6 +76,7 @@ fn start_server(port: u16) {
             None,
             true,
             128,
+            obscura_net::StealthPlatform::default(),
         )
         .await.expect("CDP server must start");
     });

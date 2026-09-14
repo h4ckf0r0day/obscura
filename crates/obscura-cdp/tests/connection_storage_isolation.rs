@@ -101,6 +101,7 @@ async fn connection_storage_isolation(a_closes_first: bool) {
         tokio::task::spawn_local(async move {
             obscura_cdp::server::start_with_serve_options_limit_and_ready_file(
                 0, "127.0.0.1", None, false, None, false, Some(storage_dir), true, 8,
+                obscura_net::StealthPlatform::default(),
                 Some(&ready_file)).await.unwrap();
         });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
