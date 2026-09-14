@@ -8526,7 +8526,7 @@ globalThis.navigator = {
         mobile: false,
         model: "",
         platform: globalThis.__obscura_ua_platform || "Windows",
-        platformVersion: globalThis.__obscura_ua_platform_version || "15.0.0",
+        platformVersion: globalThis.__obscura_ua_platform_version ?? "15.0.0",
         uaFullVersion: _chromeMajor() + ".0.0.0",
         wow64: false,
       });

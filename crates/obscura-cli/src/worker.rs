@@ -86,6 +86,19 @@ async fn main() {
     let obey_robots = std::env::var("OBSCURA_OBEY_ROBOTS")
         .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false);
+    // Empty or unset means the Windows default; anything else must parse, the
+    // same as `--platform` on the parent, so a typo never silently changes
+    // the identity.
+    let stealth_platform = match std::env::var("OBSCURA_STEALTH_PLATFORM") {
+        Ok(v) if !v.trim().is_empty() => match v.trim().parse::<obscura_net::StealthPlatform>() {
+            Ok(platform) => platform,
+            Err(e) => {
+                eprintln!("Error: invalid OBSCURA_STEALTH_PLATFORM value: {e}");
+                std::process::exit(1);
+            }
+        },
+        _ => obscura_net::StealthPlatform::default(),
+    };
     let user_agent = std::env::var("OBSCURA_USER_AGENT")
         .ok()
         .map(|value| value.trim().to_string())
@@ -93,6 +106,7 @@ async fn main() {
     let mut context =
         BrowserContext::with_full_options("worker".to_string(), proxy, stealth, user_agent);
     context.obey_robots = obey_robots;
+    context.stealth_platform = stealth_platform;
     let context = Arc::new(context);
     let mut page = Page::new("page-1".to_string(), context);
 
