@@ -93,7 +93,9 @@ pub async fn handle(
                     _ => {}
                 }
             }
-            ctx.get_session_page_mut(session_id).ok_or("No page for session")?
+            // Stored on the page and applied by `init_js`; a brand-new tab
+            // must not build a runtime here only to discard it on navigation.
+            ctx.get_session_page_mut_without_js(session_id).ok_or("No page for session")?
                 .set_media_preferences(reduce, dark);
             Ok(json!({}))
         }
@@ -199,6 +201,22 @@ pub async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn media_emulation_on_a_new_page_does_not_build_a_runtime() {
+        let mut ctx = CdpContext::new();
+        let id = ctx.create_page();
+        let session = Some("media-session".to_string());
+        ctx.sessions.insert(session.clone().unwrap(), id);
+        assert!(!ctx.get_session_page(&session).unwrap().has_js());
+        let dark = json!({"features": [{"name": "prefers-color-scheme", "value": "dark"}]});
+        handle("setEmulatedMedia", &dark, &mut ctx, &session).await.unwrap();
+        // Navigation replaces the runtime, so one built here would be discarded unused.
+        assert!(!ctx.get_session_page(&session).unwrap().has_js());
+        let page = ctx.get_session_page_mut(&session).unwrap();
+        page.navigate("data:text/html,<body>probe</body>").await.unwrap();
+        assert_eq!(page.evaluate("return matchMedia('(prefers-color-scheme:dark)').matches;"), json!(true));
+    }
 
     #[tokio::test]
     async fn color_scheme_override_persists_and_resets_without_partial_invalid_updates() {
