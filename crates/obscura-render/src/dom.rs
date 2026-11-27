@@ -129,6 +129,17 @@ fn native_button_intrinsic_content(
             return;
         }
 
+        let outer_width = |style: &crate::LayoutStyle, width: f32| {
+            let horizontal_edges =
+                style.padding.left + style.padding.right + style.border.left + style.border.right;
+            let border_box = if style.box_sizing == crate::BoxSizing::ContentBox {
+                width + horizontal_edges
+            } else {
+                width.max(horizontal_edges)
+            };
+            border_box + style.margin.left.max(0.0) + style.margin.right.max(0.0)
+        };
+
         let is_atomic = matches!(
             element.local.as_ref(),
             "svg" | "img" | "video" | "canvas" | "iframe" | "embed" | "object"
@@ -136,20 +147,24 @@ fn native_button_intrinsic_content(
         if is_atomic {
             if let Some(style) = style {
                 if let Some(width) = definite_inline_size(style.width, font_size) {
-                    let horizontal_edges = style.padding.left
-                        + style.padding.right
-                        + style.border.left
-                        + style.border.right;
-                    let border_box = if style.box_sizing == crate::BoxSizing::ContentBox {
-                        width + horizontal_edges
-                    } else {
-                        width.max(horizontal_edges)
-                    };
-                    content.atomic_width +=
-                        border_box + style.margin.left.max(0.0) + style.margin.right.max(0.0);
+                    content.atomic_width += outer_width(style, width);
                 }
             }
             return;
+        }
+
+        // A box with a definite width (an icon wrapper such as
+        // `<span style="display:flex;width:24px">`) contributes that outer
+        // width, and its descendants cannot change it. Skipping it left the
+        // button with only its padding, so icon-only buttons collapsed to 0px
+        // of content. `width` does not apply to non-replaced inline boxes.
+        if let Some(style) = style {
+            if !style.ignores_used_box_sizes() {
+                if let Some(width) = definite_inline_size(style.width, font_size) {
+                    content.atomic_width += outer_width(style, width);
+                    return;
+                }
+            }
         }
 
         for child in rendered_children(tree, id) {
@@ -16560,6 +16575,39 @@ mod tests {
             (rect("icon").width - 32.0).abs() < 0.1,
             "the in-flow 16px SVG and horizontal padding must contribute: {:?}",
             rect("icon")
+        );
+    }
+
+    #[test]
+    fn native_button_intrinsic_width_counts_fixed_width_wrappers() {
+        let tree = parse_html(
+            r#"<style>
+                html,body{margin:0}
+                button{font-size:16px;padding:0 8px;border:0}
+                .box{width:24px;height:24px}
+                .inline{width:24px}
+              </style>
+              <button id="block"><div class="box"></div></button>
+              <button id="flex-icon"><span style="display:block"><span style="display:flex;align-items:center"><span class="box" style="display:flex"><svg width="100%" height="100%" viewBox="0 0 22 21"></svg></span></span></span></button>
+              <div style="display:inline-block"><button id="nested" style="display:block"><span style="display:flex"><span class="box" style="display:flex"></span></span></button></div>
+              <button id="inline">ab<span class="inline">cd</span></button>
+              <button id="inline-plain">abcd</button>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+
+        for id in ["block", "flex-icon", "nested"] {
+            assert!(
+                (rect(id).width - 40.0).abs() < 0.1,
+                "a 24px wrapper plus 16px padding must give 40px, {id}: {:?}",
+                rect(id)
+            );
+        }
+        assert!(
+            (rect("inline").width - rect("inline-plain").width).abs() < 0.1,
+            "width does not apply to a non-replaced inline span: {:?} vs {:?}",
+            rect("inline"),
+            rect("inline-plain")
         );
     }
 
