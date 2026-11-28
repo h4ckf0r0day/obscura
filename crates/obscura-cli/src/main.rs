@@ -329,6 +329,23 @@ fn merge_proxy(global_proxy: Option<String>, command_proxy: Option<String>) -> O
     command_proxy.or(global_proxy)
 }
 
+// Proxy URLs often carry USER:PASS; keep them out of logs. Uses the last '@' so
+// an unencoded '@' or '/' in the password still cannot leak.
+fn redact_proxy_url(proxy: &str) -> String {
+    let (scheme, rest) = match proxy.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, proxy),
+    };
+    let tail = match rest.rfind('@') {
+        Some(at) => &rest[at + 1..],
+        None => rest,
+    };
+    match scheme {
+        Some(scheme) => format!("{scheme}://{tail}"),
+        None => tail.to_string(),
+    }
+}
+
 fn merge_user_agent(
     global_user_agent: Option<String>,
     command_user_agent: Option<String>,
@@ -504,7 +521,7 @@ async fn run_cli() -> anyhow::Result<()> {
                 tracing::info!("Storage dir: {}", dir.display());
             }
             if let Some(ref proxy) = proxy {
-                tracing::info!("Using proxy: {}", proxy);
+                tracing::info!("Using proxy: {}", redact_proxy_url(proxy));
             }
             if let Some(ref ua) = user_agent {
                 tracing::info!("User-Agent: {}", ua);
@@ -675,7 +692,7 @@ async fn run_cli() -> anyhow::Result<()> {
         None => {
             print_banner(args.port);
             if let Some(ref proxy) = args.proxy {
-                tracing::info!("Using proxy: {}", proxy);
+                tracing::info!("Using proxy: {}", redact_proxy_url(proxy));
             }
             obscura_cdp::start_with_options(args.port, args.proxy, stealth).await?;
         }
@@ -2444,8 +2461,8 @@ mod tests {
     use super::{
         configure_fetch_navigation_timeout, effective_v8_flags, extract_assets,
         extract_readable_text, fetch_original_bytes, is_quiet_command, link_kind_from_rel,
-        merge_proxy, merge_user_agent, normalize_v8_flags, read_urls_from_file, resolve_asset_url,
-        select_log_filter, write_or_print, write_or_print_bytes, Args, Command, DumpFormat,
+        merge_proxy, merge_user_agent, normalize_v8_flags, read_urls_from_file, redact_proxy_url,
+        resolve_asset_url, select_log_filter, write_or_print, write_or_print_bytes, Args, Command, DumpFormat,
         DEFAULT_V8_FLAGS,
     };
     use clap::Parser;
@@ -3102,6 +3119,23 @@ mod tests {
         let proxy = merge_proxy(Some("http://global.example:8080".to_string()), None);
 
         assert_eq!(proxy.as_deref(), Some("http://global.example:8080"));
+    }
+
+    #[test]
+    fn redact_proxy_url_strips_credentials() {
+        assert_eq!(
+            redact_proxy_url("http://user:secret@gate.example:8080"),
+            "http://gate.example:8080"
+        );
+        assert_eq!(
+            redact_proxy_url("socks5://user:p@ss/w@gate.example:1080"),
+            "socks5://gate.example:1080"
+        );
+        assert_eq!(redact_proxy_url("user:secret@gate.example:8080"), "gate.example:8080");
+        assert_eq!(
+            redact_proxy_url("http://gate.example:8080"),
+            "http://gate.example:8080"
+        );
     }
 
     #[test]
