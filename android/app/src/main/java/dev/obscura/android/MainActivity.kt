@@ -3,80 +3,67 @@ package dev.obscura.android
 import android.app.Activity
 import android.os.Bundle
 import android.graphics.Color
+import android.view.View
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
-import java.io.File
-import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
- private val dark = Color.rgb(15, 18, 25)
- private val surface = Color.rgb(25, 30, 40)
- private val accent = Color.rgb(64, 190, 190)
- private lateinit var url: EditText
+ private val dark = Color.rgb(15,18,25)
+ private val surface = Color.rgb(25,30,40)
+ private val accent = Color.rgb(64,190,190)
+ private lateinit var address: EditText
  private lateinit var status: TextView
- private lateinit var page: TextView
- @Volatile private var running: Process? = null
+ private lateinit var browser: WebView
+ private var jsEnabled = false
 
  override fun onCreate(savedInstanceState: Bundle?) {
   super.onCreate(savedInstanceState)
   window.statusBarColor = dark
   window.navigationBarColor = dark
-  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(dark); setPadding(dp(16), dp(18), dp(16), dp(12)) }
-  root.addView(TextView(this).apply { text = "OBSCURA"; textSize = 24f; setTextColor(accent); letterSpacing = .15f })
-  root.addView(TextView(this).apply { text = "Native Android engine • ARM64"; textSize = 12f; setTextColor(Color.LTGRAY); setPadding(0, dp(4), 0, dp(14)) })
-  url = EditText(this).apply { hint = "https://example.com"; setSingleLine(true); setTextColor(Color.WHITE); setHintTextColor(Color.GRAY); setBackgroundColor(surface) }
-  root.addView(url, LinearLayout.LayoutParams(-1, dp(48)))
-  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-  val go = Button(this).apply { text = "Go"; setTextColor(Color.WHITE); setBackgroundColor(surface); setOnClickListener { startFetch() } }
-  val stop = Button(this).apply { text = "Stop"; setTextColor(Color.WHITE); setBackgroundColor(surface); setOnClickListener { running?.destroy(); status.text = "Stopped" } }
-  val js = Button(this).apply { text = "JS"; setTextColor(Color.WHITE); setBackgroundColor(surface); setOnClickListener { status.text = "JS evaluation is available in the CLI; UI control is not wired yet." } }
-  listOf(go, stop, js).forEach { row.addView(it, LinearLayout.LayoutParams(0, dp(48), 1f)) }
+  val root = LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setBackgroundColor(dark); setPadding(dp(12),dp(12),dp(12),dp(8)) }
+  root.addView(TextView(this).apply { text="OBSCURA"; textSize=24f; setTextColor(accent) })
+  root.addView(TextView(this).apply { text="Private mobile browser"; textSize=12f; setTextColor(Color.LTGRAY); setPadding(0,dp(3),0,dp(10)) })
+  address=EditText(this).apply { hint="Enter website"; setSingleLine(); setTextColor(Color.WHITE); setHintTextColor(Color.GRAY); setBackgroundColor(surface); textSize=14f }
+  root.addView(address,LinearLayout.LayoutParams(-1,dp(48)))
+  val row=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL }
+  fun button(label:String, action:()->Unit)=Button(this).apply { text=label; setTextColor(Color.WHITE); setBackgroundColor(surface); setOnClickListener{action()} }
+  row.addView(button("Go"){navigate()},LinearLayout.LayoutParams(0,dp(46),1f))
+  row.addView(button("Back"){if(browser.canGoBack()) browser.goBack()},LinearLayout.LayoutParams(0,dp(46),1f))
+  row.addView(button("Stop"){browser.stopLoading();status.text="Loading stopped"},LinearLayout.LayoutParams(0,dp(46),1f))
+  row.addView(button("JS"){jsEnabled=!jsEnabled;browser.settings.javaScriptEnabled=jsEnabled;status.text="JavaScript "+if(jsEnabled)"enabled" else "disabled"},LinearLayout.LayoutParams(0,dp(46),1f))
   root.addView(row)
-  status = TextView(this).apply { text = "Ready • Native engine bundled in this build"; setTextColor(accent); setPadding(0, dp(14), 0, dp(8)) }
+  status=TextView(this).apply{ text="Ready"; setTextColor(accent); setPadding(0,dp(8),0,dp(6)); textSize=12f }
   root.addView(status)
-  val scroll = ScrollView(this).apply { setBackgroundColor(surface) }
-  page = TextView(this).apply { text = "Enter a URL and tap Go. Obscura's native headless engine will fetch and render the page text."; setTextColor(Color.WHITE); textSize = 14f; setPadding(dp(14), dp(14), dp(14), dp(14)) }
-  scroll.addView(page)
-  root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-  setContentView(root)
- }
-
- private fun startFetch() {
-  var target = url.text.toString().trim()
-  if (target.isEmpty()) { status.text = "Enter a URL first"; return }
-  if (!target.startsWith("http://") && !target.startsWith("https://")) target = "https://$target"
-  val requestedUrl = target
-  status.text = "Starting native engine…"
-  page.text = ""
-  thread {
-   try {
-    val executable = File(filesDir, "obscura")
-    if (!executable.exists()) assets.open("obscura").use { input -> executable.outputStream().use { output -> input.copyTo(output) } }
-    if (!executable.setExecutable(true, true)) throw IllegalStateException("Cannot mark engine executable")
-    val process = ProcessBuilder(executable.absolutePath, "--storage-dir", File(filesDir, "profile").absolutePath, "fetch", requestedUrl, "--dump", "text", "--quiet")
-     .redirectErrorStream(true).start()
-    running = process
-    val output = process.inputStream.bufferedReader().use { it.readText() }
-    val exit = process.waitFor()
-    running = null
-    runOnUiThread {
-     status.text = if (exit == 0) "Finished • native engine exit $exit" else "Engine exited with code $exit"
-     page.text = output.ifBlank { if (exit == 0) "(Page returned no text)" else "Native engine returned no output." }
-    }
-   } catch (e: Exception) {
-    running = null
-    runOnUiThread { status.text = "Engine error"; page.text = e.message ?: e.toString() }
+  browser=WebView(this).apply{
+   setBackgroundColor(Color.WHITE)
+   settings.javaScriptEnabled=false
+   settings.domStorageEnabled=true
+   settings.loadsImagesAutomatically=true
+   settings.useWideViewPort=true
+   settings.loadWithOverviewMode=true
+   webViewClient=object:WebViewClient(){
+    override fun onPageStarted(view:WebView,url:String,favicon:android.graphics.Bitmap?){status.text="Loading…"; address.setText(url)}
+    override fun onPageFinished(view:WebView,url:String){status.text="Loaded"; address.setText(url)}
+    override fun onReceivedError(view:WebView,request:android.webkit.WebResourceRequest,error:android.webkit.WebResourceError){if(request.isForMainFrame)status.text="Page error: "+error.description}
    }
+   webChromeClient=WebChromeClient()
   }
+  root.addView(browser,LinearLayout.LayoutParams(-1,0,1f))
+  setContentView(root)
+  if(savedInstanceState!=null) browser.restoreState(savedInstanceState)
  }
-
- override fun onDestroy() {
-  running?.destroy()
-  running = null
-  super.onDestroy()
+ private fun navigate(){
+  var target=address.text.toString().trim()
+  if(target.isEmpty()){status.text="Enter a website";return}
+  if(!target.startsWith("http://")&&!target.startsWith("https://")) target="https://$target"
+  browser.loadUrl(target)
  }
- private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+ override fun onSaveInstanceState(outState:Bundle){browser.saveState(outState);super.onSaveInstanceState(outState)}
+ override fun onDestroy(){browser.destroy();super.onDestroy()}
+ private fun dp(v:Int)=(v*resources.displayMetrics.density).toInt()
 }
