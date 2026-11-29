@@ -174,8 +174,30 @@ pub use obscura_render::ImageRequestProfile;
 pub(crate) struct CanvasBackingSurface {
     pub width: u32,
     pub height: u32,
-    pub pixels: JsBuffer,
+    pub pixels: CanvasPixels,
 }
+
+#[cfg(all(feature = "render", not(all(feature = "native-webgl", target_os = "linux"))))]
+pub(crate) type CanvasPixels = JsBuffer;
+
+#[cfg(all(feature = "native-webgl", target_os = "linux"))]
+pub(crate) enum CanvasPixels {
+    JavaScript(JsBuffer),
+    Native { bytes: Vec<u8>, session: Option<obscura_webgl::Session>, presentation: Option<(bool, bool, bool)>, resize_pending: bool, composited: std::cell::Cell<bool>, dirty: bool },
+}
+
+#[cfg(all(feature = "native-webgl", target_os = "linux"))]
+impl AsRef<[u8]> for CanvasPixels {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::JavaScript(buffer) => buffer.as_ref(),
+            Self::Native { bytes, .. } => bytes,
+        }
+    }
+}
+
+#[cfg(feature = "render")]
+pub(crate) const MAX_CANVAS_SURFACE_BYTES: usize = 256 * 1024 * 1024;
 
 const NAVIGATION_TIMING_FIELDS: [&str; 10] = [
     "navigationStart", "fetchStart", "responseEnd", "domLoading", "domInteractive",
@@ -629,6 +651,8 @@ pub struct ObscuraState {
     /// relayout of the same document reuses it without refetching.
     #[cfg(feature = "render")]
     pub render_resources: obscura_render::RenderResourceCache,
+    #[cfg(feature = "native-webgl")]
+    pub(crate) webgl_image_provenance: HashMap<(String, ImageRequestProfile), WebGlImageProvenance>,
     /// Cancellation handle and waiters sharing an HTMLImageElement request. The key keeps
     /// navigation identity and request credentials separate so neither stale
     /// pages nor incompatible CORS profiles share a completion.
@@ -770,6 +794,8 @@ impl ObscuraState {
     pub(crate) fn take_dom(&mut self) -> Option<DomTree> {
         let dom = self.dom.take()?;
         self.current_script = None;
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        self.discard_native_canvases();
         if let Some(cache) = self.form_cache_buffer.as_mut() {
             let mut publisher = cache.publisher.lock().expect("form cache backing storage poisoned");
             publisher.generation = std::sync::Weak::new();
@@ -885,6 +911,8 @@ impl ObscuraState {
             pending_style_mutations: Vec::new(),
             #[cfg(feature = "render")]
             render_resources: obscura_render::RenderResourceCache::default(),
+            #[cfg(feature = "native-webgl")]
+            webgl_image_provenance: HashMap::new(),
             #[cfg(feature = "render")]
             render_image_in_flight: HashMap::new(),
             #[cfg(feature = "render")]
@@ -1363,6 +1391,22 @@ struct FrameContext {
 }
 
 impl RealmStates {
+    #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+    pub(crate) fn discard_native_canvases(&self) {
+        for (_, _, state) in &self.entries {
+            state.borrow_mut().discard_native_canvases();
+        }
+    }
+
+    #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+    pub(crate) fn native_canvas_usage_excluding(&self, root: &SharedState) -> (usize, usize) {
+        self.entries.iter().filter(|(_, _, state)| !Rc::ptr_eq(root, state))
+            .fold((0, 0), |(count, bytes), (_, _, state)| {
+                let usage = state.borrow().native_canvas_usage();
+                (count + usage.0, bytes + usage.1)
+            })
+    }
+
     pub(crate) fn media_realms(&self) -> Vec<(v8::Global<v8::Context>, SharedState)> {
         self.entries.iter().map(|(context, _, state)| (context.clone(), state.clone())).collect()
     }
@@ -1523,6 +1567,10 @@ impl RealmStates {
 
     fn retire_frame(&mut self, frame_id: u32) {
         self.cancel_frame_timers(frame_id);
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        if let Some(state) = self.by_frame_id(frame_id) {
+            state.borrow_mut().discard_native_canvases();
+        }
         if let Some(context) = self.context_for_frame(frame_id)
             .and_then(|id| self.frame_contexts.get_mut(&id))
         {
@@ -1534,6 +1582,10 @@ impl RealmStates {
     fn retire_frame_contexts(&mut self, ids: &std::collections::HashSet<u32>) {
         for id in ids {
             if let Some(context) = self.frame_contexts.remove(id) {
+                #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+                if let Some(state) = context.frame_id.and_then(|id| self.by_frame_id(id)) {
+                    state.borrow_mut().discard_native_canvases();
+                }
                 if let Some(frame) = context.frame_id.and_then(|id| self.frame_timers.get(&id)) {
                     frame.cancel.cancel();
                 }
@@ -2880,6 +2932,8 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         // the prepared render. The next relevant mutation invalidates once;
         // subsequent writes are coalesced until geometry is read again.
         let mut state = shared.borrow_mut();
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        state.reset_native_canvas_for_attribute(&cmd, &arg1, &arg2);
         let impact = state
             .dom
             .as_ref()
@@ -8849,7 +8903,6 @@ fn op_canvas_register_surface(
 ) -> bool {
     const MAX_CANVAS_DIMENSION: u32 = 32_767;
     const MAX_CANVAS_PIXELS: usize = 67_108_864;
-    const MAX_CANVAS_SURFACE_BYTES: usize = 256 * 1024 * 1024;
     let Some(expected) = (width as usize)
         .checked_mul(height as usize)
         .and_then(|pixels| pixels.checked_mul(4))
@@ -8867,6 +8920,10 @@ fn op_canvas_register_surface(
     let shared = frame_state(state, frame_id);
     let mut state = shared.borrow_mut();
     let node = NodeId::new(nid);
+    #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+    if state.canvas_surfaces.get(&node).is_some_and(|surface| matches!(surface.pixels, CanvasPixels::Native { .. })) {
+        return false;
+    }
     let is_canvas = state
         .dom
         .as_ref()
@@ -8881,18 +8938,20 @@ fn op_canvas_register_surface(
     let replacing = state
         .canvas_surfaces
         .get(&node)
-        .map(|surface| surface.pixels.len());
+        .map(|surface| surface.pixels.as_ref().len());
     let retained_bytes = state
         .canvas_surfaces
         .values()
         .try_fold(0usize, |total, surface| {
-            total.checked_add(surface.pixels.len())
+            total.checked_add(surface.pixels.as_ref().len())
         })
         .and_then(|total| total.checked_sub(replacing.unwrap_or(0)))
         .and_then(|total| total.checked_add(expected));
     if retained_bytes.is_none_or(|bytes| bytes > MAX_CANVAS_SURFACE_BYTES) {
         return false;
     }
+    #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+    let pixels = CanvasPixels::JavaScript(pixels);
     state.canvas_surfaces.insert(
         node,
         CanvasBackingSurface {
@@ -8914,6 +8973,11 @@ fn op_canvas_paint_damage(state: &OpState, nid: u32, frame_id: u32) -> bool {
     let shared = frame_state(state, frame_id);
     let mut state = shared.borrow_mut();
     let node = NodeId::new(nid);
+    canvas_paint_damage(&mut state, node)
+}
+
+#[cfg(feature = "render")]
+pub(crate) fn canvas_paint_damage(state: &mut ObscuraState, node: NodeId) -> bool {
     if !state.canvas_surfaces.contains_key(&node) {
         return false;
     }
@@ -9106,6 +9170,8 @@ pub fn build_extension() -> Extension {
         op_url_encode_query(),
         op_begin_render_task(),
     ];
+    #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+    ops.extend(crate::runtime::native_canvas::declarations());
     // Only registered when the render feature is compiled in. bootstrap.js
     // probes with typeof before calling, so the op's absence is a clean fallback.
     #[cfg(feature = "render")]
@@ -9718,7 +9784,7 @@ fn image_metadata_json(
 }
 
 #[cfg(feature = "render")]
-fn image_request_profile(dom: &DomTree, node_id: NodeId) -> ImageRequestProfile {
+pub(crate) fn image_request_profile(dom: &DomTree, node_id: NodeId) -> ImageRequestProfile {
     match dom
         .get_node(node_id)
         .and_then(|node| node.get_attribute("crossorigin").map(str::to_owned))
@@ -9729,6 +9795,90 @@ fn image_request_profile(dom: &DomTree, node_id: NodeId) -> ImageRequestProfile 
         Some(_) => ImageRequestProfile::CorsSameOrigin,
         None => ImageRequestProfile::NoCorsInclude,
     }
+}
+
+#[cfg(feature = "native-webgl")]
+pub(crate) struct WebGlImageProvenance {
+    bytes: std::sync::Weak<[u8]>,
+    document_generation: u64,
+    origin_clean: bool,
+}
+
+/// Only the exact successful response bytes carry an origin-clean decision.
+/// Cache eviction, replacement, a different request profile, or a new document
+/// must not inherit the previous response's permission to expose pixels.
+#[cfg(feature = "native-webgl")]
+pub(crate) fn webgl_image_origin_clean(
+    state: &ObscuraState,
+    node: NodeId,
+    bytes: &Arc<[u8]>,
+) -> bool {
+    let Some(dom) = state.dom.as_ref() else { return false; };
+    let Some((url, _, known, dimensions)) = profiled_cached_image_metadata(state, node) else {
+        return false;
+    };
+    if !known || dimensions.is_none() { return false; }
+    // Data URLs contain their own image bytes and do not expose another origin.
+    if url::Url::parse(&url).is_ok_and(|url| url.scheme() == "data") { return true; }
+    let profile = image_request_profile(dom, node);
+    state.webgl_image_provenance.get(&(url, profile)).is_some_and(|record| {
+        record.origin_clean
+            && record.document_generation == state.document_generation
+            && record.bytes.upgrade().is_some_and(|recorded| Arc::ptr_eq(&recorded, bytes))
+    })
+}
+
+#[cfg(feature = "native-webgl")]
+fn record_webgl_image_provenance(
+    state: &mut ObscuraState,
+    url: String,
+    profile: ImageRequestProfile,
+    bytes: std::sync::Weak<[u8]>,
+    origin_clean: bool,
+) {
+    if state.webgl_image_provenance.len() >= 256 {
+        state.webgl_image_provenance.retain(|_, record| record.bytes.strong_count() > 0
+            && record.document_generation == state.document_generation);
+    }
+    let key = (url, profile);
+    if state.webgl_image_provenance.len() < 256 || state.webgl_image_provenance.contains_key(&key) {
+        state.webgl_image_provenance.insert(key, WebGlImageProvenance {
+            bytes, document_generation: state.document_generation, origin_clean,
+        });
+    }
+}
+
+#[cfg(all(test, feature = "native-webgl"))]
+#[test]
+fn webgl_image_provenance_cannot_transfer_to_replaced_bytes_documents_or_frames() {
+    let mut state = ObscuraState::new();
+    state.url = "https://example.test/page".into();
+    state.dom = Some(obscura_dom::parse_html("<img id='image' src='/image.png'>"));
+    let node = state.dom.as_ref().unwrap().get_element_by_id("image").unwrap();
+    let bytes: Arc<[u8]> = Arc::from(BASE64.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAYAAACZgbYnAAAAEklEQVR4nGM4ocHVwCAS8MEBAA74Aw89gdiZAAAAAElFTkSuQmCC").unwrap());
+    let url = "https://example.test/image.png".to_string();
+    let profile = ImageRequestProfile::NoCorsInclude;
+    state.render_resources.seed_image_shared(url.clone(), profile, bytes.clone());
+    assert!(!webgl_image_origin_clean(&state, node, &bytes), "unrecorded responses cannot expose pixels");
+    record_webgl_image_provenance(&mut state, url.clone(), profile, Arc::downgrade(&bytes), true);
+    assert!(webgl_image_origin_clean(&state, node, &bytes));
+    let replacement: Arc<[u8]> = Arc::from(bytes.to_vec());
+    state.render_resources.seed_image_shared(url.clone(), profile, replacement.clone());
+    assert!(!webgl_image_origin_clean(&state, node, &replacement), "identical contents are not the same response");
+    state.render_resources.seed_image_shared(url.clone(), profile, bytes.clone());
+    state.document_generation += 1;
+    assert!(!webgl_image_origin_clean(&state, node, &bytes), "document identity must match");
+    state.document_generation -= 1;
+    let mut child = ObscuraState::new();
+    child.inherit_resources(&state);
+    child.url = state.url.clone();
+    child.dom = Some(obscura_dom::parse_html("<img id='image' src='/image.png'>"));
+    let child_node = child.dom.as_ref().unwrap().get_element_by_id("image").unwrap();
+    child.render_resources.seed_image_shared(url.clone(), profile, bytes.clone());
+    assert!(!webgl_image_origin_clean(&child, child_node, &bytes), "frame resource inheritance must not copy provenance");
+    state.dom.as_mut().unwrap().with_node_mut(node, |image| image.set_attribute("crossorigin", "anonymous".into()));
+    state.render_resources.seed_image_shared(url, ImageRequestProfile::CorsSameOrigin, bytes.clone());
+    assert!(!webgl_image_origin_clean(&state, node, &bytes), "request profiles cannot share permission");
 }
 
 #[cfg(feature = "render")]
@@ -9972,6 +10122,10 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
     page_in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let _page_in_flight = PageImageInFlightGuard(page_in_flight);
 
+    #[cfg(feature = "native-webgl")]
+    let webgl_origin = if std::env::var("OBSCURA_WEBGL_ENABLE").as_deref() == Ok("1") {
+        resource_request.initiator.as_ref().map(url::Url::origin)
+    } else { None };
     let parsed_url = url::Url::parse(&selected_url).ok();
     let fetch = async { if blocked || parsed_url.is_none() {
         (None, None)
@@ -9992,6 +10146,17 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
             });
         }
     }
+    #[cfg(feature = "native-webgl")]
+    let webgl_origin_clean = webgl_origin.as_ref().map(|origin| {
+        // CORS-mode transport validates each response, including redirects.
+        request_profile != ImageRequestProfile::NoCorsInclude || (
+            parsed_url.as_ref().is_some_and(|url| url.origin() == *origin)
+                && response.as_ref().is_some_and(|response| {
+                    response.url.origin() == *origin
+                        && response.redirected_from.iter().all(|url| url.origin() == *origin)
+                })
+        )
+    });
     let bytes = response.and_then(|response| {
         (200..300)
             .contains(&response.status)
@@ -10003,9 +10168,16 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
             match bytes {
                 Some(bytes) => {
                     if obscura_render::image_intrinsic_dimensions(&bytes).is_some() {
+                        let bytes: Arc<[u8]> = Arc::from(bytes);
+                        #[cfg(feature = "native-webgl")]
+                        let provenance = webgl_origin_clean.map(|clean| (Arc::downgrade(&bytes), clean));
                         gs.render_resources.seed_image_shared_for_request(
-                            selected_url.clone(), request_profile, Arc::from(bytes), image_request_generation,
+                            selected_url.clone(), request_profile, bytes, image_request_generation,
                         );
+                        #[cfg(feature = "native-webgl")]
+                        if let Some((bytes, clean)) = provenance {
+                            record_webgl_image_provenance(&mut gs, selected_url.clone(), request_profile, bytes, clean);
+                        }
                         // The leader owns the unknown-to-known cache
                         // transition. Followers only observe this result and
                         // must not invalidate the retained render again.
