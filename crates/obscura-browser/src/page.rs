@@ -2470,17 +2470,12 @@ impl Page {
             .unwrap_or(30_000);
         // When the navigation has an overall deadline, cap the script budget to
         // the remaining time so `--timeout N` bounds script execution too (#1696).
-        let script_deadline_ms = match navigation_deadline {
-            Some(nav_deadline) => {
-                let remaining_ms = nav_deadline
-                    .saturating_duration_since(tokio::time::Instant::now())
-                    .as_millis() as u64;
-                script_deadline_ms.min(remaining_ms)
-            }
-            None => script_deadline_ms,
-        };
-        let script_deadline =
-            tokio::time::Instant::now() + tokio::time::Duration::from_millis(script_deadline_ms);
+        let script_started_at = tokio::time::Instant::now();
+        let script_budget = std::time::Duration::from_millis(script_deadline_ms);
+        let script_budget = navigation_deadline.map_or(script_budget, |nav_deadline|
+            script_budget.min(nav_deadline.saturating_duration_since(script_started_at)));
+        let script_deadline_ms = script_budget.as_millis() as u64;
+        let script_deadline = script_started_at + script_budget;
 
         // Hard backstop over the WHOLE script-execution phase. Inline scripts
         // run back-to-back with no await between them, so neither the soft
@@ -2491,7 +2486,7 @@ impl Page {
         let exec_wd = self
             .js
             .as_mut()
-            .map(|js| js.arm_watchdog(std::time::Duration::from_millis(script_deadline_ms + 1000)));
+            .map(|js| js.arm_watchdog(script_budget + std::time::Duration::from_secs(1)));
 
         #[derive(Debug, Clone, Copy)]
         enum ScriptKind {
@@ -4041,6 +4036,13 @@ impl Page {
         // page.click() handlers were no-ops. Now scripts run regardless
         // of waitUntil and DCL means "DOM parsed AND scripts executed".
         self.execute_scripts_with_module_budget(None, Some(deadline)).await;
+        // A terminated synchronous V8 script can return without yielding to Tokio's timeout.
+        if tokio::time::Instant::now() >= deadline {
+            self.lifecycle = LifecycleState::Failed;
+            return Err(PageError::NetworkError(format!(
+                "navigation exceeded {}ms deadline", duration_millis_u64(self.navigation_timeout())
+            )));
+        }
         // The document's own scripts are the common source of storage writes,
         // so the profile is flushed once they have run, not before.
         self.context.save_local_storage();
