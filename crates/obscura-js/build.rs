@@ -55,11 +55,12 @@ fn main() {
                 p
             }
             None => {
-                // Fallback: use host V8 (will produce wrong-arch snapshot).
-                eprintln!("[obscura-js build.rs] WARNING: cross-mksnapshot not found, falling back to host V8 snapshot");
-                eprintln!("[obscura-js build.rs] The snapshot may crash on the target device!");
-                generate_host_snapshot(bootstrap_js, &snapshot_path);
-                return;
+                // Never silently embed a host-architecture V8 snapshot into an
+                // Android cross-build. That artifact is not target-compatible and
+                // may crash while deserializing the snapshot on device.
+                panic!(
+                    "Cross-compiling {target} requires a target-compatible cross-mksnapshot.                      Set up V8 GN tooling and place the executable in a supported gn_out directory                      or configure the build to locate it. Refusing to generate a host snapshot."
+                );
             }
         };
 
