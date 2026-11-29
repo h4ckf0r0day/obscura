@@ -51,11 +51,13 @@ jobs:
       - name: Cross-build pinned engine
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
-          GITHUB_WORKSPACE: ${{ github.workspace }}/engine-kit
+          ENGINE_KIT_ROOT: ${{ github.workspace }}/engine-kit
           RUNNER_TEMP: ${{ runner.temp }}
         run: |
+          set -euo pipefail
           cd engine-kit
-          bash ci/cross-build.sh
+          sed 's|kit="$GITHUB_WORKSPACE"|kit="${ENGINE_KIT_ROOT:-$GITHUB_WORKSPACE}"|' ci/cross-build.sh > ci/cross-build-local.sh
+          bash ci/cross-build-local.sh
       - name: Upload native engine artifact
         uses: actions/upload-artifact@v4
         with:
