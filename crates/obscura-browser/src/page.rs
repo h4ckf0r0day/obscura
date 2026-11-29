@@ -2363,6 +2363,11 @@ impl Page {
             .collect()
     }
 
+    #[cfg(test)]
+    async fn execute_scripts(&mut self) {
+        self.execute_scripts_with_module_budget(None, None).await;
+    }
+
     /// Drive a selected script queue until it empties or the shared parser
     /// deadline expires. The caller chooses the queue so parser blockers and
     /// load-delaying dynamic scripts keep their distinct lifecycle semantics.
@@ -9446,6 +9451,21 @@ mod tests {
         page.execute_scripts_with_module_budget(None, None).await;
         let ran = page.js.as_mut().unwrap().evaluate("globalThis.__ran").unwrap();
         assert_eq!(ran, serde_json::json!(["classic", "dynamic", "module"]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn navigation_deadline_interrupts_a_blocking_inline_script() {
+        let mut page = import_map_test_page(
+            "script-deadline",
+            "http://127.0.0.1:9",
+            "<html><script>const end = Date.now() + 5000; while (Date.now() < end) {}</script></html>",
+        );
+        let started = std::time::Instant::now();
+        page.execute_scripts_with_module_budget(
+            None,
+            Some(tokio::time::Instant::now() + std::time::Duration::from_millis(100)),
+        ).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
     }
 
     #[tokio::test(flavor = "current_thread")]
