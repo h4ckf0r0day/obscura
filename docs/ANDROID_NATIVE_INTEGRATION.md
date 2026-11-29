@@ -56,3 +56,17 @@ Proposed Kotlin/native operations:
 - Repeated create/close cycles do not leak sessions or crash.
 - Activity recreation preserves or safely reconnects to the session.
 - Android logcat contains no fatal JNI/V8 errors.
+
+
+## Alternative Android V8 route discovered (experimental)
+
+A separate public experimental port, `bd-loser/obscura-termux`, documents an Android ARM64/Bionic build for upstream Obscura v0.2.6. Its approach is materially different from the current generic cross-mksnapshot prerequisite:
+
+- Uses a pinned upstream revision and a third-party prebuilt Android ARM64 `rusty_v8` archive (version 150.4.0), with SHA-256 checks.
+- Patches `deno_core` for Android Bionic `errno` compatibility and the snapshot build path.
+- Applies a 64-byte ELF TLS alignment assembly shim. The report says 8-byte TLS alignment failed on a tested Android 14 device; the aligned diagnostic executable passed V8 and snapshot probes on that device.
+- The report explicitly says full Obscura feature/device validation is not complete and the V8 archive provenance is not independently audited.
+
+Reference repository: https://github.com/bd-loser/obscura-termux
+
+This route may be a better starting point than building V8 from source, but it is not yet adopted into this project. Before adoption, verify upstream revision and locked V8 compatibility against this checkout, inspect the third-party binary provenance and patches, run CI build plus ELF checks, and only then integrate the produced library into the Android app. The external project's successful diagnostic probes are not evidence that this checkout's full engine or APK works.
