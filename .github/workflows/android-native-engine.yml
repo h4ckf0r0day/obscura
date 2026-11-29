@@ -1,0 +1,54 @@
+name: Android ARM64 native engine build
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - android-port-work
+    paths:
+      - .github/workflows/android-native-engine.yml
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout Android project
+        uses: actions/checkout@v4
+      - name: Checkout experimental Android engine build kit
+        uses: actions/checkout@v4
+        with:
+          repository: bd-loser/obscura-termux
+          ref: main
+          path: engine-kit
+      - name: Checkout pinned upstream Obscura
+        uses: actions/checkout@v4
+        with:
+          repository: h4ckf0r0day/obscura
+          ref: 8534b401898ed17b62f69bdc3d5eb186bffb0d60
+          path: upstream
+      - name: Configure Rust for Android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install Android NDK
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27c
+      - name: Cross-build pinned engine
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          GITHUB_WORKSPACE: ${{ github.workspace }}/engine-kit
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          cd engine-kit
+          bash ci/cross-build.sh
+      - name: Upload native engine artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: obscura-native-engine-arm64
+          path: |
+            engine-kit/dist/*.tar.gz
+            engine-kit/dist/SHA256SUMS
+          if-no-files-found: error
