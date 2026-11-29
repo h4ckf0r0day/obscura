@@ -208,6 +208,7 @@ pub struct StealthHttpClient {
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
     user_agent: Option<String>,
+    user_agent_hints: Option<(String, String)>,
 }
 
 /// Scripted fetch exposes these headers before consuming the bounded body.
@@ -305,12 +306,14 @@ impl StealthHttpClient {
             extra_headers: RwLock::new(HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             user_agent: None,
+            user_agent_hints: None,
         }
     }
 
     /// Overrides the emulation's User-Agent for every request (`--user-agent`).
     /// `None` keeps the Chrome145/Windows emulation UA untouched.
     pub fn with_user_agent(mut self, user_agent: Option<String>) -> Self {
+        self.user_agent_hints = user_agent.as_deref().map(chrome_client_hints);
         self.user_agent = user_agent;
         self
     }
@@ -455,12 +458,18 @@ impl StealthHttpClient {
             let extra_headers = self.extra_headers.read().await;
             let supplied = request_headers.as_ref();
             let effective_headers = supplied.unwrap_or(&extra_headers);
-            if let Some(ua) = effective_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v)
-                .or(self.user_agent.as_ref()) {
-                let (sec_ch_ua, sec_ch_ua_platform) = chrome_client_hints(ua);
-                req = req.header("user-agent", ua.as_str())
-                    .header("sec-ch-ua", sec_ch_ua)
-                    .header("sec-ch-ua-platform", sec_ch_ua_platform);
+            let header_ua = effective_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str());
+            if let Some(ua) = header_ua.or(self.user_agent.as_deref()) {
+                let computed_hints = header_ua.map(chrome_client_hints);
+                req = req.header("user-agent", ua);
+                if let Some((sec_ch_ua, sec_ch_ua_platform)) = computed_hints.as_ref().or(self.user_agent_hints.as_ref()) {
+                    if !effective_headers.keys().any(|name| name.eq_ignore_ascii_case("sec-ch-ua")) {
+                        req = req.header("sec-ch-ua", sec_ch_ua.as_str());
+                    }
+                    if !effective_headers.keys().any(|name| name.eq_ignore_ascii_case("sec-ch-ua-platform")) {
+                        req = req.header("sec-ch-ua-platform", sec_ch_ua_platform.as_str());
+                    }
+                }
             }
             for (k, v) in effective_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
                 if k.eq_ignore_ascii_case("origin") {
@@ -662,15 +671,25 @@ impl StealthHttpClient {
             }
         }
         let extra_headers = self.extra_headers.read().await;
-        if let Some(ua) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v)
-            .or_else(|| extra_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v))
-            .or(self.user_agent.as_ref()) {
-            let (sec_ch_ua, sec_ch_ua_platform) = chrome_client_hints(ua);
-            req = req.header("user-agent", ua.as_str())
-                .header("sec-ch-ua", sec_ch_ua)
-                .header("sec-ch-ua-platform", sec_ch_ua_platform);
+        let header_ua = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str())
+            .or_else(|| extra_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str()));
+        if let Some(ua) = header_ua.or(self.user_agent.as_deref()) {
+            let computed_hints = header_ua.map(chrome_client_hints);
+            req = req.header("user-agent", ua);
+            if let Some((sec_ch_ua, sec_ch_ua_platform)) = computed_hints.as_ref().or(self.user_agent_hints.as_ref()) {
+                if !headers.keys().chain(extra_headers.keys()).any(|name| name.eq_ignore_ascii_case("sec-ch-ua")) {
+                    req = req.header("sec-ch-ua", sec_ch_ua.as_str());
+                }
+                if !headers.keys().chain(extra_headers.keys()).any(|name| name.eq_ignore_ascii_case("sec-ch-ua-platform")) {
+                    req = req.header("sec-ch-ua-platform", sec_ch_ua_platform.as_str());
+                }
+            }
         }
         for (k, v) in extra_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
+            if (k.eq_ignore_ascii_case("sec-ch-ua") || k.eq_ignore_ascii_case("sec-ch-ua-platform"))
+                && headers.keys().any(|name| name.eq_ignore_ascii_case(k)) {
+                continue;
+            }
             req = req.header(k.as_str(), v.as_str());
         }
         drop(extra_headers);
@@ -809,6 +828,52 @@ mod tests {
                         .map(|(_, value)| value.trim()).collect::<Vec<_>>();
                     assert_eq!(values, vec![expected], "{name}: scripted={scripted}, override={override_mode}: {wire}");
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stealth_explicit_client_hints_override_generated_values() {
+        for scripted in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut bytes = [0; 4096];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let n = Read::read(&mut socket, &mut bytes).unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&bytes[..n]);
+                }
+                Write::write_all(&mut socket, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+                String::from_utf8(request).unwrap()
+            });
+            let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true)
+                .with_user_agent(Some("Mozilla/5.0 Chrome/120.0.0.0".into()));
+            client.extra_headers.write().await.extend([
+                ("sec-ch-ua".into(), "\"Custom\";v=\"1\"".into()),
+                ("sec-ch-ua-platform".into(), "\"Custom OS\"".into()),
+            ]);
+            let request_headers = if scripted { [
+                ("Sec-CH-UA".into(), "\"Request\";v=\"2\"".into()),
+                ("Sec-CH-UA-Platform".into(), "\"Request OS\"".into()),
+            ].into() } else { std::collections::HashMap::new() };
+            let status = if scripted {
+                client.send_single("GET", &url, &request_headers, &[], true, true).await.unwrap().status
+            } else {
+                client.fetch(&url).await.unwrap().status
+            };
+            assert_eq!(status, 200);
+            let wire = server.join().unwrap();
+            for (name, expected) in [
+                ("sec-ch-ua", if scripted { "\"Request\";v=\"2\"" } else { "\"Custom\";v=\"1\"" }),
+                ("sec-ch-ua-platform", if scripted { "\"Request OS\"" } else { "\"Custom OS\"" }),
+            ] {
+                let values = wire.lines().filter_map(|line| line.split_once(':'))
+                    .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.trim()).collect::<Vec<_>>();
+                assert_eq!(values, vec![expected], "{name}: scripted={scripted}: {wire}");
             }
         }
     }
@@ -1040,6 +1105,7 @@ mod tests {
             extra_headers: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             user_agent: None,
+            user_agent_hints: None,
         };
         let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
         let error = client
