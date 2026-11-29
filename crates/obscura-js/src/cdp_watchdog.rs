@@ -2,8 +2,8 @@
 //!
 //! One long-lived watchdog thread bounds every in-flight V8 command with a
 //! deadline, instead of spawning and joining a thread per command (which adds
-//! ~240us per command on the hot dispatch path). `arm` and `disarm` are a mutex
-//! plus a condvar notify, in the low microseconds.
+//! ~240us per command on the hot dispatch path). `arm` and `disarm` take a
+//! mutex; the worker is woken only when a new deadline precedes its sleep.
 //!
 //! With the thread-per-connection server (issue #430) several connections can
 //! have a command armed at the same time (one isolate per connection, each on
@@ -83,8 +83,10 @@ struct Slot {
 }
 
 struct Shared {
-    // (armed slots keyed by generation, monotonic generation counter)
-    state: Mutex<(HashMap<u64, Slot>, u64)>,
+    // (armed slots keyed by generation, monotonic generation counter, the
+    // instant the worker will next wake on its own; `None` while it waits
+    // without a timeout)
+    state: Mutex<(HashMap<u64, Slot>, u64, Option<Instant>)>,
     cv: Condvar,
 }
 
@@ -93,7 +95,7 @@ static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 fn shared() -> &'static Arc<Shared> {
     SHARED.get_or_init(|| {
         let s = Arc::new(Shared {
-            state: Mutex::new((HashMap::new(), 0)),
+            state: Mutex::new((HashMap::new(), 0, None)),
             cv: Condvar::new(),
         });
         let worker = s.clone();
@@ -132,6 +134,9 @@ fn watchdog_loop(s: Arc<Shared>) {
             .values()
             .filter_map(|slot| slot.deadline.map(|deadline| deadline.saturating_duration_since(now)))
             .min();
+        // Published under the lock so `arm_scoped` can tell whether this sleep
+        // already covers a new deadline.
+        guard.2 = next.map(|dur| now + dur);
         guard = match next {
             None => s.cv.wait(guard).unwrap(),
             Some(dur) => s.cv.wait_timeout(guard, dur).unwrap().0,
@@ -160,16 +165,15 @@ pub fn arm_scoped(handle: IsolateHandle, budget: Option<Duration>, scope: Option
     guard.1 += 1;
     let gen = guard.1;
     let fired = Arc::new(AtomicBool::new(false));
-    guard.0.insert(
-        gen,
-        Slot {
-            scope,
-            deadline: budget.map(|budget| Instant::now() + budget),
-            handle,
-            fired: fired.clone(),
-        },
-    );
-    s.cv.notify_one();
+    let deadline = budget.map(|budget| Instant::now() + budget);
+    guard.0.insert(gen, Slot { scope, deadline, handle, fired: fired.clone() });
+    // Wake the worker only when it would otherwise sleep past this deadline.
+    // Commands normally finish long before their budget, so the worker's
+    // current sleep already ends first and a wake per command is wasted: it
+    // costs a syscall here and a context switch there.
+    if deadline.is_some_and(|deadline| guard.2.is_none_or(|wake| deadline < wake)) {
+        s.cv.notify_one();
+    }
     Armed { gen, fired }
 }
 
@@ -180,8 +184,8 @@ pub fn disarm(armed: Armed) -> bool {
     let s = shared();
     let mut guard = s.state.lock().unwrap();
     guard.0.remove(&armed.gen);
-    // Wake the worker so it recomputes its sleep if we removed the nearest slot.
-    s.cv.notify_one();
+    // No wake: if this was the nearest slot the worker wakes at its old
+    // deadline, finds nothing overdue, and recomputes its sleep then.
     armed.fired.load(Ordering::SeqCst)
 }
 
