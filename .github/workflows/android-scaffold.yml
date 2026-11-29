@@ -13,10 +13,10 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Configure Android SDK tools path
-        run: echo "$ANDROID_HOME/cmdline-tools/16.0/bin" >> "$GITHUB_PATH"
-      - name: Install Android SDK components
-        run: sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
