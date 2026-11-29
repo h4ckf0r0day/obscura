@@ -2,7 +2,7 @@ name: Android scaffold build
 on:
   push:
     branches: [android-port-work]
-    paths: ['android/**']
+    paths: ['android/**', '.github/workflows/android-scaffold.yml']
   workflow_dispatch:
 jobs:
   build-debug:
