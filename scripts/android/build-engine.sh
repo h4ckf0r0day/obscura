@@ -2,10 +2,7 @@
 set -euo pipefail
 
 # Android ARM64 engine build entrypoint.
-# Obscura's deno_core build.rs requires a V8 cross-mksnapshot binary for
-# target-compatible startup snapshots. This script intentionally fails early if
-# that prerequisite is missing rather than silently generating a host snapshot.
-
+# Requires host-runnable V8 mksnapshot configured for Android ARM64.
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TARGET="aarch64-linux-android"
 : "${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME to the installed Android NDK path}"
@@ -21,12 +18,18 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 rustup target add "${TARGET}"
-if ! find "${ROOT}/target" "${ROOT}/gn_out" "${ROOT}" -type f -name 'cross-mksnapshot' -print -quit 2>/dev/null | grep -q .; then
-  echo "ERROR: target ARM64 Android cross-mksnapshot not found." >&2
-  echo "Obscura's deno_core build.rs requires it to create a target-compatible V8 startup snapshot." >&2
-  echo "Build/provide the V8 cross-mksnapshot tool before compiling this engine." >&2
+
+# Prefer an explicit mksnapshot path. Auto-discovery is a convenience only.
+CROSS_MKSNAPSHOT="${OBSCURA_CROSS_MKSNAPSHOT:-}"
+if [[ -z "${CROSS_MKSNAPSHOT}" ]]; then
+  CROSS_MKSNAPSHOT="$(find "${ROOT}/target" "${ROOT}/gn_out" "${ROOT}" -type f -name 'mksnapshot' -print -quit 2>/dev/null || true)"
+fi
+if [[ -z "${CROSS_MKSNAPSHOT}" || ! -f "${CROSS_MKSNAPSHOT}" || ! -x "${CROSS_MKSNAPSHOT}" ]]; then
+  echo "ERROR: executable host mksnapshot targeting Android ARM64 is required." >&2
+  echo "Set OBSCURA_CROSS_MKSNAPSHOT=/absolute/path/to/mksnapshot." >&2
   exit 3
 fi
+export OBSCURA_CROSS_MKSNAPSHOT="${CROSS_MKSNAPSHOT}"
 
 cd "${ROOT}"
 "${CARGO_NDK}" -t arm64-v8a build --release -p obscura --features api
