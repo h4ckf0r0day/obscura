@@ -10243,6 +10243,20 @@ fn clamp_scroll_offset_for_consumer(
     state.scroll_offset
 }
 
+/// Appends `value` as a JSON number, or `null` when JSON cannot represent it,
+/// which is what `serde_json` writes for a non-finite float.
+#[cfg(feature = "render")]
+fn push_json_number(out: &mut String, value: f32) {
+    use std::fmt::Write as _;
+    if value.is_finite() {
+        // Widen first, as `serde_json` does: the shortest decimal for the
+        // `f32` is a different `f64` once JavaScript parses it.
+        let _ = write!(out, "{}", f64::from(value));
+    } else {
+        out.push_str("null");
+    }
+}
+
 /// Real border-box geometry for an element from the obscura-render layout
 /// cache. The cache is computed lazily on first read and cleared on navigation
 /// (see `set_dom`). Coordinates are viewport-relative after the shared root
@@ -10277,31 +10291,39 @@ fn op_layout_geometry(state: &OpState, #[string] nid_str: String, frame_id: u32)
         let Some(client_rects) = prepared.viewport_client_rects_with_scroll(nid, scroll) else {
             return String::new();
         };
-        let client_rects = client_rects
-            .into_iter()
-            .map(|rect| {
-                serde_json::json!({
-                    "x": rect.x,
-                    "y": rect.y,
-                    "width": rect.width,
-                    "height": rect.height,
-                })
-            })
-            .collect::<Vec<_>>();
         let viewport_fixed = prepared.viewport_fixed_nodes().contains(&nid);
         let pointer_events_none = prepared.pointer_events_none(nid);
-        return serde_json::json!({
-            "x": rect.x,
-            "y": rect.y,
-            "width": rect.width,
-            "height": rect.height,
-            "clientWidth": client_width,
-            "clientHeight": client_height,
-            "clientRects": client_rects,
-            "viewportFixed": viewport_fixed,
-            "pointerEventsNone": pointer_events_none,
-        })
-        .to_string();
+        // Written directly: this runs once per element for every geometry
+        // read, and a `serde_json::Value` tree per call cost more than the
+        // layout lookup it reports.
+        let mut json = String::with_capacity(160 + 64 * client_rects.len());
+        json.push_str("{\"x\":");
+        push_json_number(&mut json, rect.x);
+        json.push_str(",\"y\":");
+        push_json_number(&mut json, rect.y);
+        json.push_str(",\"width\":");
+        push_json_number(&mut json, rect.width);
+        json.push_str(",\"height\":");
+        push_json_number(&mut json, rect.height);
+        json.push_str(",\"clientWidth\":");
+        push_json_number(&mut json, client_width);
+        json.push_str(",\"clientHeight\":");
+        push_json_number(&mut json, client_height);
+        json.push_str(",\"clientRects\":[");
+        for (index, rect) in client_rects.iter().enumerate() {
+            json.push_str(if index == 0 { "{\"x\":" } else { ",{\"x\":" });
+            push_json_number(&mut json, rect.x);
+            json.push_str(",\"y\":");
+            push_json_number(&mut json, rect.y);
+            json.push_str(",\"width\":");
+            push_json_number(&mut json, rect.width);
+            json.push_str(",\"height\":");
+            push_json_number(&mut json, rect.height);
+            json.push('}');
+        }
+        json.push_str(if viewport_fixed { "],\"viewportFixed\":true" } else { "],\"viewportFixed\":false" });
+        json.push_str(if pointer_events_none { ",\"pointerEventsNone\":true}" } else { ",\"pointerEventsNone\":false}" });
+        return json;
     }
     String::new()
 }
