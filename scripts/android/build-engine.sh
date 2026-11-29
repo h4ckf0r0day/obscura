@@ -29,4 +29,4 @@ if ! find "${ROOT}/target" "${ROOT}/gn_out" "${ROOT}" -type f -name 'cross-mksna
 fi
 
 cd "${ROOT}"
-"${CARGO_NDK}" build --release --target "${TARGET}" -p obscura --features api
+"${CARGO_NDK}" -t arm64-v8a build --release -p obscura --features api
