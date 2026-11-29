@@ -6,6 +6,7 @@ fn main() {
     println!("cargo:rerun-if-changed=js/bootstrap.js");
     println!("cargo:rerun-if-changed=js/indexed_db.js");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=OBSCURA_CROSS_MKSNAPSHOT");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let snapshot_path = out_dir.join("OBSCURA_SNAPSHOT.bin");
@@ -30,9 +31,14 @@ fn main() {
         eprintln!("[obscura-js build.rs] Cross-compilation detected (host={host}, target={target})");
         eprintln!("[obscura-js build.rs] Using cross-mksnapshot for target-compatible snapshot");
 
-        // Locate the cross-mksnapshot binary.
-        // OUT_DIR is under target/<triple>/<profile>/build/obscura-js-*/out,
-        // so the GN output directory is 4 levels up.
+        // Locate cross-mksnapshot. Prefer an explicit path supplied by the build
+        // environment; this avoids relying on the GN output directory layout.
+        let configured = std::env::var_os("OBSCURA_CROSS_MKSNAPSHOT")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file() && p.is_absolute());
+        if let Some(ref path) = configured {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
         let target_dir = out_dir
             .parent() // build/obscura-js-*/
             .and_then(|p| p.parent()) // build/
@@ -48,7 +54,7 @@ fn main() {
 
         // The cross-mksnapshot lives in gn_out/clang_x64_v8_arm64/ (or similar).
         // Try known paths.
-        let cross_mksnapshot = find_cross_mksnapshot(target_dir, &target, profile);
+        let cross_mksnapshot = configured.or_else(|| find_cross_mksnapshot(target_dir, &target, profile));
         let cross_mksnapshot = match cross_mksnapshot {
             Some(p) => {
                 eprintln!("[obscura-js build.rs] Found cross-mksnapshot: {}", p.display());
