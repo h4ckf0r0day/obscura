@@ -8,6 +8,15 @@ TARGET="aarch64-linux-android"
 : "${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME to the installed Android NDK path}"
 : "${CARGO_NDK:?Install cargo-ndk and set CARGO_NDK to its executable path}"
 
+if [[ ! -d "${ANDROID_NDK_HOME}" ]]; then
+  echo "ERROR: ANDROID_NDK_HOME is not a directory: ${ANDROID_NDK_HOME}" >&2
+  exit 2
+fi
+if [[ ! -x "${CARGO_NDK}" ]]; then
+  echo "ERROR: CARGO_NDK must point to an executable cargo-ndk: ${CARGO_NDK}" >&2
+  exit 2
+fi
+
 if ! command -v rustup >/dev/null 2>&1; then
   echo "ERROR: rustup is required." >&2
   exit 2
