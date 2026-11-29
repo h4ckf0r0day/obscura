@@ -23,7 +23,7 @@ class MainActivity : Activity() {
   window.navigationBarColor = dark
   val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(dark); setPadding(dp(16), dp(18), dp(16), dp(12)) }
   root.addView(TextView(this).apply { text = "OBSCURA"; textSize = 24f; setTextColor(accent); letterSpacing = .15f })
-  root.addView(TextView(this).apply { text = "Android port • engine development"; textSize = 12f; setTextColor(Color.LTGRAY;); setPadding(0, dp(4), 0, dp(14)) })
+  root.addView(TextView(this).apply { text = "Android port • engine development"; textSize = 12f; setTextColor(Color.LTGRAY); setPadding(0, dp(4), 0, dp(14)) })
   url = EditText(this).apply { hint = "Enter URL"; singleLine = true; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY); setBackgroundColor(surface) }
   root.addView(url, LinearLayout.LayoutParams(-1, dp(48)))
   val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
