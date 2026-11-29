@@ -30,9 +30,9 @@ jobs:
           cd native-artifact
           sha256sum -c SHA256SUMS
           tar -xzf obscura-termux-aarch64-experimental.tar.gz
-          test -x package/obscura
+          test -x obscura
           mkdir -p ../android/app/src/main/assets
-          cp package/obscura ../android/app/src/main/assets/obscura
+          cp obscura ../android/app/src/main/assets/obscura
           chmod 755 ../android/app/src/main/assets/obscura
       - name: Ensure assets directory exists for manual build
         run: mkdir -p android/app/src/main/assets
