@@ -592,6 +592,21 @@ impl CdpContext {
         self.get_page(page_id)
     }
 
+    /// Mutable access for handlers that only record page state.
+    ///
+    /// Unlike [`Self::get_session_page_mut`] this does not bring the page's JS
+    /// isolate live. A setter that stores a value on the `Page` and forwards it
+    /// to the runtime only when one exists gains nothing from creating a
+    /// runtime first: `Page::init_js` applies the stored value to whichever
+    /// runtime the page builds next.
+    pub fn get_session_page_mut_without_js(&mut self, session_id: &Option<String>) -> Option<&mut Page> {
+        let page_id = session_id
+            .as_ref()
+            .and_then(|sid| self.sessions.get(sid))
+            .cloned()?;
+        self.get_page_mut(&page_id)
+    }
+
     pub fn get_session_page_mut(&mut self, session_id: &Option<String>) -> Option<&mut Page> {
         // Lazily bring the target page's JS isolate live, but — unlike before —
         // do NOT suspend the other pages. Since #756 made N concurrently-live
