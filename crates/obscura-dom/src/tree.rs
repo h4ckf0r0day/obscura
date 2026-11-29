@@ -846,6 +846,13 @@ impl DomTree {
     /// Whether `ancestor` is an inclusive ancestor of `node` through ordinary
     /// parent links only (a shadow root ends the walk), as MutationObserver
     /// subtree matching requires. Bounded like the other ancestor walks.
+    /// Whether `node` is in `descendants(ancestor)`, answered by walking up
+    /// from `node` instead of collecting the subtree.
+    pub fn is_descendant(&self, ancestor: NodeId, node: NodeId) -> bool {
+        let exists = self.inner.borrow().nodes.get(ancestor.index()).is_some_and(Option::is_some);
+        exists && node != ancestor && self.is_inclusive_ancestor(ancestor, node)
+    }
+
     pub fn is_inclusive_ancestor(&self, ancestor: NodeId, node: NodeId) -> bool {
         let inner = self.inner.borrow();
         let mut current = Some(node);
@@ -2417,6 +2424,33 @@ impl Default for DomTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_descendant_agrees_with_the_collected_subtree() {
+        let tree = crate::parse_html(
+            "<!doctype html><html><head><title>t</title></head><body><div id=a><p>one<b>two</b></p>\
+             <template><i>inert</i></template></div><section><div id=host><span>light</span></div></section></body></html>",
+        );
+        let host = tree.get_element_by_id("host").unwrap();
+        let root = tree.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+        let inside = tree.new_node(NodeData::Text { contents: "shadow".into() });
+        tree.append_child(root, inside);
+        let detached = tree.new_node(NodeData::Text { contents: "detached".into() });
+        let removed = tree.new_node(NodeData::Text { contents: "removed".into() });
+        tree.remove(removed);
+        let mut all: Vec<NodeId> = (0..tree.len() as u32 + 2).map(NodeId::new).collect();
+        all.extend([root, inside, detached, removed]);
+        for &ancestor in &all {
+            let subtree = tree.descendants(ancestor);
+            for &node in &all {
+                assert_eq!(
+                    tree.is_descendant(ancestor, node),
+                    subtree.contains(&node),
+                    "ancestor {} node {}", ancestor.index(), node.index(),
+                );
+            }
+        }
+    }
 
     #[test]
     fn reused_node_slots_have_distinct_allocation_identities() {

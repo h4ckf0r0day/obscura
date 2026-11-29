@@ -2790,6 +2790,44 @@ fn op_form_cache_buffer<'s, 'i>(
     }
 }
 
+/// `op_dom`'s "parent_node", "first_child", "last_child", "next_sibling" and
+/// "prev_sibling", in that order, for a caller that holds a node index. Tree
+/// walks read these links per node; the generic command path converts three
+/// strings in and one out for each. Returns -1 where that path does.
+#[op2(fast)]
+fn op_dom_link(state: &OpState, nid: u32, link: u32, frame_id: u32) -> i32 {
+    let shared = frame_state(state, frame_id);
+    let gs = shared.borrow();
+    let Some(dom) = gs.dom.as_ref() else { return -1 };
+    dom.with_node(NodeId::new(nid), |node| match link {
+        0 => node.parent,
+        1 => node.first_child,
+        2 => node.last_child,
+        3 => node.next_sibling,
+        4 => node.prev_sibling,
+        _ => None,
+    })
+    .flatten()
+    .map_or(-1, |id| id.index() as i32)
+}
+
+/// `op_dom`'s "text_content" without the JSON round trip.
+#[op2]
+#[string]
+fn op_dom_text_content(state: &OpState, nid: u32, frame_id: u32) -> String {
+    let shared = frame_state(state, frame_id);
+    let gs = shared.borrow();
+    gs.dom.as_ref().map(|dom| dom.text_content(NodeId::new(nid))).unwrap_or_default()
+}
+
+/// `op_dom`'s "contains".
+#[op2(fast)]
+fn op_dom_contains(state: &OpState, nid: u32, other: u32, frame_id: u32) -> bool {
+    let shared = frame_state(state, frame_id);
+    let gs = shared.borrow();
+    gs.dom.as_ref().is_some_and(|dom| dom.is_descendant(NodeId::new(nid), NodeId::new(other)))
+}
+
 #[op2]
 #[string]
 fn op_dom(
@@ -3967,9 +4005,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         "contains" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             let other = arg2.parse::<u32>().unwrap_or(0);
-            dom.descendants(NodeId::new(nid))
-                .contains(&NodeId::new(other))
-                .to_string()
+            dom.is_descendant(NodeId::new(nid), NodeId::new(other)).to_string()
         }
         // arg1 is an inclusive ancestor of arg2 through ordinary parents.
         "is_inclusive_ancestor" => {
@@ -9103,6 +9139,9 @@ fn op_frame_name(state: &OpState, context_id: u32, #[string] value: Option<Strin
 pub fn build_extension() -> Extension {
     let mut ops = vec![
         op_dom(),
+        op_dom_link(),
+        op_dom_text_content(),
+        op_dom_contains(),
         op_form_owner(),
         op_form_cache_buffer(),
         op_create_select_allocator(),
