@@ -4762,8 +4762,13 @@ impl NonGeometricStyleCache {
             style.pointer_events_none = Some(pointer_events);
             visibility_hidden = style.visibility_hidden.unwrap_or(visibility_hidden);
             style.computed_visibility_hidden = visibility_hidden;
+            // Layout blockifies the children that generate boxes. A closed
+            // <details> renders only its first <summary>: its other children
+            // are not items even when it is a flex or grid container.
+            let is_item = parent_is_item_container && !style.display_contents
+                && !unrendered_child_of_closed_details(tree, node);
             // Normalize before retaining an ancestor for its next descendant.
-            if root || (parent_is_item_container && !style.display_contents)
+            if root || is_item
                 || style.position == Some(taffy::Position::Absolute) || style.float.is_some()
             {
                 crate::blockify_outer_display(style);
@@ -4777,6 +4782,19 @@ impl NonGeometricStyleCache {
         }
         self.styles.get(&id)
     }
+}
+
+/// Whether `node`'s parent is a closed HTML <details> that leaves it out of
+/// its rendered children: see `rendered_children`.
+#[cfg(feature = "paint")]
+fn unrendered_child_of_closed_details(tree: &DomTree, node: NodeId) -> bool {
+    let Some(parent) = tree.with_node(node, |node| node.parent).flatten() else { return false };
+    let closed_details = tree.with_node(parent, |parent| {
+        parent.as_element().is_some_and(|name| {
+            name.ns.as_ref() == "http://www.w3.org/1999/xhtml" && name.local.as_ref() == "details"
+        }) && parent.get_attribute("open").is_none()
+    }).unwrap_or(false);
+    closed_details && !rendered_children(tree, parent).contains(&node)
 }
 
 /// Read display/visibility without retaining geometry or styles for completed branches.
@@ -15784,6 +15802,36 @@ mod tests {
         }
         tree.remove(source);
         root
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn non_geometric_cssom_blockifies_only_rendered_children_of_details() {
+        let tree = parse_html(r#"<!doctype html><body>
+            <details style="display:flex"><summary id=closed-summary>s</summary><span id=closed-span>a</span><b id=closed-inline-flex style="display:inline-flex">b</b></details>
+            <details style="display:grid"><i id=before-summary>x</i><summary id=grid-summary>s</summary><summary id=second-summary>t</summary></details>
+            <details open style="display:flex"><summary id=open-summary>s</summary><span id=open-span>a</span></details>
+            <div style="display:flex"><span id=plain-item>a</span></div></body>"#);
+        let mut sheets = crate::StylesheetCache::default();
+        let full = crate::prepare_dom_with_dynamic_fonts_and_stylesheet_cache(
+            &tree, (400.0, 200.0), None, &mut crate::RenderResourceCache::default(),
+            &[], &mut sheets,
+        ).unwrap();
+        let mut cache = NonGeometricStyleCache::new(
+            &tree, (400.0, 200.0), crate::CssMediaType::Screen, &sheets,
+        ).unwrap();
+        for (name, display) in [
+            ("closed-summary", "block"), ("closed-span", "inline"), ("closed-inline-flex", "inline-flex"),
+            ("before-summary", "inline"), ("grid-summary", "block"), ("second-summary", "block"),
+            ("open-summary", "block"), ("open-span", "block"), ("plain-item", "block"),
+        ] {
+            let id = tree.get_element_by_id(name).unwrap();
+            let layout = full.computed_style(id).unwrap()["display"].clone();
+            assert_eq!(cache.resolve(&tree, id, "display").unwrap()["display"], layout, "{name}");
+            if name != "second-summary" {
+                assert_eq!(layout, display, "{name}");
+            }
+        }
     }
 
     #[cfg(feature = "paint")]
