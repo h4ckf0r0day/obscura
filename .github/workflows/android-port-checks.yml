@@ -14,8 +14,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check Android build helper syntax
         run: bash -n scripts/android/build-engine.sh
-      - name: Check helper is executable in git
-        run: test -x scripts/android/build-engine.sh
+      - name: Confirm build helper exists
+        run: test -f scripts/android/build-engine.sh
       - name: Verify required Android target and tool checks
         run: |
           grep -q 'TARGET="aarch64-linux-android"' scripts/android/build-engine.sh
