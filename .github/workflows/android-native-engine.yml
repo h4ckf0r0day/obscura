@@ -36,6 +36,12 @@ jobs:
         id: ndk
         with:
           ndk-version: r27c
+      - name: Download pinned Android V8 snapshot
+        run: |
+          mkdir -p engine-kit/snapshots
+          curl -fsSL --retry 3 \\
+            https://raw.githubusercontent.com/bd-loser/obscura-termux/main/snapshots/obscura-v0.2.6-v8-150.4.0-android-arm64.bin.gz \\
+            -o engine-kit/snapshots/obscura-v0.2.6-v8-150.4.0-android-arm64.bin.gz
       - name: Cross-build pinned engine
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
