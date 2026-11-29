@@ -36,10 +36,18 @@ jobs:
         id: ndk
         with:
           ndk-version: r27c
-      - name: Download pinned Android V8 snapshot
+      - name: Download and verify pinned Android V8 snapshot
         run: |
+          set -euo pipefail
           mkdir -p engine-kit/snapshots
-          curl -fsSL --retry 3 https://raw.githubusercontent.com/bd-loser/obscura-termux/main/snapshots/obscura-v0.2.6-v8-150.4.0-android-arm64.bin.gz -o engine-kit/snapshots/obscura-v0.2.6-v8-150.4.0-android-arm64.bin.gz
+          api_url="https://api.github.com/repos/bd-loser/obscura-termux/contents/snapshots/obscura-v0.2.6-v8-150.4.0-android-arm64.bin.gz?ref=main"
+          snapshot="engine-kit/snapshots/obscura-v0.2.6-v8-150.4.0-android-arm64.bin.gz"
+          curl --fail --silent --show-error --location --retry 3 "$api_url" -o "$RUNNER_TEMP/snapshot.json"
+          jq -er '.content' "$RUNNER_TEMP/snapshot.json" | tr -d '\n' | base64 --decode > "$snapshot"
+          expected_blob="96d9c3fc8ad9d9e6928d2d275e1cb73a7239027b"
+          actual_blob="$(git hash-object "$snapshot")"
+          test "$actual_blob" = "$expected_blob" || { echo "Snapshot integrity check failed"; exit 1; }
+          echo "Verified snapshot via GitHub API blob hash: $actual_blob"
       - name: Cross-build pinned engine
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
