@@ -63,9 +63,9 @@ jobs:
         run: |
           set -euo pipefail
           tar -xzf engine-kit/dist/obscura-termux-aarch64-experimental.tar.gz -C "$RUNNER_TEMP"
-          test -x "$RUNNER_TEMP/package/obscura"
+          test -x "$RUNNER_TEMP/obscura"
           mkdir -p android/app/src/main/assets
-          cp "$RUNNER_TEMP/package/obscura" android/app/src/main/assets/obscura
+          cp "$RUNNER_TEMP/obscura" android/app/src/main/assets/obscura
           chmod 755 android/app/src/main/assets/obscura
       - name: Setup Java for APK
         uses: actions/setup-java@v4
