@@ -4698,6 +4698,15 @@ impl NonGeometricStyleCache {
         self.resolve_style(tree, id, property).map(crate::paint::non_geometric_computed_style)
     }
 
+    /// The `display` and `visibility` entries `resolve` would report, without
+    /// building the rest of the snapshot.
+    pub fn resolve_display_and_visibility(
+        &mut self, tree: &DomTree, id: NodeId,
+    ) -> Option<(&'static str, &'static str)> {
+        self.resolve_style(tree, id, "display")
+            .map(|style| (crate::paint::computed_display(style), crate::paint::computed_visibility(style)))
+    }
+
     fn resolve_style(
         &mut self, tree: &DomTree, id: NodeId, property: &str,
     ) -> Option<&crate::LayoutStyle> {
