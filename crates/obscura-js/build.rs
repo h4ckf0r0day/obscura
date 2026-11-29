@@ -33,12 +33,22 @@ fn main() {
 
         // Locate cross-mksnapshot. Prefer an explicit path supplied by the build
         // environment; this avoids relying on the GN output directory layout.
-        let configured = std::env::var_os("OBSCURA_CROSS_MKSNAPSHOT")
-            .map(PathBuf::from)
-            .filter(|p| p.is_file() && p.is_absolute());
-        if let Some(ref path) = configured {
-            println!("cargo:rerun-if-changed={}", path.display());
-        }
+        // If the environment explicitly supplies a tool, reject invalid paths
+        // instead of silently falling back to a different snapshot executable.
+        let configured = match std::env::var_os("OBSCURA_CROSS_MKSNAPSHOT") {
+            Some(value) => {
+                let path = PathBuf::from(value);
+                if !path.is_absolute() || !path.is_file() {
+                    panic!(
+                        "OBSCURA_CROSS_MKSNAPSHOT must be an existing absolute file path: {}",
+                        path.display()
+                    );
+                }
+                println!("cargo:rerun-if-changed={}", path.display());
+                Some(path)
+            }
+            None => None,
+        };
         let target_dir = out_dir
             .parent() // build/obscura-js-*/
             .and_then(|p| p.parent()) // build/
