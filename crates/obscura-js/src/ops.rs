@@ -543,6 +543,8 @@ pub struct ObscuraState {
     pub indexed_db: Arc<crate::indexed_db::IndexedDbStorage>,
     pub(crate) indexed_db_owner: Option<crate::indexed_db::IndexedDbOwner>,
     pub http_client: Option<Arc<ObscuraHttpClient>>,
+    /// Abort signals of the sockets this realm opened (see `websocket.rs`).
+    pub(crate) websocket_aborts: Vec<std::sync::Weak<tokio::sync::Notify>>,
     /// The owning page's passive on_request/on_response callbacks (issue
     /// #408). Page-scoped, so scripted fetch()/XHR observation stays local to
     /// the page that registered it.
@@ -893,6 +895,7 @@ impl ObscuraState {
             indexed_db: Arc::new(crate::indexed_db::IndexedDbStorage::default()),
             indexed_db_owner: None,
             http_client: None,
+            websocket_aborts: Vec::new(),
             callbacks: None,
             #[cfg(feature = "stealth")]
             stealth_client: None,
@@ -1599,6 +1602,7 @@ impl RealmStates {
 
     fn retire_frame(&mut self, frame_id: u32) {
         self.cancel_frame_timers(frame_id);
+        self.abort_frame_websockets(frame_id);
         #[cfg(all(feature = "native-webgl", target_os = "linux"))]
         if let Some(state) = self.by_frame_id(frame_id) {
             state.borrow_mut().discard_native_canvases();
@@ -1611,9 +1615,23 @@ impl RealmStates {
         self.prune_frame_contexts();
     }
 
+    /// A discarded frame's sockets close with it. `try_borrow_mut`: this runs
+    /// inside DOM mutations, and a realm busy elsewhere is retired again when
+    /// its context is pruned.
+    fn abort_frame_websockets(&self, frame_id: u32) {
+        if let Some(state) = self.by_frame_id(frame_id) {
+            if let Ok(mut state) = state.try_borrow_mut() {
+                state.abort_websockets();
+            }
+        }
+    }
+
     fn retire_frame_contexts(&mut self, ids: &std::collections::HashSet<u32>) {
         for id in ids {
             if let Some(context) = self.frame_contexts.remove(id) {
+                if let Some(frame_id) = context.frame_id {
+                    self.abort_frame_websockets(frame_id);
+                }
                 #[cfg(all(feature = "native-webgl", target_os = "linux"))]
                 if let Some(state) = context.frame_id.and_then(|id| self.by_frame_id(id)) {
                     state.borrow_mut().discard_native_canvases();
@@ -1662,7 +1680,12 @@ impl RealmStates {
 
     pub(crate) fn cancel_inactive_frame_timers(&self) {
         for (id, timers) in &self.frame_timers {
-            if self.frame_timers_active(*id) == Some(false) { timers.cancel.cancel(); }
+            if self.frame_timers_active(*id) == Some(false) {
+                timers.cancel.cancel();
+                // The same moment ends the frame's sockets: its document is
+                // no longer in the page.
+                self.abort_frame_websockets(*id);
+            }
         }
     }
 
@@ -9396,6 +9419,13 @@ pub fn build_extension() -> Extension {
         op_take_frame_ports(),
         op_frame_port_transfer_pending(),
         op_sleep(),
+        crate::websocket::op_websocket_create(),
+        crate::websocket::op_websocket_next_event(),
+        crate::websocket::op_websocket_send_text(),
+        crate::websocket::op_websocket_send_binary(),
+        crate::websocket::op_websocket_buffered_amount(),
+        crate::websocket::op_websocket_close(),
+        crate::websocket::op_websocket_destroy(),
         op_async_runtime_available(),
         op_posted_task(),
         op_posted_task_generation(),

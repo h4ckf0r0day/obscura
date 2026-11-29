@@ -310,6 +310,15 @@ impl StealthHttpClient {
         }
     }
 
+    /// The underlying client, for the WebSocket upgrade in `websocket.rs`.
+    pub(crate) fn wreq_client(&self) -> &wreq::Client {
+        &self.client
+    }
+
+    pub(crate) fn allows_private_network(&self) -> bool {
+        self.allow_private_network
+    }
+
     /// Overrides the emulation's User-Agent for every request (`--user-agent`).
     /// `None` keeps the Chrome145/Windows emulation UA untouched.
     pub fn with_user_agent(mut self, user_agent: Option<String>) -> Self {
