@@ -1,6 +1,7 @@
 name: Android ARM64 native engine build
 on:
   workflow_dispatch:
+  # Rebuild native engine after CI configuration changes on the Android port branch.
   push:
     branches:
       - android-port-work
