@@ -39,9 +39,9 @@ jobs:
       - name: Download and verify pinned Android V8 snapshot
         run: |
           set -euo pipefail
-          mkdir -p engine-kit/snapshots
+          mkdir -p snapshots
           api_url="https://api.github.com/repos/bd-loser/obscura-termux/contents/snapshots/obscura-v0.2.6-v8-150.4.0-android-arm64.bin.gz?ref=main"
-          snapshot="engine-kit/snapshots/obscura-v0.2.6-v8-150.4.0-android-arm64.bin.gz"
+          snapshot="snapshots/obscura-v0.2.6-v8-150.4.0-android-arm64.bin.gz"
           curl --fail --silent --show-error --location --retry 3 "$api_url" -o "$RUNNER_TEMP/snapshot.json"
           jq -er '.content' "$RUNNER_TEMP/snapshot.json" | tr -d '\n' | base64 --decode > "$snapshot"
           expected_blob="96d9c3fc8ad9d9e6928d2d275e1cb73a7239027b"
