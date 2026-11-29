@@ -40,9 +40,10 @@ Proposed Kotlin/native operations:
 2. Provide `cargo-ndk` executable.
 3. Build or provide V8 GN cross-mksnapshot compatible with the V8 revision pulled by deno_core 0.412 and target Android ARM64.
 4. Pass the host-runnable, Android ARM64-targeting V8 `mksnapshot` executable using `OBSCURA_CROSS_MKSNAPSHOT=/absolute/path/to/mksnapshot`. The build script prefers this explicit path and validates it exists. The helper script `scripts/android/build-engine.sh` supports this variable.
-5. Build the Rust API for Android ARM64 and verify ELF architecture/dependencies.
-6. Package `libobscura_android.so` into `android/app/src/main/jniLibs/arm64-v8a/`.
-7. Build APK, install on Android 16 ARM64, then run navigation, JS, stop, close, lifecycle, and resource-cleanup smoke tests.
+5. Run `scripts/android/build-engine.sh`; it validates that `ANDROID_NDK_HOME` is a directory and `CARGO_NDK` is executable before invoking Rust cross-build steps. The helper also requires `rustup` and `cargo` on `PATH`.
+6. Verify the produced ELF architecture and dependencies.
+7. Package `libobscura_android.so` into `android/app/src/main/jniLibs/arm64-v8a/`.
+8. Build APK, install on Android 16 ARM64, then run navigation, JS, stop, close, lifecycle, and resource-cleanup smoke tests.
 
 ## Acceptance tests before calling the port functional
 
