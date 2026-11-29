@@ -59,6 +59,36 @@ jobs:
           cd engine-kit
           sed 's|kit="$GITHUB_WORKSPACE"|kit="${ENGINE_KIT_ROOT:-$GITHUB_WORKSPACE}"|' ci/cross-build.sh > ci/cross-build-local.sh
           bash ci/cross-build-local.sh
+      - name: Package native engine into Android app
+        run: |
+          set -euo pipefail
+          tar -xzf engine-kit/dist/obscura-termux-aarch64-experimental.tar.gz -C "$RUNNER_TEMP"
+          test -x "$RUNNER_TEMP/package/obscura"
+          mkdir -p android/app/src/main/assets
+          cp "$RUNNER_TEMP/package/obscura" android/app/src/main/assets/obscura
+          chmod 755 android/app/src/main/assets/obscura
+      - name: Setup Java for APK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build Android debug APK with native engine
+        working-directory: android
+        run: gradle --no-daemon assembleDebug
+      - name: Upload native engine APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: obscura-native-engine-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
       - name: Upload native engine artifact
         uses: actions/upload-artifact@v4
         with:
