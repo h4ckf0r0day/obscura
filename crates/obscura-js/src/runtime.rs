@@ -2223,33 +2223,33 @@ impl ObscuraJsRuntime {
         };
         let mut urls = Vec::new();
         for id in dom.descendants(dom.document()) {
-            let Some(node) = dom.get_node(id) else {
+            // Read in place: `get_node` clones the node, and this scan visits
+            // every node of the document while only images and videos matter.
+            // `Some(Some(profile))` is an image, `Some(None)` a video.
+            let Some(kind) = dom.with_node(id, |node| match node.as_element()?.local.as_ref() {
+                "img" => Some(Some(match node
+                    .get_attribute("crossorigin")
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("use-credentials") => crate::ops::ImageRequestProfile::CorsInclude,
+                    Some(_) => crate::ops::ImageRequestProfile::CorsSameOrigin,
+                    None => crate::ops::ImageRequestProfile::NoCorsInclude,
+                })),
+                "video" => Some(None),
+                _ => None,
+            }).flatten() else {
                 continue;
             };
-            let Some(element) = node.as_element() else {
-                continue;
-            };
-            let candidate = match element.local.as_ref() {
-                "img" => state
+            let candidate = match kind {
+                Some(profile) => state
                     .render_resources
                     .cached_image_element_metadata(dom, id, state.viewport, base_url.as_deref())
-                    .map(|(url, _, known, _)| {
-                        let profile = match node
-                            .get_attribute("crossorigin")
-                            .map(|value| value.trim().to_ascii_lowercase())
-                            .as_deref()
-                        {
-                            Some("use-credentials") => crate::ops::ImageRequestProfile::CorsInclude,
-                            Some(_) => crate::ops::ImageRequestProfile::CorsSameOrigin,
-                            None => crate::ops::ImageRequestProfile::NoCorsInclude,
-                        };
-                        (url, profile, known)
-                    }),
-                "video" => state
+                    .map(|(url, _, known, _)| (url, profile, known)),
+                None => state
                     .render_resources
                     .cached_video_poster_metadata(dom, id, base_url.as_deref())
                     .map(|(url, profile, known, _)| (url, profile, known)),
-                _ => None,
             };
             let Some((url, profile, known)) = candidate else {
                 continue;
