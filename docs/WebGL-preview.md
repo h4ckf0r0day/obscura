@@ -1,8 +1,16 @@
-# Experimental WebGL preview
+# WebGL 1 preview (Linux x86-64)
 
-This Linux x86-64 archive contains an opt-in WebGL 1 subset backed by a separate software graphics process. Ordinary pages do not start that process. The standard release archives do not enable WebGL.
+The `obscura-x86_64-linux-webgl-preview.tar.gz` archive contains an opt-in
+WebGL 1 subset. Standard archives do not include it. A WebGL canvas starts a
+sandboxed software graphics helper when its context is created; pages that do
+not request WebGL start no helper.
 
-Install `bubblewrap` and ensure unprivileged user namespaces are available. After extracting the archive, run Obscura from its directory with:
+## Run the archive
+
+Download the preview archive from a [release](https://github.com/h4ckf0r0day/obscura/releases)
+that includes it and extract it.
+Install `bubblewrap` and enable unprivileged user namespaces. From the
+extracted directory:
 
 ```bash
 OBSCURA_WEBGL_ENABLE=1 \
@@ -12,8 +20,39 @@ OBSCURA_WEBGL_RUNTIME_DIR="$PWD/runtime" \
   --eval "document.querySelector('canvas').getContext('webgl') !== null"
 ```
 
-The final output line should be `true`. The same environment variables apply to `serve`, `scrape`, and `mcp`. Add `--stealth` only when you want the stealth transport.
+The last output line is `true` when the context starts. Set these variables
+before launching `serve`, `scrape`, or `mcp` too; CDP clients connect as usual.
+The archive's CLI also supports `--stealth`, independently of WebGL.
 
-This is not complete WebGL 1 conformance. WebGL 2, cube-map textures, and WebGL on `OffscreenCanvas` are unavailable; some core WebGL 1 methods and texture sources are missing, and context restoration is not implemented. At most four contexts can be created per document, even if their canvases are removed, because detached contexts are retained until the document is discarded. Each helper has a cumulative five-second CPU limit plus bounded resource budgets. Unsupported capabilities are not advertised as working. The helper is isolated with bubblewrap; if sandbox setup or graphics initialization fails, `getContext('webgl')` returns `null`.
+If the probe returns `false`, check that `bwrap` is on `PATH`, unprivileged
+user namespaces are allowed, and both paths above point to the extracted
+helper and runtime. A missing helper, sandbox failure, or graphics startup
+failure makes `getContext('webgl')` return `null`.
 
-The bundled ANGLE/SwiftShader libraries come from Playwright 1.59.1's Chromium headless shell 147.0.7727.15. Release packaging checks their SHA-256 hashes. `LICENSE.headless_shell` contains the license notices.
+## Build from source
+
+On Linux x86-64, build both executables:
+
+```bash
+cargo build --release -p obscura-cli --bins --features render,native-webgl
+cargo build --release -p obscura-webgl --bin obscura-webgl-helper
+```
+
+Use the `runtime/` directory from the matching preview archive and point
+`OBSCURA_WEBGL_HELPER` at `target/release/obscura-webgl-helper`. The source
+build does not download the graphics libraries. Add `stealth` to the CLI
+feature list only if you need its transport.
+
+## Current limits
+
+Focused tests cover shader compilation, buffers, 2D textures, drawing,
+readback, canvas presentation, and resizing. WebGL 2, video and cube-map
+textures, WebGL on `OffscreenCanvas`, context restoration, and some WebGL 1
+methods are unsupported. The preview retains at most four contexts per
+document, including contexts on detached canvases. Each helper has a
+cumulative five-second CPU budget and bounded resources. It is not full
+WebGL 1 conformance or a guarantee about site detection outcomes.
+
+The archive bundles ANGLE/SwiftShader libraries from Playwright 1.59.1's
+Chromium headless shell 147.0.7727.15. Release packaging verifies their
+SHA-256 hashes; `LICENSE.headless_shell` contains the license notices.
