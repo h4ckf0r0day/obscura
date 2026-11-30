@@ -17137,6 +17137,38 @@ globalThis.__ariaQuerySelector = function(root, selector) { return null; };
 globalThis.__ariaQuerySelectorAll = async function*(root, selector) { /* yields nothing */ };
 const _MAX_CANVAS_DIMENSION = 32767;
 const _MAX_CANVAS_PIXELS = 67108864;
+const _canvasBlendPixel = (buf, idx, r, g, b, alpha, multiply) => {
+  if (alpha === 0) return;
+  if (alpha === 1 && !multiply) {
+    buf[idx] = r; buf[idx+1] = g; buf[idx+2] = b; buf[idx+3] = 255;
+    return;
+  }
+  if (buf[idx+3] === 255) {
+    if (multiply) {
+      r *= buf[idx] / 255;
+      g *= buf[idx+1] / 255;
+      b *= buf[idx+2] / 255;
+    }
+    const inverseAlpha = 1 - alpha;
+    buf[idx] = Math.round(r * alpha + buf[idx] * inverseAlpha);
+    buf[idx+1] = Math.round(g * alpha + buf[idx+1] * inverseAlpha);
+    buf[idx+2] = Math.round(b * alpha + buf[idx+2] * inverseAlpha);
+    return;
+  }
+  const dstAlpha = buf[idx+3] / 255;
+  if (multiply) {
+    r *= 1 - dstAlpha + dstAlpha * buf[idx] / 255;
+    g *= 1 - dstAlpha + dstAlpha * buf[idx+1] / 255;
+    b *= 1 - dstAlpha + dstAlpha * buf[idx+2] / 255;
+  }
+  const dstWeight = dstAlpha * (1 - alpha);
+  const outAlpha = alpha + dstWeight;
+  // Canvas backing pixels and ImageData contain straight RGB, not premultiplied RGB.
+  buf[idx] = Math.round((r * alpha + buf[idx] * dstWeight) / outAlpha);
+  buf[idx+1] = Math.round((g * alpha + buf[idx+1] * dstWeight) / outAlpha);
+  buf[idx+2] = Math.round((b * alpha + buf[idx+2] * dstWeight) / outAlpha);
+  buf[idx+3] = Math.round(outAlpha * 255);
+};
 class _Canvas2D {
   constructor(canvas) {
     this.canvas = canvas;
@@ -17198,35 +17230,42 @@ class _Canvas2D {
       if (hex.length === 6) return [parseInt(hex.slice(0,2),16),parseInt(hex.slice(2,4),16),parseInt(hex.slice(4,6),16),255];
       if (hex.length === 8) return [parseInt(hex.slice(0,2),16),parseInt(hex.slice(2,4),16),parseInt(hex.slice(4,6),16),parseInt(hex.slice(6,8),16)];
     }
-    const m = css.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
-    if (m) return [+m[1],+m[2],+m[3],m[4]!==undefined?Math.round(+m[4]*255):255];
+    const m = css.match(/^\s*rgba?\(\s*([+\-\d.e]+%?)\s*,\s*([+\-\d.e]+%?)\s*,\s*([+\-\d.e]+%?)\s*(?:,\s*([+\-\d.e]+%?)\s*)?\)\s*$/i);
+    if (m) {
+      const rgba = [0,0,0,255];
+      for (let i = 0; i < 4; i++) {
+        const value = m[i+1];
+        if (value === undefined) continue;
+        let number = +value;
+        if (number !== number && value.endsWith('%')) number = Number(value.slice(0, -1)) / 100 * 255;
+        else if (i === 3) number *= 255;
+        if (number !== number) return [0,0,0,255];
+        rgba[i] = Math.round(Math.min(255, Math.max(0, number)));
+      }
+      return rgba;
+    }
     const named = {red:[255,0,0,255],green:[0,128,0,255],blue:[0,0,255,255],white:[255,255,255,255],black:[0,0,0,255],yellow:[255,255,0,255],orange:[255,165,0,255],gray:[128,128,128,255],transparent:[0,0,0,0]};
     return named[css] || [0,0,0,255];
   }
   _setPixel(x, y, r, g, b, a) {
     x = Math.round(x); y = Math.round(y);
     if (x < 0 || x >= this._w || y < 0 || y >= this._h) return;
-    const idx = (y * this._w + x) * 4;
-    const alpha = (a / 255) * this.globalAlpha;
-    if (this.globalCompositeOperation === 'multiply') {
-      this._buf[idx+0] = Math.round((r/255) * (this._buf[idx+0]/255) * 255);
-      this._buf[idx+1] = Math.round((g/255) * (this._buf[idx+1]/255) * 255);
-      this._buf[idx+2] = Math.round((b/255) * (this._buf[idx+2]/255) * 255);
-      this._buf[idx+3] = Math.min(255, this._buf[idx+3] + Math.round(a * alpha));
-    } else {
-      this._buf[idx+0] = Math.round(r * alpha + this._buf[idx+0] * (1 - alpha));
-      this._buf[idx+1] = Math.round(g * alpha + this._buf[idx+1] * (1 - alpha));
-      this._buf[idx+2] = Math.round(b * alpha + this._buf[idx+2] * (1 - alpha));
-      this._buf[idx+3] = Math.min(255, Math.round(a * alpha + this._buf[idx+3] * (1 - alpha)));
-    }
+    _canvasBlendPixel(this._buf, (y * this._w + x) * 4, r, g, b, (a / 255) * this.globalAlpha,
+      this.globalCompositeOperation === 'multiply');
   }
   fillRect(x, y, w, h) {
-    const style = this._resolvePaint(this.fillStyle);
+    const paint = this.fillStyle;
+    const style = this._resolvePaint(paint);
     x=Math.round(x); y=Math.round(y); w=Math.round(w); h=Math.round(h);
+    const solid = typeof paint === 'string' ? style.at(0, 0) : null;
+    const globalAlpha = this.globalAlpha;
+    const sourceAlpha = solid ? (solid[3] / 255) * globalAlpha : 0;
+    const multiply = this.globalCompositeOperation === 'multiply';
     for (let py = Math.max(0,y); py < Math.min(this._h, y+h); py++) {
-      for (let px = Math.max(0,x); px < Math.min(this._w, x+w); px++) {
-        const c = style.at(px, py);
-        this._setPixel(px, py, c[0], c[1], c[2], c[3]);
+      let idx = (py * this._w + Math.max(0,x)) * 4;
+      for (let px = Math.max(0,x); px < Math.min(this._w, x+w); px++, idx+=4) {
+        const c = solid || style.at(px, py);
+        _canvasBlendPixel(this._buf, idx, c[0], c[1], c[2], solid ? sourceAlpha : (c[3] / 255) * globalAlpha, multiply);
       }
     }
     this._markPaintDamage();
