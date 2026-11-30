@@ -17,6 +17,9 @@ pub use deno_core::v8::IsolateHandle;
 
 use crate::import_map::ImportMap;
 use crate::module_loader::{ModuleLoadActivity, ObscuraModuleLoader};
+#[cfg(all(feature = "native-webgl", target_os = "linux"))]
+#[path = "native_canvas.rs"]
+pub(crate) mod native_canvas;
 #[cfg(all(test, feature = "render"))]
 use crate::ops::ensure_prepared_render;
 use crate::ops::{
@@ -35,6 +38,14 @@ struct RuntimeCanvasSurfaceSource<'a>(&'a HashMap<NodeId, crate::ops::CanvasBack
 impl obscura_render::CanvasSurfaceSource for RuntimeCanvasSurfaceSource<'_> {
     fn surface(&self, node: NodeId) -> Option<obscura_render::CanvasSurface<'_>> {
         let surface = self.0.get(&node)?;
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        if let crate::ops::CanvasPixels::Native { composited, presentation, .. } = &surface.pixels {
+            composited.set(true);
+            if matches!(presentation, Some((true, _, _))) {
+                return obscura_render::CanvasSurface::from_premultiplied_rgba8(
+                    surface.width, surface.height, surface.pixels.as_ref());
+            }
+        }
         obscura_render::CanvasSurface::from_rgba8(
             surface.width,
             surface.height,
@@ -596,6 +607,11 @@ impl Drop for EnteredRuntime<'_> {
 
 impl Drop for ObscuraJsRuntime {
     fn drop(&mut self) {
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        {
+            self.state.borrow_mut().discard_native_canvases();
+            self.realm_states().borrow().discard_native_canvases();
+        }
         // Background render-resource loads belong to this runtime's document;
         // a dropped JoinHandle would only detach them (the page also calls
         // `abandon_render_resources`, a directly embedded runtime may not).
@@ -1402,6 +1418,8 @@ impl ObscuraJsRuntime {
             gs.pending_style_mutations.clear();
             let render_resources = crate::ops::fresh_render_resources(&gs);
             gs.render_resources = render_resources;
+            #[cfg(feature = "native-webgl")]
+            gs.webgl_image_provenance.clear();
             gs.render_image_in_flight.clear();
             for task in gs.render_resource_tasks.drain(..) {
                 task.abort();
@@ -1977,6 +1995,8 @@ impl ObscuraJsRuntime {
         base_url: Option<&str>,
         surface_color: [u8; 4],
     ) -> Option<Vec<u8>> {
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
         let effective_base = document_base_url(&state);
         if viewport != state.viewport || base_url != effective_base.as_deref() {
@@ -2052,6 +2072,8 @@ impl ObscuraJsRuntime {
         region: obscura_render::CaptureRegion,
         surface_color: [u8; 4],
     ) -> Result<obscura_render::Pixmap, obscura_render::CaptureError> {
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
             ensure_resolved_scroll(state).ok_or(obscura_render::CaptureError::PaintFailed)?;
@@ -2090,6 +2112,8 @@ impl ObscuraJsRuntime {
         region: obscura_render::CaptureRegion,
         paint_backgrounds: bool,
     ) -> Result<Vec<u8>, obscura_render::CaptureError> {
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
             ensure_resolved_scroll(state).ok_or(obscura_render::CaptureError::PaintFailed)?;
@@ -2131,6 +2155,8 @@ impl ObscuraJsRuntime {
         root_scroll: (f32, f32),
         paint_backgrounds: bool,
     ) -> Result<Vec<u8>, obscura_render::CaptureError> {
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
             ensure_resolved_scroll(state).ok_or(obscura_render::CaptureError::PaintFailed)?;
@@ -4354,6 +4380,8 @@ impl ObscuraJsRuntime {
             state.pending_style_mutations.clear();
             let render_resources = crate::ops::fresh_render_resources(&state);
             state.render_resources = render_resources;
+            #[cfg(feature = "native-webgl")]
+            state.webgl_image_provenance.clear();
             for task in state.render_resource_tasks.drain(..) {
                 task.abort();
             }
@@ -5996,8 +6024,14 @@ mod tests {
 
     #[test]
     fn bootstrap_source_uses_ascii_snapshot_storage() {
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        let native_webgl = include_str!("../js/webgl.js");
+        #[cfg(not(all(feature = "native-webgl", target_os = "linux")))]
+        let native_webgl = "";
+        let native_webgl = native_webgl.replace("/* NATIVE_FUNCTION_INTRINSIC */", "");
         let source = include_str!("../js/bootstrap.js")
-            .replace("/* INDEXED_DB */", include_str!("../js/indexed_db.js"));
+            .replace("/* INDEXED_DB */", include_str!("../js/indexed_db.js"))
+            .replace("/* NATIVE_WEBGL */", &native_webgl);
         assert!(source.is_ascii(), "use Unicode escapes in bootstrap literals so source can be shared");
         if cfg!(obscura_external_bootstrap) {
             assert_eq!(super::SNAPSHOT.windows(source.len())
