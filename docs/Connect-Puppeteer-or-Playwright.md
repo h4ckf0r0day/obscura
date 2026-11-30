@@ -13,6 +13,10 @@ obscura serve --port 9222
 obscura listening on ws://127.0.0.1:9222
 ```
 
+For pages that need WebGL 1, start `serve` with the separate Linux preview
+archive and its environment variables. The client connection code below is
+unchanged. See [WebGL preview](WebGL-preview.md) for setup and limits.
+
 ## Puppeteer
 
 ```bash

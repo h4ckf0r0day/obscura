@@ -7,18 +7,6 @@ JavaScript through V8 and provides a Chrome DevTools Protocol endpoint for
 Puppeteer and Playwright. These docs describe the code on `main`; installed
 release versions may differ.
 
-## Versus headless Chrome
-
-| Metric      | Obscura  | Headless Chrome |
-| ----------- | -------- | --------------- |
-| Memory      | 30 MB    | 200+ MB         |
-| Binary size | ~70 MiB  | 300+ MB         |
-| Startup     | Instant  | ~2s             |
-| Page load   | 85 ms    | ~500 ms         |
-| Anti-detect | Built-in | None            |
-| Puppeteer   | Yes      | Yes             |
-| Playwright  | Yes      | Yes             |
-
 Rendering and stealth are both first-class capabilities. Release builds
 support screenshots, scroll-aware layout, activity-driven CDP screencasting,
 and raster PDF export; stealth builds retain all of those surfaces while adding
@@ -34,6 +22,7 @@ the wreq/BoringSSL transport and browser-identity protections.
 ## Guides
 
 - [Build from source](Build-from-source.md)
+- [WebGL 1 preview (Linux x86-64)](WebGL-preview.md)
 - [Configure stealth and proxies](Configure-stealth-and-proxies.md)
 - [Markdown extraction](Markdown-extraction.md)
 - [Use with Puppeteer](Use-with-Puppeteer.md)

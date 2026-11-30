@@ -16,26 +16,17 @@
   <strong>The open-source headless browser for AI agents and web scraping.</strong><br>
   Lightweight, stealthy, and built in Rust.
 </p>
-<h3 align="center">Native rendering is here. No Chromium required. 🎉 </h3>
+<h3 align="center">Native rendering without a Chromium browser process</h3>
 <p align="center">
   Capture screenshots, screencast live pages, and export PDFs directly with Obscura.
 </p>
 
 ---
 
-Obscura is a headless browser engine written in Rust, built for web scraping and AI agent automation. It runs real JavaScript via V8, supports the Chrome DevTools Protocol, and acts as a drop-in replacement for headless Chrome with Puppeteer and Playwright.
-
-### Why Obscura over headless Chrome?
-
-| Metric       | Obscura      | Headless Chrome |
-|--------------|--------------|------------------|
-| Memory       | **30 MB**    | 200+ MB          |
-| Binary size  | **~70 MiB**  | 300+ MB          |
-| Anti-detect  | **Built-in** | None          |
-| Page load    | **85 ms**    | ~500 ms          |
-| Startup      | **Instant**  | ~2s              |
-| Puppeteer    | **Yes**      | Yes              |
-| Playwright   | **Yes**      | Yes              |
+Obscura is a headless browser engine written in Rust for web scraping and AI
+agent automation. It runs JavaScript through V8 and exposes a Chrome DevTools
+Protocol endpoint for Puppeteer and Playwright. Browser feature support varies
+by build; the WebGL preview has the limits documented below.
 
 <table>
   <tr>
@@ -146,11 +137,11 @@ both executables. No C++ build tools are required.
 Alternatively, with [Scoop](https://scoop.sh/) installed:
 
 ```powershell
-# Direct manifest install (available once this change merges to main):
+# Direct manifest install:
 scoop install https://raw.githubusercontent.com/h4ckf0r0day/obscura/main/scoop/obscura.json
 ```
 
-No Chrome, no Node.js, no dependencies. Release archives include both
+Standard archives require no Chrome installation or Node.js. They include both
 `obscura` and `obscura-worker`: manual zip installs should keep both in
 the same directory for the parallel `scrape` command; scoop handles
 placement automatically (both binaries land in the app dir with shims
@@ -162,6 +153,12 @@ on PATH).
 | `-stealth` | Yes | Yes |
 | `-no-render` | No | No |
 | `-no-render-stealth` | No | Yes |
+
+The separate Linux x86-64 WebGL 1 preview archive includes a sandboxed
+graphics helper and bundled software graphics libraries. It needs
+`bubblewrap` and unprivileged user namespaces; see the
+[WebGL preview guide](docs/WebGL-preview.md). Standard archives do not include
+WebGL.
 
 The scoop install pulls the default variant (rendering, no stealth). For
 stealth on Windows, download the `-stealth` archive manually.
@@ -198,6 +195,11 @@ cargo build --release -p obscura-cli --bins --no-default-features
 # No rendering, with stealth
 cargo build --release -p obscura-cli --bins --no-default-features --features stealth
 ```
+
+For the experimental Linux WebGL 1 source build, see
+[WebGL preview](docs/WebGL-preview.md). It also needs the helper executable and
+matching graphics runtime; `--features native-webgl` on the CLI alone is not
+enough.
 
 Requires current stable Rust ([rustup.rs](https://rustup.rs)). First build takes ~5 min (V8 compiles from source, cached after).
 The stealth build also compiles BoringSSL and generates bindings, so it needs
