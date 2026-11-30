@@ -26,7 +26,7 @@
 Obscura is a headless browser engine written in Rust for web scraping and AI
 agent automation. It runs JavaScript through V8 and exposes a Chrome DevTools
 Protocol endpoint for Puppeteer and Playwright. Browser feature support varies
-by build; the WebGL preview has the limits documented below.
+by build. The WebGL preview has the limits documented below.
 
 <table>
   <tr>
