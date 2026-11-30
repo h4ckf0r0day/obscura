@@ -4881,71 +4881,29 @@ impl ObscuraJsRuntime {
             });
         }
         let value = self.v8_to_json(result)?;
-        Ok(Self::info_from_json(&value))
+        Ok(Self::info_from_json(value))
     }
 
-    fn info_from_json(value: &serde_json::Value) -> RemoteObjectInfo {
-        match value {
-            serde_json::Value::Null => RemoteObjectInfo {
-                thrown: false,
-                js_type: "object".into(),
-                subtype: Some("null".into()),
-                class_name: String::new(),
-                description: "null".into(),
-                object_id: None,
-                value: Some(serde_json::Value::Null),
-                unserializable_value: None,
-            },
-            serde_json::Value::Bool(b) => RemoteObjectInfo {
-                thrown: false,
-                js_type: "boolean".into(),
-                subtype: None,
-                class_name: String::new(),
-                description: b.to_string(),
-                object_id: None,
-                value: Some(value.clone()),
-                unserializable_value: None,
-            },
-            serde_json::Value::Number(n) => RemoteObjectInfo {
-                thrown: false,
-                js_type: "number".into(),
-                subtype: None,
-                class_name: String::new(),
-                description: n.to_string(),
-                object_id: None,
-                value: Some(value.clone()),
-                unserializable_value: None,
-            },
-            serde_json::Value::String(s) => RemoteObjectInfo {
-                thrown: false,
-                js_type: "string".into(),
-                subtype: None,
-                class_name: String::new(),
-                description: s.clone(),
-                object_id: None,
-                value: Some(value.clone()),
-                unserializable_value: None,
-            },
-            serde_json::Value::Array(arr) => RemoteObjectInfo {
-                thrown: false,
-                js_type: "object".into(),
-                subtype: Some("array".into()),
-                class_name: "Array".into(),
-                description: format!("Array({})", arr.len()),
-                object_id: None,
-                value: Some(value.clone()),
-                unserializable_value: None,
-            },
-            serde_json::Value::Object(_) => RemoteObjectInfo {
-                thrown: false,
-                js_type: "object".into(),
-                subtype: None,
-                class_name: "Object".into(),
-                description: "Object".into(),
-                object_id: None,
-                value: Some(value.clone()),
-                unserializable_value: None,
-            },
+    /// Takes the value by value: a by-value result can be a large tree, and
+    /// the info becomes its only owner.
+    fn info_from_json(value: serde_json::Value) -> RemoteObjectInfo {
+        let (js_type, subtype, class_name, description) = match &value {
+            serde_json::Value::Null => ("object", Some("null"), "", "null".to_string()),
+            serde_json::Value::Bool(b) => ("boolean", None, "", b.to_string()),
+            serde_json::Value::Number(n) => ("number", None, "", n.to_string()),
+            serde_json::Value::String(s) => ("string", None, "", s.clone()),
+            serde_json::Value::Array(arr) => ("object", Some("array"), "Array", format!("Array({})", arr.len())),
+            serde_json::Value::Object(_) => ("object", None, "Object", "Object".to_string()),
+        };
+        RemoteObjectInfo {
+            thrown: false,
+            js_type: js_type.into(),
+            subtype: subtype.map(Into::into),
+            class_name: class_name.into(),
+            description,
+            object_id: None,
+            value: Some(value),
+            unserializable_value: None,
         }
     }
 
