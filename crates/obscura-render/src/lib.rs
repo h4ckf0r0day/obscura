@@ -13,6 +13,9 @@
 
 use taffy::prelude::*;
 
+#[cfg(feature = "video")]
+pub mod video;
+
 pub mod css;
 pub use css::{CssMediaType, Stylesheet, StylesheetCache};
 
