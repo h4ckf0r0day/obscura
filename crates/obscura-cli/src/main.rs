@@ -399,12 +399,20 @@ fn normalize_v8_flags(raw: Option<&str>) -> Option<String> {
 /// `--optimize-for-size` trades memory-heavy codegen choices for a smaller
 /// footprint. Together they cut RSS ~18% on heavy pages (ycombinator.com
 /// 173 MB -> 140 MB) at no measurable speed cost (V8 still JITs hot paths).
+///
+/// `--baseline-batch-compilation-threshold=131072` raises the amount of queued
+/// code that starts a background Sparkplug batch from 4 KB to 128 KB. Every
+/// navigation gets a fresh isolate, and the default threshold had each one
+/// baseline-compile a few dozen functions on a worker thread for a page that
+/// was gone before the code was used: about 13% of the browser's CPU on a
+/// crawl of small pages. A script-heavy page still passes the threshold and
+/// is compiled as before.
 #[cfg(target_pointer_width = "64")]
 const DEFAULT_V8_FLAGS: &str =
-    "--max-old-space-size=4096 --max-semi-space-size=4 --optimize-for-size";
+    "--max-old-space-size=4096 --max-semi-space-size=4 --optimize-for-size --baseline-batch-compilation-threshold=131072";
 #[cfg(not(target_pointer_width = "64"))]
 const DEFAULT_V8_FLAGS: &str =
-    "--max-old-space-size=1024 --max-semi-space-size=4 --optimize-for-size";
+    "--max-old-space-size=1024 --max-semi-space-size=4 --optimize-for-size --baseline-batch-compilation-threshold=131072";
 
 fn effective_v8_flags(user: Option<&str>) -> String {
     match normalize_v8_flags(user) {
