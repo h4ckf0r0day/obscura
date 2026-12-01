@@ -1,3 +1,6 @@
+#[cfg(feature = "video")]
+mod video;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -720,6 +723,8 @@ pub struct ObscuraState {
     /// updates this resource independently of retained style/layout geometry.
     #[cfg(feature = "render")]
     pub(crate) canvas_surfaces: HashMap<NodeId, CanvasBackingSurface>,
+    #[cfg(feature = "video")]
+    video_decoders: HashMap<NodeId, video::VideoDecoder>,
     #[cfg(feature = "render")]
     pub viewport: (f32, f32),
     /// Root scrolling offset in CSS pixels. With render enabled this is
@@ -808,6 +813,8 @@ impl Drop for PendingFrameMessage {
 impl ObscuraState {
     pub(crate) fn replace_dom(&mut self, dom: DomTree) {
         self.current_script = None;
+        #[cfg(feature = "video")]
+        self.video_decoders.clear();
         if let Some(cache) = self.form_cache_buffer.as_mut() {
             let generation = dom.form_cache_generation_handle();
             generation.store(cache.generation.load(AtomicOrdering::Relaxed).wrapping_add(1), AtomicOrdering::Relaxed);
@@ -975,6 +982,8 @@ impl ObscuraState {
             dynamic_fonts: Vec::new(),
             #[cfg(feature = "render")]
             canvas_surfaces: HashMap::new(),
+            #[cfg(feature = "video")]
+            video_decoders: HashMap::new(),
             #[cfg(feature = "render")]
             viewport: (1280.0, 720.0),
             #[cfg(feature = "render")]
@@ -9187,7 +9196,7 @@ fn op_canvas_register_surface(
         .and_then(|dom| dom.get_node(node))
         .is_some_and(|node| {
             node.as_element()
-                .is_some_and(|name| name.local.as_ref() == "canvas")
+                .is_some_and(|name| name.local.as_ref() == "canvas" || (cfg!(feature = "video") && name.local.as_ref() == "video"))
         });
     if !is_canvas {
         return false;
@@ -9438,6 +9447,25 @@ pub fn build_extension() -> Extension {
     ];
     #[cfg(all(feature = "native-webgl", target_os = "linux"))]
     ops.extend(crate::runtime::native_canvas::declarations());
+    #[cfg(feature = "video")]
+    {
+        ops.push(video::op_video_open());
+        ops.push(video::op_video_next());
+        #[cfg(feature = "mp4")]
+        ops.push(video::op_video_has_mp4());
+        ops.push(video::op_video_clear());
+        ops.push(video::op_video_close());
+        #[cfg(feature = "media-source")]
+        {
+            ops.push(video::op_media_source_limit());
+            ops.push(video::op_video_stream_open());
+            ops.push(video::op_video_stream_append());
+        }
+        #[cfg(feature = "audio")]
+        ops.push(video::op_video_has_audio());
+        #[cfg(feature = "audio-output")]
+        ops.push(video::op_video_audio_control());
+    }
     // Only registered when the render feature is compiled in. bootstrap.js
     // probes with typeof before calling, so the op's absence is a clean fallback.
     #[cfg(feature = "render")]
