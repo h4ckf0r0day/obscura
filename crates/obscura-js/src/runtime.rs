@@ -6212,6 +6212,55 @@ mod tests {
         assert_eq!(rx.try_iter().count(), 31);
     }
 
+    // Builtin accessors keep only their property key and build the text on
+    // request. What a page reads must be exactly what a stored string gave.
+    #[test]
+    fn builtin_accessors_print_as_native_getters_and_setters() {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<p id='value'>text</p>"));
+        rt.run_page_init();
+        let result = rt.evaluate(r#"(() => {
+            const text = fn => Function.prototype.toString.call(fn);
+            const accessor = (proto, key) => Object.getOwnPropertyDescriptor(proto, key);
+            const mismatches = [];
+            let checked = 0;
+            for (const name of Object.getOwnPropertyNames(globalThis)) {
+                if (!/^[A-Z]/.test(name)) continue;
+                let ctor; try { ctor = globalThis[name]; } catch (error) { continue; }
+                if (typeof ctor !== 'function' || !ctor.prototype) continue;
+                for (const key of Object.getOwnPropertyNames(ctor.prototype)) {
+                    let d; try { d = accessor(ctor.prototype, key); } catch (error) { continue; }
+                    for (const [kind, fn] of [['get', d && d.get], ['set', d && d.set]]) {
+                        if (typeof fn !== 'function') continue;
+                        checked++;
+                        if (!/^function (get|set) .*\(\) \{ \[native code\] \}$/.test(text(fn))) {
+                            mismatches.push(name + '.' + key + ' ' + kind + ': ' + text(fn));
+                        }
+                    }
+                }
+            }
+            const own = function () { return 1; };
+            return {
+                getter: text(accessor(Node.prototype, 'nodeType').get),
+                setter: text(accessor(Node.prototype, 'textContent').set),
+                method: text(Node.prototype.appendChild),
+                viaInstance: String(accessor(Node.prototype, 'textContent').get),
+                pageFunction: text(own),
+                enough: checked > 1000,
+                mismatches: mismatches.slice(0, 5),
+            };
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!({
+            "getter": "function get nodeType() { [native code] }",
+            "setter": "function set textContent() { [native code] }",
+            "method": "function appendChild() { [native code] }",
+            "viaInstance": "function get textContent() { [native code] }",
+            "pageFunction": "function () { return 1; }",
+            "enough": true,
+            "mismatches": [],
+        }));
+    }
+
     #[test]
     fn completed_scripts_do_not_wait_for_watchdog_deadline() {
         let mut rt = ObscuraJsRuntime::new();

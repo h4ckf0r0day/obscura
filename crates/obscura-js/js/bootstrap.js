@@ -217,12 +217,29 @@ const _nativeStr = new WeakMap();
 const _nativeStrHas = _nativeStr.has.bind(_nativeStr);
 const _nativeStrGet = _nativeStr.get.bind(_nativeStr);
 const _nativeStrSet = _nativeStr.set.bind(_nativeStr);
+const _nativeStrDelete = _nativeStr.delete.bind(_nativeStr);
+// Accessors found on builtin prototypes print as `function get <key>() {
+// [native code] }`. There are thousands of them, and a ready-made string for
+// each was restored into every new realm. Only the key is kept, which is a
+// string the property already owns, and the text is put together when asked.
+const _nativeGetters = new WeakMap();
+const _nativeGetterKey = _nativeGetters.get.bind(_nativeGetters);
+const _nativeGetterSet = _nativeGetters.set.bind(_nativeGetters);
+const _nativeGetterDelete = _nativeGetters.delete.bind(_nativeGetters);
+const _nativeSetters = new WeakMap();
+const _nativeSetterKey = _nativeSetters.get.bind(_nativeSetters);
+const _nativeSetterSet = _nativeSetters.set.bind(_nativeSetters);
+const _nativeSetterDelete = _nativeSetters.delete.bind(_nativeSetters);
 const _origToString = Function.prototype.toString;
 // Method syntax matches the native function's non-constructible shape and
 // does not add an own `prototype` property.
 const _functionToString = {
   toString() {
     if (_nativeStrHas(this)) { return _nativeStrGet(this); }
+    let key = _nativeGetterKey(this);
+    if (key !== undefined) { return 'function get ' + key + '() { [native code] }'; }
+    key = _nativeSetterKey(this);
+    if (key !== undefined) { return 'function set ' + key + '() { [native code] }'; }
     if (_nativeFnHas(this)) {
       return `function ${this.name || ''}() { [native code] }`;
     }
@@ -232,7 +249,14 @@ const _functionToString = {
 Function.prototype.toString = _functionToString;
 function _markNative(fn) { if (typeof fn === 'function') _nativeFnAdd(fn); return fn; }
 // Mark a function with an exact native-code toString (used for accessors).
-function _markNativeAs(fn, str) { if (typeof fn === 'function') _nativeStrSet(fn, str); return fn; }
+function _markNativeAs(fn, str) {
+  if (typeof fn === 'function') { _nativeGetterDelete(fn); _nativeSetterDelete(fn); _nativeStrSet(fn, str); }
+  return fn;
+}
+// The last registration for a function decides what it prints, whichever of
+// the three tables it lands in.
+function _markNativeGetter(fn, key) { _nativeStrDelete(fn); _nativeSetterDelete(fn); _nativeGetterSet(fn, key); }
+function _markNativeSetter(fn, key) { _nativeStrDelete(fn); _nativeGetterDelete(fn); _nativeSetterSet(fn, key); }
 _nativeFnAdd(_functionToString);
 
 // unusualWindowProperties: obscura's internal globals are made non-enumerable
@@ -21300,8 +21324,8 @@ if (typeof Response !== 'undefined' && Response.prototype && !Response.prototype
       try { d = Object.getOwnPropertyDescriptor(proto, key); } catch (e) { continue; }
       if (!d) { continue; }
       if (typeof d.value === 'function') { _markNative(d.value); }
-      if (typeof d.get === 'function') { _markNativeAs(d.get, 'function get ' + key + '() { [native code] }'); }
-      if (typeof d.set === 'function') { _markNativeAs(d.set, 'function set ' + key + '() { [native code] }'); }
+      if (typeof d.get === 'function') { _markNativeGetter(d.get, key); }
+      if (typeof d.set === 'function') { _markNativeSetter(d.set, key); }
     }
   }
   var names = Object.getOwnPropertyNames(globalThis);
