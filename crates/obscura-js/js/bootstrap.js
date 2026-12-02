@@ -9063,14 +9063,39 @@ if (typeof Headers === "undefined") {
 // zone.js prefers to walk XMLHttpRequestEventTarget.prototype for addEventListener/
 // removeEventListener/dispatchEvent descriptors before falling back to XHR.prototype.
 class XMLHttpRequestEventTarget {
+  #listeners = null;
+  #handlers = null;
+
+  #setHandler(name, value) {
+    if (typeof value === 'function') (this.#handlers ||= Object.create(null))[name] = value;
+    else if (this.#handlers) this.#handlers[name] = null;
+  }
+
+  get onloadstart() { return this.#handlers?.onloadstart ?? null; }
+  set onloadstart(value) { this.#setHandler('onloadstart', value); }
+  get onprogress() { return this.#handlers?.onprogress ?? null; }
+  set onprogress(value) { this.#setHandler('onprogress', value); }
+  get onabort() { return this.#handlers?.onabort ?? null; }
+  set onabort(value) { this.#setHandler('onabort', value); }
+  get onerror() { return this.#handlers?.onerror ?? null; }
+  set onerror(value) { this.#setHandler('onerror', value); }
+  get onload() { return this.#handlers?.onload ?? null; }
+  set onload(value) { this.#setHandler('onload', value); }
+  get ontimeout() { return this.#handlers?.ontimeout ?? null; }
+  set ontimeout(value) { this.#setHandler('ontimeout', value); }
+  get onloadend() { return this.#handlers?.onloadend ?? null; }
+  set onloadend(value) { this.#setHandler('onloadend', value); }
+  get onreadystatechange() { return this.#handlers?.onreadystatechange ?? null; }
+  set onreadystatechange(value) { this.#setHandler('onreadystatechange', value); }
+
   addEventListener(type, handler) {
-    if (!this._listeners) this._listeners = {};
-    if (!this._listeners[type]) this._listeners[type] = [];
-    this._listeners[type].push(handler);
+    const listeners = this.#listeners ||= Object.create(null);
+    if (!listeners[type]) listeners[type] = [];
+    listeners[type].push(handler);
   }
   removeEventListener(type, handler) {
-    if (this._listeners && this._listeners[type]) {
-      this._listeners[type] = this._listeners[type].filter(h => h !== handler);
+    if (this.#listeners?.[type]) {
+      this.#listeners[type] = this.#listeners[type].filter(h => h !== handler);
     }
   }
   dispatchEvent(event) {
@@ -9079,14 +9104,21 @@ class XMLHttpRequestEventTarget {
     const ev = (typeof event === 'object') ? event : { type: event };
     ev.target = ev.target || this;
     ev.currentTarget = ev.currentTarget || this;
-    const type = ev.type;
-    const handlers = (this._listeners && this._listeners[type]) || [];
-    for (const h of handlers) { try { h.call(this, ev); } catch (e) {} }
-    const prop = 'on' + type;
-    if (typeof this[prop] === 'function') {
-      try { this[prop](ev); } catch (e) {}
-    }
+    this.#dispatch(ev);
     return true;
+  }
+
+  _fireEvent(type) {
+    this.#dispatch({ type, target: this, currentTarget: this, bubbles: false });
+  }
+
+  #dispatch(event) {
+    const handlers = this.#listeners?.[event.type] || [];
+    for (const handler of handlers) { try { handler.call(this, event); } catch (e) {} }
+    const handler = this.#handlers?.['on' + event.type];
+    if (typeof handler === 'function') {
+      try { handler.call(this, event); } catch (e) {}
+    }
   }
 }
 globalThis.XMLHttpRequestEventTarget = XMLHttpRequestEventTarget;
@@ -9096,101 +9128,98 @@ _markNative(XMLHttpRequestEventTarget.prototype.removeEventListener);
 _markNative(XMLHttpRequestEventTarget.prototype.dispatchEvent);
 
 globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarget {
-  static UNSENT = 0;
-  static OPENED = 1;
-  static HEADERS_RECEIVED = 2;
-  static LOADING = 3;
-  static DONE = 4;
-  UNSENT = 0; OPENED = 1; HEADERS_RECEIVED = 2; LOADING = 3; DONE = 4;
+  #readyState = 0;
+  #status = 0;
+  #statusText = "";
+  #responseText = "";
+  #responseXML = null;
+  #responseURL = "";
+  #responseType = "";
+  #response = null;
+  #timeout = 0;
+  #withCredentials = false;
+  #upload = { addEventListener(){}, removeEventListener(){} };
+  #method = "GET";
+  #url = "";
+  #headers = {};
+  #responseHeaders = {};
+  #aborted = false;
+  #overrideMime = null;
 
-  constructor() {
-    super();
-    this.readyState = 0;
-    this.status = 0;
-    this.statusText = "";
-    this.responseText = "";
-    this.responseXML = null;
-    this.responseURL = "";
-    this.responseType = "";
-    this.response = null;
-    this.timeout = 0;
-    this.withCredentials = false;
-    this.upload = { addEventListener(){}, removeEventListener(){} };
-    this._method = "GET";
-    this._url = "";
-    this._headers = {};
-    this._responseHeaders = {};
-    this._aborted = false;
-    this._listeners = {};
-    this.onreadystatechange = null;
-    this.onload = null;
-    this.onerror = null;
-    this.onabort = null;
-    this.onprogress = null;
-    this.ontimeout = null;
-    this.onloadstart = null;
-    this.onloadend = null;
-  }
+  get readyState() { return this.#readyState; }
+  get status() { return this.#status; }
+  get statusText() { return this.#statusText; }
+  get responseText() { return this.#responseText; }
+  get responseXML() { return this.#responseXML; }
+  get responseURL() { return this.#responseURL; }
+  get response() { return this.#response; }
+  get responseType() { return this.#responseType; }
+  set responseType(value) { this.#responseType = value; }
+  get timeout() { return this.#timeout; }
+  set timeout(value) { this.#timeout = value; }
+  get withCredentials() { return this.#withCredentials; }
+  set withCredentials(value) { this.#withCredentials = value; }
+  get upload() { return this.#upload; }
 
   open(method, url, async_) {
-    this._method = method;
-    this._url = url;
-    this._headers = {};
-    this._responseHeaders = {};
-    this._aborted = false;
-    this.status = 0;
-    this.statusText = "";
-    this.responseText = "";
-    this.response = null;
+    this.#method = method;
+    this.#url = url;
+    this.#headers = {};
+    this.#responseHeaders = {};
+    this.#aborted = false;
+    this.#status = 0;
+    this.#statusText = "";
+    this.#responseText = "";
+    this.#response = null;
     this._setReadyState(1);
   }
 
   setRequestHeader(name, value) {
     name = String(name); value = String(value);
-    if (!_isForbiddenRequestHeader(name, value)) this._headers[name] = value;
+    if (!_isForbiddenRequestHeader(name, value)) this.#headers[name] = value;
   }
 
   getResponseHeader(name) {
     const lower = name.toLowerCase();
-    for (const [k, v] of Object.entries(this._responseHeaders)) {
+    for (const [k, v] of Object.entries(this.#responseHeaders)) {
       if (k.toLowerCase() === lower) return v;
     }
     return null;
   }
 
   getAllResponseHeaders() {
-    return Object.entries(this._responseHeaders)
+    return Object.entries(this.#responseHeaders)
       .map(([k, v]) => k + ': ' + v)
       .join('\r\n');
   }
 
-  overrideMimeType(mime) { this._overrideMime = mime; }
+  overrideMimeType(mime) { this.#overrideMime = mime; }
 
   send(body) {
-    if (this.readyState !== 1) return;
-    if (this._aborted) return;
+    if (this.#readyState !== 1) return;
+    if (this.#aborted) return;
 
     const xhr = this;
     this._fireEvent('loadstart');
 
     // Same rule as fetch: always resolve through the URL parser.
-    let url = _resolveUrl(this._url);
+    let url = _resolveUrl(this.#url);
 
     _fetch(url, {
-      method: this._method,
-      headers: this._headers,
+      method: this.#method,
+      headers: this.#headers,
       body: body || undefined,
       mode: 'cors',
-      credentials: this.withCredentials ? 'include' : 'same-origin',
+      credentials: this.#withCredentials ? 'include' : 'same-origin',
     }, 'XHR').then(async (resp) => {
-      if (xhr._aborted) return;
+      if (xhr.#aborted) return;
 
-      xhr.status = resp.status;
-      xhr.statusText = resp.statusText || '';
-      xhr.responseURL = resp.url || url;
+      xhr.#status = resp.status;
+      xhr.#statusText = resp.statusText || '';
+      xhr.#responseURL = resp.url || url;
 
       if (resp.headers) {
-        resp.headers.forEach((v, k) => { xhr._responseHeaders[k] = v; });
+        resp.headers.forEach((v, k) => { xhr.#responseHeaders[k] = v; });
       }
 
       xhr._setReadyState(2); // HEADERS_RECEIVED
@@ -9203,116 +9232,93 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
       // Emscripten loaders fetch .wasm and data files this way, so they saw
       // corrupted assets while fetch() was byte-correct.
       const buffer = await resp.arrayBuffer();
-      if (xhr._aborted) return;
+      if (xhr.#aborted) return;
 
-      const wantsText = xhr.responseType === '' || xhr.responseType === 'text'
-                     || xhr.responseType === 'json' || xhr.responseType === 'document';
+      const wantsText = xhr.#responseType === '' || xhr.#responseType === 'text'
+                     || xhr.#responseType === 'json' || xhr.#responseType === 'document';
       // Decoding a multi-megabyte binary body into a string nobody reads is
       // pure waste, and responseText is not defined for the binary types.
       const text = wantsText ? new TextDecoder().decode(buffer) : '';
 
-      xhr.responseText = text;
+      xhr.#responseText = text;
       xhr._setReadyState(3); // LOADING
 
-      switch (xhr.responseType) {
+      switch (xhr.#responseType) {
         case 'json':
-          try { xhr.response = JSON.parse(text); } catch(e) { xhr.response = null; }
+          try { xhr.#response = JSON.parse(text); } catch(e) { xhr.#response = null; }
           break;
         case 'text':
         case '':
-          xhr.response = text;
+          xhr.#response = text;
           break;
         case 'arraybuffer':
-          xhr.response = buffer;
+          xhr.#response = buffer;
           break;
         case 'blob':
-          xhr.response = new Blob([buffer]);
+          xhr.#response = new Blob([buffer]);
           break;
         case 'document':
-          xhr.response = text; // simplified
+          xhr.#response = text; // simplified
           break;
         default:
-          xhr.response = text;
+          xhr.#response = text;
       }
 
       xhr._setReadyState(4); // DONE
       xhr._fireEvent('load');
       xhr._fireEvent('loadend');
     }).catch((err) => {
-      if (xhr._aborted) return;
-      xhr.status = 0;
-      xhr.readyState = 4;
+      if (xhr.#aborted) return;
+      xhr.#status = 0;
+      xhr.#readyState = 4;
       xhr._fireEvent('readystatechange');
       if (err && err.__aborted) {
-        xhr._aborted = true;
+        xhr.#aborted = true;
         xhr._fireEvent('abort');
         xhr._fireEvent('loadend');
-        if (xhr.onabort) xhr.onabort(err);
       } else {
         xhr._fireEvent('error');
         xhr._fireEvent('loadend');
-        if (xhr.onerror) xhr.onerror(err);
       }
     });
   }
 
   abort() {
-    this._aborted = true;
-    if (this.readyState > 0 && this.readyState < 4) {
+    this.#aborted = true;
+    if (this.#readyState > 0 && this.#readyState < 4) {
       this._setReadyState(4);
       this._fireEvent('abort');
       this._fireEvent('loadend');
     }
-    this.readyState = 0;
-  }
-
-  addEventListener(type, handler) {
-    if (!this._listeners[type]) this._listeners[type] = [];
-    this._listeners[type].push(handler);
-  }
-
-  removeEventListener(type, handler) {
-    if (this._listeners[type]) {
-      this._listeners[type] = this._listeners[type].filter(h => h !== handler);
-    }
-  }
-
-  // Per WHATWG DOM spec, required by zone.js which patches XHR via
-  // Object.getOwnPropertyDescriptor on XMLHttpRequestEventTarget.prototype.
-  dispatchEvent(event) {
-    _demoteAuthorEvent(event);
-    if (!event || !event.type) return false;
-    const ev = (typeof event === 'object') ? event : { type: event };
-    ev.target = ev.target || this;
-    ev.currentTarget = ev.currentTarget || this;
-    const type = ev.type;
-    const handlers = (this._listeners && this._listeners[type]) || [];
-    for (const h of handlers) { try { h.call(this, ev); } catch (e) {} }
-    const prop = 'on' + type;
-    if (typeof this[prop] === 'function') {
-      try { this[prop](ev); } catch (e) {}
-    }
-    return true;
+    this.#readyState = 0;
   }
 
   _setReadyState(state) {
-    this.readyState = state;
+    this.#readyState = state;
     this._fireEvent('readystatechange');
-    if (this.onreadystatechange) {
-      try { this.onreadystatechange(); } catch(e) {}
-    }
-  }
-
-  _fireEvent(type) {
-    const event = { type, target: this, currentTarget: this, bubbles: false };
-    const handlers = this._listeners[type] || [];
-    for (const h of handlers) { try { h.call(this, event); } catch(e) {} }
-    const prop = 'on' + type;
-    if (type !== 'readystatechange' && typeof this[prop] === 'function') {
-      try { this[prop](event); } catch(e) {}
-    }
   }
 };
+// The handler is stored by XMLHttpRequestEventTarget but exposed on XHR.
+Object.defineProperty(XMLHttpRequest.prototype, 'onreadystatechange',
+  Object.getOwnPropertyDescriptor(XMLHttpRequestEventTarget.prototype, 'onreadystatechange'));
+delete XMLHttpRequestEventTarget.prototype.onreadystatechange;
+for (const [name, value] of Object.entries({ UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 })) {
+  const descriptor = { value, enumerable: true };
+  Object.defineProperty(XMLHttpRequest, name, descriptor);
+  Object.defineProperty(XMLHttpRequest.prototype, name, descriptor);
+}
+for (const [prototype, names] of [
+  [XMLHttpRequest.prototype, ['readyState', 'status', 'statusText', 'responseText', 'responseXML',
+    'responseURL', 'response', 'responseType', 'timeout', 'withCredentials', 'upload', 'onreadystatechange']],
+  [XMLHttpRequestEventTarget.prototype, ['onloadstart', 'onprogress', 'onabort', 'onerror',
+    'onload', 'ontimeout', 'onloadend']],
+]) {
+  for (const name of names) {
+    Object.defineProperty(prototype, name, {
+      ...Object.getOwnPropertyDescriptor(prototype, name), enumerable: true,
+    });
+  }
+}
 _markNative(XMLHttpRequest);
 _markNative(XMLHttpRequest.prototype.open);
 _markNative(XMLHttpRequest.prototype.send);
