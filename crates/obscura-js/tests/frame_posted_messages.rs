@@ -23,6 +23,109 @@ async fn frame_posted_task_messages_keep_the_senders_origin_and_target() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn transferred_frame_port_is_adopted_by_the_receiving_realm() {
+    let mut parent = ObscuraJsRuntime::new();
+    parent.set_dom(parse_html("<html><body></body></html>"));
+    parent.set_url("https://parent.example/");
+    parent.run_page_init();
+    parent.execute_script("listener", "addEventListener('message', event => { \
+        globalThis.receivedPort = event.ports[0]; \
+        if (receivedPort) { \
+            receivedPort.onmessage = event => { globalThis.queuedAnswer = event.data; }; \
+            receivedPort.postMessage('reply'); \
+        } \
+    });").unwrap();
+    let frame = FrameRealm::new(&mut parent, 1, 0, "https://child.example/",
+        "<html><body></body></html>").expect("frame realm");
+    frame.execute_script(&mut parent, "globalThis.channel = new MessageChannel(); \
+        channel.port1.onmessage = event => { globalThis.answer = event.data; }; \
+        parent.postMessage('hello', '*', [channel.port2]); \
+        channel.port1.postMessage('queued'); \
+        const shift = Array.prototype.shift, filter = Array.prototype.filter; \
+        Array.prototype.shift = function() { \
+            if (this[0]?.data === 'queued') { globalThis.arrayOverrideRan = true; throw Error('shift override'); } \
+            return shift.call(this); \
+        }; \
+        Array.prototype.filter = function(callback) { \
+            if (this[0]?.data === 'queued') { globalThis.arrayOverrideRan = true; throw Error('filter override'); } \
+            return filter.call(this, callback); \
+        };").unwrap();
+    let queued = parent.take_pending_frame_messages();
+    assert_eq!(queued.len(), 1);
+    assert_ne!(queued[0].port_transfer_id, 0);
+    let message = &queued[0];
+    let unrelated = FrameRealm::new(&mut parent, 2, 0, "https://other.example/",
+        "<html><body></body></html>").expect("unrelated frame");
+    unrelated.execute_script(&mut parent, &format!(
+        "globalThis.stolen = false; addEventListener('message', () => stolen = true); \
+         __obscura_deliverMessage({}, {}, {}, '*', -1, {});",
+        serde_json::to_string(&message.data_json).unwrap(),
+        serde_json::to_string(&message.origin).unwrap(),
+        message.source_frame_id,
+        message.port_transfer_id,
+    )).unwrap();
+    assert_eq!(unrelated.evaluate(&mut parent, "stolen").unwrap(), false);
+    parent.execute_script("delivery", &format!(
+        "__obscura_deliverMessage({}, {}, {}, {}, {}, {});",
+        serde_json::to_string(&message.data_json).unwrap(),
+        serde_json::to_string(&message.origin).unwrap(),
+        message.source_frame_id,
+        serde_json::to_string(&message.target_origin).unwrap(),
+        message.source_context_id.map_or(-1i64, i64::from),
+        message.port_transfer_id,
+    )).unwrap();
+    parent.run_event_loop().await.unwrap();
+    assert_eq!(parent.evaluate("receivedPort instanceof MessagePort").unwrap(), true);
+    assert_eq!(parent.evaluate("queuedAnswer").unwrap(), "queued");
+    assert_eq!(frame.evaluate(&mut parent, "answer").unwrap(), "reply");
+    assert_eq!(frame.evaluate(&mut parent, "globalThis.arrayOverrideRan === true").unwrap(), false);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn transferred_port_in_empty_named_property_keeps_its_path() {
+    let mut parent = ObscuraJsRuntime::new();
+    parent.set_dom(parse_html("<html><body></body></html>"));
+    parent.set_url("https://parent.example/");
+    parent.run_page_init();
+    let frame = FrameRealm::new(&mut parent, 1, 0, "https://child.example/",
+        "<html><body></body></html>").expect("frame realm");
+    frame.execute_script(&mut parent, "const channel = new MessageChannel(); \
+        parent.postMessage({'': channel.port2}, '*', [channel.port2]);").unwrap();
+    let queued = parent.take_pending_frame_messages();
+    assert_eq!(queued.len(), 1);
+    let packet: serde_json::Value = serde_json::from_str(&queued[0].data_json).unwrap();
+    assert_eq!(packet["p"][0][0], serde_json::json!(["v", ""]));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn forged_transfer_path_cannot_mutate_receiver_prototype() {
+    let mut parent = ObscuraJsRuntime::new();
+    parent.set_dom(parse_html("<html><body></body></html>"));
+    parent.set_url("https://parent.example/");
+    parent.run_page_init();
+    let frame = FrameRealm::new(&mut parent, 1, 0, "https://child.example/",
+        "<html><body></body></html>").expect("frame realm");
+    frame.execute_script(&mut parent, r#"
+        const channel = new MessageChannel();
+        JSON.stringify = () => '{"v":{},"p":[[["v","__proto__","polluted"],0]]}';
+        parent.postMessage({}, '*', [channel.port2]);
+    "#).unwrap();
+    let queued = parent.take_pending_frame_messages();
+    assert_eq!(queued.len(), 1);
+    let message = &queued[0];
+    parent.execute_script("delivery", &format!(
+        "__obscura_deliverMessage({}, {}, {}, {}, {}, {});",
+        serde_json::to_string(&message.data_json).unwrap(),
+        serde_json::to_string(&message.origin).unwrap(),
+        message.source_frame_id,
+        serde_json::to_string(&message.target_origin).unwrap(),
+        message.source_context_id.map_or(-1i64, i64::from),
+        message.port_transfer_id,
+    )).unwrap();
+    assert_eq!(parent.evaluate("Object.prototype.hasOwnProperty('polluted')").unwrap(), false);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn post_message_defaults_to_same_origin_for_both_overloads() {
     let mut parent = ObscuraJsRuntime::new();
     parent.set_dom(parse_html("<html><body></body></html>"));
@@ -44,7 +147,6 @@ async fn post_message_defaults_to_same_origin_for_both_overloads() {
     same_origin.execute_script(&mut parent, "parent.postMessage('same-origin'); \
         parent.postMessage('same-options', {}); \
         parent.postMessage('same-transfer-options', {transfer: []});").unwrap();
-
     for message in parent.take_pending_frame_messages() {
         parent.execute_script("delivery", &format!(
             "__obscura_deliverMessage({}, {}, {}, {}, {});",
@@ -69,4 +171,19 @@ async fn post_message_rejects_invalid_target_origins() {
         try { postMessage('secret', value); return 'accepted'; } \
         catch (error) { return error.name; } }))").unwrap(),
         r#"["SyntaxError","SyntaxError"]"#);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn malformed_transfer_reference_does_not_abort_delivery() {
+    let mut runtime = ObscuraJsRuntime::new();
+    runtime.set_dom(parse_html("<html><body></body></html>"));
+    runtime.set_url("https://parent.example/");
+    runtime.run_page_init();
+    runtime.execute_script("listener", "globalThis.delivered = false; \
+        addEventListener('message', () => delivered = true);").unwrap();
+    runtime.execute_script("delivery", r#"
+        __obscura_deliverMessage('{"v":{},"p":[null]}',
+            'https://parent.example', 0, '*');
+    "#).unwrap();
+    assert_eq!(runtime.evaluate("delivered").unwrap(), true);
 }
