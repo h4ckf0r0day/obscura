@@ -327,6 +327,7 @@ async fn rejected_frame_keeps_metadata_without_aliasing_root_or_retaining_realm_
     page.goto(&parent).await.unwrap();
     page.settle(500).await;
     assert_eq!(page.frame_urls().len(), 1);
+    // The second argument is an options dictionary, so its toString is not called.
     assert_eq!(page.evaluate(r#"(() => {
         const owners = Array.from(document.querySelectorAll('iframe'));
         const pending = owners.find(owner => !owner._frameId);
@@ -342,5 +343,5 @@ async fn rejected_frame_keeps_metadata_without_aliasing_root_or_retaining_realm_
             Object.keys(__obscura_frameWindows).length,
             Object.keys(__obscura_frameElements).length, conversions, cloneError,
             pending.contentWindow === frames[owners.indexOf(pending)]];
-    })()"#), json!([2, true, true, 1, 1, 2, true, true]));
+    })()"#), json!([2, true, true, 1, 1, 1, true, true]));
 }
