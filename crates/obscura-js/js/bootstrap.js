@@ -7251,10 +7251,12 @@ class Document extends Node {
         globalThis.dispatchEvent(new Event('load'));
         _dom('performance_lifecycle', 'loadEventEnd');
         _dom('document_lifecycle', 'load');
+        if (generation === this._writeGeneration)
+          _documentRootState(_documentInstances, this)?.onWrittenLoad?.();
       };
       complete();
     };
-    setTimeout(finishParsing, 0);
+    finishParsing();
   }
   hasFocus() { return !this._detached; }
   queryCommandSupported(commandId) {
@@ -16706,7 +16708,9 @@ function _ensureInitialFrameRealm(element, srcdoc) {
     }
     child.__obscura_frameId = id;
     child.__obscura_parentFrameId = _realmFrameId;
-    child.__obscura_init();
+    child.__obscura_init(false, srcdoc === undefined && !opaque ? () => {
+      if (element.isConnected && element._frameId === id) element.dispatchEvent(new Event('load'));
+    } : null);
     if (!opaque) {
       Object.defineProperties(child, {
         parent: { value: globalThis, configurable: true },
@@ -20028,7 +20032,7 @@ globalThis.__obscura_init_frames = function() {
 
 };
 
-globalThis.__obscura_init = (function(skipFrames) {
+globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   // The host sets __obscura_frameId on a frame realm before calling this.
   _realmFrameId = globalThis.__obscura_frameId >>> 0;
   _realmContextId = __obscuraCore.ops.op_frame_context(_realmFrameId);
@@ -20056,6 +20060,7 @@ globalThis.__obscura_init = (function(skipFrames) {
   const documentNid = +_dom("document_node_id");
   const document = new Document(documentNid);
   _document = document;
+  if (onWrittenLoad) _documentRootState(_documentInstances, document).onWrittenLoad = onWrittenLoad;
   // parentNode on <html> reaches the backing document node. Keep that wrapper
   // canonical so getRootNode(), isConnected, and identity comparisons return
   // the same Document object exposed as globalThis.document.
