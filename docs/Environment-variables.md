@@ -2,7 +2,23 @@
 
 ### `OBSCURA_ALLOW_PRIVATE_NETWORK`
 
-Allow fetches to loopback (`127.0.0.0/8`), RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), and link-local (`169.254.0.0/16`, including the `169.254.169.254` cloud-metadata endpoint) addresses. The deny-set also covers the unspecified address (`0.0.0.0` / `::`), IPv6 unique-local (`fc00::/7`), and any IPv4-mapped form of the above. Off by default to block SSRF.
+Allow fetches to addresses in the SSRF deny-set. Off by default to block SSRF. The deny-set is defined once, in `is_forbidden_ip` (`crates/obscura-ssrf/src/lib.rs`), and covers:
+
+| Kind | Ranges |
+| --- | --- |
+| Loopback and unspecified | `127.0.0.0/8`, `0.0.0.0/8`, `::1`, `::` |
+| Private (RFC 1918) | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` |
+| Shared address space (RFC 6598, CGNAT) | `100.64.0.0/10`, which includes Tailscale addresses and the `100.100.100.200` cloud-metadata endpoint |
+| Link-local | `169.254.0.0/16` (including the `169.254.169.254` cloud-metadata endpoint), `fe80::/10` |
+| IPv6 unique-local | `fc00::/7` |
+| Multicast and broadcast | `224.0.0.0/4`, `255.255.255.255`, `ff00::/8` |
+| Documentation and benchmarking | `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `198.18.0.0/15`, `2001:db8::/32`, `3fff::/20` |
+| Other special-purpose IPv4 | `192.0.0.0/24` except `192.0.0.9` and `192.0.0.10`, `192.88.99.0/24`, `240.0.0.0/4` |
+| Other special-purpose IPv6 | `100::/64` (discard-only), `64:ff9b:1::/48` (local-use NAT64) |
+
+IPv6 addresses that embed an IPv4 address are unwrapped and the IPv4 address is checked against the rows above: IPv4-mapped (`::ffff:a.b.c.d`), IPv4-compatible (`::a.b.c.d`), NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`), and Teredo (`2001::/32`, server or client address).
+
+A target on a Tailscale or other CGNAT address therefore needs this setting, just like one on a private LAN address.
 
 The guard validates at DNS-resolution time as well as on literal hosts, so a public hostname that resolves to a forbidden address is rejected at connect time (DNS-rebinding safe), not just hosts written as raw IPs.
 
@@ -73,6 +89,23 @@ bytes. Pass it as `Authorization: Bearer <token>` in the CDP client's headers.
 OBSCURA_CDP_TOKEN="$(openssl rand -hex 32)" obscura serve --host 0.0.0.0
 ```
 
+### `OBSCURA_CDP_ALLOWED_ORIGINS`
+
+Comma-separated `Origin` allowlist for CDP discovery and WebSocket requests.
+Without it, clients that omit `Origin` or send the endpoint's own HTTP origin
+are accepted. Origins with a different scheme, hostname, or port are refused
+with an actionable 403, including other loopback applications. Forwarded
+workers compare against the client-facing request authority.
+
+List another application's exact origin to grant it access. Matching is
+case-insensitive. `*` allows every origin, including `null`, and removes the
+browser-origin boundary; avoid it for untrusted pages. Host validation and
+`OBSCURA_CDP_TOKEN` authentication still apply to allowlisted origins.
+
+```bash
+OBSCURA_CDP_ALLOWED_ORIGINS="https://tunnel.example" obscura serve
+```
+
 ### `OBSCURA_FETCH_TIMEOUT_MS`
 
 Request timeout for scripted `fetch()`, `XMLHttpRequest`, and ES-module loads. Without it a request to a server that accepts the connection but never responds (including a CORS preflight) hangs forever and the XHR is stuck with no completion event. Default 30000 (30 seconds).
@@ -129,6 +162,22 @@ For example:
 OBSCURA_SHOT_W=1440 OBSCURA_SHOT_H=1000 \
   obscura fetch https://example.com --screenshot page.png
 ```
+
+## WebGL preview
+
+These variables affect Linux builds compiled with `native-webgl`. The tested
+preview archive is Linux x86-64 only; standard archives do not include the
+feature. See
+[WebGL preview](WebGL-preview.md) for the archive layout and a working command.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `OBSCURA_WEBGL_ENABLE` | Unset | Set to exactly `1` to allow `canvas.getContext('webgl')` to start the helper. |
+| `OBSCURA_WEBGL_HELPER` | Unset | Path to the `obscura-webgl-helper` executable. |
+| `OBSCURA_WEBGL_RUNTIME_DIR` | Unset | Directory containing the bundled ANGLE/SwiftShader libraries. |
+
+Without the helper, runtime, or working sandbox, WebGL context creation
+returns `null`. Set the variables before starting the Obscura process.
 
 ## Stealth and identity
 

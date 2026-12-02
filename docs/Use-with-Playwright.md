@@ -7,6 +7,9 @@ obscura serve --port 9222
 npm install playwright
 ```
 
+WebGL 1 requires the separate Linux preview archive and opt-in environment
+variables before starting `serve`; see [WebGL preview](WebGL-preview.md).
+
 ## Connect
 
 ```js

@@ -13,6 +13,10 @@ obscura serve --port 9222
 obscura listening on ws://127.0.0.1:9222
 ```
 
+For pages that need WebGL 1, start `serve` with the separate Linux preview
+archive and its environment variables. The client connection code below is
+unchanged. See [WebGL preview](WebGL-preview.md) for setup and limits.
+
 ## Puppeteer
 
 ```bash
@@ -168,6 +172,16 @@ CSS-created tables with explicit rows/groups share column tracks and expose row
 and group geometry. Full anonymous-table fixup for mixed content is not implemented;
 unsupported CSS table structures retain ordinary box layout rather than dropping
 their non-table children.
+
+## Response bodies
+
+`Network.getResponseBody` decodes recognized text MIME types using their charset
+and byte order mark. Binary, untyped, or undecodable bodies use Base64.
+`Fetch.takeResponseBodyAsStream` transfers the original response bytes, including
+legacy text encodings.
+
+For Rust callers, `Page::get_response_body` keeps raw bytes;
+`Page::get_response_body_for_cdp` returns the decoded CDP presentation.
 
 ## Current limits
 

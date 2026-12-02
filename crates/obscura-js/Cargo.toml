@@ -15,6 +15,8 @@ stealth = ["obscura-net/stealth"]
 # (getBoundingClientRect, elementFromPoint, offset*), and with paint enabled,
 # rasterizes screenshots. Off by default so the scraping build stays lean.
 render = ["dep:obscura-render", "obscura-render/paint"]
+# Experimental WebGL1; runtime activation also requires OBSCURA_WEBGL_ENABLE=1.
+native-webgl = ["render", "dep:obscura-webgl"]
 
 [build-dependencies]
 deno_core = "0.412"
@@ -38,6 +40,7 @@ reqwest = { workspace = true }
 html5ever = { workspace = true }
 deno_error = "0.7"
 base64 = { workspace = true }
+data-url = "0.3"
 sha1 = "0.10"
 sha2 = "0.10"
 # WebCrypto (crypto.subtle) primitives. RustCrypto, pure Rust, no CMake/OpenSSL,
@@ -53,3 +56,6 @@ hkdf = "0.12"
 # CSPRNG for getRandomValues / randomUUID (replaces Math.random).
 getrandom = "0.2"
 obscura-render = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+obscura-webgl = { path = "../obscura-webgl", optional = true }

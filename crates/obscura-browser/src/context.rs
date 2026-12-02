@@ -47,10 +47,10 @@ pub struct BrowserContext {
 /// One origin's persisted `localStorage`. The origin is inside the file, so the
 /// file name only has to be unique and stable, not reversible.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct StoredOriginStorage {
+struct StoredOriginStorage<T = Vec<(String, String)>> {
     origin: String,
     /// `[key, value]` pairs in insertion order, the order `Storage.key(i)` uses.
-    entries: Vec<(String, String)>,
+    entries: T,
 }
 
 /// Filename-safe stem for an origin: a sanitized prefix for readability plus the
@@ -249,6 +249,15 @@ impl BrowserContext {
         Self::with_options(id, proxy_url, false)
     }
 
+    /// Private CDP state; only the server's persistence context writes the profile.
+    pub fn connection_copy(&self, id: String) -> Self {
+        let mut copy = self.isolated_copy(id, true);
+        copy.local_storage = Arc::new(self.local_storage.isolated_snapshot());
+        copy.indexed_db = Arc::new(obscura_js::indexed_db::IndexedDbStorage::default());
+        copy.storage_dir = None;
+        copy
+    }
+
     /// Create a context with the same browser configuration but independent
     /// mutable network state. Persistent copies start with the template's
     /// current cookies; incognito copies start empty and never write to the
@@ -314,7 +323,14 @@ impl BrowserContext {
             return;
         }
         let root = dir.join("localStorage");
-        if let Err(e) = std::fs::create_dir_all(&root) {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        if let Err(e) = builder.create(&root) {
             tracing::warn!("Failed to create {}: {}", root.display(), e);
             return;
         }
@@ -326,7 +342,7 @@ impl BrowserContext {
                     result => result,
                 }
             } else {
-                let stored = StoredOriginStorage { origin: origin.to_string(), entries: entries.to_vec() };
+                let stored = StoredOriginStorage { origin: origin.to_string(), entries };
                 serde_json::to_vec(&stored).map_err(std::io::Error::other)
                     .and_then(|bytes| write_file_atomically(&path, &bytes))
             };
@@ -347,10 +363,15 @@ impl BrowserContext {
     /// Called during graceful shutdown.
     pub fn save_cookies(&self) {
         if let Some(ref dir) = self.storage_dir {
-            let _ = std::fs::create_dir_all(dir);
+            // `save_to_file` creates the directory itself, with owner-only
+            // permissions on unix, so any failure to do so is reported below.
             let cookie_path = dir.join("cookies.json");
             if let Err(e) = self.cookie_jar.save_to_file(&cookie_path) {
-                tracing::warn!("Failed to save cookies to {}: {}", cookie_path.display(), e);
+                tracing::error!(
+                    "Could not save cookies to {}: {}. They will not be persisted, so the next run starts without them.",
+                    cookie_path.display(),
+                    e
+                );
             } else {
                 tracing::info!("Saved cookies to {}", cookie_path.display());
             }
@@ -403,6 +424,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_dirty_web_storage_keeps_a_new_profile_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = temp_storage_dir("private-profile");
+        let dir = parent.join("profile");
+        let context = BrowserContext::with_storage("private-profile".into(), Some(dir.clone()));
+        assert!(context.local_storage.set("https://example.com", "token".into(), "private".into()));
+        context.save_storage();
+        for path in [&dir, &dir.join("localStorage")] {
+            assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o077, 0, "{}", path.display());
+        }
+        assert_eq!(std::fs::metadata(dir.join("cookies.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        let restored = BrowserContext::with_storage("restored".into(), Some(dir));
+        assert_eq!(restored.local_storage.get("https://example.com", "token").as_deref(), Some("private"));
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_web_storage_preserves_existing_directory_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_storage_dir("existing-private-profile");
+        let root = dir.join("localStorage");
+        std::fs::create_dir(&root).unwrap();
+        for path in [&dir, &root] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        let context = BrowserContext::with_storage("existing-private-profile".into(), Some(dir.clone()));
+        assert!(context.local_storage.set("https://example.com", "key".into(), "value".into()));
+        context.save_storage();
+        for path in [&dir, &root] {
+            assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o750);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// --storage-dir has to survive a restart, which is the whole point of a
@@ -589,6 +647,27 @@ mod tests {
             persistent.local_storage.get("https://app.example", "k"),
             Some("v".to_string())
         );
+    }
+
+    #[test]
+    fn connection_copies_isolate_live_storage_and_cannot_write_the_profile() {
+        let dir = temp_storage_dir("connection-copy");
+        let profile = BrowserContext::with_storage("profile".into(), Some(dir.clone()));
+        assert!(profile.local_storage.load("https://app.test", vec![("seed".into(), "initial".into())]));
+        let a = profile.connection_copy("a".into());
+        let b = profile.connection_copy("b".into());
+        assert!(a.storage_dir.is_none());
+        assert!(a.local_storage.set("https://app.test", "secret".into(), "a".into()));
+        assert_eq!(b.local_storage.get("https://app.test", "seed").as_deref(), Some("initial"));
+        assert_eq!(b.local_storage.get("https://app.test", "secret"), None);
+        assert_eq!(profile.local_storage.get("https://app.test", "secret"), None);
+        assert!(!Arc::ptr_eq(&a.indexed_db, &b.indexed_db));
+        assert!(!Arc::ptr_eq(&a.indexed_db, &profile.indexed_db));
+        a.save_local_storage();
+        assert!(!dir.join("localStorage").exists());
+        let persistent = profile.isolated_copy("persistent".into(), true);
+        assert!(Arc::ptr_eq(&persistent.local_storage, &profile.local_storage));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// An unchanged store must not touch the disk, or every navigation on a

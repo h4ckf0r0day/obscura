@@ -5,9 +5,10 @@
 applies to `fetch` and `scrape`. Pass `--port` after `serve` or `mcp`; the
 top-level port selects CDP when no subcommand is given.
 
-`--storage-dir` is declared on `serve` and `fetch`. The top-level copy is read
-only by `mcp`, which exports it to `OBSCURA_STORAGE_DIR`. Pass it after the
-subcommand to use it with `serve` or `fetch`. Pass `--v8-flags` before the
+`--storage-dir` works before `serve` or `fetch`, or after either subcommand.
+When both positions are set, the subcommand value wins. `mcp` reads the
+top-level value through `OBSCURA_STORAGE_DIR`. Multiworker `serve` does not
+yet forward the directory to its workers. Pass `--v8-flags` before the
 subcommand.
 
 ```

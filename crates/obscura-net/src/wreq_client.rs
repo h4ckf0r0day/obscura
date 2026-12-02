@@ -16,11 +16,11 @@ use url::Url;
 
 #[cfg(feature = "stealth")]
 use crate::client::{
-    cors_required, env_allows_private_network, error_chain, fetch_file_url, is_forbidden_ip,
-    redirect_taints_origin, request_fetch_site, request_referrer, response_too_large,
+    chrome_client_hints, cors_required, env_allows_private_network, error_chain, request_error, fetch_file_url, is_forbidden_ip,
+    redirect_taints_origin, request_fetch_site, request_origin_header, request_referrer, response_too_large,
     same_site_context, serialized_request_origin, validate_cors_response, validate_request_mode,
     validate_url, CallbackRegistry, InFlightGuard, ObscuraNetError, RequestInfo, RequestMode,
-    ResourceRequest, Response, SsrfGuardResolver,
+    BodyReadFailure, ResourceRequest, Response, SsrfGuardResolver,
 };
 #[cfg(feature = "stealth")]
 use crate::cookies::{CookieJar, SameSiteContext};
@@ -43,12 +43,11 @@ impl wreq::dns::Resolve for SsrfGuardResolver {
                 .collect();
             if !allow {
                 if let Some(bad) = addrs.iter().find(|sa| is_forbidden_ip(sa.ip())) {
-                    return Err(format!(
+                    return Err(ObscuraNetError::Blocked(format!(
                         "SSRF blocked: '{}' resolves to forbidden address {}",
                         host,
                         bad.ip()
-                    )
-                    .into());
+                    )).into());
                 }
             }
             let iter: wreq::dns::Addrs = Box::new(addrs.into_iter());
@@ -135,6 +134,18 @@ async fn read_wreq_body_limited(
     url: &Url,
     limit: usize,
 ) -> Result<Vec<u8>, ObscuraNetError> {
+    let mut body = Vec::new();
+    read_wreq_body_into(response, url, limit, &mut body).await.map_err(|failure| failure.error)?;
+    Ok(body)
+}
+
+#[cfg(feature = "stealth")]
+async fn read_wreq_body_into(
+    response: wreq::Response,
+    url: &Url,
+    limit: usize,
+    body: &mut Vec<u8>,
+) -> Result<(), BodyReadFailure> {
     if response
         .headers()
         .get("content-length")
@@ -142,7 +153,7 @@ async fn read_wreq_body_limited(
         .and_then(|value| value.trim().parse::<u64>().ok())
         .is_some_and(|length| length > limit as u64)
     {
-        return Err(response_too_large(url, limit));
+        return Err(BodyReadFailure::failed(response_too_large(url, limit)));
     }
 
     let capacity = response
@@ -152,17 +163,20 @@ async fn read_wreq_body_limited(
         .min(limit);
     let stream = response.bytes_stream();
     futures_util::pin_mut!(stream);
-    let mut body = Vec::with_capacity(capacity);
+    body.reserve_exact(capacity);
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| {
-            ObscuraNetError::Network(format!("Failed to read body: {}", error_chain(&error)))
+            BodyReadFailure {
+                timeout: error.is_timeout(),
+                error: ObscuraNetError::Network(format!("Failed to read body: {}", error_chain(&error))),
+            }
         })?;
         if chunk.len() > limit.saturating_sub(body.len()) {
-            return Err(response_too_large(url, limit));
+            return Err(BodyReadFailure::failed(response_too_large(url, limit)));
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(body)
+    Ok(())
 }
 
 #[cfg(feature = "stealth")]
@@ -194,6 +208,7 @@ pub struct StealthHttpClient {
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
     user_agent: Option<String>,
+    user_agent_hints: Option<(String, String)>,
 }
 
 /// Scripted fetch exposes these headers before consuming the bounded body.
@@ -291,14 +306,25 @@ impl StealthHttpClient {
             extra_headers: RwLock::new(HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             user_agent: None,
+            user_agent_hints: None,
         }
     }
 
     /// Overrides the emulation's User-Agent for every request (`--user-agent`).
     /// `None` keeps the Chrome145/Windows emulation UA untouched.
     pub fn with_user_agent(mut self, user_agent: Option<String>) -> Self {
+        self.user_agent_hints = user_agent.as_deref().map(chrome_client_hints);
         self.user_agent = user_agent;
         self
+    }
+
+    /// Browser-generated requests use the same identity as navigation.
+    pub async fn user_agent(&self) -> String {
+        self.extra_headers.read().await.iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, value)| value.as_str())
+            .or(self.user_agent.as_deref())
+            .unwrap_or(STEALTH_USER_AGENT).to_string()
     }
 
     pub async fn fetch(&self, url: &Url) -> Result<Response, ObscuraNetError> {
@@ -323,6 +349,15 @@ impl StealthHttpClient {
         self.fetch_with_profile(url, request, callbacks).await
     }
 
+    /// Continue an intercepted subresource with request-local overrides.
+    pub async fn fetch_resource_request_with_callbacks(
+        &self, url: &Url, request: ResourceRequest, method: &str,
+        body: Option<Vec<u8>>, headers: Option<HashMap<String, String>>,
+        callbacks: Option<&CallbackRegistry>,
+    ) -> Result<Response, ObscuraNetError> {
+        self.fetch_request(url, request, callbacks, method, body, headers).await
+    }
+
     async fn fetch_with_profile(
         &self,
         url: &Url,
@@ -337,7 +372,18 @@ impl StealthHttpClient {
         &self, url: &Url, method: &str, body: Option<Vec<u8>>,
         headers: Option<HashMap<String, String>>, callbacks: Option<&CallbackRegistry>,
     ) -> Result<Response, ObscuraNetError> {
-        self.fetch_request(url, ResourceRequest::navigation(), callbacks, method, body, headers).await
+        self.fetch_navigation_request_from_document(url, method, body, headers, None, callbacks).await
+    }
+
+    /// Fetch a navigation with an optional owning document, retaining it across redirects.
+    pub async fn fetch_navigation_request_from_document(
+        &self, url: &Url, method: &str, body: Option<Vec<u8>>,
+        headers: Option<HashMap<String, String>>, initiator: Option<&Url>,
+        callbacks: Option<&CallbackRegistry>,
+    ) -> Result<Response, ObscuraNetError> {
+        let request = initiator.map(ResourceRequest::navigation_from_document)
+            .unwrap_or_else(ResourceRequest::navigation);
+        self.fetch_request(url, request, callbacks, method, body, headers).await
     }
 
     async fn fetch_request(
@@ -348,6 +394,7 @@ impl StealthHttpClient {
             .map_err(|error| ObscuraNetError::Network(error.to_string()))?;
         validate_url(url, self.allow_private_network)?;
         validate_request_mode(&request, url)?;
+        let document_request = crate::DocumentRequest::claim(request.resource_type);
         if url.scheme() == "file" {
             return fetch_file_url(url, request.max_response_bytes, self.allow_file_access).await;
         }
@@ -367,6 +414,7 @@ impl StealthHttpClient {
 
         let mut redirects = Vec::new();
         let mut redirect_tainted = false;
+        let mut referrer = request.referrer.clone().or_else(|| request.initiator.clone());
         let mut request_callback_fired = false;
 
         // Follow up to 20 redirects (Fetch spec + the reqwest path): 0..=20 makes
@@ -377,7 +425,7 @@ impl StealthHttpClient {
 
             req = req
                 .header("accept", request.accept())
-                .header("sec-fetch-site", request_fetch_site(&request, &current_url))
+                .header("sec-fetch-site", request_fetch_site(&request, &current_url, redirect_tainted))
                 .header("sec-fetch-mode", request.mode.header_value())
                 .header("sec-fetch-dest", request.destination());
             if request.mode == RequestMode::Navigate {
@@ -385,7 +433,8 @@ impl StealthHttpClient {
                     .header("upgrade-insecure-requests", "1")
                     .header("sec-fetch-user", "?1");
             }
-            if let Some(referer) = request_referrer(&request, &current_url) {
+            let referer = request_referrer(referrer.as_ref(), &current_url);
+            if let Some(referer) = &referer {
                 req = req.header("referer", referer);
             }
             let request_origin = serialized_request_origin(&request, redirect_tainted);
@@ -396,7 +445,7 @@ impl StealthHttpClient {
                     same_site_context(
                         &request,
                         &current_url,
-                        request.mode == crate::RequestMode::Navigate,
+                        matches!(method, wreq::Method::GET | wreq::Method::HEAD),
                     ),
                 )
             } else {
@@ -409,9 +458,18 @@ impl StealthHttpClient {
             let extra_headers = self.extra_headers.read().await;
             let supplied = request_headers.as_ref();
             let effective_headers = supplied.unwrap_or(&extra_headers);
-            if let Some(ua) = effective_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v)
-                .or(self.user_agent.as_ref()) {
-                req = req.header("user-agent", ua.as_str());
+            let header_ua = effective_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str());
+            if let Some(ua) = header_ua.or(self.user_agent.as_deref()) {
+                let computed_hints = header_ua.map(chrome_client_hints);
+                req = req.header("user-agent", ua);
+                if let Some((sec_ch_ua, sec_ch_ua_platform)) = computed_hints.as_ref().or(self.user_agent_hints.as_ref()) {
+                    if !effective_headers.keys().any(|name| name.eq_ignore_ascii_case("sec-ch-ua")) {
+                        req = req.header("sec-ch-ua", sec_ch_ua.as_str());
+                    }
+                    if !effective_headers.keys().any(|name| name.eq_ignore_ascii_case("sec-ch-ua-platform")) {
+                        req = req.header("sec-ch-ua-platform", sec_ch_ua_platform.as_str());
+                    }
+                }
             }
             for (k, v) in effective_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
                 if k.eq_ignore_ascii_case("origin") {
@@ -419,8 +477,8 @@ impl StealthHttpClient {
                 }
                 req = req.header(k.as_str(), v.as_str());
             }
-            if cors_required(&request, &current_url) {
-                req = req.header("origin", &request_origin);
+            if let Some(origin) = request_origin_header(&request, &current_url, &request_origin, matches!(method, wreq::Method::GET | wreq::Method::HEAD)) {
+                req = req.header("origin", origin);
             }
 
             let request_info = RequestInfo {
@@ -450,7 +508,7 @@ impl StealthHttpClient {
             } else { req.send().await }
 
                 .map_err(|e| {
-                    ObscuraNetError::Network(format!("{}: {}", current_url, error_chain(&e)))
+                    request_error(&current_url, &e)
                 })?;
 
             let status = resp.status();
@@ -488,6 +546,8 @@ impl StealthHttpClient {
                     })?;
                     validate_url(&next_url, self.allow_private_network)?;
                     validate_request_mode(&request, &next_url)?;
+                    referrer = referer.as_deref().map(Url::parse).transpose()
+                        .map_err(|error| ObscuraNetError::Network(format!("Invalid redirect referrer: {error}")))?;
                     redirect_tainted |=
                         redirect_taints_origin(&request, &current_url, &next_url);
                     if next_url.origin() != current_url.origin() {
@@ -509,21 +569,28 @@ impl StealthHttpClient {
                 }
             }
 
-            let body = read_wreq_body_limited(resp, &current_url, request.max_response_bytes)
-                .await?;
-            drop(in_flight);
-
             let response = Response {
                 url: current_url,
                 status: status.as_u16(),
                 headers: response_headers,
-                body,
+                body: Vec::new(),
                 redirected_from: redirects,
             };
-            if let Some(callbacks) = callbacks {
-                callbacks.fire_response(&request_info, &response).await;
+            let mut captured = document_request.response(response, method.as_str(), referer.as_deref().unwrap_or(""));
+            let read = {
+                let response = captured.get_mut();
+                read_wreq_body_into(resp, &response.url, request.max_response_bytes, &mut response.body).await
+            };
+            if let Err(failure) = read {
+                captured.failed(failure.timeout);
+                return Err(failure.error);
             }
-            return Ok(response);
+            captured.complete();
+            drop(in_flight);
+            if let Some(callbacks) = callbacks {
+                callbacks.fire_response(&request_info, captured.get()).await;
+            }
+            return Ok(captured.finish());
         }
 
         Err(ObscuraNetError::TooManyRedirects(url.to_string()))
@@ -604,12 +671,25 @@ impl StealthHttpClient {
             }
         }
         let extra_headers = self.extra_headers.read().await;
-        if let Some(ua) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v)
-            .or_else(|| extra_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v))
-            .or(self.user_agent.as_ref()) {
-            req = req.header("user-agent", ua.as_str());
+        let header_ua = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str())
+            .or_else(|| extra_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str()));
+        if let Some(ua) = header_ua.or(self.user_agent.as_deref()) {
+            let computed_hints = header_ua.map(chrome_client_hints);
+            req = req.header("user-agent", ua);
+            if let Some((sec_ch_ua, sec_ch_ua_platform)) = computed_hints.as_ref().or(self.user_agent_hints.as_ref()) {
+                if !headers.keys().chain(extra_headers.keys()).any(|name| name.eq_ignore_ascii_case("sec-ch-ua")) {
+                    req = req.header("sec-ch-ua", sec_ch_ua.as_str());
+                }
+                if !headers.keys().chain(extra_headers.keys()).any(|name| name.eq_ignore_ascii_case("sec-ch-ua-platform")) {
+                    req = req.header("sec-ch-ua-platform", sec_ch_ua_platform.as_str());
+                }
+            }
         }
         for (k, v) in extra_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
+            if (k.eq_ignore_ascii_case("sec-ch-ua") || k.eq_ignore_ascii_case("sec-ch-ua-platform"))
+                && headers.keys().any(|name| name.eq_ignore_ascii_case(k)) {
+                continue;
+            }
             req = req.header(k.as_str(), v.as_str());
         }
         drop(extra_headers);
@@ -622,7 +702,7 @@ impl StealthHttpClient {
 
         let in_flight = InFlightGuard::new(&self.in_flight);
         let resp = req.send().await.map_err(|e| {
-            ObscuraNetError::Network(format!("{}: {}", url, error_chain(&e)))
+            request_error(url, &e)
         })?;
 
         let status = resp.status();
@@ -680,7 +760,43 @@ mod tests {
     use wreq::dns::{Name, Resolve};
 
     #[tokio::test]
-    async fn stealth_user_agent_override_has_one_wire_value_for_navigation_and_script_fetch() {
+    async fn stealth_typed_dns_policy_refusals_survive_transport_wrapping() {
+        struct Resolver(bool);
+        impl Resolve for Resolver {
+            fn resolve(&self, _: Name) -> wreq::dns::Resolving {
+                let blocked = self.0;
+                Box::pin(async move {
+                    let error = if blocked {
+                        ObscuraNetError::Blocked("test resolver denied the destination".into())
+                    } else {
+                        ObscuraNetError::Network("SSRF blocked: untrusted error text".into())
+                    };
+                    Err(error.into())
+                })
+            }
+        }
+        for blocked in [true, false] {
+            let mut client = StealthHttpClient::new(Arc::new(CookieJar::new()));
+            client.client = wreq::Client::builder().no_proxy()
+                .dns_resolver(Arc::new(Resolver(blocked))).build().unwrap();
+            let error = client.fetch(&Url::parse("http://policy.example.test/").unwrap()).await.unwrap_err();
+            assert_eq!(matches!(error, ObscuraNetError::Blocked(_)), blocked, "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stealth_user_agent_override_has_consistent_wire_hints_for_navigation_and_script_fetch() {
+        let agents = [
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+        ];
+        let hints = [
+            "\"Not_A Brand\";v=\"8\", \"Chromium\";v=\"120\", \"Google Chrome\";v=\"120\"",
+            "\"Google Chrome\";v=\"130\", \"Not?A_Brand\";v=\"99\", \"Chromium\";v=\"130\"",
+            "\"Chromium\";v=\"140\", \"Not=A?Brand\";v=\"24\", \"Google Chrome\";v=\"140\"",
+        ];
+        let platforms = ["\"Windows\"", "\"macOS\"", "\"Linux\""];
         for scripted in [false, true] {
             for override_mode in 0..if scripted { 3 } else { 2 } {
                 let extra = override_mode > 0;
@@ -695,16 +811,69 @@ mod tests {
                     Write::write_all(&mut socket,b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
                     String::from_utf8(request).unwrap()
                 });
-                let client=StealthHttpClient::with_proxy(Arc::new(CookieJar::new()),None,true).with_user_agent(Some("TestingUA/1.0".into()));
-                if extra {client.extra_headers.write().await.insert("user-agent".into(),"HeaderUA/2.0".into());}
-                let request_headers = if override_mode == 2 { [("User-Agent".into(), "RequestUA/3.0".into())].into() } else { std::collections::HashMap::new() };
+                let client=StealthHttpClient::with_proxy(Arc::new(CookieJar::new()),None,true).with_user_agent(Some(agents[0].into()));
+                if extra {client.extra_headers.write().await.insert("user-agent".into(),agents[1].into());}
+                let request_headers = if override_mode == 2 { [("User-Agent".into(), agents[2].into())].into() } else { std::collections::HashMap::new() };
                 let response=if scripted {client.send_single("GET",&url,&request_headers,&[],true,true).await.unwrap()}
                     else {client.fetch(&url).await.unwrap()};
                 assert_eq!(response.status,200);
                 let wire=server.join().unwrap();
-                let agents=wire.lines().filter_map(|line|line.split_once(':')).filter(|(name,_)|name.eq_ignore_ascii_case("user-agent"))
-                    .map(|(_,value)|value.trim()).collect::<Vec<_>>();
-                assert_eq!(agents,vec![if override_mode == 2 {"RequestUA/3.0"} else if extra {"HeaderUA/2.0"} else {"TestingUA/1.0"}],"scripted={scripted}, override={override_mode}: {wire}");
+                for (name, expected) in [
+                    ("user-agent", agents[override_mode]),
+                    ("sec-ch-ua", hints[override_mode]),
+                    ("sec-ch-ua-platform", platforms[override_mode]),
+                ] {
+                    let values = wire.lines().filter_map(|line| line.split_once(':'))
+                        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                        .map(|(_, value)| value.trim()).collect::<Vec<_>>();
+                    assert_eq!(values, vec![expected], "{name}: scripted={scripted}, override={override_mode}: {wire}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stealth_explicit_client_hints_override_generated_values() {
+        for scripted in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut bytes = [0; 4096];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let n = Read::read(&mut socket, &mut bytes).unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&bytes[..n]);
+                }
+                Write::write_all(&mut socket, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+                String::from_utf8(request).unwrap()
+            });
+            let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true)
+                .with_user_agent(Some("Mozilla/5.0 Chrome/120.0.0.0".into()));
+            client.extra_headers.write().await.extend([
+                ("sec-ch-ua".into(), "\"Custom\";v=\"1\"".into()),
+                ("sec-ch-ua-platform".into(), "\"Custom OS\"".into()),
+            ]);
+            let request_headers = if scripted { [
+                ("Sec-CH-UA".into(), "\"Request\";v=\"2\"".into()),
+                ("Sec-CH-UA-Platform".into(), "\"Request OS\"".into()),
+            ].into() } else { std::collections::HashMap::new() };
+            let status = if scripted {
+                client.send_single("GET", &url, &request_headers, &[], true, true).await.unwrap().status
+            } else {
+                client.fetch(&url).await.unwrap().status
+            };
+            assert_eq!(status, 200);
+            let wire = server.join().unwrap();
+            for (name, expected) in [
+                ("sec-ch-ua", if scripted { "\"Request\";v=\"2\"" } else { "\"Custom\";v=\"1\"" }),
+                ("sec-ch-ua-platform", if scripted { "\"Request OS\"" } else { "\"Custom OS\"" }),
+            ] {
+                let values = wire.lines().filter_map(|line| line.split_once(':'))
+                    .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.trim()).collect::<Vec<_>>();
+                assert_eq!(values, vec![expected], "{name}: scripted={scripted}: {wire}");
             }
         }
     }
@@ -936,6 +1105,7 @@ mod tests {
             extra_headers: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             user_agent: None,
+            user_agent_hints: None,
         };
         let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
         let error = client

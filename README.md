@@ -16,26 +16,17 @@
   <strong>The open-source headless browser for AI agents and web scraping.</strong><br>
   Lightweight, stealthy, and built in Rust.
 </p>
-<h3 align="center">Native rendering is here. No Chromium required. 🎉 </h3>
+<h3 align="center">Native rendering without a Chromium browser process</h3>
 <p align="center">
   Capture screenshots, screencast live pages, and export PDFs directly with Obscura.
 </p>
 
 ---
 
-Obscura is a headless browser engine written in Rust, built for web scraping and AI agent automation. It runs real JavaScript via V8, supports the Chrome DevTools Protocol, and acts as a drop-in replacement for headless Chrome with Puppeteer and Playwright.
-
-### Why Obscura over headless Chrome?
-
-| Metric       | Obscura      | Headless Chrome |
-|--------------|--------------|------------------|
-| Memory       | **30 MB**    | 200+ MB          |
-| Binary size  | **~70 MiB**  | 300+ MB          |
-| Anti-detect  | **Built-in** | None          |
-| Page load    | **85 ms**    | ~500 ms          |
-| Startup      | **Instant**  | ~2s              |
-| Puppeteer    | **Yes**      | Yes              |
-| Playwright   | **Yes**      | Yes              |
+Obscura is a headless browser engine written in Rust for web scraping and AI
+agent automation. It runs JavaScript through V8 and exposes a Chrome DevTools
+Protocol endpoint for Puppeteer and Playwright. Browser feature support varies
+by build. The WebGL preview has the limits documented below.
 
 <table>
   <tr>
@@ -101,8 +92,27 @@ Want to sponsor? Email [hello@obscura.sh](mailto:hello@obscura.sh).
       Unique free tools: Proxy Bandwidth Checker, Meta Tag Checker, IP Lookup and others!<br><br>
       🎁 <b>Special codes for Obscura users:</b><br>
       <b>OBSCURA35</b> - 35% off to Mobile and Residential Proxies<br>
-      <b>OBSCURA40</b> - 40% off to ISP (Static) Proxies
+      <b>OBSCURA40</b> - 40% off to ISP (Static) Proxies <br>
+      <b>OBSCURA2X</b> - 2X traffic for Black Friday
     </td>
+       <tr>
+    <td width="200" align="center" valign="middle">
+      <a href="https://ipstar.io/?referrer=obscura" target="_blank">
+        <img alt="IPStar" src="assets/sponsors/ipstar.png" width="180"/>
+      </a>
+    </td>
+    <td valign="middle">
+      <a href="https://ipstar.io/?referrer=obscura" target="_blank"><b>IPStar</b></a>: A professional provider of global residential IP proxy solutions, ideal for web scraping, large-scale cross-region downloading, e-commerce operations, and automation tasks.<br><br>
+      <b>Why <a href="https://ipstar.io/?referrer=obscura" target="_blank">IPStar</a>?</b><br>
+      Over 90 million residential IPs across 190+ countries and regions<br>
+      100% genuine, legally sourced residential IPs<br>
+      Above 99.9% request success rate<br>
+      Ultra-high concurrency<br>
+      SOCKS5 and HTTP(S) support<br>
+      Affordable pricing and non-expiring traffic<br><br>
+      🎁 <b>Recharge now to enjoy an extra bonus of up to 8%.</b>
+    </td>
+  </tr>
 </table>
 
 ## Install
@@ -131,14 +141,29 @@ tar xzf obscura-aarch64-macos.tar.gz
 # macOS Intel
 curl -LO https://github.com/h4ckf0r0day/obscura/releases/latest/download/obscura-x86_64-macos.tar.gz
 tar xzf obscura-x86_64-macos.tar.gz
-
-# Windows
-Download the `.zip` from the releases page and extract it manually.
 ```
 
-No Chrome, no Node.js, no dependencies. Release archives include both
-`obscura` and `obscura-worker`; keep them in the same directory for the
-parallel `scrape` command.
+### Windows
+
+x86_64 Windows only (no 32-bit build).
+
+Download `obscura-x86_64-windows.zip` from
+[Releases](https://github.com/h4ckf0r0day/obscura/releases),
+extract it, and add the folder to your PATH. Keep the bundled runtime DLLs beside
+both executables. No C++ build tools are required.
+
+Alternatively, with [Scoop](https://scoop.sh/) installed:
+
+```powershell
+# Direct manifest install:
+scoop install https://raw.githubusercontent.com/h4ckf0r0day/obscura/main/scoop/obscura.json
+```
+
+Standard archives require no Chrome installation or Node.js. They include both
+`obscura` and `obscura-worker`: manual zip installs should keep both in
+the same directory for the parallel `scrape` command; scoop handles
+placement automatically (both binaries land in the app dir with shims
+on PATH).
 
 | Archive suffix | Rendering | Stealth transport |
 |----------------|-----------|-------------------|
@@ -146,6 +171,15 @@ parallel `scrape` command.
 | `-stealth` | Yes | Yes |
 | `-no-render` | No | No |
 | `-no-render-stealth` | No | Yes |
+
+The separate Linux x86-64 WebGL 1 preview archive includes a sandboxed
+graphics helper and bundled software graphics libraries. It needs
+`bubblewrap` and unprivileged user namespaces; see the
+[WebGL preview guide](docs/WebGL-preview.md). Standard archives do not include
+WebGL.
+
+The scoop install pulls the default variant (rendering, no stealth). For
+stealth on Windows, download the `-stealth` archive manually.
 
 Linux release builds target Ubuntu 22.04 so the downloaded binary remains
 usable on common LTS servers with glibc 2.35+.
@@ -179,6 +213,11 @@ cargo build --release -p obscura-cli --bins --no-default-features
 # No rendering, with stealth
 cargo build --release -p obscura-cli --bins --no-default-features --features stealth
 ```
+
+For the experimental Linux WebGL 1 source build, see
+[WebGL preview](docs/WebGL-preview.md). It also needs the helper executable and
+matching graphics runtime; `--features native-webgl` on the CLI alone is not
+enough.
 
 Requires current stable Rust ([rustup.rs](https://rustup.rs)). First build takes ~5 min (V8 compiles from source, cached after).
 The stealth build also compiles BoringSSL and generates bindings, so it needs

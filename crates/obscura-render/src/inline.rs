@@ -123,6 +123,20 @@ fn resolve_font_family(fam: Option<&str>) -> &'static str {
     FAMILY
 }
 
+#[cfg(feature = "paint")]
+pub(crate) fn bundled_font_bytes(family: Option<&str>, bold: bool) -> &'static [u8] {
+    match (resolve_font_family(family), bold) {
+        (SYSTEM_FAMILY, true) => SYSTEM_B,
+        (SYSTEM_FAMILY, false) => SYSTEM_R,
+        (SERIF_FAMILY, true) => SERIF_B,
+        (SERIF_FAMILY, false) => SERIF_R,
+        (MONO_FAMILY, true) => MONO_B,
+        (MONO_FAMILY, false) => MONO_R,
+        (_, true) => SANS_B,
+        _ => SANS_R,
+    }
+}
+
 fn bundled_family_for_css_token(token: &str) -> Option<&'static str> {
     let token = token
         .trim()
@@ -735,10 +749,10 @@ pub struct InlineItem {
     /// from `layout_wrap` for `overflow-wrap: break-word`: emergency breaks
     /// are available during reflow but do not reduce min-content.
     min_content_wrap: Wrap,
-    /// Unmodified shaped content retained only when `text-indent` is nonzero.
-    /// Each Taffy measurement can then derive a first-line-only wrap boundary
-    /// without accumulating synthetic hard breaks across repeated probes.
+    /// Unmodified paragraphs retained for indent, inline edges or float exclusions.
+    /// Repeated measurements must not accumulate synthetic hard breaks.
     source_buffer: Option<Buffer>,
+    float_bands: Vec<Rect>,
     text_indent: Dimension,
     /// Used LTR paint offset for the first formatted line at the most recently
     /// shaped width. Later lines retain the ordinary content-box origin.
@@ -792,6 +806,60 @@ pub struct InlineItem {
     caret_run: Option<(NodeId, NodeId)>,
     /// Exact measurement results retained across repeated Taffy probes.
     measured: Vec<(Option<u32>, Wrap, (f32, f32))>,
+}
+
+pub(crate) struct TextMeasure<'a>(pub &'a mut TextEngine);
+
+impl taffy::tree::LeafMeasure<usize> for &mut TextMeasure<'_> {
+    const USES_FLOAT_CONTEXT: bool = true;
+
+    fn measure(&mut self, known: taffy::Size<Option<f32>>,
+        available: taffy::Size<taffy::AvailableSpace>, _: taffy::NodeId,
+        context: Option<&mut usize>, _: &taffy::Style) -> taffy::Size<f32>
+    {
+        context.map_or(taffy::Size::ZERO, |idx| self.0.measure_taffy(*idx, known, available))
+    }
+
+    fn measure_with_block_context(&mut self, known: taffy::Size<Option<f32>>,
+        available: taffy::Size<taffy::AvailableSpace>, _node: taffy::NodeId,
+        context: Option<&mut usize>, style: &taffy::Style,
+        parent_size: taffy::Size<Option<f32>>, block: Option<&mut taffy::BlockContext<'_>>)
+        -> taffy::Size<f32>
+    {
+        use taffy::util::ResolveOrZero;
+        let Some(idx) = context.map(|idx| *idx) else { return taffy::Size::ZERO; };
+        if idx & REPLACED_CONTEXT_BIT == 0 {
+            let item = &mut self.0.items[idx];
+            let mut bands = Vec::new();
+            if let Some(block) = block.filter(|block| block.has_active_floats(0.0)) {
+                let padding = style.padding.resolve_or_zero(parent_size.width, |_, _| 0.0);
+                let border = style.border.resolve_or_zero(parent_size.width, |_, _| 0.0);
+                let left = padding.left + border.left;
+                let top = padding.top + border.top;
+                let mut y = top;
+                while block.has_active_floats(y) {
+                    let slot = block.find_content_slot(y, taffy::style::Clear::None, None);
+                    if !slot.height.is_finite() || slot.height <= 0.0 { break; }
+                    bands.push(Rect { x: slot.x - left, y: slot.y - top,
+                        width: slot.width, height: slot.height });
+                    y = slot.y + slot.height;
+                }
+            }
+            if item.float_bands != bands {
+                if !bands.is_empty() && item.source_buffer.is_none() {
+                    item.source_buffer = Some(item.buffer.clone());
+                }
+                item.float_bands = bands;
+                item.measured.clear();
+                if item.float_bands.is_empty() && item.boundary_events.is_empty()
+                    && matches!(item.text_indent, Dimension::Px(value) if value == 0.0)
+                {
+                    if let Some(source) = item.source_buffer.take() { item.buffer = source; }
+                }
+            }
+        }
+        self.0.measure_taffy(idx, known, available)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1360,6 +1428,17 @@ impl TextEngine {
         ascent + descent
     }
 
+    pub(crate) fn font_box_height_for_size(&self, style: &LayoutStyle, font_size: f32) -> f32 {
+        let font = resolve_loaded_font(
+            style.font_family.as_deref(),
+            crate::style::used_font_weight(style),
+            style.font_style_italic.unwrap_or(false),
+            &self.loaded_families,
+        );
+        let (ascent, descent) = fitted_font_box_metrics(font_size, font.metrics);
+        ascent + descent
+    }
+
     pub(crate) fn inline_font_box_metrics(&self, style: &LayoutStyle) -> (f32, f32) {
         let font = resolve_loaded_font(
             style.font_family.as_deref(),
@@ -1381,6 +1460,146 @@ impl TextEngine {
             &self.loaded_families,
         );
         used_line_height_for_font(style, &font)
+    }
+
+    /// Shape and paint a single standalone string (such as a form control value,
+    /// placeholder, `<select>` label, or `<img alt>` fallback) through the
+    /// configured font database so `--font-dir` and webfont fallback apply.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_direct_text(
+        &mut self,
+        pixmap: &mut tiny_skia::Pixmap,
+        text: &str,
+        x: f32,
+        y: f32,
+        color: [u8; 4],
+        font_size: f32,
+        style: Option<&LayoutStyle>,
+        align_right: bool,
+        clip: Option<Rect>,
+        clip_mask: Option<&tiny_skia::Mask>,
+        raster_scale: f32,
+    ) {
+        if text.is_empty()
+            || color[3] == 0
+            || !font_size.is_finite()
+            || font_size <= 0.0
+            || clip.is_some_and(|c| c.width <= 0.0 || c.height <= 0.0)
+        {
+            return;
+        }
+        // Match the earlier single-line native paint behavior where control
+        // characters never introduce extra vertical lines inside a control.
+        let shaped_text: std::borrow::Cow<'_, str> = if text.chars().any(char::is_control) {
+            std::borrow::Cow::Owned(text.chars().filter(|c| !c.is_control()).collect())
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
+        if shaped_text.is_empty() {
+            return;
+        }
+        let weight = style
+            .map(crate::style::used_font_weight)
+            .unwrap_or(400);
+        let italic = style.and_then(|s| s.font_style_italic).unwrap_or(false);
+        let family_stack = style.and_then(|s| s.font_family.as_deref());
+        let font = resolve_loaded_font(family_stack, weight, italic, &self.loaded_families);
+        let (ascent, descent) = fitted_font_box_metrics(font_size, font.metrics);
+        let box_height = (ascent + descent).max(1.0);
+        let variations = style.and_then(|s| resolved_font_variations(s, &font));
+        let span_attrs = SpanAttrs {
+            font_size,
+            line_height: box_height,
+            letter_spacing: style.and_then(|s| s.letter_spacing).unwrap_or(0.0),
+            word_spacing: style.and_then(|s| s.word_spacing).unwrap_or(0.0),
+            letter_spacing_non_normal: style
+                .and_then(|s| s.letter_spacing_non_normal)
+                .unwrap_or(false),
+            weight,
+            optical_sizing: style
+                .and_then(|s| s.font_optical_sizing)
+                .unwrap_or_default(),
+            font_id: font.font_id,
+            variations: variations.clone(),
+            italic,
+            synthetic_italic: font.synthetic_italic,
+            underline: false,
+            overline: false,
+            line_through: false,
+            color,
+            family: font.family,
+            clip_fill: None,
+            white_space: crate::WhiteSpace::Pre,
+            overflow_wrap: crate::OverflowWrap::Normal,
+            word_break: crate::WordBreak::Normal,
+        };
+        let metrics = Metrics::new(font_size.max(1.0), box_height);
+        let mut buffer = Buffer::new_empty(metrics);
+        buffer.set_wrap(&mut self.font_system, Wrap::None);
+        let variation_sets: Vec<Arc<FontVariations>> = variations.into_iter().collect();
+        let variation_index = usize::from(!variation_sets.is_empty());
+        let attrs = span_attrs.to_attrs(variation_index);
+        let defaults = Attrs::new().family(Family::Name(FAMILY));
+        buffer.set_rich_text(
+            &mut self.font_system,
+            [(shaped_text.as_ref(), attrs)],
+            &defaults,
+            Shaping::Advanced,
+            None,
+        );
+        buffer.set_size(&mut self.font_system, None, None);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let clip_bounds = clip.map(|c| {
+            (
+                c.x * raster_scale,
+                c.y * raster_scale,
+                (c.x + c.width) * raster_scale,
+                (c.y + c.height) * raster_scale,
+            )
+        });
+        let oy = y * raster_scale;
+        let pw = pixmap.width() as i32;
+        let ph = pixmap.height() as i32;
+        let default = Color::rgba(color[0], color[1], color[2], color[3]);
+        let pixels = pixmap.pixels_mut();
+        let TextEngine {
+            font_system,
+            swash,
+            variable_swash,
+            ..
+        } = self;
+
+        for run in buffer.layout_runs() {
+            let ox = (if align_right { x - run.line_w } else { x }) * raster_scale;
+            for glyph in run.glyphs {
+                let physical = glyph.physical((0.0, 0.0), raster_scale);
+                let glyph_color = glyph.color_opt.unwrap_or(default);
+                let line_y = run.line_y;
+                paint_swash_glyph(
+                    font_system,
+                    swash,
+                    variable_swash,
+                    glyph,
+                    physical,
+                    &variation_sets,
+                    glyph_color,
+                    ox,
+                    oy,
+                    line_y,
+                    raster_scale,
+                    clip_bounds,
+                    clip_mask,
+                    pw,
+                    ph,
+                    pixels,
+                    |gx, gy, color| {
+                        let _ = (gx, gy);
+                        (color.r(), color.g(), color.b())
+                    },
+                );
+            }
+        }
     }
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
@@ -1806,6 +2025,7 @@ impl TextEngine {
             layout_wrap,
             min_content_wrap,
             source_buffer,
+            float_bands: Vec::new(),
             text_indent,
             first_line_offset: 0.0,
             balance_wrap: base.text_wrap_style == Some(crate::TextWrapStyle::Balance),
@@ -1850,7 +2070,8 @@ impl TextEngine {
         if let Some((_, _, size)) = self.items[idx]
             .measured
             .iter()
-            .find(|(cached_width, cached_wrap, _)| *cached_width == key && *cached_wrap == wrap)
+            .find(|(cached_width, cached_wrap, _)| self.items[idx].float_bands.is_empty()
+                && *cached_width == key && *cached_wrap == wrap)
         {
             return *size;
         }
@@ -1901,8 +2122,8 @@ impl TextEngine {
             } else {
                 0.0
             };
-            let line_start = starts.get(run.line_i).copied().unwrap_or(0);
-            let line_end = line_start + run.text.len();
+            let paragraph_start = starts.get(run.line_i).copied().unwrap_or(0);
+            let (line_start, line_end) = visual_line_source_bounds(item, &run, paragraph_start);
             width = width.max(
                 (run.line_w + offset + line_edge_advance(item, line_start, line_end)).max(0.0),
             );
@@ -2009,8 +2230,7 @@ impl TextEngine {
         let content_width = content_width.max(0.0);
         let wrap = item.layout_wrap;
         shape_with_text_indent(font_system, item, Some(content_width), wrap);
-        let balanced_width = item
-            .balance_wrap
+        let balanced_width = (item.balance_wrap && item.float_bands.is_empty())
             .then(|| balance_wrap_width(font_system, &mut item.buffer, content_width))
             .flatten()
             .unwrap_or(content_width);
@@ -2131,10 +2351,10 @@ impl TextEngine {
             let line_starts = source_line_starts(&item.buffer, source);
 
             for (line_index, run) in item.buffer.layout_runs().enumerate() {
-                let Some(&line_start) = line_starts.get(run.line_i) else {
+                let Some(&paragraph_start) = line_starts.get(run.line_i) else {
                     continue;
                 };
-                let line_end = line_start.saturating_add(run.text.len());
+                let (line_start, line_end) = visual_line_source_bounds(item, &run, paragraph_start);
                 let first_line_offset = if line_index == 0 {
                     item.first_line_offset
                 } else {
@@ -2155,7 +2375,7 @@ impl TextEngine {
                     let first = owner.start >= line_start && owner.start < line_end || empty;
                     let last = owner.end > line_start && owner.end <= line_end || empty;
                     let raw_left = if first {
-                        run_cursor_x(&run, owner.start.saturating_sub(line_start))
+                        run_cursor_x(&run, owner.start.saturating_sub(paragraph_start))
                             + line_advance_before_event(
                                 item,
                                 owner.start_event,
@@ -2167,7 +2387,7 @@ impl TextEngine {
                         run_cursor_x(&run, 0)
                     };
                     let raw_right = if last {
-                        run_cursor_x(&run, owner.end.saturating_sub(line_start))
+                        run_cursor_x(&run, owner.end.saturating_sub(paragraph_start))
                             + line_advance_before_event(item, owner.end_event, line_start, line_end)
                             + owner.end_edge.border_padding()
                     } else {
@@ -2268,7 +2488,7 @@ impl TextEngine {
         for (line_index, run) in item.buffer.layout_runs().enumerate() {
             if item.line_clamp.is_some_and(|limit| line_index >= limit) { break; }
             let start = *starts.get(run.line_i)?;
-            let end = start + run.text.len();
+            let (line_start, end) = visual_line_source_bounds(item, &run, start);
             let indent = if line_index == 0 { item.first_line_offset } else { 0.0 };
             for glyph in run.glyphs {
                 if glyph.w <= 0.0 || item.marker.is_some_and(|marker|
@@ -2276,8 +2496,8 @@ impl TextEngine {
                 { continue; }
                 let relative = glyph_relative_offset(&item.relative_owner_ranges, start, glyph.start, glyph.end);
                 let dx = item.origin.0 + indent + relative.0
-                    + line_edge_alignment_shift(item, start, end)
-                    + line_advance_before_text(item, start + glyph.start, start, end);
+                    + line_edge_alignment_shift(item, line_start, end)
+                    + line_advance_before_text(item, start + glyph.start, line_start, end);
                 let dy = item.origin.1 + relative.1;
                 let left = dx + glyph.x;
                 let top = dy + run.line_top;
@@ -2322,6 +2542,7 @@ impl TextEngine {
         for (line_index, run) in item.buffer.layout_runs().enumerate() {
             if item.line_clamp.is_some_and(|limit| line_index >= limit) { break; }
             let start = *starts.get(run.line_i)?;
+            let (line_start, line_end) = visual_line_source_bounds(item, &run, start);
             let byte = boundary.byte.checked_sub(start)?;
             let Some(glyph) = run.glyphs.iter().find(|glyph| glyph.start <= byte && byte <= glyph.end) else {
                 continue;
@@ -2330,8 +2551,8 @@ impl TextEngine {
             let indent = if line_index == 0 { item.first_line_offset } else { 0.0 };
             return Some(Rect {
                 x: item.origin.0 + run_cursor_x(&run, byte) + indent + relative.0
-                    + line_edge_alignment_shift(item, start, start + run.text.len())
-                    + line_advance_before_text(item, start + glyph.start, start, start + run.text.len()),
+                    + line_edge_alignment_shift(item, line_start, line_end)
+                    + line_advance_before_text(item, start + glyph.start, line_start, line_end),
                 y: item.origin.1 + run.line_y + relative.1 - ascent,
                 width: 0.0,
                 height: ascent + descent,
@@ -3002,8 +3223,8 @@ fn buffer_size(item: &InlineItem) -> (f32, f32, bool) {
         } else {
             0.0
         };
-        let line_start = line_starts.get(run.line_i).copied().unwrap_or(0);
-        let line_end = line_start + run.text.len();
+        let paragraph_start = line_starts.get(run.line_i).copied().unwrap_or(0);
+        let (line_start, line_end) = visual_line_source_bounds(item, &run, paragraph_start);
         let edges = line_edge_advance(item, line_start, line_end);
         w = w.max((run.line_w + offset + edges).max(0.0));
         h = h.max(run.line_top + run.line_height);
@@ -3068,6 +3289,16 @@ fn run_cursor_x(run: &cosmic_text::LayoutRun<'_>, byte: usize) -> f32 {
     }
 }
 
+fn visual_line_source_bounds(item: &InlineItem, run: &cosmic_text::LayoutRun<'_>,
+    paragraph_start: usize) -> (usize, usize)
+{
+    if item.float_bands.is_empty() {
+        return (paragraph_start, paragraph_start + run.text.len());
+    }
+    (paragraph_start + run.glyphs.iter().map(|glyph| glyph.start).min().unwrap_or(0),
+        paragraph_start + run.glyphs.iter().map(|glyph| glyph.end).max().unwrap_or(run.text.len()))
+}
+
 fn glyph_relative_offset(
     ranges: &[RelativeOwnerTextRange],
     line_start: usize,
@@ -3099,6 +3330,93 @@ fn used_text_indent(value: Dimension, width: Option<f32>) -> f32 {
     }
 }
 
+fn shape_with_floats(font_system: &mut FontSystem, item: &mut InlineItem, width: f32, wrap: Wrap) {
+    let Some(source) = &item.source_buffer else { return; };
+    item.buffer = source.clone();
+    item.buffer.set_wrap(font_system, wrap);
+    item.buffer.set_size(font_system, Some(width.max(0.0)), None);
+    item.first_line_offset = 0.0;
+    let metrics = item.buffer.metrics();
+    let mono = item.buffer.monospace_width();
+    let tab_width = item.buffer.tab_width();
+    let starts = item.owner_text.as_deref()
+        .map(|text| source_line_starts(&item.buffer, text)).unwrap_or_default();
+    let mut paragraph_y = 0.0;
+    for paragraph in 0..item.buffer.lines.len() {
+        let mut widths = Vec::<f32>::new();
+        let mut positions = Vec::<(f32, f32)>::new();
+        let mut end_y = paragraph_y;
+        // Bound retries by text and exclusion boundaries, even for degenerate fonts.
+        let retries = item.buffer.lines[paragraph].text().len() + item.float_bands.len() + 1;
+        for _ in 0..retries {
+            let layouts = item.buffer.lines[paragraph].layout_with_line_widths(font_system,
+                metrics.font_size, width, &widths, wrap, mono, tab_width)
+                .iter().map(|line| (line.line_height_opt.unwrap_or(metrics.line_height).max(0.0),
+                    line.w, line.glyphs.iter().map(|glyph| glyph.start).min().unwrap_or(0),
+                    line.glyphs.iter().map(|glyph| glyph.end).max().unwrap_or(0)))
+                .collect::<Vec<_>>();
+            let mut next_widths = Vec::with_capacity(layouts.len());
+            let mut next_positions = Vec::with_capacity(layouts.len());
+            let mut y = paragraph_y;
+            for (index, &(height, line_width, glyph_start, glyph_end)) in layouts.iter().enumerate() {
+                let (x, available) = loop {
+                    let mut left = 0.0f32;
+                    let mut right = width;
+                    let mut next_bottom = f32::INFINITY;
+                    for band in &item.float_bands {
+                        if band.y < y + height && band.y + band.height > y {
+                            left = left.max(band.x);
+                            right = right.min(band.x + band.width);
+                            next_bottom = next_bottom.min(band.y + band.height);
+                        }
+                    }
+                    let available = (right - left).max(0.0);
+                    let long_word = widths.get(index).is_some_and(|prior|
+                        (*prior - available).abs() < 0.01 && line_width > available + 0.01);
+                    if next_bottom.is_finite() && next_bottom > y
+                        && (available <= 0.0 || long_word)
+                    {
+                        y = next_bottom;
+                        continue;
+                    }
+                    break (left, available);
+                };
+                let indent = if paragraph == 0 && index == 0 {
+                    used_text_indent(item.text_indent, Some(width))
+                } else { 0.0 };
+                let line_start = starts.get(paragraph).copied().unwrap_or(0)
+                    + glyph_start;
+                let line_end = starts.get(paragraph).copied().unwrap_or(0)
+                    + glyph_end;
+                let edges = line_edge_advance(item, line_start, line_end);
+                next_widths.push((available - indent - edges).max(0.0));
+                let indent_offset = indent * match item.align {
+                    Some(Align::Center) => 0.5,
+                    Some(Align::End | Align::Right) => 0.0,
+                    _ => 1.0,
+                };
+                next_positions.push((x + indent_offset, y));
+                y += height;
+            }
+            let stable = widths == next_widths;
+            widths = next_widths;
+            positions = next_positions;
+            end_y = y;
+            if stable { break; }
+        }
+        let layouts = item.buffer.lines[paragraph].layout_with_line_widths(font_system,
+            metrics.font_size, width, &widths, wrap, mono, tab_width);
+        let mut y = paragraph_y;
+        for (line, &(x, top)) in layouts.iter_mut().zip(&positions) {
+            line.top_offset = (top - y).max(0.0);
+            for glyph in &mut line.glyphs { glyph.x += x; }
+            line.w += x;
+            y = top + line.line_height_opt.unwrap_or(metrics.line_height);
+        }
+        paragraph_y = end_y;
+    }
+}
+
 /// Shape one IFC with first-line indent and ordinary-inline boundary advances.
 ///
 /// The pristine buffer remains one shaping stream across DOM owners. For a
@@ -3113,6 +3431,10 @@ fn shape_with_text_indent(
     width: Option<f32>,
     wrap: Wrap,
 ) {
+    if let Some(width) = width.filter(|_| !item.float_bands.is_empty()) {
+        shape_with_floats(font_system, item, width, wrap);
+        return;
+    }
     let indent = used_text_indent(item.text_indent, width);
     item.first_line_offset = indent
         * match item.align {
@@ -3827,9 +4149,9 @@ impl TextEngine {
                 0.0
             };
             let line_source_start = line_source_starts.get(run.line_i).copied().unwrap_or(0);
-            let line_source_end = line_source_start + run.text.len();
+            let (line_start, line_source_end) = visual_line_source_bounds(item, &run, line_source_start);
             let inline_alignment =
-                line_edge_alignment_shift(item, line_source_start, line_source_end);
+                line_edge_alignment_shift(item, line_start, line_source_end);
             let base_y = run.line_y;
             let mut segments: [Option<(f32, f32, f32, [u8; 4], (f32, f32))>; 3] = [None; 3];
             let mut active_decorations = 0;
@@ -3853,7 +4175,7 @@ impl TextEngine {
                     + line_advance_before_text(
                         item,
                         line_source_start + g.start,
-                        line_source_start,
+                        line_start,
                         line_source_end,
                     );
                 let decoration_flags = g.metadata & META_DECORATIONS;
@@ -3939,9 +4261,9 @@ impl TextEngine {
                 0.0
             };
             let line_source_start = line_source_starts.get(run.line_i).copied().unwrap_or(0);
-            let line_source_end = line_source_start + run.text.len();
+            let (line_start, line_source_end) = visual_line_source_bounds(item, &run, line_source_start);
             let inline_alignment =
-                line_edge_alignment_shift(item, line_source_start, line_source_end);
+                line_edge_alignment_shift(item, line_start, line_source_end);
             for glyph in run.glyphs {
                 if item.marker.is_some_and(|marker| {
                     marker.line_index == line_index
@@ -3959,7 +4281,7 @@ impl TextEngine {
                     + line_advance_before_text(
                         item,
                         line_source_start + glyph.start,
-                        line_source_start,
+                        line_start,
                         line_source_end,
                     );
                 let physical = glyph.physical((line_offset + relative.0, relative.1), raster_scale);
@@ -3968,111 +4290,45 @@ impl TextEngine {
                 if print_economy && fill_index.is_some() {
                     continue;
                 }
-                let mut draw_pixel = |x, y, color: Color| {
-                    // cosmic-text's mask rasterizer replaces the authored
-                    // alpha with glyph coverage (see its `blend base alpha?`
-                    // TODO). Reapply the span alpha here so transparent and
-                    // translucent CSS text do not become opaque at paint.
-                    let a = color.a() as u32 * glyph_color.a() as u32 / 255;
-                    if a == 0 {
-                        return;
-                    }
-                    let gx = physical.x + x;
-                    let gy = (run.line_y * raster_scale) as i32 + physical.y + y;
-                    let (mut r, mut g, mut b) = fill_index
-                        .and_then(|index| {
-                            let fill = clip_fills.get(index)?;
-                            let (x0, y0, x1, y1) = fill_bounds.get(index).copied().flatten()?;
-                            let sampled = sample_gradient(
-                                fill,
-                                (gx as f32 + 0.5) / raster_scale - x0,
-                                (gy as f32 + 0.5) / raster_scale - y0,
-                                x1 - x0,
-                                y1 - y0,
-                            );
-                            Some((sampled[0], sampled[1], sampled[2]))
-                        })
-                        .unwrap_or_else(|| (color.r(), color.g(), color.b()));
-                    if print_economy {
-                        let adjusted = crate::paint::print_economy_color([r, g, b, 255]);
-                        (r, g, b) = (adjusted[0], adjusted[1], adjusted[2]);
-                    }
-                    let px = ox as i32 + gx;
-                    let py = oy as i32 + gy;
-                    if let Some((cx0, cy0, cx1, cy1)) = clip_bounds {
-                        if (px as f32) < cx0
-                            || (px as f32) >= cx1
-                            || (py as f32) < cy0
-                            || (py as f32) >= cy1
-                        {
-                            return;
+                paint_swash_glyph(
+                    font_system,
+                    swash,
+                    variable_swash,
+                    glyph,
+                    physical,
+                    &item.variation_sets,
+                    glyph_color,
+                    ox,
+                    oy,
+                    run.line_y,
+                    raster_scale,
+                    clip_bounds,
+                    clip_mask,
+                    pw,
+                    ph,
+                    pixels,
+                    |gx, gy, color| {
+                        let (mut r, mut g, mut b) = fill_index
+                            .and_then(|index| {
+                                let fill = clip_fills.get(index)?;
+                                let (x0, y0, x1, y1) = fill_bounds.get(index).copied().flatten()?;
+                                let sampled = sample_gradient(
+                                    fill,
+                                    (gx as f32 + 0.5) / raster_scale - x0,
+                                    (gy as f32 + 0.5) / raster_scale - y0,
+                                    x1 - x0,
+                                    y1 - y0,
+                                );
+                                Some((sampled[0], sampled[1], sampled[2]))
+                            })
+                            .unwrap_or_else(|| (color.r(), color.g(), color.b()));
+                        if print_economy {
+                            let adjusted = crate::paint::print_economy_color([r, g, b, 255]);
+                            (r, g, b) = (adjusted[0], adjusted[1], adjusted[2]);
                         }
-                    }
-                    if px < 0 || px >= pw || py < 0 || py >= ph {
-                        return;
-                    }
-                    let idx = (py * pw + px) as usize;
-                    let mask_alpha = clip_mask
-                        .and_then(|mask| mask.data().get(idx))
-                        .copied()
-                        .unwrap_or(255) as u32;
-                    let a = a * mask_alpha / 255;
-                    if a == 0 {
-                        return;
-                    }
-                    let dst = pixels[idx];
-                    let sa = a;
-                    let sr = (r as u32 * sa) / 255;
-                    let sg = (g as u32 * sa) / 255;
-                    let sb = (b as u32 * sa) / 255;
-                    let inv = 255 - sa;
-                    let out_a = sa + (dst.alpha() as u32 * inv / 255);
-                    if out_a == 0 {
-                        return;
-                    }
-                    let out_r = sr + (dst.red() as u32 * inv / 255);
-                    let out_g = sg + (dst.green() as u32 * inv / 255);
-                    let out_b = sb + (dst.blue() as u32 * inv / 255);
-                    pixels[idx] = tiny_skia::PremultipliedColorU8::from_rgba(
-                        out_r as u8,
-                        out_g as u8,
-                        out_b as u8,
-                        out_a as u8,
-                    )
-                    .unwrap_or(dst);
-                };
-                let explicit_variations = metadata_variation(glyph.metadata)
-                    .and_then(|index| item.variation_sets.get(index))
-                    .map(Arc::clone);
-                let effective_variations = glyph
-                    .font_is_variable
-                    .then(|| {
-                        variable_swash.effective_variations(
-                            font_system,
-                            physical.cache_key.font_id,
-                            glyph.font_weight_axis_opt,
-                            glyph.font_optical_size_opt,
-                            glyph.font_italic_axis,
-                            explicit_variations,
-                        )
-                    })
-                    .flatten();
-                if let Some(variations) = effective_variations {
-                    variable_swash.with_pixels(
-                        font_system,
-                        physical.cache_key,
-                        variations,
-                        glyph_color,
-                        &mut draw_pixel,
-                    );
-                } else {
-                    swash.with_pixels(
-                        font_system,
-                        physical.cache_key,
-                        glyph_color,
-                        &mut draw_pixel,
-                    );
-                }
+                        (r, g, b)
+                    },
+                );
             }
         }
 
@@ -4161,6 +4417,114 @@ impl TextEngine {
                 }
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_swash_glyph<F>(
+    font_system: &mut FontSystem,
+    swash: &mut SwashCache,
+    variable_swash: &mut VariableSwashCache,
+    glyph: &cosmic_text::LayoutGlyph,
+    physical: cosmic_text::PhysicalGlyph,
+    variation_sets: &[Arc<FontVariations>],
+    glyph_color: Color,
+    ox: f32,
+    oy: f32,
+    line_y: f32,
+    raster_scale: f32,
+    clip_bounds: Option<(f32, f32, f32, f32)>,
+    clip_mask: Option<&tiny_skia::Mask>,
+    pw: i32,
+    ph: i32,
+    pixels: &mut [tiny_skia::PremultipliedColorU8],
+    mut resolve_rgb: F,
+) where
+    F: FnMut(i32, i32, Color) -> (u8, u8, u8),
+{
+    let mut draw_pixel = |x, y, color: Color| {
+        // cosmic-text's mask rasterizer replaces the authored alpha with glyph
+        // coverage (see its `blend base alpha?` TODO). Reapply span alpha here
+        // so transparent and translucent CSS text do not become opaque at paint.
+        let a = color.a() as u32 * glyph_color.a() as u32 / 255;
+        if a == 0 {
+            return;
+        }
+        let gx = physical.x + x;
+        let gy = (line_y * raster_scale) as i32 + physical.y + y;
+        let (r, g, b) = resolve_rgb(gx, gy, color);
+        let px = ox as i32 + gx;
+        let py = oy as i32 + gy;
+        if let Some((cx0, cy0, cx1, cy1)) = clip_bounds {
+            if (px as f32) < cx0 || (px as f32) >= cx1 || (py as f32) < cy0 || (py as f32) >= cy1
+            {
+                return;
+            }
+        }
+        if px < 0 || px >= pw || py < 0 || py >= ph {
+            return;
+        }
+        let idx = (py * pw + px) as usize;
+        let mask_alpha = clip_mask
+            .and_then(|mask| mask.data().get(idx))
+            .copied()
+            .unwrap_or(255) as u32;
+        let a = a * mask_alpha / 255;
+        if a == 0 {
+            return;
+        }
+        let dst = pixels[idx];
+        let sa = a;
+        let sr = (r as u32 * sa) / 255;
+        let sg = (g as u32 * sa) / 255;
+        let sb = (b as u32 * sa) / 255;
+        let inv = 255 - sa;
+        let out_a = sa + (dst.alpha() as u32 * inv / 255);
+        if out_a == 0 {
+            return;
+        }
+        let out_r = sr + (dst.red() as u32 * inv / 255);
+        let out_g = sg + (dst.green() as u32 * inv / 255);
+        let out_b = sb + (dst.blue() as u32 * inv / 255);
+        pixels[idx] = tiny_skia::PremultipliedColorU8::from_rgba(
+            out_r as u8,
+            out_g as u8,
+            out_b as u8,
+            out_a as u8,
+        )
+        .unwrap_or(dst);
+    };
+    let explicit_variations = metadata_variation(glyph.metadata)
+        .and_then(|index| variation_sets.get(index))
+        .map(Arc::clone);
+    let effective_variations = glyph
+        .font_is_variable
+        .then(|| {
+            variable_swash.effective_variations(
+                font_system,
+                physical.cache_key.font_id,
+                glyph.font_weight_axis_opt,
+                glyph.font_optical_size_opt,
+                glyph.font_italic_axis,
+                explicit_variations,
+            )
+        })
+        .flatten();
+    if let Some(variations) = effective_variations {
+        variable_swash.with_pixels(
+            font_system,
+            physical.cache_key,
+            variations,
+            glyph_color,
+            &mut draw_pixel,
+        );
+    } else {
+        swash.with_pixels(
+            font_system,
+            physical.cache_key,
+            glyph_color,
+            &mut draw_pixel,
+        );
     }
 }
 

@@ -89,6 +89,9 @@ edit instead.
 - **obscura-render** — selector cascade, computed style, retained layout,
   scrolling, text shaping, images/SVG/canvas, and CPU-backed paint. The
   `render` feature powers geometry, screenshots, CDP screencasting, and PDF.
+- **obscura-webgl** — opt-in Linux WebGL 1 helper. `native-webgl` compiles the
+  binding; context creation starts the sandboxed helper only when
+  `OBSCURA_WEBGL_ENABLE=1` and the helper and runtime paths are configured.
 - **obscura-mcp** — stateful MCP automation tools. Render builds expose
   `browser_screenshot` and `browser_pdf`; streaming screencasts remain CDP-only.
 - **obscura** — embeddable Rust library API (git dependency; builds V8 locally, not on crates.io). Public request-interception API on `Page`: `add_preload_script`, `enable_interception` (channel of `InterceptedRequest`, resolved with `InterceptResolution::{Continue, Fulfill, Fail}`), and passive `on_request` / `on_response`. `op_fetch_url` invokes these for JS `fetch()`/XHR, so when touching it keep a `Continue` URL rewrite behind `validate_fetch_url` (the SSRF gate, same as redirects).
