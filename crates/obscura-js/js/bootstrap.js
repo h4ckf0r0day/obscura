@@ -16622,18 +16622,11 @@ function _realmOrigin() {
 
 // Whether a postMessage restricted to `targetOrigin` may be delivered to a
 // realm whose current origin is `receiverOrigin`, given the sender's origin.
-// Mirrors the browser check done at delivery time: '*' (or an unspecified '')
-// allows any origin; '/' requires the receiver to be same-origin as the sender;
-// anything else must equal the receiver's own origin.
+// The sender normalizes explicit URLs to origins before queuing the message.
+// '/' requires the receiver to be same-origin with the sender.
 function _targetOriginAllows(targetOrigin, receiverOrigin, senderOrigin) {
   if (!targetOrigin || targetOrigin === '*') return true;
-  let expected;
-  if (targetOrigin === '/') {
-    expected = senderOrigin;
-  } else {
-    try { expected = new URL(targetOrigin).origin; } catch (_) { expected = targetOrigin; }
-  }
-  return receiverOrigin === expected;
+  return receiverOrigin === (targetOrigin === '/' ? senderOrigin : targetOrigin);
 }
 
 function _serializeFrameMessage(data) {
@@ -16650,23 +16643,31 @@ function _serializeFrameMessage(data) {
   return json;
 }
 
+function _postMessageTargetOrigin(value) {
+  const options = value !== null && typeof value === 'object';
+  if (options) value = value.targetOrigin;
+  if (value === undefined || (value === null && !options)) return '/';
+  value = String(value);
+  if (value === '*' || value === '/') return value;
+  try { return new URL(value).origin; }
+  catch (_) { throw new DOMException('Invalid target origin.', 'SyntaxError'); }
+}
+
 function _sendContextMessage(contextId, data, targetOrigin) {
   const frameId = __obscuraCore.ops.op_frame_relation(contextId, 5, 0, '');
   if (frameId >= 0) return _sendRealmMessage(frameId, data, targetOrigin);
   _serializeFrameMessage(data);
-  if (targetOrigin !== undefined && targetOrigin !== null) String(targetOrigin);
+  _postMessageTargetOrigin(targetOrigin);
 }
 
 function _sendRealmMessage(targetFrameId, data, targetOrigin) {
   const json = _serializeFrameMessage(data);
-  // An unspecified targetOrigin stays permissive (empty string); the receiver
-  // enforces a specified one against its own origin in __obscura_deliverMessage.
-  const to = (targetOrigin === undefined || targetOrigin === null) ? '' : String(targetOrigin);
+  const to = _postMessageTargetOrigin(targetOrigin);
   if (__obscuraCore.ops.op_post_frame_message(targetFrameId >>> 0, to, json)) return;
   // Top-level self-posts also work in a standalone runtime without a Page to
   // drain cross-realm messages. Serialize only once, before scheduling.
   const origin = _realmOrigin();
-  if (!_targetOriginAllows(targetOrigin, origin, origin)) return;
+  if (!_targetOriginAllows(to, origin, origin)) return;
   const clone = JSON.parse(json).v;
   setTimeout(() => {
     try {
