@@ -342,7 +342,7 @@ Object.defineProperty(globalThis, '__obscura_hasPendingParserBlockingScripts', {
   enumerable: false,
   configurable: false,
 });
-function _decodeDataScriptUrl(url) {
+function _decodeDataScriptUrl(url, encoding) {
   const comma = url.indexOf(',');
   if (!url.startsWith('data:') || comma < 5) {
     throw new TypeError('Invalid dynamic script data URL');
@@ -361,7 +361,7 @@ function _decodeDataScriptUrl(url) {
     if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) {
       throw new TypeError('Invalid dynamic script data URL base64');
     }
-    return new TextDecoder().decode(_base64ToUint8Array(encoded));
+    return new TextDecoder(encoding).decode(_base64ToUint8Array(encoded));
   }
 
   const bytes = [];
@@ -385,7 +385,7 @@ function _decodeDataScriptUrl(url) {
       for (let j = 0; j < encoded.length; j++) bytes.push(encoded[j]);
     }
   }
-  return new TextDecoder().decode(new Uint8Array(bytes));
+  return new TextDecoder(encoding).decode(new Uint8Array(bytes));
 }
 // A script element executes at most once.  The authoritative flag lives in
 // native per-document state so it survives wrapper churn, fragment parsing,
@@ -5364,10 +5364,22 @@ class Element extends Node {
     const method = submission?.method || 'GET';
     const headers = method === 'POST' ? '{"Content-Type":"application/x-www-form-urlencoded"}' : '{}';
     const body = submission?.body ? new TextEncoder().encode(submission.body) : new Uint8Array(0);
-    __obscuraCore.ops.op_fetch_url(
+    const load = fullUrl.startsWith('data:')
+      ? Promise.resolve().then(() => {
+          const meta = fullUrl.slice(5, fullUrl.indexOf(','));
+          const charset = /(?:^|;)charset=(?:"([^"]+)"|([^;]+))/i.exec(meta);
+          const body = _decodeDataScriptUrl(fullUrl, charset?.[1] || charset?.[2]);
+          const media = meta.split(';')[0].toLowerCase();
+          // shortcut: non-HTML data documents render as text; add MIME-specific parsing when needed.
+          const html = media === 'text/html' ? body
+            : '<pre>' + body.replaceAll('&', '&amp;').replaceAll('<', '&lt;') + '</pre>';
+          return JSON.stringify({ status: 200, body: html, url: fullUrl });
+        })
+      : __obscuraCore.ops.op_fetch_url(
       fullUrl, method, headers, body, pageOrigin,
       'no-cors', submission ? 'include' : 'same-origin', 'Document'
-    ).then(raw => {
+    );
+    load.then(raw => {
       if (el._iframeRequest !== request) return;
       const response = JSON.parse(raw);
       if (!response.blocked && response.status > 0 && response.status < 400) {
