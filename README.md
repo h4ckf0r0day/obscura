@@ -95,24 +95,29 @@ Want to sponsor? Email [hello@obscura.sh](mailto:hello@obscura.sh).
       <b>OBSCURA40</b> - 40% off to ISP (Static) Proxies <br>
       <b>OBSCURA2X</b> - 2X traffic for Black Friday
     </td>
-       <tr>
-    <td width="200" align="center" valign="middle">
-      <a href="https://ipstar.io/?referrer=obscura" target="_blank">
-        <img alt="IPStar" src="assets/sponsors/ipstar.png" width="180"/>
-      </a>
-    </td>
-    <td valign="middle">
-      <a href="https://ipstar.io/?referrer=obscura" target="_blank"><b>IPStar</b></a>: A professional provider of global residential IP proxy solutions, ideal for web scraping, large-scale cross-region downloading, e-commerce operations, and automation tasks.<br><br>
-      <b>Why <a href="https://ipstar.io/?referrer=obscura" target="_blank">IPStar</a>?</b><br>
-      Over 90 million residential IPs across 190+ countries and regions<br>
-      100% genuine, legally sourced residential IPs<br>
-      Above 99.9% request success rate<br>
-      Ultra-high concurrency<br>
-      SOCKS5 and HTTP(S) support<br>
-      Affordable pricing and non-expiring traffic<br><br>
-      🎁 <b>Recharge now to enjoy an extra bonus of up to 8%.</b>
-    </td>
-  </tr>
+    <tr>
+  <td width="200" align="center" valign="middle">
+    <a href="https://ipstar.io/?referrer=obscura" target="_blank">
+      <img alt="IPStar" src="assets/sponsors/ipstar2.png" width="180"/>
+    </a>
+  </td>
+  <td valign="middle">
+    <a href="https://ipstar.io/?referrer=obscura" target="_blank"><b>IPStar</b></a>: A professional provider of global residential IP proxy solutions, ideal for web scraping, large-scale cross-region downloading, e-commerce operations, and automation tasks.<br><br>
+    <b>Why <a href="https://ipstar.io/?referrer=obscura" target="_blank">IPStar</a>?</b><br>
+    Over 90 million residential IPs across 190+ countries and regions<br>
+    100% genuine, legally sourced residential IPs<br>
+    Above 99.9% request success rate<br>
+    Ultra-high concurrency<br>
+    SOCKS5 and HTTP(S) support<br>
+    Affordable pricing with non-expiring traffic<br><br>
+    🎁 <b>Exclusive Offers:</b><br>
+    Dynamic Residential Proxies: From <b>$0.33/GB</b><br>
+    Static Residential Proxies: From <b>$0.60/IP</b><br>
+    Up to <b>8% extra bonus</b> on recharges<br>
+    Extra <b>5% bonus</b> on prepaid wallet top-ups<br><br>
+    <a href="https://ipstar.io/?referrer=obscura" target="_blank"><b>Visit IPStar →</b></a>
+  </td>
+</tr>
 </table>
 
 ## Install
