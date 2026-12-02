@@ -8422,6 +8422,29 @@ mod tests {
         })()"#).unwrap().as_f64(), Some(7.0), "existing parent frames see updated initialization scripts");
     }
 
+    #[test]
+    fn document_close_completes_written_blank_iframe_before_returning() {
+        let mut page = import_map_test_page("written-blank-frame", "https://parent.test", "<body></body>");
+        assert_eq!(page.evaluate_script(r#"(() => {
+            const loads = [];
+            const frame = document.createElement('iframe');
+            frame.onload = () => loads.push([
+                frame.contentDocument.getElementById('x')?.textContent ?? null,
+                frame.contentDocument.readyState,
+            ]);
+            document.body.appendChild(frame);
+            const child = frame.contentDocument;
+            child.open();
+            child.write('<div id="x">ok</div>');
+            child.close();
+            child.close();
+            return [loads, child.readyState, frame.contentDocument === child,
+                child.getElementById('x')?.textContent];
+        })()"#).unwrap(), serde_json::json!([
+            [[null, "complete"], ["ok", "complete"]], "complete", true, "ok"
+        ]));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn iframe_srcdoc_loads_parser_and_inserted_documents_in_their_own_realms() {
         let mut page = import_map_test_page("srcdoc", "https://parent.test",
