@@ -20,6 +20,7 @@ pub mod style;
 pub use style::compute_style;
 
 pub mod border;
+mod table_border;
 pub use border::{
     BorderModel, BorderRadii, BorderStyle, CornerRadius, OutlineModel, RadiusValue,
     ResolvedBorderRadii, Sides,
