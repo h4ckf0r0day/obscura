@@ -19,6 +19,7 @@ subcommand.
     --obey-robots            Respect robots.txt
     --user-agent <UA>        Override the User-Agent
     --storage-dir <DIR>      Persistent cookies and localStorage
+    --identity <NAME>        Use a saved identity (global)
     --allow-private-network  Permit loopback / RFC1918 / link-local
     --v8-flags <FLAGS>       Raw V8 flags, applied at startup
 -h, --help                   Help
@@ -154,6 +155,23 @@ Default transport is stdio. See [Use the MCP server](Use-the-MCP-server.md).
 
 Render-enabled builds add `browser_screenshot` and `browser_pdf` to the MCP
 tool list. Streaming screencasts are available through CDP rather than MCP.
+
+## `obscura identity`
+
+Manage named identities. See [Manage identities](Manage-identities.md).
+
+```
+add <NAME>                   Create an identity (--force replaces its settings)
+    --profile <N>            Browser profile index
+    --timezone <TZ>          IANA timezone
+    --geolocation <LAT,LON>  navigator.geolocation coordinates
+    --storage-dir <DIR>      Storage location (default <identity>/storage)
+                             Also takes the global --proxy, --user-agent, --stealth
+list                         List identities
+show <NAME>                  Print settings and paths, literal password masked
+remove <NAME>                Delete an identity and its default storage
+profiles                     List built-in browser profiles
+```
 
 ## Worker navigation responses
 
