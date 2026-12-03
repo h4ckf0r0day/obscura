@@ -9364,6 +9364,7 @@ pub fn build_extension() -> Extension {
         op_encoding_for_label(),
         op_text_decode(),
         op_url_encode_query(),
+        op_set_focused(),
         op_begin_render_task(),
     ];
     #[cfg(all(feature = "native-webgl", target_os = "linux"))]
@@ -10831,6 +10832,28 @@ fn op_computed_style(
         }
     }
     serde_json::json!([true, object]).to_string()
+}
+
+#[op2(fast)]
+fn op_set_focused(state: &OpState, nid: u32, frame_id: u32) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let mut state = shared.borrow_mut();
+        let changed = state.dom.as_ref().is_some_and(|dom| {
+            dom.set_focused((nid != 0).then(|| NodeId::new(nid)))
+        });
+        if changed {
+            state.activity_generation = state.activity_generation.wrapping_add(1);
+            #[cfg(feature = "render")]
+            {
+                state.prepared_render = None;
+                state.pending_style_mutations.clear();
+                state.resolved_scroll = None;
+            }
+        }
+    })).is_err() {
+        tracing::error!("op_set_focused panicked; ignoring focus change");
+    }
 }
 
 #[cfg(feature = "render")]
