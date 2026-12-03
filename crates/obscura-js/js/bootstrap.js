@@ -4919,6 +4919,7 @@ class Element extends Node {
       _dispatchDomEvent(previous, globalThis.__obscura_markTrusted(new FocusEvent('focusout', { bubbles: true, composed: true, relatedTarget: this })));
     }
     globalThis.__obscura_focused = this;
+    __obscuraCore.ops.op_set_focused(this._nid, _realmFrameId);
     globalThis.__obscura_click_target = this;
     _dispatchDomEvent(this, globalThis.__obscura_markTrusted(new FocusEvent('focus', { relatedTarget: previous })));
     _dispatchDomEvent(this, globalThis.__obscura_markTrusted(new FocusEvent('focusin', { bubbles: true, composed: true, relatedTarget: previous })));
@@ -4926,6 +4927,7 @@ class Element extends Node {
   blur() {
     if (globalThis.__obscura_focused !== this) return;
     globalThis.__obscura_focused = null;
+    __obscuraCore.ops.op_set_focused(0, _realmFrameId);
     _dispatchDomEvent(this, globalThis.__obscura_markTrusted(new FocusEvent('blur', { relatedTarget: null })));
     _dispatchDomEvent(this, globalThis.__obscura_markTrusted(new FocusEvent('focusout', { bubbles: true, composed: true, relatedTarget: null })));
   }

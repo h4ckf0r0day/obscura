@@ -506,9 +506,9 @@ impl<'a> Element for DomElement<'a> {
                     .unwrap_or_else(|| self.has_boolean_attr("checked") || self.has_boolean_attr("selected"))
             }
             PseudoClass::Hover => self.tree.is_hovered(self.node_id),
+            PseudoClass::Focus => self.tree.is_focused(self.node_id),
             // These dynamic states are not tracked yet.
             PseudoClass::Active
-            | PseudoClass::Focus
             | PseudoClass::FocusVisible
             | PseudoClass::FocusWithin => false,
         }
