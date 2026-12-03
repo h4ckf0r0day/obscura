@@ -1531,6 +1531,9 @@ Object.defineProperty(globalThis, "scheduler", {
 // one message per task so every delivery gets its own microtask checkpoint.
 const _messagePortConstructionKey = {};
 const _messagePortState = new WeakMap();
+const _messagePortQueuePush = Function.prototype.call.bind(Array.prototype.push);
+const _messagePortQueueShift = Function.prototype.call.bind(Array.prototype.shift);
+const _messagePortQueueFilter = Function.prototype.call.bind(Array.prototype.filter);
 function _messagePortStateFor(port) {
   const state = _messagePortState.get(port);
   if (!state) throw new TypeError("Illegal invocation");
@@ -1573,7 +1576,8 @@ function _messagePortScheduleDelivery(port) {
     if (!current) return;
     current.messageDeliveryPending = false;
     if (current.closed || !current.messageQueueEnabled || !current.messageQueue.length) return;
-    const data = current.messageQueue.shift().data;
+    const queued = _messagePortQueueShift(current.messageQueue).data;
+    const data = current.crossRealm ? _structuredClone(queued, new Map(), true) : queued;
     const event = new MessageEvent("message", {
       data,
       origin: "",
@@ -1587,20 +1591,80 @@ function _messagePortScheduleDelivery(port) {
     const current = _messagePortState.get(port);
     if (!current) return;
     current.messageDeliveryPending = false;
-    current.messageQueue = current.messageQueue.filter(
+    current.messageQueue = _messagePortQueueFilter(current.messageQueue,
       entry => entry.generation !== deliveryGeneration);
     _messagePortScheduleDelivery(port);
   });
+}
+function _messagePortAdopt(state, port = new MessagePort(_messagePortConstructionKey)) {
+  _messagePortState.set(port, state);
+  if (state.entangled?.pendingTarget?.deref() === state) {
+    state.entangled.entangled = state;
+    state.entangled.pendingTarget = null;
+  }
+  state.ownerPort = port;
+  state.scheduleDelivery = () => {
+    const last = state.messageQueue[state.messageQueue.length - 1];
+    if (last) last.generation = _browserPostedTaskGeneration();
+    _messagePortScheduleDelivery(port);
+  };
+  state.pendingTransferToken = 0;
+  state.onmessage = null;
+  state.onmessageerror = null;
+  state.messageHandlerWrapper = null;
+  state.messageErrorHandlerWrapper = null;
+  state.messageQueueEnabled = false;
+  state.messageDeliveryPending = false;
+  const generation = _browserPostedTaskGeneration();
+  for (const entry of state.messageQueue) entry.generation = generation;
+  return port;
+}
+function _messagePortDetach(port, state) {
+  _messagePortState.set(port, {
+    closed: true, detached: true, entangled: null,
+    onmessage: null, onmessageerror: null,
+  });
+  state.ownerPort = null;
+  state.scheduleDelivery = null;
+  state.messageDeliveryPending = false;
+}
+function _messagePortTransferList(transfer) {
+  const ports = Array.from(transfer);
+  const states = [];
+  const indexes = new Map();
+  for (const port of ports) {
+    const state = _messagePortState.get(port);
+    if (!state || state.closed || state.detached || indexes.has(port)) {
+      throw new DOMException('The object could not be transferred.', 'DataCloneError');
+    }
+    indexes.set(port, states.length);
+    states.push(state);
+  }
+  return { ports, states, indexes };
+}
+function _messagePortValidateTransfer(prepared) {
+  for (let i = 0; i < prepared.ports.length; i++) {
+    const state = prepared.states[i];
+    if (_messagePortState.get(prepared.ports[i]) !== state || state.closed || state.detached) {
+      throw new DOMException('The object could not be transferred.', 'DataCloneError');
+    }
+  }
 }
 class MessagePort {
   constructor(key) {
     if (key !== _messagePortConstructionKey) throw new TypeError("Illegal constructor");
     _messagePortState.set(this, {
       entangled: null,
+      pendingTarget: null,
       messageQueue: [],
       messageQueueEnabled: false,
       messageDeliveryPending: false,
       closed: false,
+      detached: false,
+      ownerPort: this,
+      scheduleDelivery: null,
+      pendingTransferToken: 0,
+      crossRealm: false,
       onmessage: null,
       onmessageerror: null,
       messageHandlerWrapper: null,
@@ -1613,19 +1677,34 @@ class MessagePort {
     // prevents mutations after postMessage from changing the delivered value.
     let cloned;
     try {
+      if (options !== undefined) {
+        const transfers = Array.isArray(options) ? options : options?.transfer;
+        if (transfers !== undefined && Array.from(transfers).length) {
+          throw new DOMException('MessagePort transfer is not supported here.', 'DataCloneError');
+        }
+      }
       cloned = globalThis.structuredClone(message, options);
     } catch (error) {
       throw error;
     }
     const state = _messagePortStateFor(this);
-    const target = state.entangled;
-    const targetState = target && _messagePortState.get(target);
+    const targetState = state.entangled || state.pendingTarget?.deref();
+    if (targetState?.pendingTransferToken &&
+        !__obscuraCore.ops.op_frame_port_transfer_pending(targetState.pendingTransferToken)) {
+      targetState.closed = true;
+      targetState.messageQueue.length = 0;
+      targetState.pendingTransferToken = 0;
+      state.entangled = null;
+      state.pendingTarget = null;
+    }
     if (state.closed || !targetState || targetState.closed) return;
-    targetState.messageQueue.push({
+    if (targetState.pendingTransferToken && targetState.messageQueue.length >= 4096) return;
+    _messagePortQueuePush(targetState.messageQueue, {
       data: cloned,
       generation: _browserPostedTaskGeneration(),
     });
-    _messagePortScheduleDelivery(target);
+    if (targetState.scheduleDelivery) targetState.scheduleDelivery();
+    else if (targetState.ownerPort) _messagePortScheduleDelivery(targetState.ownerPort);
   }
   start() {
     const state = _messagePortStateFor(this);
@@ -1639,10 +1718,11 @@ class MessagePort {
     state.closed = true;
     state.messageQueue.length = 0;
     state.messageQueueEnabled = false;
-    const peer = state.entangled;
+    const peer = state.entangled || state.pendingTarget?.deref();
     state.entangled = null;
-    const peerState = peer && _messagePortState.get(peer);
-    if (peerState?.entangled === this) peerState.entangled = null;
+    if (peer?.entangled === state) peer.entangled = null;
+    if (peer?.pendingTarget?.deref() === state) peer.pendingTarget = null;
+    state.pendingTarget = null;
     // A previously scheduled task cannot be removed from the shared task
     // source, but it observes `closed` and therefore cannot dispatch.
   }
@@ -1680,8 +1760,8 @@ class MessageChannel {
   constructor() {
     this.port1 = new MessagePort(_messagePortConstructionKey);
     this.port2 = new MessagePort(_messagePortConstructionKey);
-    _messagePortStateFor(this.port1).entangled = this.port2;
-    _messagePortStateFor(this.port2).entangled = this.port1;
+    _messagePortStateFor(this.port1).entangled = _messagePortStateFor(this.port2);
+    _messagePortStateFor(this.port2).entangled = _messagePortStateFor(this.port1);
   }
 }
 globalThis.MessageChannel = MessageChannel;
@@ -13514,7 +13594,7 @@ globalThis.crypto = globalThis.crypto || new globalThis.Crypto();
 // the challenge never completes (issue #389). Clone buffers, typed arrays,
 // maps/sets, dates, errors, and plain objects recursively; CryptoKey and other
 // types that register a clone hook (see crypto.subtle below) are routed there.
-function _structuredClone(value, seen) {
+function _structuredClone(value, seen, crossRealm = false) {
   // Functions and symbols are not structured-cloneable (HTML structured clone,
   // DataCloneError). This must run before the primitive early-return below,
   // which would otherwise pass them through by reference.
@@ -13522,52 +13602,63 @@ function _structuredClone(value, seen) {
     throw new DOMException("Failed to execute 'structuredClone': value could not be cloned.", "DataCloneError");
   }
   if (value === null || typeof value !== "object") return value;
+  if (_messagePortState.has(value)) {
+    throw new DOMException("Failed to execute 'structuredClone': MessagePort requires transfer.", "DataCloneError");
+  }
   if (seen.has(value)) return seen.get(value);
+  const tag = crossRealm ? Object.prototype.toString.call(value) : null;
   // Typed arrays: copy the underlying buffer slice. DataView has no .slice(),
   // so slice its buffer over the view's range and wrap a fresh view.
   if (ArrayBuffer.isView(value)) {
-    if (value instanceof DataView) {
-      const buf = value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+    if (value instanceof DataView || tag === '[object DataView]') {
+      const buf = ArrayBuffer.prototype.slice.call(
+        value.buffer, value.byteOffset, value.byteOffset + value.byteLength);
       const copy = new DataView(buf);
       seen.set(value, copy);
       return copy;
     }
-    const Ctor = value.constructor;
-    const copy = new Ctor(value.slice());
+    const Ctor = tag ? (globalThis[tag.slice(8, -1)] || value.constructor) : value.constructor;
+    const copy = new Ctor(value);
     seen.set(value, copy);
     return copy;
   }
-  if (value instanceof ArrayBuffer) {
-    const copy = value.slice(0);
+  if (value instanceof ArrayBuffer || tag === '[object ArrayBuffer]') {
+    const copy = ArrayBuffer.prototype.slice.call(value, 0);
     seen.set(value, copy);
     return copy;
   }
-  if (value instanceof SharedArrayBuffer) {
+  if (value instanceof SharedArrayBuffer || tag === '[object SharedArrayBuffer]') {
     return value; // transferable, not copyable
   }
-  if (value instanceof Date) return new Date(value.getTime());
-  if (value instanceof RegExp) return new RegExp(value.source, value.flags);
-  if (value instanceof Map) {
+  if (value instanceof Date || tag === '[object Date]') return new Date(Date.prototype.getTime.call(value));
+  if (value instanceof RegExp || tag === '[object RegExp]') return new RegExp(value.source, value.flags);
+  if (value instanceof Map || tag === '[object Map]') {
     const m = new Map();
     seen.set(value, m);
-    for (const [k, v] of value) m.set(_structuredClone(k, seen), _structuredClone(v, seen));
+    for (const [k, v] of value) m.set(_structuredClone(k, seen, crossRealm), _structuredClone(v, seen, crossRealm));
     return m;
   }
-  if (value instanceof Set) {
+  if (value instanceof Set || tag === '[object Set]') {
     const s = new Set();
     seen.set(value, s);
-    for (const v of value) s.add(_structuredClone(v, seen));
+    for (const v of value) s.add(_structuredClone(v, seen, crossRealm));
     return s;
   }
-  if (value instanceof Error) {
-    const Ctor = value.constructor || Error;
-    const e = new Ctor(value.message);
+  if (value instanceof Error || tag === '[object Error]' || tag === '[object DOMException]') {
+    let Ctor = value.constructor || Error;
+    if (crossRealm) {
+      const constructors = { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
+      Ctor = Object.prototype.hasOwnProperty.call(constructors, value.name)
+        ? constructors[value.name] : Error;
+    }
+    const e = tag === '[object DOMException]'
+      ? new DOMException(value.message, value.name) : new Ctor(value.message);
     // Record the clone before recursing into `cause`, otherwise a cycle
     // through the error (e.cause === e) recurses until the stack overflows.
     seen.set(value, e);
     if (value.name) e.name = value.name;
     if (value.stack) e.stack = value.stack;
-    if (value.cause !== undefined) e.cause = _structuredClone(value.cause, seen);
+    if (value.cause !== undefined) e.cause = _structuredClone(value.cause, seen, crossRealm);
     return e;
   }
   // Platform objects that carry internal slots opt into cloning via a hook
@@ -13586,7 +13677,7 @@ function _structuredClone(value, seen) {
   seen.set(value, out);
   for (const k in value) {
     if (Object.prototype.hasOwnProperty.call(value, k)) {
-      const cloned = _structuredClone(value[k], seen);
+      const cloned = _structuredClone(value[k], seen, crossRealm);
       // Only `__proto__` needs defineProperty: plain assignment would hit the
       // inherited prototype setter and reparent the clone instead of adding an
       // own data property. Every other key takes the fast assignment path.
@@ -13606,11 +13697,16 @@ function _structuredClone(value, seen) {
   const syms = Object.getOwnPropertySymbols(value);
   for (const s of syms) {
     const d = Object.getOwnPropertyDescriptor(value, s);
-    if (d && "value" in d) out[s] = _structuredClone(d.value, seen);
+    if (d && "value" in d) out[s] = _structuredClone(d.value, seen, crossRealm);
   }
   return out;
 }
-globalThis.structuredClone = globalThis.structuredClone || ((v) => _structuredClone(v, new Map()));
+globalThis.structuredClone = globalThis.structuredClone || ((v, options) => {
+  if (options?.transfer !== undefined && Array.from(options.transfer).length) {
+    throw new DOMException("Failed to execute 'structuredClone': unsupported transfer.", "DataCloneError");
+  }
+  return _structuredClone(v, new Map());
+});
 globalThis.reportError = globalThis.reportError || ((e) => console.error(e));
 
 // WHATWG Storage as a legacy platform object: a Proxy routes property access
@@ -16629,13 +16725,42 @@ function _targetOriginAllows(targetOrigin, receiverOrigin, senderOrigin) {
   return receiverOrigin === (targetOrigin === '/' ? senderOrigin : targetOrigin);
 }
 
-function _serializeFrameMessage(data) {
+function _postMessageTargetOrigin(value) {
+  const options = value !== null && typeof value === 'object';
+  if (options) value = value.targetOrigin;
+  if (value === undefined || (value === null && !options)) return '/';
+  value = String(value);
+  if (value === '*' || value === '/') return value;
+  try { return new URL(value).origin; }
+  catch (_) { throw new DOMException('Invalid target origin.', 'SyntaxError'); }
+}
+
+function _serializeFrameMessage(data, transferIndexes) {
   let json;
   // Structured clone cannot cross realms here. JSON carries what postMessage is
   // actually used for; anything else throws the same DataCloneError a browser
   // throws for an unclonable value, rather than arriving silently as null.
   try {
-    json = JSON.stringify({ v: data === undefined ? null : data });
+    if (!transferIndexes) {
+      json = JSON.stringify({ v: data === undefined ? null : data });
+    } else {
+      const paths = new WeakMap();
+      const references = [];
+      const packet = { v: data === undefined ? null : data };
+      paths.set(packet, []);
+      json = JSON.stringify(packet, function (key, value) {
+        const path = paths.has(this) ? paths.get(this).concat(key) : [];
+        if (_messagePortState.has(value)) {
+          const index = transferIndexes.get(value);
+          if (index === undefined) throw new DOMException('The object could not be cloned.', 'DataCloneError');
+          references.push([path, index]);
+          return null;
+        }
+        if (value && typeof value === 'object') paths.set(value, path);
+        return value;
+      });
+      if (references.length) json = json.slice(0, -1) + ',"p":' + JSON.stringify(references) + '}';
+    }
   } catch (_) {
     throw new DOMException('The object could not be cloned.', 'DataCloneError');
   }
@@ -16653,16 +16778,35 @@ function _postMessageTargetOrigin(value) {
   catch (_) { throw new DOMException('Invalid target origin.', 'SyntaxError'); }
 }
 
-function _sendContextMessage(contextId, data, targetOrigin) {
+function _sendContextMessage(contextId, data, targetOrigin, transfer) {
   const frameId = __obscuraCore.ops.op_frame_relation(contextId, 5, 0, '');
-  if (frameId >= 0) return _sendRealmMessage(frameId, data, targetOrigin);
+  if (frameId >= 0) return _sendRealmMessage(frameId, data, targetOrigin, transfer);
+  const originArgument = targetOrigin;
+  if (targetOrigin && typeof targetOrigin === 'object' &&
+      ('targetOrigin' in targetOrigin || 'transfer' in targetOrigin)) {
+    transfer = targetOrigin.transfer;
+    targetOrigin = targetOrigin.targetOrigin;
+  }
+  if (transfer !== undefined && _messagePortTransferList(transfer).ports.length) {
+    throw new DOMException('The target browsing context is gone.', 'DataCloneError');
+  }
   _serializeFrameMessage(data);
-  _postMessageTargetOrigin(targetOrigin);
+  _postMessageTargetOrigin(originArgument);
 }
 
-function _sendRealmMessage(targetFrameId, data, targetOrigin) {
+function _sendRealmMessage(targetFrameId, data, targetOrigin, transfer) {
+  const originArgument = targetOrigin;
+  if (targetOrigin && typeof targetOrigin === 'object' &&
+      ('targetOrigin' in targetOrigin || 'transfer' in targetOrigin)) {
+    transfer = targetOrigin.transfer;
+    targetOrigin = targetOrigin.targetOrigin;
+  }
+  if (transfer !== undefined) {
+    const prepared = _messagePortTransferList(transfer);
+    if (prepared.ports.length) return _sendRealmMessageWithPorts(targetFrameId, data, originArgument, prepared);
+  }
   const json = _serializeFrameMessage(data);
-  const to = _postMessageTargetOrigin(targetOrigin);
+  const to = _postMessageTargetOrigin(originArgument);
   if (__obscuraCore.ops.op_post_frame_message(targetFrameId >>> 0, to, json)) return;
   // Top-level self-posts also work in a standalone runtime without a Page to
   // drain cross-realm messages. Serialize only once, before scheduling.
@@ -16677,6 +16821,73 @@ function _sendRealmMessage(targetFrameId, data, targetOrigin) {
       console.error('message listener failed:', error && error.message || error);
     }
   }, 0);
+}
+
+function _sendRealmMessageWithPorts(targetFrameId, data, originArgument, prepared) {
+  const json = _serializeFrameMessage(data, prepared.indexes);
+  const to = _postMessageTargetOrigin(originArgument);
+  _messagePortValidateTransfer(prepared);
+  if (targetFrameId === _realmFrameId) {
+    const ports = prepared.states.map((state, index) => {
+      _messagePortDetach(prepared.ports[index], state);
+      return _messagePortAdopt(state);
+    });
+    const origin = _realmOrigin();
+    const generation = _browserPostedTaskGeneration();
+    _browserPostedTaskEnqueue(() => {
+      if (!_targetOriginAllows(to, _realmOrigin(), origin)) {
+        for (const port of ports) port.close();
+        return;
+      }
+      const packet = JSON.parse(json);
+      _restoreFrameTransferredData(packet, ports);
+      _eventTargetDispatch(globalThis, globalThis.__obscura_markTrusted(
+        new MessageEvent('message', { data: packet.v, origin, source: globalThis, ports })));
+    }, _schedulerPriorityRank['user-visible'] * 2, generation,
+    () => { for (const port of ports) port.close(); });
+    return;
+  }
+  const token = __obscuraCore.ops.op_post_frame_message_with_ports(
+    targetFrameId >>> 0, to, json, prepared.states);
+  if (!token) throw new DOMException('The message queue is full.', 'QuotaExceededError');
+  for (let i = 0; i < prepared.ports.length; i++) {
+    const peer = prepared.states[i].entangled;
+    if (peer && !peer.scheduleDelivery) {
+      peer.scheduleDelivery = () => {
+        const last = peer.messageQueue[peer.messageQueue.length - 1];
+        if (last) last.generation = _browserPostedTaskGeneration();
+        _messagePortScheduleDelivery(peer.ownerPort);
+      };
+    }
+    _messagePortDetach(prepared.ports[i], prepared.states[i]);
+    prepared.states[i].pendingTransferToken = token;
+    if (peer) {
+      peer.entangled = null;
+      peer.pendingTarget = new WeakRef(prepared.states[i]);
+    }
+  }
+}
+
+function _restoreFrameTransferredData(packet, ports) {
+  if (!Array.isArray(packet.p)) return;
+  for (const entry of packet.p) {
+    if (!Array.isArray(entry) || entry.length !== 2) continue;
+    const [path, index] = entry;
+    if (!Array.isArray(path) || !path.length || !Number.isInteger(index) || index < 0 || index >= ports.length) continue;
+    let owner = packet;
+    for (let i = 0; i + 1 < path.length; i++) {
+      if (!owner || typeof owner !== 'object' || !Object.prototype.hasOwnProperty.call(owner, path[i])) {
+        owner = null;
+        break;
+      }
+      owner = owner[path[i]];
+    }
+    const key = path[path.length - 1];
+    if (!owner || typeof owner !== 'object' || !Object.prototype.hasOwnProperty.call(owner, key) || owner[key] !== null) continue;
+    Object.defineProperty(owner, key, {
+      value: ports[index], enumerable: true, writable: true, configurable: true,
+    });
+  }
 }
 
 // The frame's own window and document, when this page is allowed to touch
@@ -16789,8 +17000,8 @@ function _frameWindowFor(frameId) {
 
   const parentId = Reflect.get(real, '__obscura_parentFrameId') || 0;
   const contextId = __obscuraCore.ops.op_frame_context(frameId);
-  const post = _markNative(function (data, targetOrigin, _transfer) {
-    _sendContextMessage(contextId, data, targetOrigin);
+  const post = _markNative(function (data, targetOrigin, transfer) {
+    _sendContextMessage(contextId, data, targetOrigin, transfer);
   });
   const win = new Proxy(real, {
     get(target, prop) {
@@ -16817,13 +17028,21 @@ function _frameWindowFor(frameId) {
 }
 
 // The host calls this inside the target realm.
-globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, targetOrigin, sourceContextId = -1) {
+globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, targetOrigin, sourceContextId = -1, portTransferId = 0) {
   // Enforce postMessage's targetOrigin against THIS (the receiving) realm's
   // origin, the same check a real browser does at delivery time. A mismatch
   // drops the message silently.
   if (!_targetOriginAllows(targetOrigin, _realmOrigin(), origin)) return;
-  let data = null;
-  try { data = JSON.parse(dataJson).v; } catch (_) {}
+  let packet = { v: null };
+  try { packet = JSON.parse(dataJson); } catch (_) {}
+  const states = portTransferId ? __obscuraCore.ops.op_take_frame_ports(portTransferId) : [];
+  if (portTransferId && !states.length) return;
+  const ports = states.map(state => {
+    state.crossRealm = true;
+    if (state.entangled) state.entangled.crossRealm = true;
+    return _messagePortAdopt(state);
+  });
+  _restoreFrameTransferredData(packet, ports);
   // Who to reply to: the frame above, or one of the frames below.
   const source = sourceContextId >= 0 ? _windowForContext(sourceContextId)
     : (globalThis.__obscura_frameId !== 0
@@ -16836,7 +17055,7 @@ globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, 
     // drop anything untrusted, so an untrusted event is not merely suspicious,
     // it is silently discarded and the widget waits forever.
     _eventTargetDispatch(globalThis, globalThis.__obscura_markTrusted(
-      new MessageEvent('message', { data, origin, source })));
+      new MessageEvent('message', { data: packet.v, origin, source, ports })));
   } catch (error) {
     console.error('message listener failed:', error && error.message || error);
   }
@@ -16862,8 +17081,8 @@ function _windowForContext(contextId) {
 // across origins anyway. Widgets use postMessage regardless, which is what it
 // is for.
 class _RemoteWindow {
-  postMessage(data, targetOrigin, _transfer) {
-    _sendContextMessage(_remoteContextId(this), data, targetOrigin);
+  postMessage(data, targetOrigin, transfer) {
+    _sendContextMessage(_remoteContextId(this), data, targetOrigin, transfer);
   }
   get self() { return this.closed ? null : this; }
   get window() { return this.closed ? null : this; }
@@ -17044,13 +17263,13 @@ class _IframeWindow {
     return proxy;
   }
 
-  postMessage(data, targetOrigin, _transfer) {
+  postMessage(data, targetOrigin, transfer) {
     // Into the frame's own realm, through the host. This used to dispatch the
     // event on the *parent's* window, so a page could never actually talk to
     // the document inside its iframe. A frame that has not loaded yet has no
     // browsing context to receive anything.
     if (!this._frameId) return;
-    _sendRealmMessage(this._frameId, data, targetOrigin);
+    _sendRealmMessage(this._frameId, data, targetOrigin, transfer);
   }
 
   setTimeout(fn, ms) { return globalThis.setTimeout(fn, ms); }
@@ -18298,8 +18517,8 @@ globalThis.stop = function() {}; _markNative(globalThis.stop);
 // that posted to itself and waited for the `message` event waited forever.
 // Same realm, so this needs no host round trip; it is queued as a task because
 // postMessage never delivers synchronously.
-globalThis.postMessage = function(data, targetOrigin, _transfer) {
-  _sendRealmMessage(_realmFrameId, data, targetOrigin);
+globalThis.postMessage = function(data, targetOrigin, transfer) {
+  _sendRealmMessage(_realmFrameId, data, targetOrigin, transfer);
 };
 _markNative(globalThis.postMessage);
 globalThis.requestIdleCallback = globalThis.requestIdleCallback || function(cb) { return setTimeout(cb, 0); };

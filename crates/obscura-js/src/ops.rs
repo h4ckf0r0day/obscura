@@ -603,6 +603,9 @@ pub struct ObscuraState {
     /// Bytes of payload currently queued above, tracked rather than summed so
     /// the cap costs nothing per message.
     pub pending_frame_message_bytes: usize,
+    /// Allocated only when a message transfers ports between frame realms.
+    pending_port_transfers: Option<Rc<RefCell<PortTransferRegistry>>>,
+    next_port_transfer_id: u32,
     /// Requests initiated by this runtime only. Browser contexts share their
     /// transport client across pages, so the client's aggregate counter cannot
     /// be used as a page-readiness signal.
@@ -773,6 +776,26 @@ pub struct PendingFrameMessage {
     /// a widget reporting a result. Anything it cannot encode is rejected by
     /// the sender rather than silently arriving as null.
     pub data_json: String,
+    /// Zero for ordinary messages; nonzero identifies port states awaiting adoption.
+    pub port_transfer_id: u32,
+    port_transfers: Option<Rc<RefCell<PortTransferRegistry>>>,
+}
+
+struct PortTransferRecord {
+    target_frame_id: u32,
+    target_origin: String,
+    source_origin: String,
+    values: Vec<v8::Global<v8::Value>>,
+}
+
+type PortTransferRegistry = HashMap<u32, PortTransferRecord>;
+
+impl Drop for PendingFrameMessage {
+    fn drop(&mut self) {
+        if let Some(registry) = &self.port_transfers {
+            registry.borrow_mut().remove(&self.port_transfer_id);
+        }
+    }
 }
 
 impl ObscuraState {
@@ -890,6 +913,8 @@ impl ObscuraState {
             parent_frame_id: 0,
             pending_frame_messages: Vec::new(),
             pending_frame_message_bytes: 0,
+            pending_port_transfers: None,
+            next_port_transfer_id: 0,
             page_in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             activity_generation: 0,
             document_generation: 0,
@@ -5703,7 +5728,8 @@ pub(crate) fn glob_match(pattern: &str, url: &str) -> bool {
 mod tests {
     use super::{
         FetchCredentials, LOCAL_STORAGE_ORIGIN_COUNT_LIMIT, LOCAL_STORAGE_ORIGIN_LIMIT,
-        LOCAL_STORAGE_TOTAL_LIMIT, ObscuraState, OriginStorage, cors_response_allows,
+        LOCAL_STORAGE_TOTAL_LIMIT, ObscuraState, OriginStorage, PendingFrameMessage,
+        cors_response_allows,
         cors_unsafe_request_header_names,
         glob_match, is_cors_safelisted_content_type, is_cors_safelisted_request_header,
         parse_cors_header_list, preflight_allows_header, preflight_allows_method,
@@ -5711,6 +5737,29 @@ mod tests {
     };
     use crate::runtime::ObscuraJsRuntime;
     use obscura_dom::parse_html;
+
+    #[test]
+    fn dropping_undelivered_frame_message_releases_transfer_token() {
+        let registry = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
+        registry.borrow_mut().insert(7, super::PortTransferRecord {
+            target_frame_id: 1,
+            target_origin: "https://other.example".into(),
+            source_origin: "https://sender.example".into(),
+            values: Vec::new(),
+        });
+        let message = PendingFrameMessage {
+            target_frame_id: 1,
+            source_frame_id: 0,
+            source_context_id: Some(0),
+            origin: "https://sender.example".into(),
+            target_origin: "https://other.example".into(),
+            data_json: r#"{"v":"dropped"}"#.into(),
+            port_transfer_id: 7,
+            port_transfers: Some(registry.clone()),
+        };
+        drop(message);
+        assert!(registry.borrow().is_empty());
+    }
 
     // #678: Web Storage lives in Rust, keyed by origin, so these pin the
     // behaviour the realm-local object could not provide.
@@ -7525,8 +7574,121 @@ fn op_post_frame_message(
         origin,
         target_origin: target_origin.to_string(),
         data_json: data_json.to_string(),
+        port_transfer_id: 0,
+        port_transfers: None,
     });
     true
+}
+
+// The ordinary postMessage op stays fast. This path runs only when a message
+// transfers ports, retaining their state until the receiving realm adopts it.
+#[op2(nofast)]
+fn op_post_frame_message_with_ports(
+    scope: &mut v8::PinScope,
+    state: &OpState,
+    target_frame_id: u32,
+    #[string] target_origin: &str,
+    #[string] data_json: &str,
+    states: v8::Local<v8::Array>,
+) -> u32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let source = realm_state(scope, state);
+        let source = source.borrow();
+        let source_frame_id = source.frame_id;
+        let origin = source.inherited_origin.clone().unwrap_or_else(|| {
+            url::Url::parse(&source.url).map(|url| url.origin().ascii_serialization())
+                .unwrap_or_else(|_| "null".to_string())
+        });
+        drop(source);
+        let source_context_id = state.borrow::<Rc<RefCell<RealmStates>>>().borrow()
+            .context_for_frame(source_frame_id);
+        let gs = state.borrow::<SharedState>().clone();
+        let mut gs = gs.borrow_mut();
+        if states.length() == 0 || states.length() > 4096
+            || gs.pending_frame_messages.len() >= frame_message_queue_entry_limit()
+            || gs.pending_frame_message_bytes.saturating_add(data_json.len()) > frame_message_queue_byte_limit()
+        {
+            return 0;
+        }
+        let mut values = Vec::with_capacity(states.length() as usize);
+        for index in 0..states.length() {
+            let Some(value) = states.get_index(scope, index) else { return 0 };
+            values.push(v8::Global::new(scope, value));
+        }
+        let registry = gs.pending_port_transfers.get_or_insert_with(||
+            Rc::new(RefCell::new(PortTransferRegistry::new()))).clone();
+        let Some(id) = gs.next_port_transfer_id.checked_add(1) else { return 0 };
+        gs.next_port_transfer_id = id;
+        registry.borrow_mut().insert(id, PortTransferRecord {
+            target_frame_id,
+            target_origin: target_origin.to_string(),
+            source_origin: origin.clone(),
+            values,
+        });
+        gs.pending_frame_message_bytes = gs.pending_frame_message_bytes.saturating_add(data_json.len());
+        gs.pending_frame_messages.push(PendingFrameMessage {
+            target_frame_id,
+            source_frame_id,
+            source_context_id,
+            origin,
+            target_origin: target_origin.to_string(),
+            data_json: data_json.to_string(),
+            port_transfer_id: id,
+            port_transfers: Some(registry),
+        });
+        id
+    })).unwrap_or(0)
+}
+
+#[op2]
+fn op_take_frame_ports<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &OpState,
+    transfer_id: u32,
+) -> v8::Local<'s, v8::Array> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let target = realm_state(scope, state);
+        let target = target.borrow();
+        let target_frame_id = target.frame_id;
+        let receiver_origin = target.inherited_origin.clone().unwrap_or_else(|| {
+            url::Url::parse(&target.url).map(|url| url.origin().ascii_serialization())
+                .unwrap_or_else(|_| "null".to_string())
+        });
+        drop(target);
+        let gs = state.borrow::<SharedState>().clone();
+        let registry = gs.borrow().pending_port_transfers.clone();
+        let values = registry.and_then(|registry| {
+            let mut registry = registry.borrow_mut();
+            let record = registry.get(&transfer_id)?;
+            let allowed_origin = match record.target_origin.as_str() {
+                "" | "*" => true,
+                "/" => receiver_origin == record.source_origin,
+                target_origin => {
+                    let expected = url::Url::parse(target_origin)
+                        .map(|url| url.origin().ascii_serialization())
+                        .unwrap_or_else(|_| target_origin.to_string());
+                    receiver_origin == expected
+                }
+            };
+            if record.target_frame_id != target_frame_id || !allowed_origin { return None; }
+            registry.remove(&transfer_id).map(|record| record.values)
+        }).unwrap_or_default();
+        let result = v8::Array::new(scope, values.len() as i32);
+        for (index, value) in values.iter().enumerate() {
+            let local = v8::Local::new(scope, value);
+            result.set_index(scope, index as u32, local);
+        }
+        result
+    })).unwrap_or_else(|_| v8::Array::new(scope, 0))
+}
+
+#[op2(fast)]
+fn op_frame_port_transfer_pending(state: &OpState, transfer_id: u32) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let gs = state.borrow::<SharedState>().clone();
+        let registry = gs.borrow().pending_port_transfers.clone();
+        registry.is_some_and(|registry| registry.borrow().contains_key(&transfer_id))
+    })).unwrap_or(false)
 }
 
 /// Resolves after `millis`, as the timer source for child frame realms.
@@ -9144,6 +9306,9 @@ pub fn build_extension() -> Extension {
         op_document_realm_member(),
         op_register_document_realm(),
         op_post_frame_message(),
+        op_post_frame_message_with_ports(),
+        op_take_frame_ports(),
+        op_frame_port_transfer_pending(),
         op_sleep(),
         op_async_runtime_available(),
         op_posted_task(),

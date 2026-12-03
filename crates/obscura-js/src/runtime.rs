@@ -8133,6 +8133,39 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn window_self_post_transfers_port_without_reusing_sender_wrapper() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script("window-port-transfer", r#"
+            globalThis.__portTransfer = { delivered: false };
+            const channel = new MessageChannel();
+            channel.port1.onmessage = event => { __portTransfer.reply = event.data; };
+            channel.port1.postMessage('queued');
+            addEventListener('message', event => {
+                __portTransfer.delivered = true;
+                __portTransfer.portCount = event.ports.length;
+                __portTransfer.newWrapper = event.ports[0] !== channel.port2;
+                __portTransfer.instance = event.ports[0] instanceof MessagePort;
+                event.ports[0].onmessage = message => { __portTransfer.queued = message.data; };
+                event.ports[0].postMessage('reply');
+            });
+            postMessage('hello', '*', [channel.port2]);
+            channel.port2.postMessage('ignored');
+            try { postMessage('again', '*', [channel.port2]); }
+            catch (error) { __portTransfer.secondError = error.name; }
+        "#).unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(rt.evaluate("__portTransfer").unwrap(), serde_json::json!({
+            "delivered": true,
+            "portCount": 1,
+            "newWrapper": true,
+            "instance": true,
+            "reply": "reply",
+            "queued": "queued",
+            "secondError": "DataCloneError",
+        }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn message_port_onmessage_starts_and_yields_between_messages() {
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.execute_script(

@@ -218,12 +218,13 @@ impl FrameRealm {
         message: &crate::ops::PendingFrameMessage,
     ) -> Result<(), String> {
         self.execute_script(parent, &format!(
-            "globalThis.__obscura_deliverMessage({}, {}, {}, {}, {});",
+            "globalThis.__obscura_deliverMessage({}, {}, {}, {}, {}, {});",
             encode_json_argument(&message.data_json),
             encode_json_argument(&message.origin),
             message.source_frame_id,
             encode_json_argument(&message.target_origin),
             message.source_context_id.map_or(-1i64, i64::from),
+            message.port_transfer_id,
         ))
     }
 
