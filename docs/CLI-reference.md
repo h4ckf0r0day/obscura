@@ -124,10 +124,11 @@ Run a JS expression across many URLs in parallel.
 
 `--stealth`, `--proxy`, and `--allow-private-network` are global flags: they work before or after any subcommand, so each worker in a `scrape` run inherits stealth too.
 
-Read URLs from stdin with `-`:
+`scrape` takes URLs as arguments and does not read them from stdin. To scrape
+a URL list file, pass it through `xargs`:
 
 ```bash
-cat urls.txt | obscura scrape - --eval "document.title" --concurrency 20
+xargs obscura scrape --eval "document.title" --concurrency 20 < urls.txt
 ```
 
 Keep `obscura-worker` in the same directory as the `obscura` executable.
