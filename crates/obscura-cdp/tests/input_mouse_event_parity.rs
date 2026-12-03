@@ -115,6 +115,76 @@ async fn setup() -> (CdpContext, String) {
     (ctx, session_id.to_string())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn shadow_button_receives_pointer_click_and_root_hit_test() {
+    let (mut ctx, sid) = setup().await;
+    evaluate(&mut ctx, 2, r#"(function() {
+        const host = document.createElement('x-panel');
+        host.style.cssText = 'position:absolute;left:1000px;top:100px';
+        document.body.append(host);
+        const root = host.attachShadow({mode:'open'});
+        root.innerHTML = '<button id=apply style="width:120px;height:40px">Apply</button>';
+        window.shadowClickLog = [];
+        root.getElementById('apply').addEventListener('click', () => shadowClickLog.push('button'));
+        host.addEventListener('click', event => {
+            window.openClickEvent = event;
+            shadowClickLog.push(event.target.tagName + ':' + event.composedPath()[0].id);
+        });
+    })()"#, &sid).await;
+    let public_hit = evaluate(&mut ctx, 3,
+        "document.elementFromPoint(1060,120)?.tagName", &sid).await;
+    assert_eq!(public_hit["result"]["value"], "X-PANEL");
+    let shadow_hit = evaluate(&mut ctx, 4,
+        "document.querySelector('x-panel').shadowRoot.elementFromPoint(1060,120)?.id", &sid).await;
+    assert_eq!(shadow_hit["result"]["value"], "apply");
+    for (id, event_type) in [(5, "mouseMoved"), (6, "mousePressed"), (7, "mouseReleased")] {
+        cdp(&mut ctx, id, "Input.dispatchMouseEvent", json!({
+            "type": event_type, "x": 1060, "y": 120,
+            "button": if event_type == "mouseMoved" { "none" } else { "left" },
+            "clickCount": 1,
+        }), &sid).await;
+    }
+    let log = evaluate(&mut ctx, 8, "shadowClickLog", &sid).await;
+    assert_eq!(log["result"]["value"], json!(["button", "X-PANEL:apply"]));
+    let retained = evaluate(&mut ctx, 15,
+        "JSON.stringify([openClickEvent.target.tagName, openClickEvent.composedPath().length])", &sid).await;
+    assert_eq!(retained["result"]["value"], "[\"X-PANEL\",0]");
+
+    evaluate(&mut ctx, 9, r#"(function() {
+        const host = document.createElement('x-sealed');
+        host.style.cssText = 'position:absolute;left:1050px;top:300px';
+        document.body.append(host);
+        const root = host.attachShadow({mode:'closed'});
+        root.innerHTML = '<button style="width:120px;height:40px">Apply</button>';
+        window.sealedClickLog = [];
+        root.querySelector('button').addEventListener('click', event =>
+            sealedClickLog.push(event.composedPath()[0].tagName));
+        host.addEventListener('click', event => {
+            window.closedClickEvent = event;
+            sealedClickLog.push(event.target.tagName + ':' + event.composedPath()[0].tagName);
+        });
+    })()"#, &sid).await;
+    for (id, event_type) in [(10, "mouseMoved"), (11, "mousePressed"), (12, "mouseReleased")] {
+        cdp(&mut ctx, id, "Input.dispatchMouseEvent", json!({
+            "type": event_type, "x": 1110, "y": 320,
+            "button": if event_type == "mouseMoved" { "none" } else { "left" },
+            "clickCount": 1,
+        }), &sid).await;
+    }
+    let sealed_log = evaluate(&mut ctx, 13, "sealedClickLog", &sid).await;
+    assert_eq!(sealed_log["result"]["value"], json!(["BUTTON", "X-SEALED:X-SEALED"]));
+    let closed_retained = evaluate(&mut ctx, 16,
+        "JSON.stringify([closedClickEvent.target.tagName, closedClickEvent.composedPath().length])", &sid).await;
+    assert_eq!(closed_retained["result"]["value"], "[\"X-SEALED\",0]");
+
+    let synthetic_log = evaluate(&mut ctx, 14, r#"(function() {
+        shadowClickLog = [];
+        document.querySelector('x-panel').shadowRoot.getElementById('apply').click();
+        return shadowClickLog;
+    })()"#, &sid).await;
+    assert_eq!(synthetic_log["result"]["value"], json!(["button", "X-PANEL:apply"]));
+}
+
 async fn wheel(ctx: &mut CdpContext, id: u64, sid: &str, x: f64, y: f64, dx: f64, dy: f64) {
     cdp(
         ctx,
