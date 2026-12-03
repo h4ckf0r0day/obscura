@@ -1913,20 +1913,32 @@ impl PreparedRender {
         x: f32,
         y: f32,
     ) -> Option<obscura_dom::tree::NodeId> {
+        fn hit_ancestors(tree: &DomTree, id: obscura_dom::tree::NodeId) -> Vec<obscura_dom::tree::NodeId> {
+            let mut ancestors = tree.ancestors(id);
+            // A shadow root does not paint a box. Its host is the next painted
+            // ancestor, including when shadow trees are nested.
+            for _ in 0..tree.len() {
+                let Some(host) = ancestors.last().and_then(|root| tree.shadow_root_info(*root))
+                    .map(|root| root.host) else { break; };
+                ancestors.pop();
+                ancestors.push(host);
+                ancestors.extend(tree.ancestors(host));
+            }
+            ancestors
+        }
+
         fn stacking_path(
             tree: &DomTree,
             laid: &crate::DomLayout,
             id: obscura_dom::tree::NodeId,
+            ancestors: &[obscura_dom::tree::NodeId],
         ) -> Vec<i32> {
             // Stacking contexts are inherited through the DOM ancestor chain.
             // The rendered-parent helper deliberately skips some framework
             // wrapper boxes; using it here can detach a control from a fixed
             // ancestor's context and make the ancestor win its own hit test.
-            let mut ancestors = tree.ancestors(id);
-            ancestors.insert(0, id);
-            ancestors.reverse();
             ancestors
-                .into_iter()
+                .iter().rev().copied().chain(std::iter::once(id))
                 .filter_map(|node| stacking_z_index(tree, laid, node))
                 .collect()
         }
@@ -2005,9 +2017,10 @@ impl PreparedRender {
             {
                 continue;
             }
-            let path = stacking_path(tree, &self.layout, id);
+            let ancestors = hit_ancestors(tree, id);
+            let path = stacking_path(tree, &self.layout, id, &ancestors);
             let positioned = style.position.is_some() || style.position_fixed || style.position_sticky;
-            let depth = tree.ancestors(id).len();
+            let depth = ancestors.len();
             let replace = best
                 .as_ref()
                 .is_none_or(|(best_path, best_positioned, best_depth, best_order, best_id)| {
@@ -2015,10 +2028,10 @@ impl PreparedRender {
                     if stacking != std::cmp::Ordering::Equal {
                         return stacking.is_gt();
                     }
-                    if tree.ancestors(id).contains(best_id) {
+                    if ancestors.contains(best_id) {
                         return true;
                     }
-                    if tree.ancestors(*best_id).contains(&id) {
+                    if hit_ancestors(tree, *best_id).contains(&id) {
                         return false;
                     }
                     positioned

@@ -2041,6 +2041,7 @@ function _shallowCloneNode(node) {
 // framework schedulers work: those targets deliberately have no native node id.
 const _eventTargetListeners = new WeakMap();
 const _eventTargetListenerChanged = new WeakMap();
+const _eventComposedPaths = new WeakMap();
 function _demoteAuthorEvent(event) {
   if (event && (event._dispatching || _eventSetHas(__obscuraCore.ops.__obscura_activeEvents, event))) {
     throw new DOMException("The event is already being dispatched.", "InvalidStateError");
@@ -2115,6 +2116,7 @@ function _eventTargetDispatch(target, event, authorDispatch = false) {
     throw new DOMException("The event is already being dispatched.", "InvalidStateError");
   }
   if (authorDispatch) _eventSetDelete(__obscuraCore.ops.__obscura_eventTrust, event);
+  _eventComposedPaths.delete(event);
   event._dispatching = true;
   event._propagationStopped = false;
   event._immediatePropagationStopped = false;
@@ -2176,10 +2178,10 @@ Object.defineProperty(globalThis, "event", {
   configurable: true,
 });
 
-function _domEventInvoke(target, event, capture, phase) {
+function _domEventInvoke(target, event, capture, phase, inShadowTree) {
   const previousEvent = _currentWindowEvent;
   // The spec leaves the current event untouched for targets in a shadow tree.
-  if (!event._inShadowTree) _currentWindowEvent = event;
+  if (!inShadowTree) _currentWindowEvent = event;
   try {
     _domEventInvokeHandlers(target, event, capture, phase);
   } finally {
@@ -2245,46 +2247,63 @@ function _domEventDispatch(target, event, authorDispatch = false) {
   event._immediatePropagationStopped = false;
   event.target = target;
   const path = [];
+  let retargets = null;
+  let retarget = target;
+  let lastShadowIndex = -1;
   let ancestor = target.parentNode || null;
   while (ancestor) {
     path.push(ancestor);
+    if (retargets) retargets.push(retarget);
+    if (ancestor instanceof ShadowRoot) {
+      lastShadowIndex = path.length - 1;
+      if (event.composed) {
+        if (!retargets) retargets = Array(path.length).fill(target);
+        retarget = ancestor.host;
+        ancestor = retarget;
+        continue;
+      }
+    }
     ancestor = ancestor.parentNode || null;
   }
-  // The parentNode-based path never crosses a shadow boundary, so the tree
-  // root (last path entry, or the target itself) tells which tree every node
-  // on the path belongs to.
-  event._inShadowTree = (path.length ? path[path.length - 1] : target) instanceof ShadowRoot;
   // Detached nodes have no event parent. Connected paths reach Window through
   // Document, except for load, whose Document parent is null by specification.
   const reachesDocument = target === document || path[path.length - 1] === document;
   if (reachesDocument && event.type !== "load") {
     path.push(globalThis);
+    if (retargets) retargets.push(retarget);
   }
+  if (lastShadowIndex >= 0) _eventComposedPaths.set(event, [target, ...path]);
+  else _eventComposedPaths.delete(event);
 
   try {
     for (let index = path.length - 1; index >= 0; index--) {
-      _domEventInvoke(path[index], event, true, 1);
+      if (retargets) event.target = retargets[index];
+      _domEventInvoke(path[index], event, true, 1, index <= lastShadowIndex);
       if (event._propagationStopped) break;
     }
 
     if (!event._propagationStopped) {
-      _domEventInvoke(target, event, true, 2);
+      event.target = target;
+      _domEventInvoke(target, event, true, 2, lastShadowIndex >= 0);
       if (!event._immediatePropagationStopped) {
-        _domEventInvoke(target, event, false, 2);
+        _domEventInvoke(target, event, false, 2, lastShadowIndex >= 0);
       }
     }
 
     if (event.bubbles && !event._propagationStopped) {
-      for (const currentTarget of path) {
-        _domEventInvoke(currentTarget, event, false, 3);
+      for (let index = 0; index < path.length; index++) {
+        if (retargets) event.target = retargets[index];
+        _domEventInvoke(path[index], event, false, 3, index <= lastShadowIndex);
         if (event._propagationStopped) break;
       }
     }
     return !event.defaultPrevented;
   } finally {
+    event.target = retargets ? retarget : target;
     event.currentTarget = null;
     event.eventPhase = 0;
     event._dispatching = false;
+    _eventComposedPaths.delete(event);
   }
 }
 
@@ -4856,7 +4875,7 @@ class Element extends Node {
         _setInputIndeterminate(this, false);
       }
     }
-    const _clickEvent = new MouseEvent("click", {bubbles: true, cancelable: true});
+    const _clickEvent = new MouseEvent("click", {bubbles: true, cancelable: true, composed: true});
     if (_trusted) globalThis.__obscura_markTrusted(_clickEvent);
     const cancelled = !_domEventDispatch(this, _clickEvent);
     if (cancelled) {
@@ -12231,8 +12250,20 @@ globalThis.Event = class Event {
     if (this._dispatching || _eventSetHas(__obscuraCore.ops.__obscura_activeEvents, this)) return;
     _eventSetDelete(__obscuraCore.ops.__obscura_eventTrust, this);
     this.type=type;this.bubbles=!!bubbles;this.cancelable=!!cancelable;this.defaultPrevented=false;this._propagationStopped=false;this._immediatePropagationStopped=false;
+    _eventComposedPaths.delete(this);
   }
   composedPath() {
+    if (!this._dispatching) return [];
+    const composedPath = _eventComposedPaths.get(this);
+    if (composedPath) {
+      let start = 0;
+      for (let i = 0; i < composedPath.length; i++) {
+        const node = composedPath[i];
+        if (node instanceof ShadowRoot && node.mode === 'closed' &&
+            !composedPath.slice(0, i + 1).includes(this.currentTarget)) start = i + 1;
+      }
+      return composedPath.slice(start);
+    }
     if (!this.target) return [];
     const path = [];
     let n = this.target;
@@ -20003,6 +20034,26 @@ if (typeof Element !== 'undefined' && !Element.prototype.toggleAttribute) {
   };
 }
 
+function _retargetPointHit(hit, root) {
+  while (hit) {
+    const hitRoot = hit.getRootNode();
+    if (hitRoot === root) return hit;
+    if (!(hitRoot instanceof ShadowRoot)) return null;
+    hit = hitRoot.host;
+  }
+  return null;
+}
+
+Object.defineProperty(globalThis, '__obscura_deepElementFromPoint', {
+  value(x, y) {
+    if (typeof x !== 'number' || typeof y !== 'number' || !isFinite(x) || !isFinite(y) ||
+        x < 0 || y < 0 || x > innerWidth || y > innerHeight ||
+        typeof __obscuraCore.ops.op_layout_hit_test !== 'function') return null;
+    const nid = __obscuraCore.ops.op_layout_hit_test(x, y, _realmFrameId);
+    return nid >= 0 ? _wrapEl(nid) : null;
+  },
+});
+
 // Document.elementFromPoint / elementsFromPoint. Render builds use the retained
 // layout tree; no-render builds keep the synthetic-geometry fallback below.
 if (typeof Document !== 'undefined' && !Document.prototype.elementFromPoint) {
@@ -20025,7 +20076,7 @@ if (typeof Document !== 'undefined' && !Document.prototype.elementFromPoint) {
     if (typeof __obscuraCore.ops.op_layout_hit_test === 'function') {
       var hitNid = __obscuraCore.ops.op_layout_hit_test(x, y, _realmFrameId);
       if (hitNid >= 0) {
-        var hit = _wrapEl(hitNid);
+        var hit = _retargetPointHit(_wrapEl(hitNid), this);
         return hit === this.documentElement && this.body ? this.body : hit;
       }
       // The root canvas still belongs to the document when no descendant box
@@ -20102,12 +20153,28 @@ if (typeof Document !== 'undefined' && !Document.prototype.elementFromPoint) {
 }
 if (typeof ShadowRoot !== 'undefined' && !ShadowRoot.prototype.elementFromPoint) {
   ShadowRoot.prototype.elementFromPoint = function(x, y) {
+    if (typeof __obscuraCore.ops.op_layout_hit_test === 'function') {
+      return _retargetPointHit(globalThis.__obscura_deepElementFromPoint(x, y), this);
+    }
     return Document.prototype.elementFromPoint.call(globalThis.document || this, x, y);
   };
   ShadowRoot.prototype.elementsFromPoint = function(x, y) {
-    return Document.prototype.elementsFromPoint.call(globalThis.document || this, x, y);
+    var el = this.elementFromPoint(x, y);
+    return el ? [el] : [];
   };
 }
+const _nativeDocumentElementFromPoint = Document.prototype.elementFromPoint;
+Object.defineProperty(globalThis, '__obscura_inputElementFromPoint', {
+  value(x, y) {
+    const publicHit = document.elementFromPoint;
+    if (publicHit !== _nativeDocumentElementFromPoint) {
+      return typeof publicHit === 'function' ? publicHit.call(document, x, y) : null;
+    }
+    const hit = globalThis.__obscura_deepElementFromPoint(x, y);
+    return hit === document.documentElement && document.body ? document.body :
+      hit || publicHit.call(document, x, y);
+  },
+});
 
 // Ops are bound after snapshot restoration, so probe the renderer at realm
 // initialization, not while building the snapshot with an empty op table.
