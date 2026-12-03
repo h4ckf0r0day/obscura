@@ -5578,7 +5578,38 @@ fn layout_dom_once(
                                                 | taffy::FlexDirection::ColumnReverse
                                         ))
                                 })
-                    });
+                    })
+                // CSS Flexbox 9.4 step 11: a stretched item's used cross size
+                // is definite, so percentage heights inside a row flex item
+                // resolve against the line, even under an auto-height row.
+                || styles.get(&id).is_some_and(|style| {
+                    style.height == crate::Dimension::Auto
+                        && !style.display_contents
+                        && !matches!(style.position, Some(taffy::Position::Absolute))
+                        && !style.margin_auto[0]
+                        && !style.margin_auto[2]
+                        && rendered_parent(tree, id)
+                            .and_then(|parent| styles.get(&parent))
+                            .is_some_and(|parent| {
+                                let stretch = |alignment: Option<taffy::AlignItems>| {
+                                    alignment.is_none_or(|alignment| matches!(
+                                        alignment.keyword(),
+                                        taffy::AlignItemsKeyword::Normal
+                                            | taffy::AlignItemsKeyword::Stretch
+                                    ))
+                                };
+                                parent.display == crate::Display::Flex
+                                    && !parent.internal_flex_container
+                                    && matches!(parent.flex_direction, None | Some(
+                                        taffy::FlexDirection::Row
+                                            | taffy::FlexDirection::RowReverse
+                                    ))
+                                    && match style.align_self {
+                                        Some(align_self) => stretch(Some(align_self)),
+                                        None => stretch(parent.align_items),
+                                    }
+                            })
+                });
             let reused_computed_style = fresh_styles
                 .as_ref()
                 .is_some_and(|fresh| !fresh.contains(&id));

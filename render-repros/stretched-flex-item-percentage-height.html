@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; }
+  .row { display: flex; width: 200px; margin-bottom: 20px; }
+  .item { display: flex; flex-direction: column; width: 100px; }
+  .block { display: block; }
+  .fill { display: flex; flex-direction: column; height: 100%; }
+  .head { height: 20px; flex-shrink: 0; background: #495057; }
+  .grow { flex: 1; min-height: 0; }
+  .spacer { width: 50px; height: 100px; }
+</style>
+<div class="row" style="height: 100px"><div class="item"><div id="definite" class="fill">
+  <div class="head"></div><div class="grow" style="background: #1971c2"></div>
+</div></div></div>
+<div class="row" style="min-height: 100px"><div class="item"><div id="min-height" class="fill">
+  <div class="head"></div><div class="grow" style="background: #087f5b"></div>
+</div></div></div>
+<div class="row"><div class="item"><div id="content-sized" class="fill">
+  <div class="head"></div><div class="grow" style="background: #e8590c"></div>
+</div></div><div class="spacer"></div></div>
+<div class="row" style="height: 100px"><div class="item block"><div id="block-item" class="fill">
+  <div class="head"></div><div class="grow" style="background: #c2255c"></div>
+</div></div></div>
+<div class="row" style="height: 100px; align-items: flex-start"><div class="item"><div id="unstretched" class="fill">
+  <div class="head"></div><div style="height: 10px; background: #7048e8"></div>
+</div></div></div>
