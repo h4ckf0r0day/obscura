@@ -2,6 +2,63 @@ use obscura_dom::parse_html;
 use obscura_js::{frame::FrameRealm, runtime::ObscuraJsRuntime};
 
 #[tokio::test(flavor = "current_thread")]
+async fn parent_can_transfer_a_port_into_an_initial_blank_frame() {
+    check_initial_frame_transfer(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn parent_can_transfer_a_port_into_a_srcdoc_frame() {
+    check_initial_frame_transfer(true).await;
+}
+
+async fn check_initial_frame_transfer(srcdoc: bool) {
+    let mut parent = ObscuraJsRuntime::new();
+    parent.set_dom(parse_html("<html><body></body></html>"));
+    parent.set_url("https://parent.example/");
+    parent.run_page_init();
+    parent.execute_script("flag", if srcdoc { "globalThis.useSrcdoc = true" }
+        else { "globalThis.useSrcdoc = false" }).unwrap();
+    parent.execute_script("transfer", r#"
+        const frame = document.createElement('iframe');
+        if (useSrcdoc) frame.srcdoc = '<p>child</p>';
+        document.body.appendChild(frame);
+        globalThis.windowIdentity = frame.contentWindow === frame.contentDocument.defaultView;
+        frame.contentWindow.addEventListener('message', event => {
+            globalThis.receivedOrigin = event.origin;
+            globalThis.receivedSource = event.source === globalThis;
+            if (event.ports[0]) event.ports[0].postMessage('reply');
+        });
+        const channel = new MessageChannel();
+        channel.port1.onmessage = event => { globalThis.answer = event.data; };
+        frame.contentWindow.postMessage('hello', '*', [channel.port2]);
+        const duplicate = new MessageChannel();
+        try { frame.contentWindow.postMessage('bad', '*', [duplicate.port2, duplicate.port2]); }
+        catch (error) { globalThis.transferError = [error.name, error instanceof DOMException]; }
+    "#).unwrap();
+    assert_eq!(parent.evaluate("windowIdentity").unwrap(), true);
+    assert_eq!(parent.evaluate("transferError").unwrap(), serde_json::json!(["DataCloneError", true]));
+    let messages = parent.take_pending_frame_messages();
+    assert_eq!(messages.len(), 1);
+    let message = &messages[0];
+    assert_eq!(message.source_frame_id, 0);
+    assert_ne!(message.port_transfer_id, 0);
+    let frame_id = parent.evaluate("frame._frameId").unwrap().as_f64().unwrap() as u32;
+    let frame = FrameRealm::new(&mut parent, frame_id, 0,
+        if srcdoc { "about:srcdoc" } else { "about:blank" }, "")
+        .expect("initial frame realm");
+    frame.deliver_queued_message(&mut parent, message).unwrap();
+    parent.run_event_loop().await.unwrap();
+    assert_eq!(parent.evaluate("answer").unwrap(), "reply");
+    assert_eq!(parent.evaluate("receivedOrigin").unwrap(), "https://parent.example");
+    assert_eq!(parent.evaluate("receivedSource").unwrap(), true);
+    frame.execute_script(&mut parent, "postMessage('self', '*');").unwrap();
+    let self_post = parent.take_pending_frame_messages();
+    assert_eq!(self_post.len(), 1);
+    assert_eq!(self_post[0].source_frame_id, frame_id);
+    assert_eq!(self_post[0].target_frame_id, frame_id);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn frame_posted_task_messages_keep_the_senders_origin_and_target() {
     let mut parent = ObscuraJsRuntime::new();
     parent.set_dom(parse_html("<html><body></body></html>"));

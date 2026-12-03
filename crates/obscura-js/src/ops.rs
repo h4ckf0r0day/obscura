@@ -7955,6 +7955,36 @@ fn op_document_realm_member<'s, 'i>(
     member.unwrap_or_else(|| v8::undefined(scope).into())
 }
 
+#[op2(nofast, reentrant)]
+fn op_relay_initial_frame_message<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    target_window: v8::Local<'s, v8::Object>,
+    target_frame_id: u32,
+    data: v8::Local<'s, v8::Value>,
+    target_origin: v8::Local<'s, v8::Value>,
+    transfer: v8::Local<'s, v8::Value>,
+) -> bool {
+    let Some(target_context) = target_window.get_creation_context(scope) else { return false };
+    let entered = scope.get_entered_or_microtask_context();
+    if entered == target_context { return false; }
+    let owner = target_context.get_embedder_data(scope, DOCUMENT_OWNER_SLOT)
+        .and_then(|value| value.uint32_value(scope));
+    if owner != Some(target_frame_id) { return false; }
+    let sender = entered.get_embedder_data(scope, DOCUMENT_MEMBERS_SLOT)
+        .and_then(|value| value.to_object(scope))
+        .and_then(|members| v8::String::new(scope, "sendFrameMessage")
+            .and_then(|key| members.get(scope, key.into())))
+        .and_then(|value| v8::Local::<v8::Function>::try_from(value).ok());
+    if let Some(sender) = sender {
+        let target = v8::Integer::new_from_unsigned(scope, target_frame_id);
+        let receiver = entered.global(scope);
+        let _ = sender.call(scope, receiver.into(), &[target.into(), data, target_origin, transfer]);
+    } else if let Some(message) = v8::String::new(scope, "The sender realm is no longer available") {
+        scope.throw_exception(v8::Exception::type_error(scope, message));
+    }
+    true
+}
+
 /// Limit live contexts and DOM trees, including initial realms awaiting Page
 /// adoption. Synchronous and fetched frames share the same per-page budget.
 pub fn max_live_frames() -> usize {
@@ -9304,6 +9334,7 @@ pub fn build_extension() -> Extension {
         op_frame_relation(),
         op_frame_name(),
         op_document_realm_member(),
+        op_relay_initial_frame_message(),
         op_register_document_realm(),
         op_post_frame_message(),
         op_post_frame_message_with_ports(),

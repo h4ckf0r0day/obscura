@@ -40,13 +40,55 @@ addEventListener('message', event => {
 });
 </script></body></html>"#;
 
-fn serve_page(data_frame: bool) -> String {
-    let html = if data_frame {
+const INITIAL_HTML: &str = r#"<!doctype html><html><body><script>
+window.__result = {};
+const frame = document.createElement('iframe');
+if (USE_SRCDOC) frame.srcdoc = '<p>child</p>';
+const send = () => {
+  __result.identity = frame.contentWindow === frame.contentDocument.defaultView;
+  frame.contentWindow.addEventListener('message', event => {
+    __result.origin = event.origin;
+    __result.sourceIsParent = event.source === window;
+    if (event.ports[0]) event.ports[0].postMessage('reply');
+  });
+  const channel = new MessageChannel();
+  channel.port1.onmessage = event => { __result.reply = event.data; };
+  frame.contentWindow.postMessage('hello', '*', [channel.port2]);
+};
+if (USE_SRCDOC) frame.onload = () => { frame.onload = null; send(); };
+document.body.appendChild(frame);
+if (!USE_SRCDOC) send();
+</script></body></html>"#;
+
+const SANDBOX_SRCDOC_HTML: &str = r#"<!doctype html><html><body><script>
+window.__result = {};
+const frame = document.createElement('iframe');
+frame.setAttribute('sandbox', 'allow-scripts');
+frame.srcdoc = '<script>addEventListener("message", event => {' +
+  '  if (event.ports[0]) event.ports[0].postMessage("reply");' +
+  '})<\/script>';
+frame.onload = () => {
+  const channel = new MessageChannel();
+  channel.port1.onmessage = event => { __result.reply = event.data; };
+  frame.contentWindow.postMessage('hello', '*', [channel.port2]);
+};
+document.body.appendChild(frame);
+</script></body></html>"#;
+
+fn serve_page(data_frame: bool, initial_frame: Option<bool>) -> String {
+    let html = if let Some(srcdoc) = initial_frame {
+        INITIAL_HTML.replace("USE_SRCDOC", if srcdoc { "true" } else { "false" })
+    } else if data_frame {
         HTML.replace("frame.src = '/child';", &format!(
             "frame.src = 'data:text/html,' + encodeURIComponent({});",
             serde_json::to_string(CHILD_HTML).unwrap().replace("</script>", "<\\/script>"),
         ))
     } else { HTML.to_string() };
+    serve_html(&html)
+}
+
+fn serve_html(html: &str) -> String {
+    let html = html.to_string();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     std::thread::spawn(move || {
@@ -75,11 +117,54 @@ async fn transferred_ports_reach_data_iframe() {
     check_transfer(true).await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn transferred_ports_reach_initial_blank_iframe() {
+    check_initial_transfer(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn transferred_ports_reach_srcdoc_iframe() {
+    check_initial_transfer(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn transferred_ports_reach_sandboxed_srcdoc_iframe() {
+    std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+    let browser = Browser::new().unwrap();
+    let mut page = browser.new_page().await.unwrap();
+    page.goto(&serve_html(SANDBOX_SRCDOC_HTML)).await.unwrap();
+    for _ in 0..30 {
+        page.settle(100).await;
+        if page.evaluate("__result.reply") == "reply" { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(page.evaluate("__result.reply"), "reply");
+}
+
+async fn check_initial_transfer(srcdoc: bool) {
+    std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+    let browser = Browser::new().unwrap();
+    let mut page = browser.new_page().await.unwrap();
+    let base = serve_page(false, Some(srcdoc));
+    page.goto(&base).await.unwrap();
+    for _ in 0..30 {
+        page.settle(100).await;
+        if page.evaluate("__result.reply") == "reply" { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(page.evaluate("__result"), serde_json::json!({
+        "identity": true,
+        "origin": base,
+        "sourceIsParent": true,
+        "reply": "reply",
+    }));
+}
+
 async fn check_transfer(data_frame: bool) {
     std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
     let browser = Browser::new().unwrap();
     let mut page = browser.new_page().await.unwrap();
-    page.goto(&serve_page(data_frame)).await.unwrap();
+    page.goto(&serve_page(data_frame, None)).await.unwrap();
     for _ in 0..30 {
         page.settle(100).await;
         if page.evaluate("__result.frame") == "from-frame" { break; }

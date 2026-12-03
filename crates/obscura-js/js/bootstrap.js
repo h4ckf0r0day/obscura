@@ -16932,6 +16932,7 @@ function _ensureInitialFrameRealm(element, srcdoc) {
     }
     child.__obscura_frameId = id;
     child.__obscura_parentFrameId = _realmFrameId;
+    child.__obscura_initialFrame = true;
     child.__obscura_init(false, srcdoc === undefined && !opaque ? () => {
       if (element.isConnected && element._frameId === id) element.dispatchEvent(new Event('load'));
     } : null);
@@ -17044,10 +17045,10 @@ globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, 
   });
   _restoreFrameTransferredData(packet, ports);
   // Who to reply to: the frame above, or one of the frames below.
-  const source = sourceContextId >= 0 ? _windowForContext(sourceContextId)
-    : (globalThis.__obscura_frameId !== 0
-                  && sourceFrameId === globalThis.__obscura_parentFrameId)
+  const source = globalThis.__obscura_frameId !== 0
+                  && sourceFrameId === globalThis.__obscura_parentFrameId
     ? globalThis.parent
+    : sourceContextId >= 0 ? _windowForContext(sourceContextId)
     : _frameWindowFor(sourceFrameId);
   try {
     // Trusted, because the user agent delivers this event: the sender called
@@ -20246,6 +20247,7 @@ const _documentMembers = Object.freeze(Object.fromEntries([
   ['setWindowOrigin', _windowOriginDescriptor.set],
   ['getEventHandler', _eventHandlerGet],
   ['setEventHandler', _eventHandlerSet],
+  ['sendFrameMessage', _sendRealmMessage],
 ]));
 
 globalThis.__obscura_init_frames = function() {
@@ -20268,6 +20270,15 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   // The host sets __obscura_frameId on a frame realm before calling this.
   _realmFrameId = globalThis.__obscura_frameId >>> 0;
   _realmContextId = __obscuraCore.ops.op_frame_context(_realmFrameId);
+  if (globalThis.__obscura_initialFrame) {
+    delete globalThis.__obscura_initialFrame;
+    globalThis.postMessage = _markNative(function postMessage(data, targetOrigin, transfer) {
+      if (!__obscuraCore.ops.op_relay_initial_frame_message(
+          globalThis, _realmFrameId, data, targetOrigin, transfer)) {
+        _sendRealmMessage(_realmFrameId, data, targetOrigin, transfer);
+      }
+    });
+  }
   if (typeof __obscuraInitializeWebGL === 'function') __obscuraInitializeWebGL();
   _formCacheEpoch = null;
   _formOwnerSnapshots = new WeakMap();
