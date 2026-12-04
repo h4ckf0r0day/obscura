@@ -2130,6 +2130,7 @@ dependencies = [
  "obscura-dom",
  "obscura-net",
  "obscura-render",
+ "obscura-webgl",
  "pbkdf2",
  "psl",
  "reqwest",
@@ -2209,6 +2210,16 @@ dependencies = [
 [[package]]
 name = "obscura-ssrf"
 version = "0.1.0"
+
+[[package]]
+name = "obscura-webgl"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "libloading",
+ "serde_json",
+]
 
 [[package]]
 name = "once_cell"

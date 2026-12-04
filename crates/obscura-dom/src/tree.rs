@@ -320,6 +320,7 @@ pub(crate) struct DomTreeInner {
     external_stylesheets: HashMap<NodeId, ExternalStylesheet>,
     external_stylesheet_generation: u64,
     hovered: Option<NodeId>,
+    focused: Option<NodeId>,
     /// Shadow roots are arena nodes with their own child list. They are kept
     /// outside the ordinary parent links so light-tree traversal never crosses
     /// into a shadow tree by accident.
@@ -362,6 +363,7 @@ impl DomTree {
                 external_stylesheets: HashMap::new(),
                 external_stylesheet_generation: 0,
                 hovered: None,
+                focused: None,
                 shadow_roots: HashMap::new(),
                 shadow_roots_by_host: HashMap::new(),
                 allow_declarative_shadow_roots: false,
@@ -559,6 +561,21 @@ impl DomTree {
                 .and_then(|entry| entry.parent);
         }
         false
+    }
+
+    pub fn set_focused(&self, node: Option<NodeId>) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        let node = node.filter(|id| inner.nodes.get(id.index())
+            .and_then(Option::as_ref).is_some_and(|node| node.connected));
+        if inner.focused == node { return false; }
+        inner.focused = node;
+        true
+    }
+
+    pub fn is_focused(&self, node: NodeId) -> bool {
+        let inner = self.inner.borrow();
+        inner.focused == Some(node) && inner.nodes.get(node.index())
+            .and_then(Option::as_ref).is_some_and(|node| node.connected)
     }
 
     pub fn update_form_control_state(&self, node: NodeId, update: impl FnOnce(&mut FormControlState)) {
@@ -1215,6 +1232,10 @@ impl DomTree {
             .and_then(|entry| entry.as_ref())
             .is_some_and(|node| node.connected)
         {
+            if inner.focused.is_some_and(|focused|
+                Self::ordinary_ancestor(&inner.nodes, node_id, focused)) {
+                inner.focused = None;
+            }
             Self::set_subtree_connected(&mut inner, node_id, false);
         }
 

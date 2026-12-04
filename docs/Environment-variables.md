@@ -163,6 +163,22 @@ OBSCURA_SHOT_W=1440 OBSCURA_SHOT_H=1000 \
   obscura fetch https://example.com --screenshot page.png
 ```
 
+## WebGL preview
+
+These variables affect Linux builds compiled with `native-webgl`. The tested
+preview archive is Linux x86-64 only; standard archives do not include the
+feature. See
+[WebGL preview](WebGL-preview.md) for the archive layout and a working command.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `OBSCURA_WEBGL_ENABLE` | Unset | Set to exactly `1` to allow `canvas.getContext('webgl')` to start the helper. |
+| `OBSCURA_WEBGL_HELPER` | Unset | Path to the `obscura-webgl-helper` executable. |
+| `OBSCURA_WEBGL_RUNTIME_DIR` | Unset | Directory containing the bundled ANGLE/SwiftShader libraries. |
+
+Without the helper, runtime, or working sandbox, WebGL context creation
+returns `null`. Set the variables before starting the Obscura process.
+
 ## Stealth and identity
 
 These tune the browser identity the engine presents so it stays internally consistent. See [Configure stealth and proxies](Configure-stealth-and-proxies.md) for the full picture.

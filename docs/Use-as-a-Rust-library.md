@@ -16,6 +16,11 @@ placeholder below with that SHA:
 obscura = { git = "https://github.com/h4ckf0r0day/obscura", rev = "<full commit SHA>", features = ["stealth"] }
 ```
 
+The experimental Linux WebGL 1 binding requires the `native-webgl` feature,
+a separately built helper, and its runtime environment variables. It starts a
+sandboxed helper process on the first WebGL context. See
+[WebGL preview](WebGL-preview.md) before enabling it in an embedded app.
+
 ## Quickstart
 
 ```rust
