@@ -802,6 +802,17 @@ const _formValues = globalThis._formValues;
 const _formChecked = globalThis._formChecked;
 const _formIndeterminate = globalThis._formIndeterminate;
 const _domParse = (cmd, a1, a2) => { try { return JSON.parse(_dom(cmd, a1, a2)); } catch { return null; } };
+// Tree walks read a node's links and text once per node. For a node index
+// these go to typed ops; anything else (a shim's id) keeps the command path
+// and its string coercion.
+const _isNodeIndex = (nid) => typeof nid === 'number' && nid === (nid >>> 0);
+const _LINK_COMMANDS = ["parent_node", "first_child", "last_child", "next_sibling", "prev_sibling"];
+const _domLink = (nid, link) => _isNodeIndex(nid)
+  ? __obscuraCore.ops.op_dom_link(nid, link, _realmFrameId)
+  : +_dom(_LINK_COMMANDS[link], nid);
+const _domTextContent = (nid) => _isNodeIndex(nid)
+  ? __obscuraCore.ops.op_dom_text_content(nid, _realmFrameId)
+  : (_domParse("text_content", nid) ?? "");
 const _formStateLoaded = new Set();
 function _loadFormState(nid) {
   if (_formStateLoaded.has(nid)) return;
@@ -3053,7 +3064,7 @@ class Node {
     }
     try { return _documentBase(); } catch (e) { return ""; }
   }
-  get textContent() { return _domParse("text_content", this._nid) ?? ""; }
+  get textContent() { return _domTextContent(this._nid); }
   set textContent(v) {
     const type = this.nodeType;
     if (type === 9 || type === 10) return;
@@ -3090,7 +3101,7 @@ class Node {
   }
   get nodeValue() {
     const t = this.nodeType;
-    if (t === 3 || t === 8) return _domParse("text_content", this._nid) ?? "";
+    if (t === 3 || t === 8) return _domTextContent(this._nid);
     return null;
   }
   set nodeValue(v) {
@@ -3103,7 +3114,7 @@ class Node {
     if (this._shadowParent) return this._shadowParent;
     if (this._treeDetachedExact) return null;
     if (this._treeParentEpoch === _treeMutationEpoch) return this._treeParent;
-    const parent = _wrap(+_dom("parent_node", this._nid));
+    const parent = _wrap(_domLink(this._nid, 0));
     this._treeParent = parent;
     this._treeParentEpoch = _treeMutationEpoch;
     return parent;
@@ -3113,15 +3124,15 @@ class Node {
     const ids = _domParse("child_nodes", this._nid) || [];
     return _nodeList(ids.map(_wrap).filter(Boolean));
   }
-  get firstChild() { return _wrap(+_dom("first_child", this._nid)); }
-  get lastChild() { return _wrap(+_dom("last_child", this._nid)); }
+  get firstChild() { return _wrap(_domLink(this._nid, 1)); }
+  get lastChild() { return _wrap(_domLink(this._nid, 2)); }
   get nextSibling() {
     if (this._shadowParent) {
       const children = this._shadowParent.childNodes;
       const index = children.indexOf(this);
       return index >= 0 ? (children[index + 1] || null) : null;
     }
-    return _wrap(+_dom("next_sibling", this._nid));
+    return _wrap(_domLink(this._nid, 3));
   }
   get previousSibling() {
     if (this._shadowParent) {
@@ -3129,7 +3140,7 @@ class Node {
       const index = children.indexOf(this);
       return index > 0 ? children[index - 1] : null;
     }
-    return _wrap(+_dom("prev_sibling", this._nid));
+    return _wrap(_domLink(this._nid, 4));
   }
   appendChild(node) {
     _requireNodeArgument(node, "appendChild", 1);
@@ -3159,7 +3170,10 @@ class Node {
   }
   contains(o) {
     if (o === this) return true;
-    return o ? _dom("contains", this._nid, o._nid) === "true" : false;
+    if (!o) return false;
+    return _isNodeIndex(this._nid) && _isNodeIndex(o._nid)
+      ? __obscuraCore.ops.op_dom_contains(this._nid, o._nid, _realmFrameId)
+      : _dom("contains", this._nid, o._nid) === "true";
   }
   hasChildNodes() { return _dom("has_child_nodes", this._nid) === "true"; }
   cloneNode(deep) {
@@ -3322,7 +3336,7 @@ class Node {
 }
 class CharacterData extends Node {
   get data() {
-    return _domParse("text_content", this._nid) ?? "";
+    return _domTextContent(this._nid);
   }
   set data(v) {
     const oldValue = _domParse("text_content", this._nid) ?? "";
