@@ -5111,7 +5111,7 @@ class Element extends Node {
           return opts[i].getAttribute('value') !== null ? opts[i].getAttribute('value') : opts[i].textContent;
         }
       }
-      if (opts.length) return opts[0].getAttribute('value') !== null ? opts[0].getAttribute('value') : opts[0].textContent;
+      if (opts.length && !_selectIsExplicitlyEmpty(this, opts)) return opts[0].getAttribute('value') !== null ? opts[0].getAttribute('value') : opts[0].textContent;
       return '';
     }
     if (_formValues[this._nid] === undefined) _loadFormState(this._nid);
@@ -5160,11 +5160,16 @@ class Element extends Node {
       const wanted = String(v);
       const opts = this.namespaceURI === 'http://www.w3.org/1999/xhtml'
         ? _selectOptions(this) : this.querySelectorAll('option');
+      let matched = false;
       for (let i = 0; i < opts.length; i++) {
         const attrV = opts[i].getAttribute('value');
         const optVal = attrV !== null ? attrV : opts[i].textContent;
-        opts[i].selected = optVal === wanted;
+        const selected = optVal === wanted;
+        opts[i].selected = selected;
+        matched ||= selected;
       }
+      if (matched) _selectExplicitlyEmpty.delete(this);
+      else _selectExplicitlyEmpty.set(this, opts.slice());
       return;
     }
     const value = String(v);
@@ -5672,17 +5677,21 @@ class Element extends Node {
   get selectedIndex() {
     const opts = this.options;
     for (let i = 0; i < opts.length; i++) {
-      if (opts[i].selected || opts[i].hasAttribute('selected')) return i;
+      if (opts[i].selected) return i;
     }
     // Only a single select implicitly selects its first option; a multiple
     // select with nothing chosen idles at -1 like a real browser.
-    return opts.length && !this.hasAttribute('multiple') ? 0 : -1;
+    return opts.length && !this.hasAttribute('multiple') && !_selectIsExplicitlyEmpty(this, opts) ? 0 : -1;
   }
   set selectedIndex(v) {
     const opts = this.options;
+    let selected = false;
     for (let i = 0; i < opts.length; i++) {
       opts[i]._selected = (i === v);
+      selected ||= i === v;
     }
+    if (selected) _selectExplicitlyEmpty.delete(this);
+    else _selectExplicitlyEmpty.set(this, Array.from(opts));
   }
   // Per the HTML spec, the submit() METHOD submits the form WITHOUT firing a
   // cancelable `submit` event: a page's submit listener cannot veto it. Only
@@ -15134,6 +15143,14 @@ function _formControlsSnapshot(ids) {
   });
 }
 
+const _selectExplicitlyEmpty = new WeakMap();
+function _selectIsExplicitlyEmpty(select, options) {
+  const previous = _selectExplicitlyEmpty.get(select);
+  if (!previous) return false;
+  if (previous.length === options.length && previous.every((option, i) => option === options[i])) return true;
+  _selectExplicitlyEmpty.delete(select);
+  return false;
+}
 const _selectApply = Reflect.apply;
 const _selectElementRemove = Element.prototype.remove;
 function _selectTagIsValid(nid) {
@@ -15621,22 +15638,22 @@ function _tableRowsGetter() {
     return _tableMemberReceiver(this, 'HTMLTableElement', 'rows', 'get').call(this);
   }
   if (_tableRowCollections.has(this)) return _tableRowCollections.get(this);
-  const collection = _createTableCollection(this, 'table_rows');
+  const collection = _createLiveCollection(this, 'table_rows');
   _tableRowCollections.set(this, collection);
   return collection;
 }
-function _createTableCollection(table, op) {
+function _createLiveCollection(owner, source) {
   let epoch = -1;
   let elements = [];
-  function refresh() {
+  const refresh = typeof source === 'function' ? source : function () {
     if (epoch !== _domMutationEpoch) {
-      const ids = _domParse(op, table._nid);
+      const ids = _domParse(source, owner._nid);
       if (ids === null) throw new TypeError('Illegal invocation');
       elements = ids.map(_wrapEl);
       epoch = _domMutationEpoch;
     }
     return elements;
-  }
+  };
   const index = key => typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key)
     && Number(key) < 4294967295;
   const target = Object.create(HTMLCollection.prototype);
@@ -15700,6 +15717,26 @@ function _createTableCollection(table, op) {
   refresh();
   return collection;
 }
+const _selectedOptionsCollections = new WeakMap();
+function _selectedOptionsGetter() {
+  _selectApply(_validateSelect, this, []);
+  let collection = _selectedOptionsCollections.get(this);
+  if (!collection) {
+    collection = _createLiveCollection(this, () => {
+      const options = _selectOptions(this);
+      const selected = options.filter(option => option.selected);
+      if (!selected.length && options.length && !this.hasAttribute('multiple')
+          && !_selectIsExplicitlyEmpty(this, options)) selected.push(options[0]);
+      return selected;
+    });
+    _selectedOptionsCollections.set(this, collection);
+  }
+  return collection;
+}
+Object.defineProperty(HTMLSelectElement.prototype, 'selectedOptions', {
+  get: _selectedOptionsGetter, enumerable: true, configurable: true,
+});
+_markNative(_selectedOptionsGetter);
 Object.defineProperty(HTMLTableElement, 'length', {value: 0, configurable: true});
 Object.defineProperty(_tableRowsGetter, 'name', {value: 'get rows', configurable: true});
 Object.defineProperty(HTMLTableElement.prototype, 'rows', {
@@ -15748,7 +15785,7 @@ function _defineTableGetter(iface, member, op, collection = false, element = fal
     if (foreign) return foreign.call(this);
     if (cache) {
       if (cache.has(this)) return cache.get(this);
-      const value = _createTableCollection(this, op);
+      const value = _createLiveCollection(this, op);
       cache.set(this, value);
       return value;
     }
