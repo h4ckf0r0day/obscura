@@ -4,6 +4,7 @@
 #![recursion_limit = "512"]
 
 pub mod http;
+pub mod semantic_pruner;
 
 use std::collections::HashMap;
 use std::sync::Arc;
