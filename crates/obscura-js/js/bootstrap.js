@@ -9362,7 +9362,10 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
                      || xhr.#responseType === 'json' || xhr.#responseType === 'document';
       // Decoding a multi-megabyte binary body into a string nobody reads is
       // pure waste, and responseText is not defined for the binary types.
-      const text = wantsText ? new TextDecoder().decode(buffer) : '';
+      // JSON parses UTF-8 bytes; text uses the response charset.
+      const text = !wantsText ? '' : xhr.#responseType === 'json'
+        ? new TextDecoder().decode(buffer)
+        : _decodeBodyWithCharset(buffer, resp.headers);
 
       xhr.#responseText = text;
       xhr._setReadyState(3); // LOADING
