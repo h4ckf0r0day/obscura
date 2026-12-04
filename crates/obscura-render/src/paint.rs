@@ -791,6 +791,20 @@ impl RenderResourceCache {
         }
     }
 
+    /// Return retained bytes only, preserving the image request's CORS identity.
+    pub fn cached_image_bytes(&self, src: &str, profile: ImageRequestProfile) -> Option<Arc<[u8]>> {
+        if src.starts_with("data:") {
+            let mut scratch = Self::with_loader_and_limits(|_url: &str| None, 0, 0);
+            return fetch_bytes(src, None, &mut scratch);
+        }
+        let key = image_resource_key(src, profile);
+        if self.stopped.contains(&key) { return None; }
+        match self.entries.get(&key) {
+            Some(CachedResource::Bytes { bytes, .. }) => Some(Arc::clone(bytes)),
+            _ => None,
+        }
+    }
+
     /// Cache-only poster selection for one live `<video>`. Poster images use
     /// the element's media CORS settings and the same page-owned image cache as
     /// ordinary replaced images; they do not imply that any video frame has
@@ -1134,6 +1148,7 @@ pub struct CanvasSurface<'a> {
     width: u32,
     height: u32,
     rgba: &'a [u8],
+    premultiplied: bool,
 }
 
 impl<'a> CanvasSurface<'a> {
@@ -1145,7 +1160,16 @@ impl<'a> CanvasSurface<'a> {
             width,
             height,
             rgba,
+            premultiplied: false,
         })
+    }
+
+    /// WebGL may supply premultiplied channels greater than alpha; keep them
+    /// intact until composition instead of clipping through straight-alpha RGBA.
+    pub fn from_premultiplied_rgba8(width: u32, height: u32, rgba: &'a [u8]) -> Option<Self> {
+        let mut surface = Self::from_rgba8(width, height, rgba)?;
+        surface.premultiplied = true;
+        Some(surface)
     }
 }
 
@@ -1889,20 +1913,32 @@ impl PreparedRender {
         x: f32,
         y: f32,
     ) -> Option<obscura_dom::tree::NodeId> {
+        fn hit_ancestors(tree: &DomTree, id: obscura_dom::tree::NodeId) -> Vec<obscura_dom::tree::NodeId> {
+            let mut ancestors = tree.ancestors(id);
+            // A shadow root does not paint a box. Its host is the next painted
+            // ancestor, including when shadow trees are nested.
+            for _ in 0..tree.len() {
+                let Some(host) = ancestors.last().and_then(|root| tree.shadow_root_info(*root))
+                    .map(|root| root.host) else { break; };
+                ancestors.pop();
+                ancestors.push(host);
+                ancestors.extend(tree.ancestors(host));
+            }
+            ancestors
+        }
+
         fn stacking_path(
             tree: &DomTree,
             laid: &crate::DomLayout,
             id: obscura_dom::tree::NodeId,
+            ancestors: &[obscura_dom::tree::NodeId],
         ) -> Vec<i32> {
             // Stacking contexts are inherited through the DOM ancestor chain.
             // The rendered-parent helper deliberately skips some framework
             // wrapper boxes; using it here can detach a control from a fixed
             // ancestor's context and make the ancestor win its own hit test.
-            let mut ancestors = tree.ancestors(id);
-            ancestors.insert(0, id);
-            ancestors.reverse();
             ancestors
-                .into_iter()
+                .iter().rev().copied().chain(std::iter::once(id))
                 .filter_map(|node| stacking_z_index(tree, laid, node))
                 .collect()
         }
@@ -1981,9 +2017,10 @@ impl PreparedRender {
             {
                 continue;
             }
-            let path = stacking_path(tree, &self.layout, id);
+            let ancestors = hit_ancestors(tree, id);
+            let path = stacking_path(tree, &self.layout, id, &ancestors);
             let positioned = style.position.is_some() || style.position_fixed || style.position_sticky;
-            let depth = tree.ancestors(id).len();
+            let depth = ancestors.len();
             let replace = best
                 .as_ref()
                 .is_none_or(|(best_path, best_positioned, best_depth, best_order, best_id)| {
@@ -1991,10 +2028,10 @@ impl PreparedRender {
                     if stacking != std::cmp::Ordering::Equal {
                         return stacking.is_gt();
                     }
-                    if tree.ancestors(id).contains(best_id) {
+                    if ancestors.contains(best_id) {
                         return true;
                     }
-                    if tree.ancestors(*best_id).contains(&id) {
+                    if hit_ancestors(tree, *best_id).contains(&id) {
                         return false;
                     }
                     positioned
@@ -5513,17 +5550,15 @@ fn paint_laid_dom_scrolled(
                 if !painted && name.local.as_ref() == "img" {
                     match node.get_attribute("alt") {
                         Some(alt) if !alt.trim().is_empty() => {
-                            draw_text(
+                            laid.text_engine.paint_direct_text(
                                 &mut pixmap,
                                 &alt,
                                 rect.x,
                                 rect.y,
                                 [0, 0, 0, 255],
                                 12.0,
-                                false,
                                 None,
-                                0.0,
-                                0.0,
+                                false,
                                 clip,
                                 element_clip_mask,
                                 raster_scale,
@@ -5645,21 +5680,17 @@ fn paint_laid_dom_scrolled(
             if let Some(marker) = list_marker_text(tree, nid, style.list_style) {
                 let fsize = style.font_size.unwrap_or(16.0);
                 let color = style.color.unwrap_or([0, 0, 0, 255]);
-                let is_bold = crate::style::used_font_weight(style) >= 600;
-                let mw = measure_text(&marker, fsize, is_bold, style.font_family.as_deref());
-                let mx = rect.x + style.padding.left - mw - 6.0;
+                let mx = rect.x + style.padding.left - 6.0;
                 let my = rect.y + style.border.top + style.padding.top;
-                draw_text(
+                laid.text_engine.paint_direct_text(
                     &mut pixmap,
                     &marker,
                     mx,
                     my,
                     color,
                     fsize,
-                    is_bold,
-                    style.font_family.as_deref(),
-                    style.letter_spacing.unwrap_or(0.0),
-                    style.word_spacing.unwrap_or(0.0),
+                    Some(style),
+                    true,
                     clip,
                     element_clip_mask,
                     raster_scale,
@@ -5687,19 +5718,16 @@ fn paint_laid_dom_scrolled(
         } else if let Some(runs) = laid.text_runs.get(&nid) {
             let color = style.color.unwrap_or([0, 0, 0, 255]);
             let fsize = style.font_size.unwrap_or(16.0);
-            let is_bold = crate::style::used_font_weight(style) >= 600;
             for (word_rect, word) in runs {
-                draw_text(
+                laid.text_engine.paint_direct_text(
                     &mut pixmap,
                     word,
                     word_rect.x + ox,
                     word_rect.y + oy,
                     color,
                     fsize,
-                    is_bold,
-                    style.font_family.as_deref(),
-                    style.letter_spacing.unwrap_or(0.0),
-                    style.word_spacing.unwrap_or(0.0),
+                    Some(style),
+                    false,
                     clip,
                     element_clip_mask,
                     raster_scale,
@@ -5713,20 +5741,18 @@ fn paint_laid_dom_scrolled(
         if name.local.as_ref() == "select" {
             if let Some(label) = selected_option_label(tree, nid) {
                 let fsize = style.font_size.unwrap_or(13.333_333);
-                let line_height = crate::inline::used_line_height(style);
+                let line_height = laid.text_engine.selected_line_height(style);
                 let text_x = rect.x + style.border.left + style.padding.left;
                 let text_y = rect.y + (rect.height - line_height) / 2.0;
-                draw_text(
+                laid.text_engine.paint_direct_text(
                     &mut pixmap,
                     &label,
                     text_x,
                     text_y,
                     style.color.unwrap_or([0, 0, 0, 255]),
                     fsize,
-                    crate::style::used_font_weight(style) >= 600,
-                    style.font_family.as_deref(),
-                    style.letter_spacing.unwrap_or(0.0),
-                    style.word_spacing.unwrap_or(0.0),
+                    Some(style),
+                    false,
                     Some(visible_rect),
                     element_clip_mask,
                     raster_scale,
@@ -5885,18 +5911,15 @@ fn paint_laid_dom_scrolled(
                     - if single_line { style.padding.left + style.padding.right } else { 0.0 }).max(0.0),
                 height: (rect.height - style.border.top - style.border.bottom).max(0.0),
             }.intersect(&visible_rect).unwrap_or_default();
-            let text_y = |size| {
-                let font = FontRef::try_from_slice(crate::inline::bundled_font_bytes(
-                    style.font_family.as_deref(), crate::style::used_font_weight(style) >= 600)).unwrap();
-                let font_height = font.as_scaled(native_font_scale(&font, size)).height();
-                let line_height = if single_line {
-                    (rect.height - style.border.top - style.border.bottom
-                        - style.padding.top - style.padding.bottom).max(0.0)
-                } else {
-                    crate::inline::used_line_height(style)
-                };
-                rect.y + style.border.top + style.padding.top + (line_height - font_height) / 2.0
+            let fsize = style.font_size.unwrap_or(16.0);
+            let font_height = laid.text_engine.font_box_height_for_size(style, fsize);
+            let line_height = if single_line {
+                (rect.height - style.border.top - style.border.bottom
+                    - style.padding.top - style.padding.bottom).max(0.0)
+            } else {
+                laid.text_engine.selected_line_height(style)
             };
+            let text_y = rect.y + style.border.top + style.padding.top + (line_height - font_height) / 2.0;
             // A text `<input>`'s value is not a DOM text node either, so it
             // needs painting from its live state, falling back to the attribute.
             // Without this the
@@ -5907,7 +5930,6 @@ fn paint_laid_dom_scrolled(
             if has_value && name.local.as_ref() == "input" {
                 if let Some(value) = value {
                     if !value.is_empty() {
-                        let fsize = style.font_size.unwrap_or(16.0);
                         let color = style.color.unwrap_or([0, 0, 0, 255]);
                         let masked;
                         let shown = if input_type
@@ -5919,17 +5941,15 @@ fn paint_laid_dom_scrolled(
                             value
                         };
                         if color[3] != 0 {
-                            draw_text(
+                            laid.text_engine.paint_direct_text(
                                 &mut pixmap,
                                 shown,
                                 text_x,
-                                text_y(fsize),
+                                text_y,
                                 color,
                                 fsize,
-                                crate::style::used_font_weight(style) >= 600,
-                                style.font_family.as_deref(),
-                                style.letter_spacing.unwrap_or(0.0),
-                                style.word_spacing.unwrap_or(0.0),
+                                Some(style),
+                                false,
                                 Some(text_clip),
                                 element_clip_mask,
                                 raster_scale,
@@ -5941,7 +5961,6 @@ fn paint_laid_dom_scrolled(
             if !has_value {
                 if let Some(placeholder) = node.get_attribute("placeholder") {
                     if !placeholder.is_empty() {
-                        let fsize = style.font_size.unwrap_or(16.0);
                         let placeholder_style = style.placeholder_pseudo.as_deref();
                         let mut color = placeholder_style
                             .and_then(|pseudo| pseudo.color)
@@ -5952,17 +5971,15 @@ fn paint_laid_dom_scrolled(
                             .clamp(0.0, 1.0);
                         color[3] = ((color[3] as f32) * opacity).round() as u8;
                         if color[3] != 0 {
-                            draw_text(
+                            laid.text_engine.paint_direct_text(
                                 &mut pixmap,
                                 placeholder,
                                 text_x,
-                                text_y(fsize),
+                                text_y,
                                 color,
                                 fsize,
-                                crate::style::used_font_weight(style) >= 600,
-                                style.font_family.as_deref(),
-                                style.letter_spacing.unwrap_or(0.0),
-                                style.word_spacing.unwrap_or(0.0),
+                                Some(style),
+                                false,
                                 Some(text_clip),
                                 element_clip_mask,
                                 raster_scale,
@@ -7870,25 +7887,15 @@ fn clip_text_fill_color(style: &crate::LayoutStyle) -> Option<[u8; 4]> {
 fn paint_text_node(
     tree: &DomTree,
     nid: obscura_dom::tree::NodeId,
-    laid: &crate::DomLayout,
+    laid: &mut crate::DomLayout,
     scroll_state: &ScrollPaintState,
     pixmap: &mut Pixmap,
     raster_scale: f32,
 ) -> Option<()> {
-    let runs = laid.text_runs.get(&nid)?;
     let parent = crate::dom::rendered_parent(tree, nid)?;
-    let style = laid.styles.get(&parent)?;
-    if style.effectively_invisible {
+    if laid.styles.get(&parent)?.effectively_invisible {
         return Some(());
     }
-    let color =
-        clip_text_fill_color(style).unwrap_or_else(|| style.color.unwrap_or([0, 0, 0, 255]));
-    let fsize = style.font_size.unwrap_or(16.0);
-    let is_bold = crate::style::used_font_weight(style) >= 600;
-    // A text node has no transform of its own, but any transformed element
-    // ancestor offsets it (the accumulation covers text nodes too). The clip
-    // receives root-scroll/sticky movement without following the descendant's
-    // own transform.
     let (ox, oy) = scroll_state.translation_for(laid, nid);
     let overflow_clip = scroll_state.overflow_clip_for(laid, nid);
     let clip = overflow_clip.as_ref().map(|clip| {
@@ -7903,18 +7910,21 @@ fn paint_text_node(
         )
     });
 
+    let runs = laid.text_runs.get(&nid)?;
+    let style = laid.styles.get(&parent)?;
+    let color =
+        clip_text_fill_color(style).unwrap_or_else(|| style.color.unwrap_or([0, 0, 0, 255]));
+    let fsize = style.font_size.unwrap_or(16.0);
     for (rect, word) in runs {
-        draw_text(
+        laid.text_engine.paint_direct_text(
             pixmap,
             word,
             rect.x + ox,
             rect.y + oy,
             color,
             fsize,
-            is_bold,
-            style.font_family.as_deref(),
-            style.letter_spacing.unwrap_or(0.0),
-            style.word_spacing.unwrap_or(0.0),
+            Some(style),
+            false,
             clip,
             clip_mask.as_ref(),
             raster_scale,
@@ -7948,118 +7958,6 @@ pub fn measure_text(text: &str, size: f32, is_bold: bool, family: Option<&str>) 
         previous = Some(glyph);
     }
     width
-}
-
-fn draw_text(
-    pixmap: &mut Pixmap,
-    text: &str,
-    x: f32,
-    y: f32,
-    color: [u8; 4],
-    size: f32,
-    is_bold: bool,
-    family: Option<&str>,
-    letter_spacing: f32,
-    word_spacing: f32,
-    clip: Option<crate::Rect>,
-    clip_mask: Option<&tiny_skia::Mask>,
-    raster_scale: f32,
-) {
-    // A fully clipped-away run (the common "visually hidden" accessibility
-    // pattern: a 1x1 box with overflow: hidden) paints nothing at all.
-    if let Some(c) = clip {
-        if c.width <= 0.0 || c.height <= 0.0 {
-            return;
-        }
-    }
-    let font = FontRef::try_from_slice(crate::inline::bundled_font_bytes(family, is_bold)).unwrap();
-    let scale = native_font_scale(&font, size * raster_scale);
-    let scaled_font = font.as_scaled(scale);
-    let mut caret = ab_glyph::point(x * raster_scale, y * raster_scale + scaled_font.ascent());
-
-    let width = pixmap.width() as i32;
-    let height = pixmap.height() as i32;
-    let clip_bounds = clip.map(|c| {
-        (
-            c.x * raster_scale,
-            c.y * raster_scale,
-            (c.x + c.width) * raster_scale,
-            (c.y + c.height) * raster_scale,
-        )
-    });
-    let pixels = pixmap.pixels_mut();
-    let (r, g, b, a_full) = (color[0], color[1], color[2], color[3]);
-
-    let mut previous = None;
-    for c in text.chars() {
-        if c.is_control() {
-            continue;
-        }
-        let glyph_id = font.glyph_id(c);
-        if let Some(previous) = previous {
-            caret.x += scaled_font.kern(previous, glyph_id);
-        }
-        let glyph = glyph_id.with_scale_and_position(scale, caret);
-        if let Some(outlined) = font.outline_glyph(glyph) {
-            let bounds = outlined.px_bounds();
-            outlined.draw(|gx, gy, c| {
-                let px = (bounds.min.x + gx as f32) as i32;
-                let py = (bounds.min.y + gy as f32) as i32;
-                if let Some((cx0, cy0, cx1, cy1)) = clip_bounds {
-                    if (px as f32) < cx0
-                        || (px as f32) >= cx1
-                        || (py as f32) < cy0
-                        || (py as f32) >= cy1
-                    {
-                        return;
-                    }
-                }
-                if px >= 0 && px < width && py >= 0 && py < height {
-                    let alpha = (a_full as f32 * c) as u8;
-                    if alpha > 0 {
-                        let idx = (py * width + px) as usize;
-                        let mask_alpha = clip_mask
-                            .and_then(|mask| mask.data().get(idx))
-                            .copied()
-                            .unwrap_or(255) as u32;
-                        let alpha = alpha as u32 * mask_alpha / 255;
-                        if alpha == 0 {
-                            return;
-                        }
-                        let dst = pixels[idx];
-
-                        let src_a = alpha;
-                        let src_r = (r as u32 * src_a) / 255;
-                        let src_g = (g as u32 * src_a) / 255;
-                        let src_b = (b as u32 * src_a) / 255;
-
-                        let dst_a = dst.alpha() as u32;
-                        let out_a = src_a + (dst_a * (255 - src_a) / 255);
-
-                        if out_a > 0 {
-                            let out_r = src_r + (dst.red() as u32 * (255 - src_a) / 255);
-                            let out_g = src_g + (dst.green() as u32 * (255 - src_a) / 255);
-                            let out_b = src_b + (dst.blue() as u32 * (255 - src_a) / 255);
-
-                            pixels[idx] = tiny_skia::PremultipliedColorU8::from_rgba(
-                                out_r as u8,
-                                out_g as u8,
-                                out_b as u8,
-                                out_a as u8,
-                            )
-                            .unwrap_or_else(|| {
-                                tiny_skia::PremultipliedColorU8::from_rgba(0, 0, 0, 0).unwrap()
-                            });
-                        }
-                    }
-                }
-            });
-        }
-        caret.x += scaled_font.h_advance(glyph_id)
-            + letter_spacing * raster_scale
-            + if matches!(c, ' ' | '\u{00a0}') { word_spacing * raster_scale } else { 0.0 };
-        previous = Some(glyph_id);
-    }
 }
 
 /// Resolve `src` (a `data:` URI, or an absolute/relative URL against
@@ -9619,6 +9517,24 @@ fn premultiplied(color: [u8; 4]) -> tiny_skia::PremultipliedColorU8 {
     })
 }
 
+/// Decode bounded raster texture pixels without premultiplication or external resources.
+pub fn image_rgba8(bytes: &[u8], max_bytes: usize) -> Option<(u32, u32, Vec<u8>)> {
+    let (width, height) = image_dimensions(bytes)?;
+    let len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if width == 0 || height == 0 || width > 4096 || height > 4096 || len > max_bytes {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some((max_bytes as u64).saturating_mul(4));
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?.to_rgba8();
+    if decoded.dimensions() != (width, height) { return None; }
+    Some((width, height, decoded.into_raw()))
+}
+
 fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -10694,19 +10610,23 @@ fn paint_canvas_surface(
         return false;
     }
 
-    // Canvas ImageData is straight-alpha RGBA; tiny-skia consumes
-    // premultiplied RGBA. Convert once per actual canvas paint while borrowing
-    // the live V8 backing directly—there is no JS-to-Rust surface copy on each
-    // Canvas2D operation.
-    let mut premultiplied = surface.rgba.to_vec();
-    for pixel in premultiplied.chunks_exact_mut(4) {
-        let alpha = pixel[3] as u32;
-        pixel[0] = ((pixel[0] as u32 * alpha + 127) / 255) as u8;
-        pixel[1] = ((pixel[1] as u32 * alpha + 127) / 255) as u8;
-        pixel[2] = ((pixel[2] as u32 * alpha + 127) / 255) as u8;
-    }
+    // Straight-alpha ImageData needs conversion; native premultiplied canvases
+    // can be borrowed directly without losing channels greater than alpha.
+    let mut converted;
+    let pixels = if surface.premultiplied {
+        surface.rgba
+    } else {
+        converted = surface.rgba.to_vec();
+        for pixel in converted.chunks_exact_mut(4) {
+            let alpha = pixel[3] as u32;
+            pixel[0] = ((pixel[0] as u32 * alpha + 127) / 255) as u8;
+            pixel[1] = ((pixel[1] as u32 * alpha + 127) / 255) as u8;
+            pixel[2] = ((pixel[2] as u32 * alpha + 127) / 255) as u8;
+        }
+        converted.as_slice()
+    };
     let Some(content) =
-        tiny_skia::PixmapRef::from_bytes(&premultiplied, surface.width, surface.height)
+        tiny_skia::PixmapRef::from_bytes(pixels, surface.width, surface.height)
     else {
         return false;
     };
@@ -12660,6 +12580,29 @@ mod tests {
                 assert_eq!(prepared.hit_test(&tree, &scroll, x, y), Some(expected),
                     "{placement}, point ({x}, {y})");
             }
+        }
+    }
+
+    #[test]
+    fn premultiplied_canvas_preserves_bright_translucent_channels() {
+        for (premultiplied, rgba, expected) in [
+            (true, [255, 0, 0, 128], [255, 0, 127, 255]),
+            (false, [255, 0, 0, 128], [128, 0, 127, 255]),
+            (true, [64, 0, 0, 128], [64, 0, 127, 255]),
+            (true, [255, 0, 0, 0], [255, 0, 255, 255]),
+        ] {
+            let surface = if premultiplied {
+                CanvasSurface::from_premultiplied_rgba8(1, 1, &rgba)
+            } else {
+                CanvasSurface::from_rgba8(1, 1, &rgba)
+            }.unwrap();
+            let mut output = Pixmap::new(1, 1).unwrap();
+            output.fill(Color::from_rgba8(0, 0, 255, 255));
+            let rect = crate::Rect { x: 0., y: 0., width: 1., height: 1. };
+            assert!(paint_canvas_surface(surface, &rect, &rect, crate::ObjectFit::Fill,
+                crate::ObjectPosition::default(), &mut output,
+                crate::ResolvedBorderRadii::default(), None));
+            assert_eq!(output.data(), expected, "premultiplied={premultiplied}, rgba={rgba:?}");
         }
     }
 
@@ -14848,6 +14791,24 @@ mod tests {
         assert_eq!(metadata.0, PLACEHOLDER);
         assert_eq!(metadata.2, Some((1.0, 1.0)));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn texture_image_decode_is_bounded_straight_rgba_and_cache_only() {
+        let bytes = raster_cache_fixture();
+        assert!(image_rgba8(&bytes, 23).is_none());
+        let (width, height, pixels) = image_rgba8(&bytes, 24).unwrap();
+        assert_eq!((width, height), (2, 3));
+        assert!(pixels.chunks_exact(4).all(|p| p == [20, 40, 60, 127]));
+        assert!(image_rgba8(b"<svg xmlns='http://www.w3.org/2000/svg'/>", 1024).is_none());
+        let mut cache = RenderResourceCache::with_loader_and_limits(
+            |_url: &str| panic!("texture extraction must not fetch"), 4, 4096,
+        );
+        let url = "https://example.test/image.png";
+        assert!(cache.cached_image_bytes(url, ImageRequestProfile::NoCorsInclude).is_none());
+        cache.seed_image_shared(url.into(), ImageRequestProfile::CorsSameOrigin, bytes.clone());
+        assert!(cache.cached_image_bytes(url, ImageRequestProfile::NoCorsInclude).is_none());
+        assert!(Arc::ptr_eq(&bytes, &cache.cached_image_bytes(url, ImageRequestProfile::CorsSameOrigin).unwrap()));
     }
 
     fn raster_cache_fixture() -> Arc<[u8]> {
@@ -20837,5 +20798,310 @@ mod tests {
         assert_eq!(at_end.layout.styles[&overlay].visibility_hidden, Some(true));
         assert!(at_end.layout.styles[&overlay].effectively_invisible);
         assert!(!at_end.has_active_css_animations());
+    }
+
+    fn synthetic_square_ttf(family_name: &str, codepoints: &[u16]) -> Vec<u8> {
+        let mut tables: Vec<(&[u8; 4], Vec<u8>)> = Vec::new();
+        let push_u16 = |buf: &mut Vec<u8>, v: u16| buf.extend_from_slice(&v.to_be_bytes());
+        let push_i16 = |buf: &mut Vec<u8>, v: i16| buf.extend_from_slice(&v.to_be_bytes());
+        let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_be_bytes());
+
+        // OS/2 (version 0, 78 bytes)
+        let mut os2 = vec![0u8; 78];
+        os2[2..4].copy_from_slice(&1000i16.to_be_bytes()); // xAvgCharWidth
+        os2[4..6].copy_from_slice(&400u16.to_be_bytes()); // usWeightClass
+        os2[6..8].copy_from_slice(&5u16.to_be_bytes());   // usWidthClass
+        os2[62..64].copy_from_slice(&0x0040u16.to_be_bytes()); // fsSelection: REGULAR
+        os2[64..66].copy_from_slice(&codepoints[0].to_be_bytes()); // usFirstCharIndex
+        os2[66..68].copy_from_slice(&codepoints[codepoints.len() - 1].to_be_bytes()); // usLastCharIndex
+        os2[68..70].copy_from_slice(&850i16.to_be_bytes());    // sTypoAscender
+        os2[70..72].copy_from_slice(&(-150i16).to_be_bytes()); // sTypoDescender
+        os2[74..76].copy_from_slice(&850u16.to_be_bytes());    // usWinAscent
+        os2[76..78].copy_from_slice(&150u16.to_be_bytes());    // usWinDescent
+        tables.push((b"OS/2", os2));
+
+        // Each codepoint maps to the same square, with a one-em advance.
+        let segments = codepoints.len() as u16 + 1;
+        let search_range = 2 * (1u16 << segments.ilog2());
+        let mut cmap = Vec::new();
+        push_u16(&mut cmap, 0); // version
+        push_u16(&mut cmap, 1); // numTables
+        push_u16(&mut cmap, 3); // platformID (Windows)
+        push_u16(&mut cmap, 1); // encodingID (Unicode BMP)
+        push_u32(&mut cmap, 12); // subtable offset
+        push_u16(&mut cmap, 4); // format
+        push_u16(&mut cmap, 16 + 8 * segments); // length
+        push_u16(&mut cmap, 0); // language
+        push_u16(&mut cmap, 2 * segments); // segCountX2
+        push_u16(&mut cmap, search_range);
+        push_u16(&mut cmap, segments.ilog2() as u16);
+        push_u16(&mut cmap, 2 * segments - search_range);
+        for codepoint in codepoints.iter().copied().chain(std::iter::once(0xFFFF)) {
+            push_u16(&mut cmap, codepoint); // endCode
+        }
+        push_u16(&mut cmap, 0); // reservedPad
+        for codepoint in codepoints.iter().copied().chain(std::iter::once(0xFFFF)) {
+            push_u16(&mut cmap, codepoint); // startCode
+        }
+        for codepoint in codepoints {
+            push_i16(&mut cmap, (1i32 - i32::from(*codepoint)) as i16);
+        }
+        push_i16(&mut cmap, 1); // sentinel idDelta
+        for _ in 0..segments { push_u16(&mut cmap, 0); } // idRangeOffset
+        tables.push((b"cmap", cmap));
+
+        // glyf: glyph 0 empty (.notdef), glyph 1 solid clockwise square [100..900]
+        let mut glyf = Vec::new();
+        push_i16(&mut glyf, 1); // numberOfContours
+        push_i16(&mut glyf, 100);
+        push_i16(&mut glyf, 100);
+        push_i16(&mut glyf, 900);
+        push_i16(&mut glyf, 900);
+        push_u16(&mut glyf, 3); // endPtsOfContours[0]
+        push_u16(&mut glyf, 0); // instructionLength
+        glyf.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]); // on-curve, 16-bit deltas
+        for dx in [100i16, 0, 800, 0] {
+            push_i16(&mut glyf, dx);
+        }
+        for dy in [100i16, 800, 0, -800] {
+            push_i16(&mut glyf, dy);
+        }
+        let glyf_units = (glyf.len() / 2) as u16;
+        tables.push((b"glyf", glyf));
+
+        // head (54 bytes)
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x00010000u32.to_be_bytes());
+        head[4..8].copy_from_slice(&0x00010000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F3CF5u32.to_be_bytes());
+        head[16..18].copy_from_slice(&0x000Bu16.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[40..42].copy_from_slice(&900i16.to_be_bytes());
+        head[42..44].copy_from_slice(&900i16.to_be_bytes());
+        head[46..48].copy_from_slice(&8u16.to_be_bytes());
+        tables.push((b"head", head));
+
+        // hhea (36 bytes)
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x00010000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&850i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-150i16).to_be_bytes());
+        hhea[10..12].copy_from_slice(&1000u16.to_be_bytes());
+        hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
+        tables.push((b"hhea", hhea));
+
+        // hmtx (2 glyphs)
+        let mut hmtx = Vec::new();
+        push_u16(&mut hmtx, 1000);
+        push_i16(&mut hmtx, 0);
+        push_u16(&mut hmtx, 1000);
+        push_i16(&mut hmtx, 100);
+        tables.push((b"hmtx", hmtx));
+
+        // loca (short format, 3 entries)
+        let mut loca = Vec::new();
+        push_u16(&mut loca, 0);
+        push_u16(&mut loca, 0);
+        push_u16(&mut loca, glyf_units);
+        tables.push((b"loca", loca));
+
+        // maxp (32 bytes)
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x00010000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+        maxp[6..8].copy_from_slice(&4u16.to_be_bytes());
+        maxp[8..10].copy_from_slice(&1u16.to_be_bytes());
+        tables.push((b"maxp", maxp));
+
+        // name (family, full name, and PostScript name required by fontdb)
+        let utf16: Vec<u8> = family_name
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let mut name = Vec::new();
+        push_u16(&mut name, 0); // format
+        push_u16(&mut name, 3); // count
+        push_u16(&mut name, 6 + 3 * 12); // stringOffset
+        for name_id in [1u16, 4u16, 6u16] {
+            push_u16(&mut name, 3); // Windows
+            push_u16(&mut name, 1); // Unicode BMP
+            push_u16(&mut name, 0x0409);
+            push_u16(&mut name, name_id);
+            push_u16(&mut name, utf16.len() as u16);
+            push_u16(&mut name, 0);
+        }
+        name.extend_from_slice(&utf16);
+        tables.push((b"name", name));
+
+        // post (version 3.0, 32 bytes)
+        let mut post = vec![0u8; 32];
+        post[0..4].copy_from_slice(&0x00030000u32.to_be_bytes());
+        tables.push((b"post", post));
+
+        // Assemble sfnt header + directory
+        let num_tables = tables.len() as u16;
+        let mut out = Vec::new();
+        push_u32(&mut out, 0x00010000);
+        push_u16(&mut out, num_tables);
+        push_u16(&mut out, 128);
+        push_u16(&mut out, 3);
+        push_u16(&mut out, num_tables * 16 - 128);
+        let dir_start = out.len();
+        out.resize(dir_start + tables.len() * 16, 0);
+
+        for (idx, (tag, mut data)) in tables.into_iter().enumerate() {
+            let unpadded_len = data.len() as u32;
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            let offset = out.len() as u32;
+            let mut sum = 0u32;
+            for chunk in data.chunks_exact(4) {
+                sum = sum.wrapping_add(u32::from_be_bytes(chunk.try_into().unwrap()));
+            }
+            out.extend_from_slice(&data);
+            let rec = dir_start + idx * 16;
+            out[rec..rec + 4].copy_from_slice(tag);
+            out[rec + 4..rec + 8].copy_from_slice(&sum.to_be_bytes());
+            out[rec + 8..rec + 12].copy_from_slice(&offset.to_be_bytes());
+            out[rec + 12..rec + 16].copy_from_slice(&unpadded_len.to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn list_markers_keep_loaded_font_advances_in_the_gutter() {
+        let font = synthetic_square_ttf("WideMarkers", &[46, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 8226]);
+        let tree = parse_html(r#"<!doctype html><style>
+            @font-face { font-family: WideMarkers; src: url(https://assets.test/markers.ttf) }
+            body { margin:0; background:white }
+            ol,ul { margin:0; padding:0 0 0 100px }
+            li { height:32px; padding-left:8px; color:blue; font:20px/32px WideMarkers,monospace }
+            span { color:red }
+            #spaced { letter-spacing:3px }
+            #bold { font-weight:700 }
+            </style><ol><li id=one><span>content</span></li></ol>
+            <ol start=12><li id=two><span>content</span></li></ol>
+            <ol><li id=spaced><span>content</span></li><li id=bold><span>content</span></li></ol>
+            <ul><li id=bullet><span>content</span></li></ul>"#);
+        let mut resources = RenderResourceCache::with_loader(move |url: &str|
+            (url == "https://assets.test/markers.ttf").then(|| font.clone()));
+        let mut prepared = prepare_dom(&tree, (360.0, 200.0), None, &mut resources).unwrap();
+        let scroll = prepared.resolve_scroll_state(&tree, (0.0, 0.0), &HashMap::new());
+        let pixmap = paint_prepared_region_with_scroll(&tree, &mut prepared, &mut resources,
+            &scroll, CaptureRegion::new(0.0, 0.0, 360.0, 200.0, 1.0)).unwrap();
+        for id in ["one", "two", "spaced", "bold", "bullet"] {
+            let li = tree.get_element_by_id(id).unwrap();
+            let span = tree.children(li)[0];
+            let text_left = prepared.document_rect(span).unwrap().x;
+            let rect = prepared.document_rect(li).unwrap();
+            let mut blue_pixels = 0;
+            let mut rightmost = 0;
+            for y in rect.y as u32..(rect.y + rect.height) as u32 {
+                for x in 0..pixmap.width() {
+                    let p = pixmap.pixel(x, y).unwrap();
+                    if p.blue() > 150 && p.red() < 120 && p.green() < 120 {
+                        blue_pixels += 1;
+                        rightmost = rightmost.max(x);
+                    }
+                }
+            }
+            // One-em square glyphs distinguish loaded marker ink from fallback.
+            assert!(blue_pixels > 180, "{id}: loaded marker did not paint: {blue_pixels}");
+            assert!((rightmost as f32) < text_left,
+                "{id}: marker overlaps content: rightmost={rightmost}, text_left={text_left}");
+        }
+    }
+
+    #[test]
+    fn native_controls_use_loaded_font_fallback_for_non_latin_glyphs() {
+        let hanzi_font = synthetic_square_ttf("FixtureHanzi", &[0x4E2D]);
+        let parsed_face = cosmic_text::ttf_parser::Face::parse(&hanzi_font, 0)
+            .expect("synthetic hanzi font must parse");
+        let glyph_id = parsed_face.glyph_index('中').expect("U+4E2D glyph index");
+        assert!(
+            parsed_face.glyph_bounding_box(glyph_id).is_some(),
+            "synthetic hanzi glyph must have non-empty outline"
+        );
+        let render_sample = |with_font: bool| {
+            let font_rule = if with_font {
+                r#"@font-face { font-family: "FixtureHanzi"; src: url("https://assets.test/hanzi.ttf"); }"#
+            } else {
+                ""
+            };
+            let html = format!(
+                r#"<!doctype html><html><meta charset="utf-8"><style>
+                {font_rule}
+                body{{margin:0;background:white;font:24px Arial,"FixtureHanzi",sans-serif}}
+                span,input,textarea,select{{display:block;width:200px;height:40px;
+                padding:4px 8px;border:0;margin:0;font:24px Arial,"FixtureHanzi",sans-serif;
+                line-height:32px;background:white;color:blue}}
+                input::placeholder,textarea::placeholder{{color:blue;opacity:1}}
+                </style>
+                <span id=ref>中</span>
+                <input id=val value="中">
+                <input id=ph placeholder="中">
+                <textarea id=ta placeholder="中"></textarea>
+                <select id=sel><option>中</option></select>
+                </html>"#
+            );
+            let tree = parse_html(&html);
+            let font_bytes = hanzi_font.clone();
+            let mut resources = RenderResourceCache::with_loader(move |url: &str| {
+                (with_font && url == "https://assets.test/hanzi.ttf")
+                    .then(|| font_bytes.clone())
+            });
+            let mut prepared = prepare_dom(&tree, (240.0, 240.0), None, &mut resources).unwrap();
+            let scroll = prepared.resolve_scroll_state(&tree, (0.0, 0.0), &HashMap::new());
+            let pixmap = paint_prepared_region_with_scroll(
+                &tree,
+                &mut prepared,
+                &mut resources,
+                &scroll,
+                CaptureRegion::new(0.0, 0.0, 240.0, 240.0, 1.0),
+            )
+            .unwrap();
+            let ids = ["ref", "val", "ph", "ta", "sel"];
+            ids.into_iter()
+                .map(|id| {
+                    let node = tree.get_element_by_id(id).unwrap();
+                    let rect = prepared.document_rect(node).unwrap();
+                    let max_x = ((rect.x + rect.width - 24.0) as u32).min(pixmap.width());
+                    let min_x = (rect.x.max(0.0)) as u32;
+                    let min_y = (rect.y.max(0.0)) as u32;
+                    let max_y = ((rect.y + rect.height) as u32).min(pixmap.height());
+                    let mut count = 0usize;
+                    for y in min_y..max_y {
+                        for x in min_x..max_x {
+                            let p = pixmap.pixel(x, y).unwrap();
+                            if p.blue() > 150 && p.red() < 120 && p.green() < 120 {
+                                count += 1;
+                            }
+                        }
+                    }
+                    (id, count)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let without_font = render_sample(false);
+        let with_font = render_sample(true);
+        let ref_with = with_font[0].1;
+        let ref_without = without_font[0].1;
+        assert!(
+            ref_with > ref_without + 150,
+            "reference span must paint filled hanzi square over missing-glyph fallback: with={ref_with}, without={ref_without}"
+        );
+
+        for ((id, no_font_px), (_, font_px)) in without_font.iter().zip(with_font.iter()).skip(1) {
+            assert!(
+                *font_px > *no_font_px + 150,
+                "{id} did not use loaded CJK fallback font: with={font_px}, without={no_font_px}"
+            );
+            assert!(
+                font_px.abs_diff(ref_with) <= 80,
+                "{id} glyph coverage diverged from shaped inline span: {font_px} vs {ref_with}"
+            );
+        }
     }
 }

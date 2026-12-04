@@ -66,7 +66,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang libclang-dev llvm-dev
+          sudo apt-get install -y cmake clang libclang-dev llvm-dev bubblewrap
 
       - name: Configure libclang (macOS)
         if: runner.os == 'macOS'
@@ -113,6 +113,30 @@ jobs:
           else
             cp "$BIN_DIR/obscura" "$BIN_DIR/obscura-worker" dist/no-render-stealth/
           fi
+
+      - name: Build experimental WebGL release
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          cargo build --profile release-dist --target ${{ matrix.target }} -p obscura-cli --bins --features render,stealth,native-webgl
+          cargo build --profile release-dist --target ${{ matrix.target }} -p obscura-webgl --bin obscura-webgl-helper
+
+      - name: Stage experimental WebGL release
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/obscura-webgl-browsers
+        run: |
+          set -euo pipefail
+          npx --yes playwright@1.59.1 install --only-shell chromium
+          runtime="$PLAYWRIGHT_BROWSERS_PATH/chromium_headless_shell-1217/chrome-headless-shell-linux64"
+          (cd "$runtime" && sha256sum -c "$GITHUB_WORKSPACE/scripts/ci/webgl-runtime-x86_64.sha256")
+          mkdir -p dist/webgl-preview/runtime
+          bin_dir=target/${{ matrix.target }}/release-dist
+          cp "$bin_dir/obscura" "$bin_dir/obscura-worker" "$bin_dir/obscura-webgl-helper" dist/webgl-preview/
+          cp "$runtime/libEGL.so" "$runtime/libGLESv2.so" "$runtime/libvulkan.so.1" \
+             "$runtime/libvk_swiftshader.so" "$runtime/vk_swiftshader_icd.json" dist/webgl-preview/runtime/
+          cp "$runtime/LICENSE.headless_shell" dist/webgl-preview/
+          cp docs/WebGL-preview.md dist/webgl-preview/README.md
 
       - name: Build render-enabled release binary
         run: cargo build --profile release-dist --target ${{ matrix.target }} -p obscura-cli --bins --features render
@@ -179,6 +203,23 @@ jobs:
           tar czf ${{ matrix.name }}-no-render.tar.gz -C dist/no-render obscura obscura-worker
           tar czf ${{ matrix.name }}-no-render-stealth.tar.gz -C dist/no-render-stealth obscura obscura-worker
 
+      - name: Package and smoke test experimental WebGL (Linux x86-64)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=${{ matrix.name }}-webgl-preview.tar.gz
+          tar czf "$archive" -C dist/webgl-preview \
+            obscura obscura-worker obscura-webgl-helper runtime LICENSE.headless_shell README.md
+          extract="$(mktemp -d)"
+          tar xzf "$archive" -C "$extract"
+          output="$(OBSCURA_WEBGL_ENABLE=1 \
+            OBSCURA_WEBGL_HELPER="$extract/obscura-webgl-helper" \
+            OBSCURA_WEBGL_RUNTIME_DIR="$extract/runtime" \
+            "$extract/obscura" fetch 'data:text/html,<canvas></canvas>' \
+              --eval '(function(){ const gl=document.querySelector("canvas").getContext("webgl"); if (!gl) return null; gl.clearColor(1,0,0,1); gl.clear(gl.COLOR_BUFFER_BIT); const p=new Uint8Array(4); gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,p); const offscreen=new OffscreenCanvas(1,1); return [Array.from(p),offscreen.getContext("webgl")===null,offscreen.getContext("2d")!==null]; })()')"
+          test "$(printf '%s\n' "$output" | tail -n 1)" = '[[255,0,0,255],true,true]'
+
       - name: Package and verify Windows runtime dependencies
         if: runner.os == 'Windows'
         shell: pwsh
@@ -198,6 +239,7 @@ jobs:
             ${{ matrix.name }}-stealth.tar.gz
             ${{ matrix.name }}-no-render.tar.gz
             ${{ matrix.name }}-no-render-stealth.tar.gz
+            ${{ matrix.name }}-webgl-preview.tar.gz
             ${{ matrix.name }}.zip
             ${{ matrix.name }}-stealth.zip
             ${{ matrix.name }}-no-render.zip
@@ -332,6 +374,13 @@ jobs:
           pattern: release-*
           path: dist
           merge-multiple: true
+
+      # Lets users verify a download with `sha256sum -c SHA256SUMS`.
+      - name: Write checksums
+        working-directory: dist
+        run: |
+          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" SHA256SUMS
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2

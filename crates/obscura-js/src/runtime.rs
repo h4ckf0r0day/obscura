@@ -17,6 +17,9 @@ pub use deno_core::v8::IsolateHandle;
 
 use crate::import_map::ImportMap;
 use crate::module_loader::{ModuleLoadActivity, ObscuraModuleLoader};
+#[cfg(all(feature = "native-webgl", target_os = "linux"))]
+#[path = "native_canvas.rs"]
+pub(crate) mod native_canvas;
 #[cfg(all(test, feature = "render"))]
 use crate::ops::ensure_prepared_render;
 use crate::ops::{
@@ -35,6 +38,14 @@ struct RuntimeCanvasSurfaceSource<'a>(&'a HashMap<NodeId, crate::ops::CanvasBack
 impl obscura_render::CanvasSurfaceSource for RuntimeCanvasSurfaceSource<'_> {
     fn surface(&self, node: NodeId) -> Option<obscura_render::CanvasSurface<'_>> {
         let surface = self.0.get(&node)?;
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        if let crate::ops::CanvasPixels::Native { composited, presentation, .. } = &surface.pixels {
+            composited.set(true);
+            if matches!(presentation, Some((true, _, _))) {
+                return obscura_render::CanvasSurface::from_premultiplied_rgba8(
+                    surface.width, surface.height, surface.pixels.as_ref());
+            }
+        }
         obscura_render::CanvasSurface::from_rgba8(
             surface.width,
             surface.height,
@@ -596,6 +607,11 @@ impl Drop for EnteredRuntime<'_> {
 
 impl Drop for ObscuraJsRuntime {
     fn drop(&mut self) {
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        {
+            self.state.borrow_mut().discard_native_canvases();
+            self.realm_states().borrow().discard_native_canvases();
+        }
         // Background render-resource loads belong to this runtime's document;
         // a dropped JoinHandle would only detach them (the page also calls
         // `abandon_render_resources`, a directly embedded runtime may not).
@@ -670,7 +686,7 @@ impl ObscuraJsRuntime {
         }
         for (context, notices) in deliveries {
             let script = format!("globalThis.__obscura_poll_indexeddb({});", serde_json::json!(notices));
-            if let Err(error) = self.eval_in_realm(&context, &script) {
+            if let Err(error) = self.eval_in_realm(&context, &script, true) {
                 tracing::warn!("IndexedDB notification failed: {error}");
             }
         }
@@ -1018,12 +1034,13 @@ impl ObscuraJsRuntime {
         copied > 0
     }
 
-    /// Runs `source` inside `realm` and returns its value as a string. Errors
-    /// come back as `Err(message)`.
+    /// Runs `source` inside `realm`, optionally stringifying its completion.
+    /// Errors come back as `Err(message)`.
     pub(crate) fn eval_in_realm(
         &mut self,
         realm: &deno_core::v8::Global<deno_core::v8::Context>,
         source: &str,
+        stringify_result: bool,
     ) -> Result<String, String> {
         use deno_core::v8;
 
@@ -1040,7 +1057,8 @@ impl ObscuraJsRuntime {
             None => return Err(exception_text(tc_scope)),
         };
         match script.run(tc_scope) {
-            Some(value) => Ok(value.to_rust_string_lossy(tc_scope)),
+            Some(value) if stringify_result => Ok(value.to_rust_string_lossy(tc_scope)),
+            Some(_) => Ok(String::new()),
             None => Err(exception_text(tc_scope)),
         }
     }
@@ -1400,6 +1418,8 @@ impl ObscuraJsRuntime {
             gs.pending_style_mutations.clear();
             let render_resources = crate::ops::fresh_render_resources(&gs);
             gs.render_resources = render_resources;
+            #[cfg(feature = "native-webgl")]
+            gs.webgl_image_provenance.clear();
             gs.render_image_in_flight.clear();
             for task in gs.render_resource_tasks.drain(..) {
                 task.abort();
@@ -1764,7 +1784,7 @@ impl ObscuraJsRuntime {
         let script = "globalThis.__obscura_update_media_preferences();";
         let _ = self.execute_runtime_script("<media-preferences>", script.into());
         for (context, _) in realms {
-            let _ = self.eval_in_realm(&context, script);
+            let _ = self.eval_in_realm(&context, script, true);
         }
     }
 
@@ -1975,6 +1995,8 @@ impl ObscuraJsRuntime {
         base_url: Option<&str>,
         surface_color: [u8; 4],
     ) -> Option<Vec<u8>> {
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
         let effective_base = document_base_url(&state);
         if viewport != state.viewport || base_url != effective_base.as_deref() {
@@ -2050,6 +2072,8 @@ impl ObscuraJsRuntime {
         region: obscura_render::CaptureRegion,
         surface_color: [u8; 4],
     ) -> Result<obscura_render::Pixmap, obscura_render::CaptureError> {
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
             ensure_resolved_scroll(state).ok_or(obscura_render::CaptureError::PaintFailed)?;
@@ -2088,6 +2112,8 @@ impl ObscuraJsRuntime {
         region: obscura_render::CaptureRegion,
         paint_backgrounds: bool,
     ) -> Result<Vec<u8>, obscura_render::CaptureError> {
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
             ensure_resolved_scroll(state).ok_or(obscura_render::CaptureError::PaintFailed)?;
@@ -2129,6 +2155,8 @@ impl ObscuraJsRuntime {
         root_scroll: (f32, f32),
         paint_backgrounds: bool,
     ) -> Result<Vec<u8>, obscura_render::CaptureError> {
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
             ensure_resolved_scroll(state).ok_or(obscura_render::CaptureError::PaintFailed)?;
@@ -4352,6 +4380,8 @@ impl ObscuraJsRuntime {
             state.pending_style_mutations.clear();
             let render_resources = crate::ops::fresh_render_resources(&state);
             state.render_resources = render_resources;
+            #[cfg(feature = "native-webgl")]
+            state.webgl_image_provenance.clear();
             for task in state.render_resource_tasks.drain(..) {
                 task.abort();
             }
@@ -5994,8 +6024,14 @@ mod tests {
 
     #[test]
     fn bootstrap_source_uses_ascii_snapshot_storage() {
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        let native_webgl = include_str!("../js/webgl.js");
+        #[cfg(not(all(feature = "native-webgl", target_os = "linux")))]
+        let native_webgl = "";
+        let native_webgl = native_webgl.replace("/* NATIVE_FUNCTION_INTRINSIC */", "");
         let source = include_str!("../js/bootstrap.js")
-            .replace("/* INDEXED_DB */", include_str!("../js/indexed_db.js"));
+            .replace("/* INDEXED_DB */", include_str!("../js/indexed_db.js"))
+            .replace("/* NATIVE_WEBGL */", &native_webgl);
         assert!(source.is_ascii(), "use Unicode escapes in bootstrap literals so source can be shared");
         if cfg!(obscura_external_bootstrap) {
             assert_eq!(super::SNAPSHOT.windows(source.len())
@@ -6988,6 +7024,63 @@ mod tests {
         })()"#).unwrap(), serde_json::json!([
             [true, 1, true], [true, 1, true], [true, 2, true], [true, 2, true]
         ]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn legacy_caret_ranges_rescope_open_and_closed_shadow_content() {
+        let mut rt = setup_runtime("<style>body{margin:0;font:20px/24px monospace}#context{position:fixed;left:0;top:0}#host{display:block;width:200px;height:24px}</style><div id='context'><i></i><div id='host'></div></div>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const context = document.getElementById('context');
+            let host = document.getElementById('host');
+            const result = [];
+            for (const mode of ['open', 'closed']) {
+                if (mode === 'closed') {
+                    const replacement = document.createElement('div'); replacement.id = 'host';
+                    host.replaceWith(replacement); host = replacement;
+                }
+                const root = host.attachShadow({mode});
+                for (const html of [
+                    '<span style="position:relative;z-index:2;display:inline-block">ABCD</span>',
+                    '<input value="ABCD" style="position:relative;z-index:2;border:0;padding:0;font:20px/24px monospace;width:200px;height:24px">',
+                ]) {
+                    root.innerHTML = html;
+                    const range = document.caretRangeFromPoint(1,12);
+                    const position = document.caretPositionFromPoint(1,12);
+                    const allowed = document.caretPositionFromPoint(1,12,{shadowRoots:[root]});
+                    result.push(range.startContainer === context && range.startOffset === 1 && range.collapsed,
+                        position.offsetNode === context && position.offset === 1,
+                        allowed.offsetNode.getRootNode() === root);
+                }
+            }
+            return result;
+        })()"#).unwrap(), serde_json::json!([
+            true, true, true, true, true, true, true, true, true, true, true, true
+        ]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn legacy_caret_ranges_rescope_nested_roots_without_hiding_slotted_text() {
+        let mut rt = setup_runtime("<style>body{margin:0;font:20px/24px monospace}#context{position:fixed;left:0;top:0}#host{display:block;width:200px;height:24px}</style><div id='context'><div id='host'></div></div>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const context = document.getElementById('context'), host = document.getElementById('host');
+            const outer = host.attachShadow({mode:'open'});
+            outer.innerHTML = '<i></i><div id=nested style="position:relative;z-index:1;width:200px;height:24px"></div>';
+            const inner = outer.getElementById('nested').attachShadow({mode:'closed'});
+            inner.innerHTML = '<span style="position:relative;z-index:2;display:inline-block">ABCD</span>';
+            const range = document.caretRangeFromPoint(1,12);
+            const position = document.caretPositionFromPoint(1,12,{shadowRoots:[outer]});
+            const allowed = document.caretPositionFromPoint(1,12,{shadowRoots:[inner]});
+            const result = [range.startContainer === context && range.startOffset === 0 && range.collapsed,
+                position.offsetNode === outer && position.offset === 1,
+                allowed.offsetNode === inner.querySelector('span').firstChild];
+            outer.innerHTML = '<slot></slot>';
+            host.innerHTML = '<span style="position:relative;z-index:2;display:inline-block">LIGHT</span>';
+            const light = document.caretRangeFromPoint(1,12);
+            result.push(light.startContainer === host.firstChild.firstChild && light.collapsed);
+            return result;
+        })()"#).unwrap(), serde_json::json!([true, true, true, true]));
     }
 
     #[cfg(feature = "render")]
@@ -8037,6 +8130,39 @@ mod tests {
                 "portCount": 0,
             })
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn window_self_post_transfers_port_without_reusing_sender_wrapper() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script("window-port-transfer", r#"
+            globalThis.__portTransfer = { delivered: false };
+            const channel = new MessageChannel();
+            channel.port1.onmessage = event => { __portTransfer.reply = event.data; };
+            channel.port1.postMessage('queued');
+            addEventListener('message', event => {
+                __portTransfer.delivered = true;
+                __portTransfer.portCount = event.ports.length;
+                __portTransfer.newWrapper = event.ports[0] !== channel.port2;
+                __portTransfer.instance = event.ports[0] instanceof MessagePort;
+                event.ports[0].onmessage = message => { __portTransfer.queued = message.data; };
+                event.ports[0].postMessage('reply');
+            });
+            postMessage('hello', '*', [channel.port2]);
+            channel.port2.postMessage('ignored');
+            try { postMessage('again', '*', [channel.port2]); }
+            catch (error) { __portTransfer.secondError = error.name; }
+        "#).unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(rt.evaluate("__portTransfer").unwrap(), serde_json::json!({
+            "delivered": true,
+            "portCount": 1,
+            "newWrapper": true,
+            "instance": true,
+            "reply": "reply",
+            "queued": "queued",
+            "secondError": "DataCloneError",
+        }));
     }
 
     #[tokio::test(flavor = "current_thread")]

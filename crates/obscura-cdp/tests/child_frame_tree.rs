@@ -21,7 +21,7 @@ async fn serve() -> String {
                 let read = socket.read(&mut buf).await.unwrap_or(0);
                 let request = String::from_utf8_lossy(&buf[..read]).to_string();
                 let body = if request.starts_with("GET /child.html ") {
-                    "<html><body><h2>Child heading</h2><iframe src=\"/grandchild.html\"></iframe></body></html>"
+                    "<html><body><h2>Child heading</h2><input id=u><iframe src=\"/grandchild.html\"></iframe></body></html>"
                 } else if request.starts_with("GET /grandchild.html ") {
                     "<html><body><p>deep</p></body></html>"
                 } else {
@@ -88,6 +88,26 @@ async fn attached_session(ctx: &mut CdpContext) -> String {
         .as_str()
         .expect("no sessionId")
         .to_string()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn call_function_on_child_input_keeps_its_focus_state() {
+    std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+    let url = serve().await;
+    let mut ctx = CdpContext::new();
+    let session = attached_session(&mut ctx).await;
+    cdp(&mut ctx, 1, "Page.navigate", json!({"url":url}), &session).await;
+    let input = cdp(&mut ctx, 2, "Runtime.evaluate", json!({
+        "expression": "document.querySelector('iframe').contentDocument.querySelector('#u')",
+    }), &session).await;
+    let result = cdp(&mut ctx, 3, "Runtime.callFunctionOn", json!({
+        "objectId": input["result"]["objectId"],
+        "functionDeclaration": "function() { this.focus(); return {active: this.ownerDocument.activeElement.tagName, focused: this.matches(':focus')}; }",
+        "returnByValue": true,
+    }), &session).await;
+    assert_eq!(result["result"]["value"], json!({
+        "active": "INPUT", "focused": true,
+    }), "{result}");
 }
 
 fn iframe_node(root: &Value) -> Option<&Value> {

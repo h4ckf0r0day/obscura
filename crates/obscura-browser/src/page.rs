@@ -1429,9 +1429,10 @@ impl Page {
             if message.target_frame_id == 0 {
                 let Some(js) = self.js.as_mut() else { continue };
                 let script = format!(
-                    "globalThis.__obscura_deliverMessage({escaped_data}, {escaped_origin}, {}, {escaped_target_origin}, {});",
+                    "globalThis.__obscura_deliverMessage({escaped_data}, {escaped_origin}, {}, {escaped_target_origin}, {}, {});",
                     message.source_frame_id,
                     message.source_context_id.map_or(-1i64, i64::from),
+                    message.port_transfer_id,
                 );
                 if let Err(error) = js.execute_script("<frame-message>", &script) {
                     tracing::debug!("message to the page failed: {error}");
@@ -2363,8 +2364,9 @@ impl Page {
             .collect()
     }
 
+    #[cfg(test)]
     async fn execute_scripts(&mut self) {
-        self.execute_scripts_with_module_budget(None).await;
+        self.execute_scripts_with_module_budget(None, None).await;
     }
 
     /// Drive a selected script queue until it empties or the shared parser
@@ -2444,7 +2446,7 @@ impl Page {
         .await
     }
 
-    async fn execute_scripts_with_module_budget(&mut self, module_budget_override: Option<u64>) {
+    async fn execute_scripts_with_module_budget(&mut self, module_budget_override: Option<u64>, navigation_deadline: Option<tokio::time::Instant>) {
         let scripts_started = std::time::Instant::now();
         tracing::info!(
             "execute_scripts called, js runtime exists: {}",
@@ -2467,8 +2469,14 @@ impl Page {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(30_000);
-        let script_deadline =
-            tokio::time::Instant::now() + tokio::time::Duration::from_millis(script_deadline_ms);
+        // When the navigation has an overall deadline, cap the script budget to
+        // the remaining time so `--timeout N` bounds script execution too (#1696).
+        let script_started_at = tokio::time::Instant::now();
+        let script_budget = std::time::Duration::from_millis(script_deadline_ms);
+        let script_budget = navigation_deadline.map_or(script_budget, |nav_deadline|
+            script_budget.min(nav_deadline.saturating_duration_since(script_started_at)));
+        let script_deadline_ms = script_budget.as_millis() as u64;
+        let script_deadline = script_started_at + script_budget;
 
         // Hard backstop over the WHOLE script-execution phase. Inline scripts
         // run back-to-back with no await between them, so neither the soft
@@ -2479,7 +2487,7 @@ impl Page {
         let exec_wd = self
             .js
             .as_mut()
-            .map(|js| js.arm_watchdog(std::time::Duration::from_millis(script_deadline_ms + 1000)));
+            .map(|js| js.arm_watchdog(script_budget + std::time::Duration::from_secs(1)));
 
         #[derive(Debug, Clone, Copy)]
         enum ScriptKind {
@@ -4028,7 +4036,14 @@ impl Page {
         // listeners never registered, frameworks never bootstrapped,
         // page.click() handlers were no-ops. Now scripts run regardless
         // of waitUntil and DCL means "DOM parsed AND scripts executed".
-        self.execute_scripts().await;
+        self.execute_scripts_with_module_budget(None, Some(deadline)).await;
+        // A terminated synchronous V8 script can return without yielding to Tokio's timeout.
+        if tokio::time::Instant::now() >= deadline {
+            self.lifecycle = LifecycleState::Failed;
+            return Err(PageError::NetworkError(format!(
+                "navigation exceeded {}ms deadline", duration_millis_u64(self.navigation_timeout())
+            )));
+        }
         // The document's own scripts are the common source of storage writes,
         // so the profile is flushed once they have run, not before.
         self.context.save_local_storage();
@@ -8408,6 +8423,29 @@ mod tests {
         })()"#).unwrap().as_f64(), Some(7.0), "existing parent frames see updated initialization scripts");
     }
 
+    #[test]
+    fn document_close_completes_written_blank_iframe_before_returning() {
+        let mut page = import_map_test_page("written-blank-frame", "https://parent.test", "<body></body>");
+        assert_eq!(page.evaluate_script(r#"(() => {
+            const loads = [];
+            const frame = document.createElement('iframe');
+            frame.onload = () => loads.push([
+                frame.contentDocument.getElementById('x')?.textContent ?? null,
+                frame.contentDocument.readyState,
+            ]);
+            document.body.appendChild(frame);
+            const child = frame.contentDocument;
+            child.open();
+            child.write('<div id="x">ok</div>');
+            child.close();
+            child.close();
+            return [loads, child.readyState, frame.contentDocument === child,
+                child.getElementById('x')?.textContent];
+        })()"#).unwrap(), serde_json::json!([
+            [[null, "complete"], ["ok", "complete"]], "complete", true, "ok"
+        ]));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn iframe_srcdoc_loads_parser_and_inserted_documents_in_their_own_realms() {
         let mut page = import_map_test_page("srcdoc", "https://parent.test",
@@ -9436,9 +9474,24 @@ mod tests {
                 </script>
             </head><body></body></html>"#,
         );
-        page.execute_scripts_with_module_budget(None).await;
+        page.execute_scripts_with_module_budget(None, None).await;
         let ran = page.js.as_mut().unwrap().evaluate("globalThis.__ran").unwrap();
         assert_eq!(ran, serde_json::json!(["classic", "dynamic", "module"]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn navigation_deadline_interrupts_a_blocking_inline_script() {
+        let mut page = import_map_test_page(
+            "script-deadline",
+            "http://127.0.0.1:9",
+            "<html><script>const end = Date.now() + 5000; while (Date.now() < end) {}</script></html>",
+        );
+        let started = std::time::Instant::now();
+        page.execute_scripts_with_module_budget(
+            None,
+            Some(tokio::time::Instant::now() + std::time::Duration::from_millis(100)),
+        ).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -9448,7 +9501,7 @@ mod tests {
             "http://127.0.0.1:9",
             r#"<html><body><div id=w><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"></svg></div></body></html>"#,
         );
-        page.execute_scripts_with_module_budget(None).await;
+        page.execute_scripts_with_module_budget(None, None).await;
         let result = page.js.as_mut().unwrap().evaluate(r#"(() => {
             const attr = document.querySelector('svg').attributes[0];
             return [attr.name, attr.localName, attr.prefix, attr.namespaceURI,
@@ -9521,7 +9574,7 @@ mod tests {
                 globalThis.__shared_deadline_completed = true;
             </script></head><body></body></html>"#,
         );
-        page.execute_scripts_with_module_budget(Some(350)).await;
+        page.execute_scripts_with_module_budget(Some(350), None).await;
 
         assert_eq!(
             request_rx
@@ -9587,7 +9640,7 @@ mod tests {
                 </script>
             </head><body></body></html>"#,
         );
-        page.execute_scripts_with_module_budget(Some(300)).await;
+        page.execute_scripts_with_module_budget(Some(300), None).await;
 
         assert_eq!(
             page.js

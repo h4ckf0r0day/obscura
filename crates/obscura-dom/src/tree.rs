@@ -320,6 +320,7 @@ pub(crate) struct DomTreeInner {
     external_stylesheets: HashMap<NodeId, ExternalStylesheet>,
     external_stylesheet_generation: u64,
     hovered: Option<NodeId>,
+    focused: Option<NodeId>,
     /// Shadow roots are arena nodes with their own child list. They are kept
     /// outside the ordinary parent links so light-tree traversal never crosses
     /// into a shadow tree by accident.
@@ -362,6 +363,7 @@ impl DomTree {
                 external_stylesheets: HashMap::new(),
                 external_stylesheet_generation: 0,
                 hovered: None,
+                focused: None,
                 shadow_roots: HashMap::new(),
                 shadow_roots_by_host: HashMap::new(),
                 allow_declarative_shadow_roots: false,
@@ -559,6 +561,21 @@ impl DomTree {
                 .and_then(|entry| entry.parent);
         }
         false
+    }
+
+    pub fn set_focused(&self, node: Option<NodeId>) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        let node = node.filter(|id| inner.nodes.get(id.index())
+            .and_then(Option::as_ref).is_some_and(|node| node.connected));
+        if inner.focused == node { return false; }
+        inner.focused = node;
+        true
+    }
+
+    pub fn is_focused(&self, node: NodeId) -> bool {
+        let inner = self.inner.borrow();
+        inner.focused == Some(node) && inner.nodes.get(node.index())
+            .and_then(Option::as_ref).is_some_and(|node| node.connected)
     }
 
     pub fn update_form_control_state(&self, node: NodeId, update: impl FnOnce(&mut FormControlState)) {
@@ -1215,6 +1232,10 @@ impl DomTree {
             .and_then(|entry| entry.as_ref())
             .is_some_and(|node| node.connected)
         {
+            if inner.focused.is_some_and(|focused|
+                Self::ordinary_ancestor(&inner.nodes, node_id, focused)) {
+                inner.focused = None;
+            }
             Self::set_subtree_connected(&mut inner, node_id, false);
         }
 
@@ -1384,6 +1405,20 @@ impl DomTree {
             stack.extend(children.into_iter().rev());
         }
         result
+    }
+
+    /// Find an immediate child without allocating a child-list snapshot.
+    pub fn find_child(&self, parent: NodeId, mut matches: impl FnMut(&Node) -> bool) -> Option<NodeId> {
+        let inner = self.inner.borrow();
+        let mut child = inner.nodes.get(parent.index())?.as_ref()?.first_child;
+        // Keep the same corrupt-sibling backstop as children().
+        for _ in 0..inner.nodes.len() {
+            let id = child?;
+            let node = inner.nodes.get(id.index())?.as_ref()?;
+            if matches(node) { return Some(id); }
+            child = node.next_sibling;
+        }
+        None
     }
 
     pub fn children(&self, node_id: NodeId) -> Vec<NodeId> {
@@ -2450,6 +2485,36 @@ mod tests {
         assert_eq!(sheet.cssom_rules.unwrap()[0].as_ref(), ".own { width: 3px }");
         assert_eq!(sheet.sources.len(), 2);
         assert!(!sheet.origin_clean);
+    }
+
+    #[test]
+    fn find_child_stops_at_the_first_matching_immediate_child() {
+        let tree = DomTree::new();
+        let parent = element(&tree, "div");
+        let text = tree.new_node(NodeData::Text { contents: "before".into() });
+        let first = element(&tree, "span");
+        let last = element(&tree, "b");
+        let nested = element(&tree, "i");
+        for child in [text, first, last] { tree.append_child(parent, child); }
+        tree.append_child(first, nested);
+        let mut visited = 0;
+        assert_eq!(tree.find_child(parent, |node| { visited += 1; node.is_element() }), Some(first));
+        assert_eq!(visited, 2, "matching reads must not walk later siblings or descendants");
+        assert_eq!(tree.find_child(parent, |node| node.as_element().is_some_and(|name| name.local.as_ref() == "i")), None);
+        tree.detach(first);
+        assert_eq!(tree.find_child(parent, Node::is_element), Some(last));
+        assert_eq!(tree.find_child(NodeId::new(u32::MAX), |_| true), None);
+    }
+
+    #[test]
+    fn find_child_bounds_a_corrupted_sibling_cycle() {
+        let tree = DomTree::new();
+        let child = element(&tree, "div");
+        tree.append_child(tree.document(), child);
+        tree.with_node_mut(child, |node| node.next_sibling = Some(child));
+        let mut visited = 0;
+        assert_eq!(tree.find_child(tree.document(), |_| { visited += 1; false }), None);
+        assert_eq!(visited, tree.node_slot_count());
     }
 
     #[test]
