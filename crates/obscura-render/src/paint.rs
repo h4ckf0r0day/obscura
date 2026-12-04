@@ -2453,15 +2453,16 @@ impl PreparedRender {
                 },
             );
         }
+        let authored_border = self.layout.authored_table_borders.get(&id).copied().unwrap_or(style.border);
         for (name, value) in [
             ("padding-top", style.padding.top),
             ("padding-right", style.padding.right),
             ("padding-bottom", style.padding.bottom),
             ("padding-left", style.padding.left),
-            ("border-top-width", style.border.top),
-            ("border-right-width", style.border.right),
-            ("border-bottom-width", style.border.bottom),
-            ("border-left-width", style.border.left),
+            ("border-top-width", authored_border.top),
+            ("border-right-width", authored_border.right),
+            ("border-bottom-width", authored_border.bottom),
+            ("border-left-width", authored_border.left),
         ] {
             out.insert(name, css_px(value));
         }
@@ -3597,10 +3598,7 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
             .collect::<Vec<_>>();
         animation_mutations.as_slice()
     };
-    let retained = RetainedStyleMaps {
-        styles: std::mem::take(&mut previous.layout.styles),
-        custom_properties: std::mem::take(&mut previous.layout.custom_properties),
-    };
+    let retained = previous.layout.take_retained_styles();
     drop(previous);
     prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         tree,
@@ -4704,28 +4702,50 @@ fn paint_laid_dom_scrolled(
     > = std::collections::HashMap::new();
     let mut generated_after_at: Vec<Vec<crate::dom::GeneratedBox>> =
         vec![Vec::new(); paint_order.len()];
-    if !laid.generated_boxes.is_empty() {
+    let mut table_border_at = Vec::new();
+    let has_shared_borders = !laid.collapsed_table_paint.is_empty()
+        && paint_order.iter().any(|node| laid.collapsed_table_paint.contains_key(node));
+    if !laid.generated_boxes.is_empty() || has_shared_borders {
         let paint_indices: std::collections::HashMap<obscura_dom::tree::NodeId, usize> =
             paint_order
                 .iter()
                 .enumerate()
                 .map(|(index, &nid)| (nid, index))
                 .collect();
-        let mut last_index: std::collections::HashMap<obscura_dom::tree::NodeId, usize> =
-            paint_indices.clone();
-        let dom_preorder = paint_nodes.clone();
-        for nid in dom_preorder.into_iter().rev() {
-            let Some(index) = last_index.get(&nid).copied() else {
-                continue;
-            };
-            if paint_root != Some(nid) {
-                if let Some(parent) = crate::dom::rendered_parent(tree, nid) {
-                    last_index
-                        .entry(parent)
-                        .and_modify(|last| *last = (*last).max(index))
-                        .or_insert(index);
+        let mut last_index = if laid.generated_boxes.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            paint_indices.clone()
+        };
+        let mut last_box_index = if has_shared_borders {
+            paint_indices.clone()
+        } else {
+            std::collections::HashMap::new()
+        };
+        for &nid in paint_nodes.iter().rev() {
+            if let Some(parent) = crate::dom::rendered_parent(tree, nid).filter(|_| paint_root != Some(nid)) {
+                if let Some(index) = last_index.get(&nid).copied() {
+                    last_index.entry(parent).and_modify(|last| *last = (*last).max(index)).or_insert(index);
+                }
+                // Follow just table cells and their row/section boxes for the
+                // border pass. Positioned descendants retain their paint slot.
+                if let Some(index) = last_box_index.get(&nid).copied() {
+                    if (laid.authored_table_borders.contains_key(&nid)
+                        && !laid.collapsed_table_paint.contains_key(&nid))
+                        || laid.styles.get(&nid).is_some_and(|style| style.table_row_display.is_some())
+                    {
+                        last_box_index.entry(parent).and_modify(|last| *last = (*last).max(index)).or_insert(index);
+                    }
                 }
             }
+        }
+        // End the table's border pass after its contributing box backgrounds
+        // and before later sibling paint items.
+        if has_shared_borders {
+            table_border_at.extend(paint_order.iter().filter_map(|&node| {
+                laid.collapsed_table_paint.contains_key(&node).then(|| (last_box_index[&node] + 1, node))
+            }));
+            table_border_at.sort_by_key(|&(index, _)| index);
         }
         for generated in laid.generated_boxes.iter().copied() {
             match generated.kind {
@@ -4746,7 +4766,51 @@ fn paint_laid_dom_scrolled(
         }
     }
 
-    for (paint_index, nid) in paint_order.into_iter().enumerate() {
+    let mut table_border_at = table_border_at.into_iter().peekable();
+    for (paint_index, node) in paint_order.into_iter().map(Some).chain(std::iter::once(None)).enumerate() {
+        while let Some((_, table)) = table_border_at.next_if(|(index, _)| *index == paint_index) {
+            let borders = &laid.collapsed_table_paint[&table];
+            if opacity_subtree_skip.contains(&table)
+                || laid.styles.get(&table).is_some_and(|style| style.effectively_invisible)
+            {
+                continue;
+            }
+            let offset = scroll_state.translation_for(laid, table);
+            let clip = scroll_state.overflow_clip_for(laid, table);
+            let mask = clip.as_ref().and_then(|clip| {
+                cached_overflow_clip_mask(
+                    &mut overflow_mask_cache, pixmap.width(), pixmap.height(), clip,
+                    scroll_state.surface_extent.unwrap_or(viewport),
+                )
+            });
+            let surface = paint_surface_rect(&pixmap, raster_scale);
+            for border in borders {
+                let rect = crate::Rect {
+                    x: border.rect.x + offset.0,
+                    y: border.rect.y + offset.1,
+                    ..border.rect
+                };
+                if rect.intersect(&surface).is_none() {
+                    continue;
+                }
+                let side = if border.horizontal { Side::Top } else { Side::Left };
+                if border.style == crate::BorderStyle::Double && border.width >= 3.0 {
+                    for inset in [border.width / 6.0, border.width * 5.0 / 6.0] {
+                        paint_straight_border_side(
+                            &mut pixmap, &rect, side, border.width / 3.0, inset,
+                            border.color, None, mask.as_deref(), raster_scale,
+                        );
+                    }
+                } else {
+                    paint_straight_border_side(
+                        &mut pixmap, &rect, side, border.width, border.width / 2.0,
+                        border.color, Some(border.style), mask.as_deref(), raster_scale,
+                    );
+                }
+            }
+        }
+        let Some(nid) = node else { break; };
+
         if svg_subtree_skip.contains(&nid) {
             continue;
         }
@@ -5511,7 +5575,9 @@ fn paint_laid_dom_scrolled(
             }
         }
 
-        if !paints_inline_fragments {
+        if !paints_inline_fragments
+            && (laid.authored_table_borders.is_empty() || !laid.authored_table_borders.contains_key(&nid))
+        {
             paint_css_border(&mut pixmap, &rect, style, element_clip_mask, raster_scale);
         }
         paint_css_outline(&mut pixmap, &rect, style, element_clip_mask, raster_scale);
