@@ -230,6 +230,16 @@ Opt into picking a random profile per browser context instead of the stable defa
 OBSCURA_ROTATE_PROFILE=1 obscura serve
 ```
 
+### `OBSCURA_IDENTITIES_DIR`
+
+Directory holding saved identities. Defaults to
+`$XDG_CONFIG_HOME/obscura/identities`, `~/.config/obscura/identities`, or
+`%APPDATA%\obscura\identities` on Windows. See [Manage identities](Manage-identities.md).
+
+```bash
+OBSCURA_IDENTITIES_DIR=/srv/obscura/identities obscura --identity alice serve
+```
+
 ## MCP
 
 ### `OBSCURA_STORAGE_DIR`

@@ -1,4 +1,5 @@
 mod batch;
+mod identity;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -49,6 +50,12 @@ struct Args {
 
     #[arg(long)]
     storage_dir: Option<std::path::PathBuf>,
+
+    /// Run as a saved identity (see `obscura identity`): its proxy, browser
+    /// profile, timezone, geolocation, User-Agent, stealth setting, and
+    /// storage dir. Explicit flags override the identity's values. Global.
+    #[arg(long, global = true, value_name = "NAME")]
+    identity: Option<String>,
 
     /// Permit fetches to loopback, RFC1918, and link-local addresses.
     /// Default is to block them (SSRF fix from #4). Use this for local
@@ -240,6 +247,46 @@ enum Command {
         #[arg(long)]
         user_agent: Option<String>,
     },
+    /// Manage named identities: a proxy, browser profile, timezone,
+    /// geolocation, User-Agent, and cookie storage used together via
+    /// `--identity <NAME>`.
+    Identity {
+        #[command(subcommand)]
+        action: IdentityAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum IdentityAction {
+    /// Create an identity, or replace its settings with --force.
+    /// Takes the global --proxy, --user-agent, and --stealth flags. Write a
+    /// proxy password as ${VAR} to read it from the environment at run time.
+    Add {
+        name: String,
+        /// Browser profile index (see `obscura identity profiles`).
+        #[arg(long)]
+        profile: Option<usize>,
+        /// IANA timezone, e.g. America/New_York. Match the proxy region.
+        #[arg(long)]
+        timezone: Option<String>,
+        /// navigator.geolocation coordinates as "lat,lon".
+        #[arg(long, allow_hyphen_values = true)]
+        geolocation: Option<String>,
+        /// Cookie and localStorage directory. Defaults to <identity>/storage.
+        #[arg(long)]
+        storage_dir: Option<std::path::PathBuf>,
+        /// Replace the settings of an existing identity. Storage is kept.
+        #[arg(long)]
+        force: bool,
+    },
+    /// List saved identities.
+    List,
+    /// Print an identity's settings and paths. Literal passwords are masked.
+    Show { name: String },
+    /// Delete an identity and its default storage directory.
+    Remove { name: String },
+    /// List the built-in browser profiles usable with --profile.
+    Profiles,
 }
 
 #[derive(Clone, Debug, clap::ValueEnum, PartialEq, Eq)]
@@ -323,6 +370,111 @@ fn configure_font_directories(font_dirs: &[std::path::PathBuf]) -> anyhow::Resul
     }
     #[cfg(not(feature = "render"))]
     anyhow::bail!("--font-dir requires a render-enabled build")
+}
+
+fn apply_identity(args: &mut Args, id: identity::Resolved) {
+    // SAFETY: runs before any V8 isolate or worker thread starts.
+    unsafe {
+        if let Some(index) = id.profile {
+            std::env::set_var("OBSCURA_PROFILE", index.to_string());
+        }
+        if let Some(ref tz) = id.timezone {
+            std::env::set_var("OBSCURA_TIMEZONE", tz);
+        }
+        if let Some(ref geo) = id.geolocation {
+            std::env::set_var("OBSCURA_GEOLOCATION", geo);
+        }
+    }
+    args.proxy = args.proxy.take().or(id.proxy);
+    args.user_agent = args.user_agent.take().or(id.user_agent);
+    args.storage_dir = args.storage_dir.take().or(Some(id.storage_dir));
+    args.stealth |= id.stealth;
+}
+
+fn run_identity_command(action: IdentityAction, args: &Args) -> anyhow::Result<()> {
+    let root = identity::root_dir()?;
+    match action {
+        IdentityAction::Add {
+            name,
+            profile,
+            timezone,
+            geolocation,
+            storage_dir,
+            force,
+        } => {
+            let new = identity::Identity {
+                proxy: args.proxy.clone(),
+                profile,
+                timezone,
+                geolocation,
+                user_agent: args.user_agent.clone(),
+                stealth: args.stealth,
+                storage_dir,
+            };
+            let path = identity::save(&root, &name, &new, force)?;
+            println!("Saved identity {name:?} to {}", path.display());
+            if new.proxy.as_deref().is_some_and(identity::has_literal_password) {
+                eprintln!(
+                    "Note: the proxy password is stored in plain text. Use ${{VAR}} in \
+                     the proxy URL to read it from the environment instead."
+                );
+            }
+        }
+        IdentityAction::List => {
+            let names = identity::list(&root)?;
+            if names.is_empty() {
+                eprintln!("No identities in {}", root.display());
+            }
+            for name in names {
+                let summary = match identity::load(&root, &name) {
+                    Ok((id, _)) => identity_summary(&id),
+                    Err(e) => format!("error: {e:#}"),
+                };
+                println!("{name:<20} {summary}");
+            }
+        }
+        IdentityAction::Show { name } => {
+            let (id, dir) = identity::load(&root, &name)?;
+            let mut shown = id.clone();
+            shown.proxy = id.proxy.as_deref().map(identity::display_proxy);
+            let storage = id.storage_dir_in(&dir);
+            let mut json = serde_json::to_value(&shown)?;
+            json["config"] = dir.join(identity::CONFIG_FILE).display().to_string().into();
+            json["storage_dir"] = storage.display().to_string().into();
+            json["has_cookies"] = storage.join("cookies.json").is_file().into();
+            println!("{}", serde_json::to_string_pretty(&json)?);
+        }
+        IdentityAction::Remove { name } => {
+            let kept = identity::remove(&root, &name)?;
+            println!("Removed identity {name:?}");
+            if let Some(dir) = kept {
+                println!("Kept its custom storage dir {}", dir.display());
+            }
+        }
+        IdentityAction::Profiles => {
+            for (index, p) in obscura_browser::profiles::PROFILES.iter().enumerate() {
+                println!("{index}  {:<8} {}", p.ua_platform, p.user_agent);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn identity_summary(id: &identity::Identity) -> String {
+    let mut parts = Vec::new();
+    if let Some(index) = id.profile {
+        parts.push(format!("profile={index}"));
+    }
+    if let Some(ref tz) = id.timezone {
+        parts.push(format!("tz={tz}"));
+    }
+    if id.stealth {
+        parts.push("stealth".to_string());
+    }
+    if let Some(ref proxy) = id.proxy {
+        parts.push(format!("proxy={}", identity::display_proxy(proxy)));
+    }
+    parts.join("  ")
 }
 
 fn merge_proxy(global_proxy: Option<String>, command_proxy: Option<String>) -> Option<String> {
@@ -426,7 +578,27 @@ fn operator_network_error(error: impl std::fmt::Display) -> String {
 
 #[tokio::main(flavor = "current_thread")]
 async fn run_cli() -> anyhow::Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+
+    if let Some(Command::Identity { .. }) = args.command {
+        if args.identity.is_some() {
+            anyhow::bail!("--identity cannot be combined with `obscura identity`");
+        }
+        let Some(Command::Identity { action }) = args.command.take() else {
+            unreachable!()
+        };
+        return run_identity_command(action, &args);
+    }
+
+    // Applied before the timezone block below and before any worker spawns, so
+    // the env-driven settings reach V8 and child processes the same way the
+    // OBSCURA_* variables do. An identity overrides those variables; explicit
+    // flags still override the identity.
+    if let Some(ref name) = args.identity {
+        let root = identity::root_dir()?;
+        let resolved = identity::load_resolved(&root, name)?;
+        apply_identity(&mut args, resolved);
+    }
 
     // Pin the process timezone before V8/ICU reads it. V8 sources the zone for
     // both Date (getTimezoneOffset, toString) and Intl.DateTimeFormat from TZ; left
@@ -458,6 +630,10 @@ async fn run_cli() -> anyhow::Result<()> {
         )
         .with_writer(std::io::stderr)
         .init();
+
+    if let Some(ref name) = args.identity {
+        tracing::info!("Identity: {}", name);
+    }
 
     let v8_flags = effective_v8_flags(args.v8_flags.as_deref());
     tracing::debug!("V8 flags: {}", v8_flags);
@@ -701,6 +877,7 @@ async fn run_cli() -> anyhow::Result<()> {
                 obscura_mcp::run(mcp_proxy, user_agent, stealth).await?;
             }
         }
+        Some(Command::Identity { .. }) => unreachable!("handled before setup"),
         None => {
             print_banner(args.port);
             if let Some(ref proxy) = args.proxy {
@@ -2477,6 +2654,7 @@ mod tests {
         redact_proxy_url, resolve_asset_url, select_log_filter, write_or_print,
         write_or_print_bytes, Args, Command, DumpFormat, DEFAULT_V8_FLAGS,
     };
+    use super::{apply_identity, identity, IdentityAction};
     use clap::Parser;
     use obscura_dom::parse_html;
 
@@ -3386,5 +3564,82 @@ mod tests {
         assert_eq!(lines.len(), 1, "got {lines:?}");
         assert!(lines[0].contains("\"https://example.test/ok.html\""));
         assert!(lines[0].contains("\"iframe\""));
+    }
+
+    fn resolved_identity() -> identity::Resolved {
+        identity::Resolved {
+            proxy: Some("http://id-proxy:1".into()),
+            profile: None,
+            timezone: None,
+            geolocation: None,
+            user_agent: Some("IdentityUA".into()),
+            stealth: true,
+            storage_dir: "/ids/bob/storage".into(),
+        }
+    }
+
+    #[test]
+    fn identity_fills_unset_global_flags() {
+        let mut args =
+            Args::try_parse_from(["obscura", "fetch", "--identity", "bob", "https://example.com"])
+                .unwrap();
+        assert_eq!(args.identity.as_deref(), Some("bob"));
+        apply_identity(&mut args, resolved_identity());
+        assert_eq!(args.proxy.as_deref(), Some("http://id-proxy:1"));
+        assert_eq!(args.user_agent.as_deref(), Some("IdentityUA"));
+        assert_eq!(args.storage_dir, Some("/ids/bob/storage".into()));
+        assert!(args.stealth);
+    }
+
+    #[test]
+    fn explicit_flags_override_identity() {
+        let mut args = Args::try_parse_from([
+            "obscura",
+            "--identity",
+            "bob",
+            "--proxy",
+            "http://cli-proxy:2",
+            "--user-agent",
+            "CliUA",
+            "--storage-dir",
+            "/cli/storage",
+            "fetch",
+            "https://example.com",
+        ])
+        .unwrap();
+        apply_identity(&mut args, resolved_identity());
+        assert_eq!(args.proxy.as_deref(), Some("http://cli-proxy:2"));
+        assert_eq!(args.user_agent.as_deref(), Some("CliUA"));
+        assert_eq!(args.storage_dir, Some("/cli/storage".into()));
+    }
+
+    #[test]
+    fn identity_add_reads_global_proxy_and_stealth() {
+        let args = Args::try_parse_from([
+            "obscura",
+            "identity",
+            "add",
+            "bob",
+            "--proxy",
+            "http://u:${PW}@h:1",
+            "--stealth",
+            "--profile",
+            "5",
+            "--geolocation",
+            "-33.86,151.2",
+        ])
+        .unwrap();
+        assert_eq!(args.proxy.as_deref(), Some("http://u:${PW}@h:1"));
+        assert!(args.stealth);
+        match args.command {
+            Some(Command::Identity {
+                action: IdentityAction::Add { name, profile, geolocation, .. },
+            }) => {
+                assert_eq!(name, "bob");
+                assert_eq!(profile, Some(5));
+                assert_eq!(geolocation.as_deref(), Some("-33.86,151.2"));
+            }
+            _ => panic!("expected identity add"),
+        }
     }
 }
