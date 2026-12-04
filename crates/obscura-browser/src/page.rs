@@ -2517,22 +2517,30 @@ impl Page {
                     let mut active_base = url::Url::parse(&document_url).ok();
                     let mut found_base = false;
                     for nid in dom.descendants(dom.document()) {
-                        let Some(node) = dom.get_node(nid) else {
+                        // Read in place: `get_node` clones the node, and only
+                        // `base` and `script` elements matter here.
+                        // `Some(href)` is a base element, `None` a script.
+                        let Some(base_href) = dom.with_node(nid, |node| {
+                            match node.as_element()?.local.as_ref() {
+                                "base" if !found_base => {
+                                    Some(Some(node.get_attribute("href").map(ToString::to_string)))
+                                }
+                                "script" => Some(None),
+                                _ => None,
+                            }
+                        }).flatten() else {
                             continue;
                         };
-                        let Some(name) = node.as_element() else {
-                            continue;
-                        };
-                        if name.local.as_ref() == "base" && !found_base {
-                            if let Some(href) = node.get_attribute("href") {
+                        if let Some(href) = base_href {
+                            if let Some(href) = href {
                                 found_base = true;
                                 if let Some(resolved) =
-                                    active_base.as_ref().and_then(|base| base.join(href).ok())
+                                    active_base.as_ref().and_then(|base| base.join(&href).ok())
                                 {
                                     active_base = Some(resolved);
                                 }
                             }
-                        } else if name.local.as_ref() == "script" {
+                        } else {
                             bases_at_script.insert(
                                 nid.raw(),
                                 active_base
@@ -4299,29 +4307,26 @@ impl Page {
             .with_dom(|dom| {
                 let mut sources = Vec::new();
                 for id in dom.descendants(dom.document()) {
-                    let Some(node) = dom.get_node(id) else {
+                    // Read in place: `get_node` clones the node, and this
+                    // scan visits every node of the document on each warmup.
+                    let Some((is_style, inline_style, use_href)) = dom.with_node(id, |node| {
+                        let local = node.as_element().map(|element| element.local.as_ref());
+                        (
+                            local == Some("style"),
+                            node.get_attribute("style").map(ToString::to_string),
+                            (local == Some("use"))
+                                .then(|| node.get_attribute("href").or_else(|| node.get_attribute("xlink:href")))
+                                .flatten()
+                                .map(|href| format!("url({href})")),
+                        )
+                    }) else {
                         continue;
                     };
-                    if node
-                        .as_element()
-                        .is_some_and(|element| element.local.as_ref() == "style")
-                    {
+                    if is_style {
                         sources.push(dom.text_content(id));
                     }
-                    if let Some(style) = node.get_attribute("style") {
-                        sources.push(style.to_string());
-                    }
-                    if node
-                        .as_element()
-                        .is_some_and(|element| element.local.as_ref() == "use")
-                    {
-                        if let Some(href) = node
-                            .get_attribute("href")
-                            .or_else(|| node.get_attribute("xlink:href"))
-                        {
-                            sources.push(format!("url({href})"));
-                        }
-                    }
+                    sources.extend(inline_style);
+                    sources.extend(use_href);
                 }
                 for sheet in dom.external_stylesheets().values() {
                     sources.extend(sheet.sources.iter().map(ToString::to_string));
