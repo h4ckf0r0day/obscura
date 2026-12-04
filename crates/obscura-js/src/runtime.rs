@@ -1746,6 +1746,8 @@ impl ObscuraJsRuntime {
                 "globalThis.__obscura_viewport_w={width};\
                  globalThis.__obscura_viewport_h={height};\
                  globalThis.innerWidth={width};globalThis.innerHeight={height};\
+                 globalThis.outerWidth=Math.max(globalThis.screen.width,{width});\
+                 globalThis.outerHeight=Math.max(globalThis.screen.availHeight,{height});\
                  globalThis.__obscura_recompute_media_queries();\
                  if(globalThis.visualViewport){{\
                    globalThis.visualViewport.width={width};\
@@ -11397,6 +11399,21 @@ mod tests {
             result,
             serde_json::json!([1024, 768, 1024, 768, true, true])
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn outer_window_size_contains_the_live_viewport() {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<html><body></body></html>"));
+        rt.set_viewport(1280.0, 720.0);
+        rt.set_screen_size_override(Some((1280.0, 720.0)), true);
+        rt.run_page_init();
+        let size = "[outerWidth, outerHeight, innerWidth, innerHeight]";
+        assert_eq!(rt.evaluate(size).unwrap(), serde_json::json!([1280, 720, 1280, 720]));
+
+        rt.set_viewport(390.0, 844.0);
+        rt.set_screen_size_override(Some((360.0, 800.0)), true);
+        assert_eq!(rt.evaluate(size).unwrap(), serde_json::json!([390, 844, 390, 844]));
     }
 
     #[tokio::test(flavor = "current_thread")]
