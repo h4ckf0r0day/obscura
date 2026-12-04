@@ -71,5 +71,6 @@ integration_tests!(
     target_info_session,
     textarea_enter_selection,
     treewalker_document_order,
+    version_identity,
     window_conformance_parity,
 );
