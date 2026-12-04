@@ -8848,6 +8848,8 @@ function _applyScreenSize(w, h, emulated) {
   } else {
     globalThis.screen = new Screen(w, h, w, emulated ? h : h - 40);
   }
+  globalThis.outerWidth = Math.max(w, globalThis.innerWidth);
+  globalThis.outerHeight = Math.max(globalThis.screen.availHeight, globalThis.innerHeight);
 }
 globalThis.__obscura_set_screen_override = function(w, h, emulated) {
   globalThis.__obscura_screen_emulated = !!emulated;
@@ -20443,7 +20445,8 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   // standalone runtime has the same 1x default as Obscura's render surface.
   globalThis.devicePixelRatio = 1;
   globalThis.innerWidth = vw; globalThis.innerHeight = vh;
-  globalThis.outerWidth = sw; globalThis.outerHeight = sh - 40;
+  globalThis.outerWidth = Math.max(sw, vw);
+  globalThis.outerHeight = Math.max(globalThis.screen.availHeight, vh);
 
   var hwValues = globalThis.__obscura_stealth ? [4, 6, 8, 12, 16] : [2, 4, 6, 8, 12, 16];
   globalThis.__obscura_hw = hwValues[Math.floor(_fpRand(400) * hwValues.length)];
