@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{error, info, warn};
 
 use crate::dispatch::{self, CdpContext};
+use obscura_net::StealthPlatform;
 
 // PR #36 comment 4341743194: the deferral queue in `process_with_interception`
 // must be bounded so a stalled navigation cannot OOM the process. When the cap
@@ -353,6 +354,7 @@ pub async fn start_with_full_serve_options(
         storage_dir,
         allow_private_network,
         DEFAULT_MAX_CONNECTIONS,
+        StealthPlatform::default(),
     )
     .await
 }
@@ -371,6 +373,7 @@ pub async fn start_with_serve_options_and_limit(
     storage_dir: Option<std::path::PathBuf>,
     allow_private_network: bool,
     max_connections: usize,
+    platform: StealthPlatform,
 ) -> anyhow::Result<()> {
     start_with_serve_options_limit_and_ready_file(
         port,
@@ -382,6 +385,7 @@ pub async fn start_with_serve_options_and_limit(
         storage_dir,
         allow_private_network,
         max_connections,
+        platform,
         None,
     )
     .await
@@ -399,6 +403,7 @@ pub async fn start_with_serve_options_limit_and_ready_file(
     storage_dir: Option<std::path::PathBuf>,
     allow_private_network: bool,
     max_connections: usize,
+    platform: StealthPlatform,
     ready_file: Option<&Path>,
 ) -> anyhow::Result<()> {
     let ip: std::net::IpAddr = host
@@ -502,6 +507,11 @@ pub async fn start_with_serve_options_limit_and_ready_file(
     let accept_flag = shutdown_flag.clone();
     let accept_auth_token = auth_token.clone();
     let accept_allowed_origins = allowed_origins_env();
+    let accept_user_agent = crate::domains::browser::browser_user_agent(
+        stealth,
+        user_agent.as_deref(),
+        platform,
+    );
     std::thread::Builder::new()
         .name("obscura-cdp-accept".into())
         .spawn(move || {
@@ -570,6 +580,7 @@ pub async fn start_with_serve_options_limit_and_ready_file(
                                 accept_allowed_origins.as_deref(),
                                 &ws_tx,
                                 &head,
+                                &accept_user_agent,
                             ) {
                                 if !format!("{}", e).contains("close") {
                                     error!("Accept dispatch error: {}", e);
@@ -597,6 +608,7 @@ pub async fn start_with_serve_options_limit_and_ready_file(
         allow_private_network,
     );
     bctx.set_allow_file_access(allow_file_access);
+    bctx.stealth_platform = platform;
     let shared_ctx = Arc::new(bctx);
     // Persistence is deliberately separate from the connection template.
     // Cookie and localStorage deltas are merged here, but new connections clone the
@@ -931,6 +943,8 @@ fn run_connection(
             let interrupt_routes = crate::dispatch::InterruptRoutes::default();
             let socket_routes = interrupt_routes.clone();
             let connection_thread = std::thread::current().id();
+            let browser_user_agent =
+                crate::domains::browser::context_user_agent(&default_context);
             let io_thread = match std::thread::Builder::new()
                 .name("obscura-cdp-io".into())
                 .spawn(move || {
@@ -955,7 +969,7 @@ fn run_connection(
                             }
                         };
                         tokio::select! {
-                            result = handle_connection_ws(stream, msg_tx, socket_routes, connection_thread) => {
+                            result = handle_connection_ws(stream, msg_tx, socket_routes, connection_thread, browser_user_agent) => {
                                 if let Err(error) = result {
                                     error!("WebSocket connection error: {error}");
                                 }
@@ -1188,6 +1202,7 @@ fn accept_dispatch(
     allowed_origins: Option<&str>,
     ws_tx: &mpsc::Sender<std::net::TcpStream>,
     head: &str,
+    browser_user_agent: &str,
 ) -> anyhow::Result<()> {
     if let Some(refusal) = control_refusal(head, bind_ip, port, forwarded, auth_token, allowed_origins) {
         refuse_control_connection(stream, refusal);
@@ -1208,7 +1223,7 @@ fn accept_dispatch(
         // The request head is already sitting in the kernel receive buffer;
         // switch back to blocking mode for the synchronous /json serve.
         let _ = stream.set_nonblocking(false);
-        return handle_http_json_blocking(stream, port, ep, head);
+        return handle_http_json_blocking(stream, port, ep, head, browser_user_agent);
     }
     // Fall through: GET request that isn't a /json endpoint → treat as
     // WebSocket upgrade (Chromium DevTools clients issue GET with
@@ -1237,6 +1252,7 @@ fn handle_http_json_blocking(
     port: u16,
     endpoint: &str,
     request_head: &str,
+    browser_user_agent: &str,
 ) -> anyhow::Result<()> {
     use std::io::{Read, Write};
 
@@ -1248,7 +1264,7 @@ fn handle_http_json_blocking(
         "version" => serde_json::to_string_pretty(&json!({
             "Browser": "Chrome/145.0.0.0",
             "Protocol-Version": "1.3",
-            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+            "User-Agent": browser_user_agent,
             "V8-Version": "14.5.0.0",
             "WebKit-Version": "537.36",
             "webSocketDebuggerUrl": format!("ws://{}/devtools/browser", authority),
@@ -2659,6 +2675,7 @@ fn fast_path_response(
     text: &str,
     routes: &crate::dispatch::InterruptRoutes,
     owner: std::thread::ThreadId,
+    browser_user_agent: &str,
 ) -> Option<(String, bool)> {
     let req: CdpRequest = serde_json::from_str(text).ok()?;
 
@@ -2692,15 +2709,7 @@ fn fast_path_response(
         "Target.setAutoAttach" => {
             Some(json!({}))
         }
-        "Browser.getVersion" => {
-            Some(json!({
-                "protocolVersion": "1.3",
-                "product": "Chrome/145.0.0.0",
-                "revision": "@0000000000000000000000000000000000000000",
-                "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
-                "jsVersion": "14.5.0.0",
-            }))
-        }
+        "Browser.getVersion" => Some(crate::domains::browser::version_result(browser_user_agent)),
         "Browser.setDownloadBehavior" | "Browser.getWindowBounds" => {
             Some(json!({}))
         }
@@ -2720,6 +2729,7 @@ async fn handle_connection_ws(
     msg_tx: mpsc::UnboundedSender<ServerMessage>,
     interrupt_routes: crate::dispatch::InterruptRoutes,
     connection_thread: std::thread::ThreadId,
+    browser_user_agent: String,
 ) -> anyhow::Result<()> {
     // tokio_tungstenite wraps the stream in a 128 KiB write BufWriter by
     // default. CDP traffic is many small (~100-byte) frames, and that buffer
@@ -2770,7 +2780,7 @@ async fn handle_connection_ws(
 
         match msg {
             Message::Text(text) => {
-                if let Some((resp, close)) = fast_path_response(&text, &interrupt_routes, connection_thread) {
+                if let Some((resp, close)) = fast_path_response(&text, &interrupt_routes, connection_thread, &browser_user_agent) {
                     let _ = reply_tx.send(resp);
                     if close {
                         let _ = reply_tx.send(String::new());
@@ -3337,7 +3347,7 @@ mod tests {
                 "params": {"enabled": enabled},
                 "sessionId": "page-session",
             });
-            assert!(super::fast_path_response(&request.to_string(), &Default::default(), std::thread::current().id()).is_none(),
+            assert!(super::fast_path_response(&request.to_string(), &Default::default(), std::thread::current().id(), "").is_none(),
                 "lifecycle subscriptions must not be acknowledged without updating state");
         }
     }
@@ -3382,7 +3392,7 @@ mod tests {
             let head = format!("GET {target} HTTP/1.1\r\nHost: {address}\r\n{extra}\r\n");
             client.write_all(head.as_bytes()).unwrap();
             let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-            super::accept_dispatch(server, address.ip(), address.port(), None, None, None, &tx, &head).unwrap();
+            super::accept_dispatch(server, address.ip(), address.port(), None, None, None, &tx, &head, "").unwrap();
             if let Some(key) = endpoint {
                 assert!(rx.try_recv().is_err(), "HTTP endpoint must not be forwarded: {target}");
                 let mut response = String::new();

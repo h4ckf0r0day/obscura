@@ -7,6 +7,7 @@ mod pool;
 
 use clap::{Parser, Subcommand};
 use obscura_browser::{BrowserContext, Page};
+use obscura_net::StealthPlatform;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command as TokioCommand;
 use tokio::time::{timeout, Duration};
@@ -35,6 +36,15 @@ struct Args {
     /// Global: applies to fetch, serve, scrape, and mcp.
     #[arg(long, global = true)]
     stealth: bool,
+
+    /// The OS family the stealth identity claims: windows, macos, linux, or
+    /// host (the OS family this binary runs on). Defaults to windows, the
+    /// identity --stealth has always used. The identity is always x86_64.
+    /// Global: applies to fetch, serve, scrape, mcp, and the bare CDP
+    /// command. In non-stealth builds it is accepted but inert, like
+    /// --stealth itself.
+    #[arg(long, value_name = "PLATFORM", global = true)]
+    platform: Option<String>,
 
     /// Respect robots.txt before navigating to an HTTP(S) URL.
     /// Global: applies to fetch and scrape.
@@ -481,6 +491,13 @@ async fn run_cli() -> anyhow::Result<()> {
     let global_storage_dir = args.storage_dir.clone();
     let stealth = args.stealth;
     let obey_robots = args.obey_robots;
+    let stealth_platform = match args.platform.as_deref() {
+        Some(raw) => raw
+            .trim()
+            .parse::<obscura_net::StealthPlatform>()
+            .map_err(|e| anyhow::anyhow!("invalid --platform value: {e}"))?,
+        None => obscura_net::StealthPlatform::default(),
+    };
 
     match args.command {
         Some(Command::Serve {
@@ -562,6 +579,7 @@ async fn run_cli() -> anyhow::Result<()> {
                     max_connections,
                     policy,
                     Duration::from_secs(worker_drain_timeout),
+                    stealth_platform,
                 )
                 .await?;
             } else {
@@ -575,6 +593,7 @@ async fn run_cli() -> anyhow::Result<()> {
                     storage_dir,
                     args.allow_private_network,
                     max_connections,
+                    stealth_platform,
                     ready_file.as_deref(),
                 )
                 .await?;
@@ -622,7 +641,8 @@ async fn run_cli() -> anyhow::Result<()> {
                     global_proxy,
                     output,
                     quiet,
-                    stealth
+                    stealth,
+                    stealth_platform,
                 )
                 .await?;
             } else {
@@ -642,6 +662,7 @@ async fn run_cli() -> anyhow::Result<()> {
                     &wait_until,
                     user_agent,
                     stealth,
+                    stealth_platform,
                     eval,
                     output,
                     quiet,
@@ -673,6 +694,7 @@ async fn run_cli() -> anyhow::Result<()> {
                 stealth,
                 obey_robots,
                 global_user_agent.clone(),
+                stealth_platform,
             )
             .await?;
         }
@@ -696,9 +718,10 @@ async fn run_cli() -> anyhow::Result<()> {
                 }
             }
             if http {
-                obscura_mcp::http::run(host, port, mcp_proxy, user_agent, stealth).await?;
+                obscura_mcp::http::run(host, port, mcp_proxy, user_agent, stealth, stealth_platform)
+                    .await?;
             } else {
-                obscura_mcp::run(mcp_proxy, user_agent, stealth).await?;
+                obscura_mcp::run(mcp_proxy, user_agent, stealth, stealth_platform).await?;
             }
         }
         None => {
@@ -706,7 +729,19 @@ async fn run_cli() -> anyhow::Result<()> {
             if let Some(ref proxy) = args.proxy {
                 tracing::info!("Using proxy: {}", redact_proxy_url(proxy));
             }
-            obscura_cdp::start_with_options(args.port, args.proxy, stealth).await?;
+            obscura_cdp::start_with_serve_options_and_limit(
+                args.port,
+                "127.0.0.1",
+                args.proxy,
+                stealth,
+                None,
+                false,
+                None,
+                false,
+                obscura_cdp::DEFAULT_MAX_CONNECTIONS,
+                stealth_platform,
+            )
+            .await?;
         }
     }
 
@@ -901,6 +936,7 @@ async fn run_multi_worker_serve(
     max_connections: usize,
     policy: pool::RecyclePolicy,
     drain_timeout: Duration,
+    platform: StealthPlatform,
 ) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt as _;
     use tokio::net::TcpListener;
@@ -951,6 +987,7 @@ async fn run_multi_worker_serve(
         if stealth {
             cmd.arg("--stealth");
         }
+        cmd.arg("--platform").arg(platform.name());
         cmd.stdout(std::process::Stdio::null());
         cmd.stderr(std::process::Stdio::inherit());
         cmd
@@ -1200,6 +1237,7 @@ async fn run_fetch(
     wait_until: &str,
     user_agent: Option<String>,
     stealth: bool,
+    platform: StealthPlatform,
     eval: Option<String>,
     output: Option<std::path::PathBuf>,
     quiet: bool,
@@ -1226,6 +1264,7 @@ async fn run_fetch(
             user_agent.clone(),
             timeout_secs,
             stealth,
+            platform,
         )
         .await?;
         write_or_print_bytes(&bytes, output.as_ref()).await?;
@@ -1245,6 +1284,7 @@ async fn run_fetch(
     // user running `obscura fetch file://...` on their own files is the
     // intended case; only network-facing servers (serve, mcp) keep it off.
     context.set_allow_file_access(true);
+    context.stealth_platform = platform;
     let context = Arc::new(context);
     let mut page = Page::new("fetch-page".to_string(), context.clone());
     // Keep the browser's end-to-end navigation ceiling aligned with the CLI
@@ -1614,6 +1654,8 @@ async fn fetch_original_response(
     user_agent: Option<String>,
     timeout_secs: u64,
     stealth: bool,
+    #[allow(unused_variables)]
+    platform: StealthPlatform,
 ) -> anyhow::Result<obscura_net::Response> {
     let url = url::Url::parse(url_str)
         .map_err(|e| anyhow::anyhow!("Invalid URL '{}': {}", url_str, e))?;
@@ -1633,10 +1675,11 @@ async fn fetch_original_response(
             // CLI mirrors --allow-private-network into
             // OBSCURA_ALLOW_PRIVATE_NETWORK at startup, which this client
             // honours.
-            let client = obscura_net::StealthHttpClient::with_proxy(
+            let client = obscura_net::StealthHttpClient::with_proxy_and_platform(
                 Arc::new(obscura_net::CookieJar::new()),
                 proxy.as_deref(),
                 false,
+                platform,
             )
             .with_user_agent(user_agent);
             return match timeout(Duration::from_secs(timeout_secs), client.fetch(&url)).await {
@@ -1671,9 +1714,10 @@ async fn fetch_original_bytes(
     user_agent: Option<String>,
     timeout_secs: u64,
     stealth: bool,
+    platform: StealthPlatform,
 ) -> anyhow::Result<Vec<u8>> {
     Ok(
-        fetch_original_response(url_str, proxy, user_agent, timeout_secs, stealth)
+        fetch_original_response(url_str, proxy, user_agent, timeout_secs, stealth, platform)
             .await?
             .body,
     )
@@ -1716,6 +1760,7 @@ async fn run_batch_fetch(
     output: Option<std::path::PathBuf>,
     quiet: bool,
     stealth: bool,
+    platform: StealthPlatform,
 ) -> anyhow::Result<()> {
     let total = urls.len();
     if total == 0 {
@@ -1745,6 +1790,7 @@ async fn run_batch_fetch(
                 (*user_agent).clone(),
                 timeout_secs,
                 stealth,
+                platform,
             )
             .await;
             let elapsed_ms = task_start.elapsed().as_millis();
@@ -2079,6 +2125,7 @@ async fn run_parallel_scrape(
     stealth: bool,
     obey_robots: bool,
     user_agent: Option<String>,
+    platform: StealthPlatform,
 ) -> anyhow::Result<()> {
     let total = urls.len();
     let start = Instant::now();
@@ -2134,6 +2181,7 @@ async fn run_parallel_scrape(
                 .env("OBSCURA_STEALTH", if stealth { "1" } else { "" })
                 .env("OBSCURA_OBEY_ROBOTS", if obey_robots { "1" } else { "" })
                 .env("OBSCURA_USER_AGENT", user_agent.as_deref().unwrap_or(""))
+                .env("OBSCURA_STEALTH_PLATFORM", platform.name())
                 .spawn()
             {
                 Ok(c) => c,
@@ -2475,7 +2523,7 @@ mod tests {
         extract_readable_text, fetch_original_bytes, is_quiet_command, link_kind_from_rel,
         merge_proxy, merge_storage_dir, merge_user_agent, normalize_v8_flags, read_urls_from_file,
         redact_proxy_url, resolve_asset_url, select_log_filter, write_or_print,
-        write_or_print_bytes, Args, Command, DumpFormat, DEFAULT_V8_FLAGS,
+        write_or_print_bytes, Args, Command, DumpFormat, StealthPlatform, DEFAULT_V8_FLAGS,
     };
     use clap::Parser;
     use obscura_dom::parse_html;
@@ -2731,9 +2779,16 @@ mod tests {
             .expect("seed temp PNG fixture");
 
         let file_url = format!("file://{}", path.display());
-        let bytes = fetch_original_bytes(&file_url, None, None, 5, false)
-            .await
-            .expect("fetch_original_bytes should round-trip the file body");
+        let bytes = fetch_original_bytes(
+            &file_url,
+            None,
+            None,
+            5,
+            false,
+            StealthPlatform::default(),
+        )
+        .await
+        .expect("fetch_original_bytes should round-trip the file body");
 
         let _ = tokio::fs::remove_file(&path).await;
 
@@ -2767,9 +2822,16 @@ mod tests {
             .expect("seed temp PNG fixture");
 
         let file_url = format!("file://{}", path.display());
-        let bytes = fetch_original_bytes(&file_url, None, None, 5, true)
-            .await
-            .expect("fetch_original_bytes should still round-trip file:// with stealth=true");
+        let bytes = fetch_original_bytes(
+            &file_url,
+            None,
+            None,
+            5,
+            true,
+            StealthPlatform::default(),
+        )
+        .await
+        .expect("fetch_original_bytes should still round-trip file:// with stealth=true");
 
         let _ = tokio::fs::remove_file(&path).await;
 

@@ -1,7 +1,8 @@
 ## `obscura`
 
-`--verbose`, `--proxy`, `--stealth`, `--obey-robots`, `--user-agent`, and
-`--allow-private-network` work before or after a subcommand. `--obey-robots`
+`--verbose`, `--proxy`, `--stealth`, `--platform`, `--obey-robots`,
+`--user-agent`, and `--allow-private-network` work before or after a
+subcommand. `--obey-robots`
 applies to `fetch` and `scrape`. Pass `--port` after `serve` or `mcp`; the
 top-level port selects CDP when no subcommand is given.
 
@@ -16,6 +17,8 @@ subcommand.
 -p, --port <PORT>            CDP port (default 9222)
     --proxy <URL>            HTTP or SOCKS5 proxy
     --stealth                Consistent browser fingerprint + tracker blocking
+    --platform <PLATFORM>    Stealth identity OS: windows, macos, linux, or host
+                             (default: windows)
     --obey-robots            Respect robots.txt
     --user-agent <UA>        Override the User-Agent
     --storage-dir <DIR>      Persistent cookies and localStorage
@@ -24,6 +27,13 @@ subcommand.
 -h, --help                   Help
 -V, --version                Version
 ```
+
+`--platform` picks the OS family the `--stealth` identity claims: User-Agent,
+client hints, HTTP/2 fingerprint, and `navigator` all agree on it. It applies
+to `fetch`, `serve`, `scrape`, `mcp`, and the bare CDP command. The default is
+Windows, the identity `--stealth` has always used; `host` picks the OS family
+the binary runs on (the identity is always x86_64). A `--user-agent` override names its own OS and
+wins over `--platform`. In non-stealth builds the flag is accepted but inert.
 
 ## `obscura fetch <URL>`
 
@@ -122,7 +132,7 @@ Run a JS expression across many URLs in parallel.
 -v, --verbose                Enable debug logging
 ```
 
-`--stealth`, `--proxy`, and `--allow-private-network` are global flags: they work before or after any subcommand, so each worker in a `scrape` run inherits stealth too.
+`--stealth`, `--platform`, `--proxy`, and `--allow-private-network` are global flags: they work before or after any subcommand, so each worker in a `scrape` run inherits stealth and its platform too.
 
 Read URLs from stdin with `-`:
 

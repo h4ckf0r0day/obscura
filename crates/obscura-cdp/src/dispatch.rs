@@ -901,6 +901,9 @@ pub(crate) async fn dispatch_with_deferred(
 
     let result = match domain {
         "Target" => domains::target::handle(method, &req.params, ctx, &req.session_id).await,
+        "Browser" if method == "getVersion" => Ok(domains::browser::version_result(
+            &domains::browser::context_user_agent(&ctx.default_context),
+        )),
         "Browser" => domains::browser::handle(method, &req.params).await,
         "Page" => domains::page::handle(method, &req.params, ctx, &req.session_id).await,
         "DOM" => domains::dom::handle(method, &req.params, ctx, &req.session_id).await,
@@ -1583,6 +1586,25 @@ mod tests {
         assert!(
             parsed.get("error").is_none(),
             "inner response is not an error"
+        );
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test]
+    async fn get_version_reports_the_stealth_platform_user_agent() {
+        let mut bctx = BrowserContext::with_options("default".into(), None, true);
+        bctx.stealth_platform = obscura_net::StealthPlatform::Windows;
+        let mut ctx = CdpContext::new_with_shared_context(Arc::new(bctx));
+        let req = CdpRequest {
+            id: 1,
+            method: "Browser.getVersion".into(),
+            params: json!({}),
+            session_id: None,
+        };
+        let resp = dispatch(&req, &mut ctx).await;
+        assert_eq!(
+            resp.result.unwrap()["userAgent"],
+            obscura_net::StealthPlatform::Windows.user_agent()
         );
     }
 
