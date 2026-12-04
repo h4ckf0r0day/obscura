@@ -77,6 +77,7 @@ pub struct BrowserState {
     tab_counter: u32,
     context: Arc<BrowserContext>,
     user_agent: Option<String>,
+    slim_tools: bool,
     operator_network_hints: bool,
     console_messages: Vec<String>,
     /// Element-ref table from the last `browser_snapshot` on the ACTIVE
@@ -108,6 +109,7 @@ impl BrowserState {
             tab_counter: 0,
             context: Arc::new(context),
             user_agent,
+            slim_tools: false,
             operator_network_hints: false,
             console_messages: Vec::new(),
             interactive_refs: HashMap::new(),
@@ -255,7 +257,7 @@ pub(crate) async fn dispatch(method: &str, id: Value, params: &Value, state: &mu
     match method {
         "initialize" => handle_initialize(id, params),
         "ping" => RpcResponse::ok(id, json!({})),
-        "tools/list" => handle_tools_list(id),
+        "tools/list" => handle_tools_list(id, state.slim_tools),
         "tools/call" => handle_tool_call(id, params, state).await,
         "resources/list" => RpcResponse::ok(id, json!({"resources": []})),
         "prompts/list" => RpcResponse::ok(id, json!({"prompts": []})),
@@ -264,12 +266,17 @@ pub(crate) async fn dispatch(method: &str, id: Value, params: &Value, state: &mu
 }
 
 pub async fn run(proxy: Option<String>, user_agent: Option<String>, stealth: bool) -> Result<()> {
+    run_with_slim(proxy, user_agent, stealth, false).await
+}
+
+pub async fn run_with_slim(proxy: Option<String>, user_agent: Option<String>, stealth: bool, slim: bool) -> Result<()> {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
     let mut writer = stdout;
 
     let mut state = BrowserState::new(proxy, user_agent, stealth);
+    state.slim_tools = slim;
     state.operator_network_hints = true;
     // Cookies and Web Storage are written on every navigation; this covers the
     // writes an agent makes after a page has settled, on the way out.
@@ -350,7 +357,7 @@ fn handle_initialize(id: Value, params: &Value) -> RpcResponse {
     }))
 }
 
-fn handle_tools_list(id: Value) -> RpcResponse {
+fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
     #[allow(unused_mut)]
     let mut tools = json!([
             {
@@ -792,6 +799,13 @@ fn handle_tools_list(id: Value) -> RpcResponse {
                 "required": ["query"]
             }
         }));
+    }
+
+    if slim {
+        tools.retain(|tool| matches!(tool["name"].as_str(),
+            Some("browser_navigate" | "browser_snapshot" | "browser_click" | "browser_fill"
+                | "browser_evaluate" | "browser_wait_for" | "browser_markdown"
+                | "browser_screenshot" | "browser_close")));
     }
 
     RpcResponse::ok(id, json!({ "tools": tools }))
@@ -2994,8 +3008,29 @@ mod tests {
     }
 
     fn listed_tools() -> Vec<Value> {
-        handle_tools_list(json!(1)).result.expect("tools/list result")
+        handle_tools_list(json!(1), false).result.expect("tools/list result")
             .get("tools").and_then(Value::as_array).cloned().expect("tools array")
+    }
+
+    #[tokio::test]
+    async fn slim_list_keeps_core_tools_without_disabling_other_calls() {
+        let mut state = BrowserState::new(None, None, false);
+        let full = dispatch("tools/list", json!(1), &json!({}), &mut state).await;
+        state.slim_tools = true;
+        let compact = dispatch("tools/list", json!(2), &json!({}), &mut state).await;
+        let mut names: Vec<String> = compact.result.as_ref().unwrap()["tools"].as_array().unwrap()
+            .iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect();
+        names.sort();
+        let mut expected = vec!["browser_click", "browser_close", "browser_evaluate", "browser_fill",
+            "browser_markdown", "browser_navigate", "browser_snapshot", "browser_wait_for"];
+        if cfg!(feature = "render") { expected.push("browser_screenshot"); }
+        expected.sort();
+        assert_eq!(names, expected);
+        assert!(serde_json::to_vec(&compact).unwrap().len() * 2
+            < serde_json::to_vec(&full).unwrap().len());
+        let hidden_call = dispatch("tools/call", json!(3),
+            &json!({"name":"browser_tab_list","arguments":{}}), &mut state).await;
+        assert!(hidden_call.error.is_none(), "slim is discovery, not an access restriction");
     }
 
     #[test]
