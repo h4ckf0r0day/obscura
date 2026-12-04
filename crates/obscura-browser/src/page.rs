@@ -3401,12 +3401,14 @@ impl Page {
     /// `add_completion_callback`. Returns as soon as the loop goes idle, or
     /// after `max_ms`. Without this the page is observed exactly as it stood at
     /// the load event, before any async work settles, which silently strands
-    /// timer-driven tests and dynamic pages.
+    /// timer-driven tests and dynamic pages. Document navigation queued by
+    /// that work is committed before returning, within the navigation limit.
     pub async fn settle(&mut self, max_ms: u64) {
         if max_ms == 0 {
             return;
         }
         let settle_started = std::time::Instant::now();
+        let mut navigations = 1;
         // Pump, then give any frame document that finished fetching a realm of
         // its own. Attaching one runs its scripts, which can start timers,
         // fetches and further frames, so keep alternating until no new frame
@@ -3433,7 +3435,24 @@ impl Page {
             {
                 self.queue_pending_render_resources();
             }
-            if !self.advance_frames().await {
+            let frame_work = self.advance_frames().await;
+            if self.has_pending_navigation() {
+                if navigations >= self.navigation_chain_limit() {
+                    self.take_pending_navigation();
+                    tracing::warn!("settle stopped after {} document navigations", navigations);
+                    break;
+                }
+                navigations += 1;
+                match self.process_pending_navigation().await {
+                    Ok(true) => continue,
+                    Ok(false) => {},
+                    Err(error) => {
+                        tracing::warn!("settle navigation failed: {}", error);
+                        break;
+                    }
+                }
+            }
+            if !frame_work {
                 break;
             }
         }
@@ -3461,7 +3480,8 @@ impl Page {
     /// Pump the event loop and retain the full requested wall-clock delay.
     /// The CLI uses this for an explicitly supplied `--wait`; callers asking
     /// for a fixed capture delay should not be silently shortened by adaptive
-    /// readiness heuristics.
+    /// readiness heuristics. A document navigation queued during the delay is
+    /// committed before returning.
     pub async fn settle_for_duration(&mut self, duration_ms: u64) {
         if duration_ms == 0 {
             return;
@@ -3474,6 +3494,11 @@ impl Page {
         // Their document scripts still run; only their own deferred work is
         // left for a later settle.
         self.advance_frames().await;
+        if self.has_pending_navigation() {
+            if let Err(error) = self.process_pending_navigation().await {
+                tracing::warn!("fixed settle navigation failed: {}", error);
+            }
+        }
     }
 
     /// Advance one wake-driven browser task for a continuously owned page.
@@ -7101,6 +7126,85 @@ mod tests {
         let mut page = super::Page::new(name.to_string(), context);
         page.set_navigation_chain_limit(limit);
         page
+    }
+
+    async fn assert_timer_reload_commits_during_settle(fixed_duration: bool) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/challenge", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (title, body) in [
+                ("Challenge", "<script>addEventListener('load', () => setTimeout(() => location.reload(), 0))</script>"),
+                ("Passed", "Passed"),
+            ] {
+                let (mut socket, _) = tokio::time::timeout(
+                    std::time::Duration::from_secs(3), listener.accept(),
+                ).await.unwrap().unwrap();
+                let mut request = [0; 2048];
+                socket.read(&mut request).await.unwrap();
+                let html = format!("<title>{title}</title><body>{body}</body>");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len(),
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let mut page = chain_page("timer-reload-settle", 3);
+        page.navigate(&url).await.unwrap();
+        assert_eq!(page.title, "Challenge");
+        let started = std::time::Instant::now();
+        if fixed_duration {
+            page.settle_for_duration(500).await;
+            assert!(started.elapsed() >= std::time::Duration::from_millis(500));
+        } else {
+            page.settle(1_000).await;
+        }
+        assert_eq!(page.title, "Passed");
+        assert_eq!(page.url_string(), url);
+        server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn adaptive_settle_commits_timer_reload() {
+        assert_timer_reload_commits_during_settle(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fixed_settle_commits_timer_reload_and_keeps_duration() {
+        assert_timer_reload_commits_during_settle(true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn adaptive_settle_bounds_timer_reload_chain() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/reload", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = tokio::time::timeout(
+                    std::time::Duration::from_secs(3), listener.accept(),
+                ).await.unwrap().unwrap();
+                let mut request = [0; 2048];
+                socket.read(&mut request).await.unwrap();
+                let html = "<title>Reload</title><script>addEventListener('load', () => setTimeout(() => location.reload(), 0))</script>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len(),
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            assert!(tokio::time::timeout(
+                std::time::Duration::from_millis(100), listener.accept(),
+            ).await.is_err(), "settle followed a reload past the chain limit");
+        });
+        let mut page = chain_page("timer-reload-chain", 2);
+        page.navigate(&url).await.unwrap();
+        page.settle(1_000).await;
+        assert!(!page.has_pending_navigation());
+        server.await.unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
