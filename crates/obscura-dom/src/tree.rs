@@ -314,6 +314,10 @@ pub(crate) struct DomTreeInner {
     node_generations: Option<Box<NodeAllocationGenerations>>,
     pub(crate) document: NodeId,
     pub(crate) id_index: HashMap<String, NodeId>,
+    /// Every element local name this arena has ever allocated. It only grows,
+    /// so a name missing here cannot be in the tree: selector queries use it
+    /// to skip scanning for a tag the document never contained.
+    element_names: HashSet<LocalName>,
     form_controls: HashMap<NodeId, FormControlState>,
     // Only parser-associated controls outside their form subtree need records.
     parser_form_owners: HashMap<NodeId, NodeId>,
@@ -358,6 +362,7 @@ impl DomTree {
                 node_generations: None,
                 document: NodeId(0),
                 id_index: HashMap::new(),
+                element_names: HashSet::new(),
                 form_controls: HashMap::new(),
                 parser_form_owners: HashMap::new(),
                 external_stylesheets: HashMap::new(),
@@ -926,6 +931,12 @@ impl DomTree {
         true
     }
 
+    /// Whether an element with this local name was ever allocated in this
+    /// tree. `false` is exact; `true` may refer to a detached or freed node.
+    pub(crate) fn may_contain_element_named(&self, local: &LocalName) -> bool {
+        self.inner.borrow().element_names.contains(local)
+    }
+
     pub fn new_node(&self, data: NodeData) -> NodeId {
         let mut inner = self.inner.borrow_mut();
         let id = if let Some(slot) = inner.free_list.pop() {
@@ -941,7 +952,10 @@ impl DomTree {
             NodeId(idx)
         };
 
-        if let NodeData::Element { ref attrs, .. } = data {
+        if let NodeData::Element { ref name, ref attrs, .. } = data {
+            if !inner.element_names.contains(&name.local) {
+                inner.element_names.insert(name.local.clone());
+            }
             if let Some(id_attr) = attrs.iter().find(|a| a.name.local.as_ref() == "id") {
                 // Keep the FIRST element created with a given id. Parse order is
                 // document order, so getElementById / querySelector('#id') return
