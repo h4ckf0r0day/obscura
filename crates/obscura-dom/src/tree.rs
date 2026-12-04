@@ -1791,34 +1791,20 @@ impl DomTree {
 
     pub fn descendants(&self, node_id: NodeId) -> Vec<NodeId> {
         let inner = self.inner.borrow();
+        let node = |id: NodeId| inner.nodes.get(id.index()).and_then(|n| n.as_ref());
         let mut result = Vec::new();
-        let mut stack = Vec::new();
-
-        let mut first = inner.nodes.get(node_id.index())
-            .and_then(|n| n.as_ref())
-            .and_then(|n| n.first_child);
-        let mut children_to_push = Vec::new();
-        while let Some(child_id) = first {
-            children_to_push.push(child_id);
-            if children_to_push.len() > inner.nodes.len() {
-                eprintln!("obscura: sibling-chain cap hit at node {} - cycle", node_id.index());
-                break;
-            }
-            first = inner.nodes.get(child_id.index())
-                .and_then(|n| n.as_ref())
-                .and_then(|n| n.next_sibling);
-        }
-        for child_id in children_to_push.into_iter().rev() {
-            stack.push(child_id);
-        }
-
-        while let Some(current) = stack.pop() {
+        // Preorder over the first_child / next_sibling links. Only the deferred
+        // sibling of each ancestor on the current path is kept, so a leaf costs
+        // no allocation.
+        let mut siblings = Vec::new();
+        let mut next = node(node_id).and_then(|n| n.first_child);
+        while let Some(current) = next {
             result.push(current);
             // Defense in depth: a well-formed subtree has at most nodes.len()
-            // descendants. Exceeding that means the parent/child graph is cyclic
-            // (which the append_child / insert_before guards prevent); stop rather
-            // than grow the stack and result forever and wedge the engine. On a
-            // valid tree this bound is never reached, so the hot path is unchanged.
+            // descendants. Exceeding that means the parent/child or sibling
+            // graph is cyclic (which the append_child / insert_before guards
+            // prevent); stop rather than grow the result forever and wedge the
+            // engine. On a valid tree this bound is never reached.
             if result.len() > inner.nodes.len() {
                 eprintln!(
                     "obscura: descendants() cap hit at node {} ({} nodes) - tree has a cycle",
@@ -1827,24 +1813,16 @@ impl DomTree {
                 );
                 break;
             }
-
-            let mut child = inner.nodes.get(current.index())
-                .and_then(|n| n.as_ref())
-                .and_then(|n| n.first_child);
-            let mut children_to_push = Vec::new();
-            while let Some(child_id) = child {
-                children_to_push.push(child_id);
-                if children_to_push.len() > inner.nodes.len() {
-                    eprintln!("obscura: sibling-chain cap hit at node {} - cycle", current.index());
-                    break;
+            let (child, sibling) = node(current)
+                .map(|n| (n.first_child, n.next_sibling))
+                .unwrap_or_default();
+            next = match child {
+                Some(child) => {
+                    siblings.extend(sibling);
+                    Some(child)
                 }
-                child = inner.nodes.get(child_id.index())
-                    .and_then(|n| n.as_ref())
-                    .and_then(|n| n.next_sibling);
-            }
-            for child_id in children_to_push.into_iter().rev() {
-                stack.push(child_id);
-            }
+                None => sibling.or_else(|| siblings.pop()),
+            };
         }
 
         result
