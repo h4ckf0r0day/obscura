@@ -36,7 +36,9 @@ fn spawn_server() -> String {
                 let request = String::from_utf8_lossy(&buf[..n]);
                 let target = request.split_whitespace().nth(1).unwrap_or("").to_string();
 
-                let (content_type, body): (&str, Vec<u8>) = if target.starts_with("/gbk.html") {
+                let (content_type, body): (&str, Vec<u8>) = if target.starts_with("/json") {
+                    ("application/json; charset=gbk", "{\"name\":\"東京\"}".as_bytes().to_vec())
+                } else if target.starts_with("/gbk.html") {
                     let mut body = b"<table><tbody><tr><td>".to_vec();
                     body.extend_from_slice(&GBK_SEQ_NUMBER);
                     body.extend_from_slice(b"</td><td>");
@@ -62,6 +64,27 @@ fn spawn_server() -> String {
         }
     });
     format!("http://{}", addr)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn xhr_json_ignores_the_declared_charset() {
+    std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+    let base = spawn_server();
+    let browser = Browser::new().unwrap();
+    let mut page = browser.new_page().await.unwrap();
+    page.goto(&format!("{base}/page")).await.unwrap();
+    page.evaluate(
+        "(function(){ var x = new XMLHttpRequest(); x.open('GET', '/json'); \
+         x.responseType = 'json'; x.onload = function(){ globalThis.jsonValue = x.response?.name; }; \
+         x.send(); })()",
+    );
+    for _ in 0..20 {
+        page.settle(250).await;
+        if page.evaluate("globalThis.jsonValue") != serde_json::Value::Null {
+            break;
+        }
+    }
+    assert_eq!(page.evaluate("globalThis.jsonValue"), serde_json::json!("東京"));
 }
 
 #[tokio::test(flavor = "current_thread")]
