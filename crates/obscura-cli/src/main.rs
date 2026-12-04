@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod pool;
+mod sink;
 
 use clap::{Parser, Subcommand};
 use obscura_browser::{BrowserContext, Page};
