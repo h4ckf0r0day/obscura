@@ -12236,6 +12236,28 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
+    async fn cold_non_geometric_style_read_does_not_prepare_layout() {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<!doctype html><style>a { display:block; color:red }</style><body><a id=target>text</a></body>"));
+        rt.set_viewport(400.0, 200.0);
+        rt.run_page_init();
+        assert!(rt.state.borrow().prepared_render.is_none());
+        assert_eq!(rt.evaluate("getComputedStyle(document.getElementById('target')).display").unwrap(),
+            serde_json::json!("block"));
+        assert!(rt.state.borrow().prepared_render.is_none(),
+            "a cold non-geometric style read must not run full layout");
+        assert_eq!(rt.evaluate("getComputedStyle(document.getElementById('target')).color").unwrap(),
+            serde_json::json!("rgb(255, 0, 0)"));
+        assert_eq!(rt.evaluate("document.getElementById('target').innerText").unwrap(),
+            serde_json::json!("text"));
+        assert!(rt.state.borrow().prepared_render.is_none());
+        assert!(rt.evaluate("document.getElementById('target').getBoundingClientRect().width").unwrap()
+            .as_f64().is_some_and(|width| width > 0.0));
+        assert!(rt.state.borrow().prepared_render.is_some());
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
     async fn computed_style_non_geometric_reads_defer_layout_without_losing_damage() {
         let mut rt = ObscuraJsRuntime::new();
         rt.set_dom(parse_html(r#"<!doctype html><style>

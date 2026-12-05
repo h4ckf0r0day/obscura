@@ -10827,28 +10827,48 @@ fn op_computed_style(
     if pseudo.is_empty() && needs_style_resolution && gs.animation_timeline.waapi_nodes().is_empty()
         && obscura_render::dom::NonGeometricStyleCache::supports(&property)
     {
-        let mut cached = gs.style_query_cache.take();
-        let stylesheet_generation = gs.dom.as_ref().map_or(0, |dom| dom.external_stylesheet_generation());
-        if !cached.as_ref().is_some_and(|cache| {
-            cache.task_generation == gs.animation_task_generation
-                && cache.activity_generation == gs.activity_generation
-                && cache.stylesheet_generation == stylesheet_generation
-                && cache.viewport == gs.viewport && cache.media == gs.render_media
-        }) {
-            cached = gs.dom.as_ref().and_then(|dom| {
-                obscura_render::dom::NonGeometricStyleCache::new(
-                    dom, gs.viewport, gs.render_media, &gs.stylesheet_cache,
-                )
-            }).map(|cascade| StyleQueryCache {
-                task_generation: gs.animation_task_generation,
-                activity_generation: gs.activity_generation,
-                stylesheet_generation, viewport: gs.viewport, media: gs.render_media, cascade,
+        let cold = gs.prepared_render.is_none();
+        let mut resolve = || {
+            let mut cached = gs.style_query_cache.take();
+            let stylesheet_generation = gs.dom.as_ref().map_or(0, |dom| dom.external_stylesheet_generation());
+            if !cached.as_ref().is_some_and(|cache| {
+                cache.task_generation == gs.animation_task_generation
+                    && cache.activity_generation == gs.activity_generation
+                    && cache.stylesheet_generation == stylesheet_generation
+                    && cache.viewport == gs.viewport && cache.media == gs.render_media
+            }) {
+                let cascade = {
+                    let state = &mut *gs;
+                    state.dom.as_ref().and_then(|dom| {
+                        if state.prepared_render.is_none() {
+                            Some(obscura_render::dom::NonGeometricStyleCache::new_cold(
+                                dom, state.viewport, state.render_media, &mut state.stylesheet_cache,
+                            ))
+                        } else {
+                            obscura_render::dom::NonGeometricStyleCache::new(
+                                dom, state.viewport, state.render_media, &state.stylesheet_cache,
+                            )
+                        }
+                    })
+                };
+                cached = cascade.map(|cascade| StyleQueryCache {
+                    task_generation: gs.animation_task_generation,
+                    activity_generation: gs.activity_generation,
+                    stylesheet_generation, viewport: gs.viewport, media: gs.render_media, cascade,
+                });
+            }
+            let snapshot = cached.as_mut().and_then(|cache| {
+                cache.cascade.resolve(gs.dom.as_ref()?, nid, &property)
             });
-        }
-        let snapshot = cached.as_mut().and_then(|cache| {
-            cache.cascade.resolve(gs.dom.as_ref()?, nid, &property)
-        });
-        gs.style_query_cache = cached;
+            gs.style_query_cache = cached;
+            snapshot
+        };
+        // Cold stylesheet parsing and cascade resolution run inside a V8 op.
+        let snapshot = if cold {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(resolve)).ok().flatten()
+        } else {
+            resolve()
+        };
         if let Some(snapshot) = snapshot {
             return serde_json::json!([false, snapshot]).to_string();
         }

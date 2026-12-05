@@ -4668,6 +4668,17 @@ impl NonGeometricStyleCache {
         Some(Self::from_sheet(tree, viewport, sheet))
     }
 
+    pub fn new_cold(
+        tree: &DomTree,
+        viewport: (f32, f32),
+        media_type: crate::CssMediaType,
+        cache: &mut crate::css::StylesheetCache,
+    ) -> Self {
+        let sources = document_stylesheet_sources(tree, viewport, media_type);
+        let (sheet, _) = cache.get_or_parse(tree, &sources, viewport, media_type);
+        Self::from_sheet(tree, viewport, sheet)
+    }
+
     fn from_sheet(tree: &DomTree, viewport: (f32, f32), sheet: std::sync::Arc<crate::css::Stylesheet>) -> Self {
         let quirks = !tree.children(tree.document()).iter().any(|node| {
             tree.borrow_node(*node).is_some_and(|node| {
