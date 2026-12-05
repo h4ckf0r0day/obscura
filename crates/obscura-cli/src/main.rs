@@ -1,4 +1,6 @@
 mod batch;
+#[cfg(feature = "webdriver")]
+mod webdriver;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -32,7 +34,7 @@ struct Args {
 
     /// Enable stealth mode (consistent browser fingerprint, and with the
     /// `stealth` build feature, TLS impersonation plus tracker blocking).
-    /// Global: applies to fetch, serve, scrape, and mcp.
+    /// Global: applies to fetch, serve, webdriver, scrape, and mcp.
     #[arg(long, global = true)]
     stealth: bool,
 
@@ -42,7 +44,7 @@ struct Args {
     obey_robots: bool,
 
     /// Override the User-Agent sent with every request.
-    /// Global: applies to fetch, serve, scrape, and mcp. A subcommand-level
+    /// Global: applies to fetch, serve, webdriver, scrape, and mcp. A subcommand-level
     /// --user-agent still wins where one exists.
     #[arg(long, global = true)]
     user_agent: Option<String>,
@@ -67,6 +69,12 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    #[cfg(feature = "webdriver")]
+    /// Start a loopback W3C WebDriver Classic endpoint (one session).
+    Webdriver {
+        #[arg(short, long, default_value_t = 4444)]
+        port: u16,
+    },
     Serve {
         #[arg(short, long, default_value_t = 9222)]
         port: u16,
@@ -487,6 +495,17 @@ async fn run_cli() -> anyhow::Result<()> {
     let obey_robots = args.obey_robots;
 
     match args.command {
+        #[cfg(feature = "webdriver")]
+        Some(Command::Webdriver { port }) => {
+            webdriver::run(
+                port,
+                global_proxy,
+                stealth,
+                global_user_agent,
+                global_storage_dir,
+                args.allow_private_network,
+            ).await?;
+        }
         Some(Command::Serve {
             port,
             host,

@@ -2076,6 +2076,7 @@ name = "obscura-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "futures-util",
  "image",
@@ -2093,6 +2094,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
 ]
 
 [[package]]

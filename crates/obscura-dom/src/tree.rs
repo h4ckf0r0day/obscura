@@ -583,6 +583,12 @@ impl DomTree {
             .and_then(Option::as_ref).is_some_and(|node| node.connected)
     }
 
+    pub fn focused_node(&self) -> Option<NodeId> {
+        let inner = self.inner.borrow();
+        inner.focused.filter(|id| inner.nodes.get(id.index())
+            .and_then(Option::as_ref).is_some_and(|node| node.connected))
+    }
+
     pub fn update_form_control_state(&self, node: NodeId, update: impl FnOnce(&mut FormControlState)) {
         let mut inner = self.inner.borrow_mut();
         if inner.nodes.get(node.index()).is_some_and(|entry| entry.as_ref().is_some_and(Node::is_element)) {

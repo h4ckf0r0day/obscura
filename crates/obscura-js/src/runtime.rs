@@ -4510,6 +4510,42 @@ impl ObscuraJsRuntime {
     }
 
     #[cfg(feature = "render")]
+    pub fn accessibility_visibility(&self, id: NodeId) -> Option<bool> {
+        let mut state = self.state.borrow_mut();
+        crate::ops::sample_live_document_animations(&mut state);
+        if state.animation_timeline.waapi_nodes().is_empty() {
+            if let Some(visible) = state.dom.as_ref().and_then(|dom| {
+                obscura_render::dom::accessibility_visibility_without_layout(
+                    dom, id, state.viewport, state.render_media, &state.stylesheet_cache,
+                )
+            }) {
+                return Some(visible);
+            }
+        }
+        let rendered_path = {
+            let dom = state.dom.as_ref()?;
+            let mut path = Vec::new();
+            let mut current = Some(id);
+            while let Some(node) = current.filter(|node| *node != dom.document()) {
+                if path.len() >= dom.len() { return None; }
+                path.push(node);
+                current = obscura_render::dom::rendered_parent(dom, node);
+            }
+            if current != Some(dom.document()) { return Some(false); }
+            path
+        };
+        let prepared = crate::ops::ensure_prepared_render(&mut state)?;
+        let styles = &prepared.layout().styles;
+        let mut hidden = false;
+        for node in rendered_path.iter().rev() {
+            let style = styles.get(node)?;
+            if style.display == obscura_render::Display::None { return Some(false); }
+            if let Some(value) = style.visibility_hidden { hidden = value; }
+        }
+        Some(!hidden)
+    }
+
+    #[cfg(feature = "render")]
     pub fn accessibility_styles(&self) -> HashMap<NodeId, AccessibilityStyle> {
         let mut state = self.state.borrow_mut();
         crate::ops::sample_live_document_animations(&mut state);
