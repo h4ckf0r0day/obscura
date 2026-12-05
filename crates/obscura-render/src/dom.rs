@@ -4813,6 +4813,29 @@ fn unrendered_child_of_closed_details(tree: &DomTree, node: NodeId) -> bool {
 }
 
 /// Read display/visibility without retaining geometry or styles for completed branches.
+#[cfg(feature = "paint")]
+#[doc(hidden)]
+pub fn accessibility_visibility_without_layout(
+    tree: &DomTree,
+    id: NodeId,
+    viewport: (f32, f32),
+    media_type: crate::CssMediaType,
+    cache: &crate::css::StylesheetCache,
+) -> Option<bool> {
+    let sources = document_stylesheet_sources(tree, viewport, media_type);
+    let sheet = cache.get(&sources, viewport, media_type).unwrap_or_else(|| std::sync::Arc::new(
+        crate::css::Stylesheet::parse_for_viewport_and_media(tree, &sources, viewport, media_type),
+    ));
+    let mut cascade = NonGeometricStyleCache::from_sheet(tree, viewport, sheet);
+    let hidden = cascade.resolve_style(tree, id, "visibility")?.computed_visibility_hidden;
+    if cascade.styles.values().any(|style| style.animation_name.is_some()) {
+        return None;
+    }
+    let display_none = cascade.ancestors.get(&id)?.2;
+    Some(!display_none && !hidden)
+}
+
+/// Read display/visibility for every node when a caller needs a full map.
 /// Unsupported cascade dependencies leave the full renderer as the authority.
 #[cfg(feature = "paint")]
 pub fn accessibility_styles_without_layout(
@@ -10109,7 +10132,8 @@ pub(crate) fn rendered_children(tree: &DomTree, id: NodeId) -> Vec<NodeId> {
 /// Shadow-root children are parented to the host for layout/paint ancestry;
 /// an assigned light child is parented to its slot; and an unslotted light
 /// child has no rendered parent at all.
-pub(crate) fn rendered_parent(tree: &DomTree, id: NodeId) -> Option<NodeId> {
+#[doc(hidden)]
+pub fn rendered_parent(tree: &DomTree, id: NodeId) -> Option<NodeId> {
     let parent = tree.with_node(id, |node| node.parent)??;
     if let Some(root) = tree.shadow_root_info(parent) {
         return Some(root.host);
@@ -15848,6 +15872,25 @@ mod tests {
         }
         tree.remove(source);
         root
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn targeted_visibility_preserves_display_and_visibility_inheritance() {
+        let tree = parse_html(r#"<!doctype html><body>
+            <div id=hidden style="display:none"><span id=hidden-child>Hidden</span></div>
+            <div style="visibility:hidden"><span id=visible-child style="visibility:visible">Visible</span></div>
+            <input id=hidden-input type=hidden>
+        </body>"#);
+        let sheets = crate::StylesheetCache::default();
+        for (name, expected) in [
+            ("hidden-child", false), ("visible-child", true), ("hidden-input", false),
+        ] {
+            let id = tree.get_element_by_id(name).unwrap();
+            assert_eq!(accessibility_visibility_without_layout(
+                &tree, id, (400.0, 200.0), crate::CssMediaType::Screen, &sheets,
+            ), Some(expected), "{name}");
+        }
     }
 
     #[cfg(feature = "paint")]

@@ -2,10 +2,10 @@
 
 `--verbose`, `--proxy`, `--stealth`, `--obey-robots`, `--user-agent`, and
 `--allow-private-network` work before or after a subcommand. `--obey-robots`
-applies to `fetch` and `scrape`. Pass `--port` after `serve` or `mcp`; the
+applies to `fetch` and `scrape`. Pass `--port` after `serve`, `webdriver`, or `mcp`; the
 top-level port selects CDP when no subcommand is given.
 
-`--storage-dir` works before `serve` or `fetch`, or after either subcommand.
+`--storage-dir` works before `serve`, `webdriver`, or `fetch`, or after `serve` or `fetch`.
 When both positions are set, the subcommand value wins. `mcp` reads the
 top-level value through `OBSCURA_STORAGE_DIR`. Multiworker `serve` does not
 yet forward the directory to its workers. Pass `--v8-flags` before the
@@ -105,6 +105,26 @@ With `--port 0`, the OS chooses a port; `--ready-file` records the bound
 address after V8 initialization. A non-loopback bind requires
 `OBSCURA_CDP_TOKEN` of at least 32 bytes. See
 [CDP authentication](Connect-Puppeteer-or-Playwright.md#authentication).
+
+## `obscura webdriver` (experimental)
+
+Build with `cargo build --release -p obscura-cli --bin obscura --features webdriver`,
+then run `obscura webdriver --port 4444`. The feature is off by default and
+includes rendering. The HTTP endpoint binds only to `127.0.0.1`; a Selenium
+`webdriver.Remote` client must request `browserName: obscura`.
+
+This first slice supports one active session, navigation, title, CSS and
+tag-name lookup (single, plural, and nested), active element, shadow-root
+lookup, element text, DOM attributes, primitive element properties, basic
+displayed state, typing, click, synchronous scripts with JSON and element
+arguments, timeouts, and viewport screenshots. Script results are limited to
+primitives; object and array results return `unsupported operation`. Sessions expire after 10
+minutes of inactivity and can create up to 4,096 element or shadow-root IDs.
+The script and page-load defaults are 30 seconds; the largest accepted
+timeout is 60 seconds, and `null` timeouts are unsupported. Grid,
+WebDriver BiDi, and other locator strategies are not supported. This endpoint
+does not claim full Selenium compatibility. The displayed-state route uses
+native CSS visibility and hidden-state checks, not the full Selenium atom.
 
 ## `obscura scrape [URLS]...`
 
