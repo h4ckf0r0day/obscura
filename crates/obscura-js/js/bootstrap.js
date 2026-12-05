@@ -25,6 +25,7 @@ const __obscuraCore = globalThis.Deno.core;
     // Created by later evaluation, input and emulation paths. Register them
     // before the snapshot hide list is captured, just like the other internals.
     '__obscura_await_rejected', '__obscura_click_target',
+    '__obscura_webdriverClear', '__obscura_webdriverClearEligibility',
     '__obscura_screen_emulated', '__obscura_screen_w', '__obscura_screen_h',
     '__obscura_viewport_w', '__obscura_viewport_h',
     '__obscura_frameId', '__obscura_parentFrameId', '__obscura_frameWindows',
@@ -14847,6 +14848,61 @@ globalThis.HTMLLabelElement = Element;
 for (const proto of [HTMLInputElement.prototype, HTMLTextAreaElement.prototype]) {
   Object.defineProperty(proto, 'readOnly', { enumerable: true });
 }
+// WebDriver's clear command calls these original methods past page overrides
+// and framework value trackers. The value and scroll internals can still call
+// author-overridden methods; native state is needed if that occurs on real pages.
+const _webdriverInputValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+const _webdriverElementValue = Object.getOwnPropertyDescriptor(Element.prototype, 'value');
+const _webdriverInnerHTML = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+const _webdriverLocalName = Object.getOwnPropertyDescriptor(Element.prototype, 'localName').get;
+const _webdriverNamespace = Object.getOwnPropertyDescriptor(Element.prototype, 'namespaceURI').get;
+const _webdriverGetAttribute = Element.prototype.getAttribute;
+const _webdriverHasAttribute = Element.prototype.hasAttribute;
+const _webdriverParentNode = Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode').get;
+const _webdriverScroll = Element.prototype._scrollIntoView;
+const _webdriverFocus = Element.prototype.focus;
+const _webdriverBlur = Element.prototype.blur;
+const _webdriverDispatch = Element.prototype.dispatchEvent;
+const _webdriverChangeEvent = Event;
+globalThis.__obscura_webdriverClearEligibility = function(el) {
+  if (_webdriverNamespace.call(el) !== 'http://www.w3.org/1999/xhtml') return 'invalid';
+  const tag = _webdriverLocalName.call(el);
+  if (tag === 'input') {
+    const type = (_webdriverGetAttribute.call(el, 'type') || 'text').toLowerCase();
+    if (/^(checkbox|radio|button|submit|reset|image|hidden)$/.test(type)
+        || _webdriverHasAttribute.call(el, 'readonly') || _isActuallyDisabled(el)) return 'invalid';
+    // shortcut: the DOM setters do not implement these reset algorithms yet.
+    if (type === 'file' || type === 'range' || type === 'color') return 'unsupported';
+    return 'form';
+  }
+  if (tag === 'textarea') {
+    return _webdriverHasAttribute.call(el, 'readonly') || _isActuallyDisabled(el) ? 'invalid' : 'form';
+  }
+  for (let node = el; node && node.nodeType === 1; node = _webdriverParentNode.call(node)) {
+    const editable = _webdriverGetAttribute.call(node, 'contenteditable');
+    if (editable === null) continue;
+    const value = editable.toLowerCase();
+    if (value === '' || value === 'true' || value === 'plaintext-only') return 'content';
+    if (value === 'false') return 'invalid';
+  }
+  return 'invalid';
+};
+Object.defineProperty(globalThis, '__obscura_webdriverClearEligibility', { writable: false, configurable: false });
+globalThis.__obscura_webdriverClear = function(el, kind) {
+  const field = el.localName === 'input' ? _webdriverInputValue : _webdriverElementValue;
+  if (kind === 'form' ? field.get.call(el) === '' : _webdriverInnerHTML.get.call(el) === '') return true;
+  _webdriverScroll.call(el, 'center', 'center', false);
+  _webdriverFocus.call(el);
+  if (kind === 'form') {
+    field.set.call(el, '');
+    _webdriverDispatch.call(el, new _webdriverChangeEvent('change', { bubbles: true }));
+  } else {
+    _webdriverInnerHTML.set.call(el, '');
+  }
+  _webdriverBlur.call(el);
+  return true;
+};
+Object.defineProperty(globalThis, '__obscura_webdriverClear', { writable: false, configurable: false });
 // <iframe> needs its own brand: with `HTMLIFrameElement = Element` every
 // element passed `instanceof HTMLIFrameElement`, so style-loader's
 // "insert target is an iframe" branch took `contentDocument.head` of <head>

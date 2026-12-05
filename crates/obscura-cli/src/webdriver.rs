@@ -456,6 +456,59 @@ impl Session {
         Ok(result.value.unwrap_or(Value::Null))
     }
 
+    async fn element_name(&mut self, id: &str) -> WdResult {
+        self.element(id).await?;
+        let node_id = NodeId::new(self.elements[id].node_id);
+        let name = self.page().with_dom(|dom| dom.with_node(node_id, |node| {
+            node.as_element().map(|name| match &name.prefix {
+                Some(prefix) => format!("{}:{}", prefix, name.local),
+                None => name.local.to_string(),
+            })
+        })).flatten().flatten().ok_or_else(WdError::stale)?;
+        Ok(Value::String(name))
+    }
+
+    // shortcut: state probes still call author-overridable DOM methods; use native state if real pages override them.
+    async fn element_state(&mut self, id: &str, function: &str) -> WdResult {
+        let object_id = self.element(id).await?;
+        let result = self.page().call_function_on_for_cdp_with_timeout(
+            function, Some(&object_id), &[], true, false, SCRIPT_TIMEOUT_MS,
+        ).await.map_err(WdError::javascript)?;
+        if result.thrown { return Err(WdError::javascript(result.description)); }
+        let value = result.value.and_then(|value| value.as_bool())
+            .ok_or_else(|| WdError::new(500, "unknown error", "Element state is not boolean"))?;
+        Ok(Value::Bool(value))
+    }
+
+    async fn clear(&mut self, id: &str) -> WdResult {
+        let object_id = self.element(id).await?;
+        let eligibility = self.page().call_function_on_for_cdp_with_timeout(
+            "function() { return globalThis.__obscura_webdriverClearEligibility(this); }",
+            Some(&object_id), &[], true, false, SCRIPT_TIMEOUT_MS,
+        ).await.map_err(WdError::javascript)?;
+        if eligibility.thrown { return Err(WdError::javascript(eligibility.description)); }
+        let kind = eligibility.value.as_ref().and_then(Value::as_str)
+            .ok_or_else(|| WdError::new(500, "unknown error", "Clear eligibility is unavailable"))?;
+        match kind {
+            "invalid" => return Err(WdError::new(400, "invalid element state", "Element is not editable")),
+            "unsupported" => return Err(WdError::new(500, "unsupported operation", "Clearing this input type is not supported")),
+            "form" | "content" => {}
+            _ => return Err(WdError::new(500, "unknown error", "Unknown clear eligibility")),
+        }
+        if self.element_displayed(id).await? != Value::Bool(true) {
+            return Err(WdError::new(400, "element not interactable", "Element is not displayed"));
+        }
+        let result = self.page().call_function_on_for_cdp_with_timeout(
+            "function(kind) { return globalThis.__obscura_webdriverClear(this, kind); }",
+            Some(&object_id), &[json!({"value": kind})], true, false, SCRIPT_TIMEOUT_MS,
+        ).await.map_err(WdError::javascript)?;
+        if result.thrown { return Err(WdError::javascript(result.description)); }
+        if result.value != Some(Value::Bool(true)) {
+            return Err(WdError::new(500, "unknown error", "Element could not be cleared"));
+        }
+        Ok(Value::Null)
+    }
+
     async fn element_displayed(&mut self, id: &str) -> WdResult {
         self.element(id).await?;
         let node_id = NodeId::new(self.elements[id].node_id);
@@ -501,8 +554,38 @@ impl Session {
                 self.element_attribute(element, name).await,
             ("GET", ["session", _, "element", element, "property", name]) =>
                 self.element_property(element, name).await,
+            ("GET", ["session", _, "element", element, "name"]) =>
+                self.element_name(element).await,
+            ("GET", ["session", _, "element", element, "enabled"]) =>
+                self.element_state(element, "function() {
+                    var contentType = document.contentType;
+                    if (contentType.endsWith('/xml') || contentType.endsWith('+xml')
+                        || globalThis.__obscura_isDisabled(this)) return false;
+                    if (this.localName === 'option' || this.localName === 'optgroup') {
+                        for (var parent = this.parentElement; parent; parent = parent.parentElement) {
+                            if ((parent.localName === 'optgroup' || parent.localName === 'select')
+                                && globalThis.__obscura_isDisabled(parent)) return false;
+                        }
+                    }
+                    return true;
+                }").await,
+            ("GET", ["session", _, "element", element, "selected"]) =>
+                self.element_state(element, "function() {
+                    if (this.localName === 'option') {
+                        if (this.selected) return true;
+                        var select = this.closest('select');
+                        return !!select && !select.hasAttribute('multiple')
+                            && select.options[select.selectedIndex] === this;
+                    }
+                    if (this.localName === 'input') {
+                        var type = (this.getAttribute('type') || 'text').toLowerCase();
+                        return (type === 'checkbox' || type === 'radio') && !!this.checked;
+                    }
+                    return false;
+                }").await,
             ("GET", ["session", _, "element", element, "displayed"]) =>
                 self.element_displayed(element).await,
+            ("POST", ["session", _, "element", element, "clear"]) => self.clear(element).await,
             ("POST", ["session", _, "execute", "sync"]) => {
                 if self.script_timeout_ms == 0 {
                     return Err(WdError::new(500, "script timeout", "Script timeout is zero"));
@@ -831,6 +914,180 @@ mod tests {
             &format!("document.body.innerHTML = {}", json!(markup)),
         ).unwrap();
         (server, id)
+    }
+
+    async fn find_id(server: &mut Server, session: &str, id: &str) -> String {
+        let element = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{session}/element"),
+            body: json!({"using": "css selector", "value": format!("#{id}")}),
+        }).await.unwrap();
+        element[ELEMENT_KEY].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn element_name_returns_qualified_name() {
+        let (mut server, session) = server_with_markup("<input id=field><svg><rect id=shape></rect></svg>").await;
+        for (id, expected) in [("field", "input"), ("shape", "rect")] {
+            let element = find_id(&mut server, &session, id).await;
+            let name = server.handle(Request {
+                method: "GET".into(), path: format!("/session/{session}/element/{element}/name"),
+                body: Value::Null,
+            }).await.unwrap();
+            assert_eq!(name, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn element_enabled_respects_disabled_fieldset_and_legend() {
+        let (mut server, session) = server_with_markup(
+            "<input id=normal><input id=disabled disabled><div id=plain disabled></div>\
+             <fieldset disabled><legend><input id=exempt></legend><input id=inherited></fieldset>\
+             <select disabled><optgroup id=group><option id=option>choice</option></optgroup></select>\
+             <select><optgroup disabled><option id=groupOption>choice</option></optgroup></select>",
+        ).await;
+        for (id, expected) in [
+            ("normal", true), ("disabled", false), ("plain", true),
+            ("exempt", true), ("inherited", false), ("group", false),
+            ("option", false), ("groupOption", false),
+        ] {
+            let element = find_id(&mut server, &session, id).await;
+            let enabled = server.handle(Request {
+                method: "GET".into(), path: format!("/session/{session}/element/{element}/enabled"),
+                body: Value::Null,
+            }).await.unwrap();
+            assert_eq!(enabled, expected, "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn element_selected_uses_live_check_and_option_state() {
+        let (mut server, session) = server_with_markup(
+            "<input id=check type=checkbox checked><input id=text>\
+             <select><option id=first>first</option><option id=second selected>second</option></select>\
+             <select><option id=implicit>implicit</option><option>other</option></select>",
+        ).await;
+        let check = find_id(&mut server, &session, "check").await;
+        let text = find_id(&mut server, &session, "text").await;
+        let first = find_id(&mut server, &session, "first").await;
+        let second = find_id(&mut server, &session, "second").await;
+        let implicit = find_id(&mut server, &session, "implicit").await;
+        for (element, expected) in [
+            (&check, true), (&text, false), (&first, false), (&second, true), (&implicit, true),
+        ] {
+            let selected = server.handle(Request {
+                method: "GET".into(), path: format!("/session/{session}/element/{element}/selected"),
+                body: Value::Null,
+            }).await.unwrap();
+            assert_eq!(selected, expected);
+        }
+        server.session.as_mut().unwrap().page().evaluate_script(
+            "document.getElementById('check').checked=false; document.getElementById('first').selected=true; document.getElementById('second').selected=false",
+        ).unwrap();
+        for element in [&check, &second] {
+            let selected = server.handle(Request {
+                method: "GET".into(), path: format!("/session/{session}/element/{element}/selected"),
+                body: Value::Null,
+            }).await.unwrap();
+            assert_eq!(selected, false);
+        }
+        let selected = server.handle(Request {
+            method: "GET".into(), path: format!("/session/{session}/element/{first}/selected"),
+            body: Value::Null,
+        }).await.unwrap();
+        assert_eq!(selected, true);
+    }
+
+    #[tokio::test]
+    async fn clear_resets_editable_content_and_rejects_immutable_controls() {
+        let (mut server, session) = server_with_markup(
+            "<input id=text value=abc><textarea id=area>abc</textarea>\
+             <div id=editable contenteditable>abc</div><input id=readonly readonly value=abc>\
+             <input id=disabled disabled value=abc><input id=check type=checkbox checked>\
+             <input id=file type=file><input id=range type=range><input id=color type=color>",
+        ).await;
+        server.session.as_mut().unwrap().page().evaluate_script(
+            "globalThis.clearEvents=[]; for (const id of ['text','area','editable']) \
+             document.getElementById(id).addEventListener('change', () => clearEvents.push(id))",
+        ).unwrap();
+        for id in ["text", "area", "editable"] {
+            let element = find_id(&mut server, &session, id).await;
+            let result = server.handle(Request {
+                method: "POST".into(), path: format!("/session/{session}/element/{element}/clear"),
+                body: Value::Null,
+            }).await.unwrap();
+            assert_eq!(result, Value::Null);
+            let value = server.handle(Request {
+                method: "POST".into(), path: format!("/session/{session}/execute/sync"),
+                body: json!({"script": "return arguments[0].value ?? arguments[0].innerHTML", "args": [{"element-6066-11e4-a52e-4f735466cecf": element}]}),
+            }).await.unwrap();
+            assert_eq!(value, "", "{id}");
+        }
+        let events = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{session}/execute/sync"),
+            body: json!({"script": "return clearEvents.join(',')", "args": []}),
+        }).await.unwrap();
+        assert_eq!(events, "text,area");
+        for id in ["readonly", "disabled", "check"] {
+            let element = find_id(&mut server, &session, id).await;
+            let error = server.handle(Request {
+                method: "POST".into(), path: format!("/session/{session}/element/{element}/clear"),
+                body: Value::Null,
+            }).await.unwrap_err();
+            assert_eq!(error.code, "invalid element state", "{id}");
+        }
+        for id in ["file", "range", "color"] {
+            let element = find_id(&mut server, &session, id).await;
+            let error = server.handle(Request {
+                method: "POST".into(), path: format!("/session/{session}/element/{element}/clear"),
+                body: Value::Null,
+            }).await.unwrap_err();
+            assert_eq!(error.code, "unsupported operation", "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn clear_ignores_author_overridden_element_methods_and_value_setter() {
+        let (mut server, session) = server_with_markup("<input id=text value=abc>").await;
+        server.session.as_mut().unwrap().page().evaluate_script(
+            "globalThis.nativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value'); \
+             Object.defineProperty(HTMLInputElement.prototype, 'value', { \
+               get() { return 'abc'; }, set() { throw Error('author setter'); }, configurable: true \
+             }); \
+             for (const method of ['scrollIntoView', 'focus', 'blur', 'dispatchEvent']) \
+               Element.prototype[method] = function() { throw Error('author ' + method); };",
+        ).unwrap();
+        let element = find_id(&mut server, &session, "text").await;
+        let result = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{session}/element/{element}/clear"),
+            body: Value::Null,
+        }).await.unwrap();
+        assert_eq!(result, Value::Null);
+        let value = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{session}/execute/sync"),
+            body: json!({"script": "return nativeValue.get.call(arguments[0])", "args": [{"element-6066-11e4-a52e-4f735466cecf": element}]}),
+        }).await.unwrap();
+        assert_eq!(value, "");
+    }
+
+    #[tokio::test]
+    async fn clear_eligibility_ignores_author_overridden_accessors() {
+        let (mut server, session) = server_with_markup(
+            "<textarea id=area>abc</textarea><div contenteditable><span id=child>abc</span></div>",
+        ).await;
+        server.session.as_mut().unwrap().page().evaluate_script(
+            "Object.defineProperty(document.getElementById('area'), 'readOnly', {get(){return true}}); \
+             const child = document.getElementById('child'); \
+             child.getAttribute = function(){return null}; \
+             Object.defineProperty(child, 'parentElement', {get(){return null}});",
+        ).unwrap();
+        for id in ["area", "child"] {
+            let element = find_id(&mut server, &session, id).await;
+            let result = server.handle(Request {
+                method: "POST".into(), path: format!("/session/{session}/element/{element}/clear"),
+                body: Value::Null,
+            }).await.unwrap();
+            assert_eq!(result, Value::Null, "{id}");
+        }
     }
 
     #[tokio::test]
