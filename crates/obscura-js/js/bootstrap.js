@@ -10437,6 +10437,42 @@ globalThis.__obscura_recompute_media_queries = () => {
 // Share the immutable native snapshot behind them. Frameworks routinely call
 // getComputedStyle() repeatedly on the same few roots; rebuilding and parsing
 // several hundred properties for every wrapper dominated real-page startup.
+// Shared by every getComputedStyle() result: the fallback for properties the
+// renderer snapshot does not carry. Built once, not once per call.
+const _computedStyleDefaults = {
+  display: 'block', visibility: 'visible', opacity: '1',
+  position: 'static', overflow: 'visible',
+  top: 'auto', right: 'auto', bottom: 'auto', left: 'auto',
+  transform: 'none', 'transform-origin': '0px 0px',
+  transition: 'none', animation: 'none',
+  float: 'none', clear: 'none',
+  margin: '0px', padding: '0px',
+  'margin-top': '0px', 'margin-right': '0px', 'margin-bottom': '0px', 'margin-left': '0px',
+  'padding-top': '0px', 'padding-right': '0px', 'padding-bottom': '0px', 'padding-left': '0px',
+  'font-size': '16px', 'line-height': 'normal', 'font-weight': '400',
+  'letter-spacing': 'normal',
+  'font-family': 'Times',
+  color: 'rgb(0, 0, 0)', 'background-color': 'rgba(0, 0, 0, 0)',
+  'border-width': '0px', 'border-style': 'none', 'border-color': 'rgb(0, 0, 0)',
+  'border-top-width': '0px', 'border-right-width': '0px',
+  'border-bottom-width': '0px', 'border-left-width': '0px',
+  'border-radius': '0px',
+  'z-index': 'auto', 'pointer-events': 'auto',
+  'box-sizing': 'content-box', cursor: 'auto',
+  'white-space': 'normal', 'text-align': 'start',
+  'flex-flow': 'row nowrap', 'flex-direction': 'row', 'flex-wrap': 'nowrap', 'align-items': 'normal',
+  'justify-content': 'normal', gap: 'normal',
+  'grid-template-columns': 'none', 'grid-template-rows': 'none',
+  'will-change': 'auto', 'backface-visibility': 'visible',
+};
+// camelCase IDL name -> kebab-case CSS name. The set of names read is small.
+const _computedStyleKebabNames = new Map();
+// One shared, never-mutated target for the Proxy each call returns. Its
+// prototype makes `instanceof CSSStyleDeclaration` hold; every other
+// operation is answered by the handler. A plain target matters: with the
+// element's own style Proxy as the target, V8 verifies each trap result against
+// that inner Proxy on its slow path, on every property read.
+let _computedStyleProxyTarget = null;
 const _computedStyleSnapshotCache = new WeakMap();
 globalThis.getComputedStyle = (el, pseudo = '') => {
   if (!el) el = document.body || {};
@@ -10503,45 +10539,24 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
     return null;
   };
 
-  const defaultsKebab = {
-    display: 'block', visibility: 'visible', opacity: '1',
-    position: 'static', overflow: 'visible',
-    top: 'auto', right: 'auto', bottom: 'auto', left: 'auto',
-    transform: 'none', 'transform-origin': '0px 0px',
-    transition: 'none', animation: 'none',
-    float: 'none', clear: 'none',
-    margin: '0px', padding: '0px',
-    'margin-top': '0px', 'margin-right': '0px', 'margin-bottom': '0px', 'margin-left': '0px',
-    'padding-top': '0px', 'padding-right': '0px', 'padding-bottom': '0px', 'padding-left': '0px',
-    'font-size': '16px', 'line-height': 'normal', 'font-weight': '400',
-    'letter-spacing': 'normal',
-    'font-family': 'Times',
-    color: 'rgb(0, 0, 0)', 'background-color': 'rgba(0, 0, 0, 0)',
-    'border-width': '0px', 'border-style': 'none', 'border-color': 'rgb(0, 0, 0)',
-    'border-top-width': '0px', 'border-right-width': '0px',
-    'border-bottom-width': '0px', 'border-left-width': '0px',
-    'border-radius': '0px',
-    'z-index': 'auto', 'pointer-events': 'auto',
-    'box-sizing': 'content-box', cursor: 'auto',
-    'white-space': 'normal', 'text-align': 'start',
-    'flex-flow': 'row nowrap', 'flex-direction': 'row', 'flex-wrap': 'nowrap', 'align-items': 'normal',
-    'justify-content': 'normal', gap: 'normal',
-    'grid-template-columns': 'none', 'grid-template-rows': 'none',
-    'will-change': 'auto', 'backface-visibility': 'visible',
-  };
 
   const lookup = (rawProp) => {
     if (typeof rawProp !== 'string') return '';
-    let kebab = rawProp.replace(/([A-Z])/g, '-$1').toLowerCase();
-    // CSSOM camelCase vendor properties omit the punctuation from their JS
-    // spelling (`webkitLineClamp`) but computed-property names retain it
-    // (`-webkit-line-clamp`). Normalize the prefix once for every WebKit
-    // property instead of adding per-property aliases to the native snapshot.
-    if (kebab.startsWith('webkit-')) kebab = '-' + kebab;
-    // `cssFloat` is the CSSOM IDL alias for `float` (`float` being reserved in
-    // early ECMAScript). Naive camelCase splitting yields `css-float`, which
-    // matches no property, so the getter returned ''.
-    if (kebab === 'css-float') kebab = 'float';
+    let kebab = _computedStyleKebabNames.get(rawProp);
+    if (kebab === undefined) {
+      kebab = rawProp.replace(/([A-Z])/g, '-$1').toLowerCase();
+      // CSSOM camelCase vendor properties omit the punctuation from their JS
+      // spelling (`webkitLineClamp`) but computed-property names retain it
+      // (`-webkit-line-clamp`). Normalize the prefix once for every WebKit
+      // property instead of adding per-property aliases to the native snapshot.
+      if (kebab.startsWith('webkit-')) kebab = '-' + kebab;
+      // `cssFloat` is the CSSOM IDL alias for `float` (`float` being reserved in
+      // early ECMAScript). Naive camelCase splitting yields `css-float`, which
+      // matches no property, so the getter returned ''.
+      if (kebab === 'css-float') kebab = 'float';
+      // Bounded: page script chooses the names it reads.
+      if (_computedStyleKebabNames.size < 1024) _computedStyleKebabNames.set(rawProp, kebab);
+    }
     refreshRendered(kebab);
     if (snapshot.rendered && Object.prototype.hasOwnProperty.call(snapshot.rendered, kebab))
       return snapshot.rendered[kebab];
@@ -10557,8 +10572,8 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
     }
     const dim = dimensionFor(kebab);
     if (dim != null) return dim;
-    if (defaultsKebab[rawProp]) return defaultsKebab[rawProp];
-    if (defaultsKebab[kebab]) return defaultsKebab[kebab];
+    if (_computedStyleDefaults[rawProp]) return _computedStyleDefaults[rawProp];
+    if (_computedStyleDefaults[kebab]) return _computedStyleDefaults[kebab];
     return '';
   };
 
@@ -10566,7 +10581,17 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
   // An element outside any document has no computed style: every property
   // reads "" and length is 0. Checked per read, as the declaration is live.
   const detachedLookup = (name) => (_computedStyleHasNoDocument(el) ? '' : lookup(name));
-  return new Proxy(style, {
+  _computedStyleProxyTarget ||= Object.create(CSSStyleDeclaration.prototype);
+  return new Proxy(_computedStyleProxyTarget, {
+    // Everything but `get` behaves as it did when the element's style was the
+    // target: it is forwarded there.
+    has(_, prop) { return Reflect.has(target, prop); },
+    ownKeys() { return Reflect.ownKeys(target); },
+    getOwnPropertyDescriptor(_, prop) { return Reflect.getOwnPropertyDescriptor(target, prop); },
+    set(_, prop, value) { return Reflect.set(target, prop, value); },
+    deleteProperty(_, prop) { return Reflect.deleteProperty(target, prop); },
+    defineProperty(_, prop, descriptor) { return Reflect.defineProperty(target, prop, descriptor); },
+    preventExtensions() { return false; },
     get(_, prop) {
       if (prop === Symbol.toPrimitive || prop === Symbol.toStringTag) return undefined;
       if (prop === 'getPropertyValue') return (name) => detachedLookup(name);
