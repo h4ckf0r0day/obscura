@@ -443,8 +443,12 @@ pub async fn handle(
             } else {
                 return Err("nodeId or objectId required".to_string());
             };
+            let exists = u32::try_from(node_id).ok().and_then(|id| {
+                page.with_dom(|dom| dom.with_node(NodeId::new(id), |_| ()).is_some())
+            }).unwrap_or(false);
+            if !exists { return Err("Could not find node with given id".into()); }
 
-            let js_code = format!("globalThis._wrap({node_id})");
+            let js_code = format!("globalThis.__obscura_wrapNode({node_id})");
 
             let js = page.js.as_mut().ok_or("No JS runtime")?;
             js.set_cdp_context_id(context_id);

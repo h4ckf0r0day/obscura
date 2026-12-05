@@ -276,7 +276,7 @@ impl Session {
         let value = body.get("value").and_then(Value::as_str)
             .ok_or_else(|| WdError::invalid("Missing locator value"))?;
         match using {
-            "css selector" | "tag name" => {}
+            "css selector" | "tag name" | "link text" | "partial link text" => {}
             _ => return Err(WdError::new(400, "invalid selector", format!("Unsupported locator strategy: {using}"))),
         }
         let deadline = Instant::now() + Duration::from_millis(self.implicit_timeout_ms);
@@ -289,10 +289,12 @@ impl Session {
                 }
                 SearchRoot::Shadow(id) => Some(self.shadow_node(id)?),
             };
-            let matches = self.page().with_dom(|dom| {
+            let mut matches = self.page().with_dom(|dom| {
                 let root = root_node.unwrap_or_else(|| dom.document());
                 if using == "css selector" {
                     dom.query_selector_all_from(root, value)
+                } else if using == "link text" || using == "partial link text" {
+                    dom.query_selector_all_from(root, "a")
                 } else {
                     Ok(dom.descendants(root).into_iter().filter(|node_id| {
                         dom.with_node(*node_id, |node| node.as_element().is_some_and(|name| {
@@ -304,6 +306,22 @@ impl Session {
                 }
             }).ok_or_else(|| WdError::new(500, "unknown error", "Document is unavailable"))?
                 .map_err(|error| WdError::new(400, "invalid selector", error))?;
+            if (using == "link text" || using == "partial link text") && !matches.is_empty() {
+                let ids: Vec<_> = matches.iter().map(|id| id.raw()).collect();
+                let result = self.page().call_function_on_for_cdp_with_timeout(
+                    "function(ids, needle, partial) {
+                        return globalThis.__obscura_webdriverLinkTextMatches(ids, needle, partial);
+                    }",
+                    None, &[json!({"value": ids}), json!({"value": value}),
+                        json!({"value": using == "partial link text"})],
+                    true, false, SCRIPT_TIMEOUT_MS,
+                ).await.map_err(WdError::javascript)?;
+                if result.thrown { return Err(WdError::javascript(result.description)); }
+                let indexes = result.value.as_ref().and_then(Value::as_array)
+                    .ok_or_else(|| WdError::new(500, "unknown error", "Link text lookup failed"))?;
+                matches = indexes.iter().filter_map(|index| index.as_u64()
+                    .and_then(|index| matches.get(index as usize).copied())).collect();
+            }
             if !matches.is_empty() || Instant::now() >= deadline { break matches; }
             self.page().settle(50).await;
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1110,6 +1128,107 @@ mod tests {
             body: json!({"using": "tag name", "value": "input"}),
         }).await.unwrap();
         assert_eq!(nested.as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn link_text_matches_rendered_text_and_partial_substrings() {
+        let (mut server, id) = server_with_markup(
+            "<a id=first href=/one>Official <span>Page</span></a>\
+             <a id=hidden style='display:none' href=/hidden>Official Page</a>\
+             <a id=second href=/two>Other Page</a>",
+        ).await;
+        let exact = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/elements"),
+            body: json!({"using": "link text", "value": "Official Page"}),
+        }).await.unwrap();
+        assert_eq!(exact.as_array().unwrap().len(), 1);
+        let first_id = exact[0][ELEMENT_KEY].as_str().unwrap();
+        let found = server.handle(Request {
+            method: "GET".into(), path: format!("/session/{id}/element/{first_id}/attribute/id"),
+            body: Value::Null,
+        }).await.unwrap();
+        assert_eq!(found, "first");
+        let partial = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/elements"),
+            body: json!({"using": "partial link text", "value": "Page"}),
+        }).await.unwrap();
+        assert_eq!(partial.as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn link_text_lookup_respects_element_and_shadow_roots() {
+        let (mut server, id) = server_with_markup(
+            "<a id=outside>Target</a><section id=scope><a id=inside>Target</a></section><div id=host></div>",
+        ).await;
+        server.session.as_mut().unwrap().page().evaluate_script(
+            "document.querySelector('#host').attachShadow({mode:'open'}).innerHTML='<a id=shadow>Target</a>'",
+        ).unwrap();
+        let scope = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/element"),
+            body: json!({"using": "css selector", "value": "#scope"}),
+        }).await.unwrap();
+        let scope_id = scope[ELEMENT_KEY].as_str().unwrap();
+        let nested = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/element/{scope_id}/elements"),
+            body: json!({"using": "link text", "value": "Target"}),
+        }).await.unwrap();
+        assert_eq!(nested.as_array().unwrap().len(), 1);
+        let host = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/element"),
+            body: json!({"using": "css selector", "value": "#host"}),
+        }).await.unwrap();
+        let host_id = host[ELEMENT_KEY].as_str().unwrap();
+        let shadow = server.handle(Request {
+            method: "GET".into(), path: format!("/session/{id}/element/{host_id}/shadow"),
+            body: Value::Null,
+        }).await.unwrap();
+        let root_id = shadow["shadow-6066-11e4-a52e-4f735466cecf"].as_str().unwrap();
+        let inside = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/shadow/{root_id}/elements"),
+            body: json!({"using": "partial link text", "value": "arg"}),
+        }).await.unwrap();
+        assert_eq!(inside.as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn link_text_excludes_visibility_hidden_anchor_text() {
+        let (mut server, id) = server_with_markup(
+            "<a id=shown>Open</a><a id=hidden style='visibility:hidden'>Secret</a>",
+        ).await;
+        let shown = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/elements"),
+            body: json!({"using": "link text", "value": "Open"}),
+        }).await.unwrap();
+        assert_eq!(shown.as_array().unwrap().len(), 1);
+        for (using, value) in [("link text", "Secret"), ("partial link text", "Sec")] {
+            let hidden = server.handle(Request {
+                method: "POST".into(), path: format!("/session/{id}/elements"),
+                body: json!({"using": using, "value": value}),
+            }).await.unwrap();
+            assert!(hidden.as_array().unwrap().is_empty(), "{using} matched hidden text");
+        }
+    }
+
+    #[tokio::test]
+    async fn link_text_ignores_author_overridden_rendered_text_helpers() {
+        let (mut server, id) = server_with_markup("<a id=shown>Open</a><a id=other>Other</a>").await;
+        server.session.as_mut().unwrap().page().evaluate_script(
+            "globalThis.getComputedStyle = () => ({display:'none'}); \
+             globalThis._wrap = () => document.body; \
+             globalThis.ShadowRoot = 1; globalThis.WeakMap = null; \
+             Object.defineProperty(Element.prototype, 'innerText', {get(){return 'Other'}, configurable:true})",
+        ).unwrap();
+        let shown = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/elements"),
+            body: json!({"using": "link text", "value": "Open"}),
+        }).await.unwrap();
+        assert_eq!(shown.as_array().unwrap().len(), 1);
+        let element_id = shown[0][ELEMENT_KEY].as_str().unwrap();
+        let found = server.handle(Request {
+            method: "GET".into(), path: format!("/session/{id}/element/{element_id}/attribute/id"),
+            body: Value::Null,
+        }).await.unwrap();
+        assert_eq!(found, "shown");
     }
 
     #[tokio::test]
