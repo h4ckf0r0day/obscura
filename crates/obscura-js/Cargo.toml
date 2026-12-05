@@ -6,6 +6,11 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+mp4 = ["audio", "obscura-render/mp4"]
+media-source = ["video"]
+audio-output = ["audio", "dep:cpal"]
+audio = ["video", "obscura-render/audio"]
+video = ["render", "obscura-render/video"]
 default = []
 # Builds obscura-net with its stealth (wreq) HTTP client and lets scripted
 # fetch()/XHR be routed through it so JS-level requests carry the same Chrome
@@ -22,6 +27,7 @@ native-webgl = ["render", "dep:obscura-webgl"]
 deno_core = "0.412"
 
 [dependencies]
+cpal = { version = "=0.18.2", default-features = false, optional = true }
 obscura-dom = { workspace = true }
 obscura-net = { workspace = true }
 deno_core = "0.412"

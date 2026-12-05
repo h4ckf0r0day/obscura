@@ -68,6 +68,69 @@ cargo nextest run --release --features render -p <crate>
 cargo nextest run --release --features render --no-fail-fast
 ```
 
+The optional CLI `video` feature enables silent playback of direct WebM/VP9
+sources in `<video>` and paints the current frame in screenshots. From the
+libvpx 1.17.0 source tree, build the static decoder with a frame size limit.
+For example, on Linux:
+
+```bash
+./configure --target=generic-gnu --size-limit=4096x4096 --disable-vp8 \
+  --disable-vp9-encoder --disable-examples --disable-tools --disable-docs \
+  --disable-unit-tests --disable-webm-io
+make -j2
+```
+
+From the Obscura checkout, point `VPX_LIB_DIR` at the directory containing
+`libvpx.a`:
+
+```bash
+VPX_LIB_DIR=/path/to/lib VPX_VERSION=1.17.0 VPX_STATIC=1 \
+  cargo nextest run --release -p obscura-render --features video,paint --test video
+VPX_LIB_DIR=/path/to/lib VPX_VERSION=1.17.0 VPX_STATIC=1 \
+  cargo nextest run --release -p obscura-cli --features video --test video
+```
+
+The `audio` feature adds mono and stereo Opus decoding to direct WebM
+video. The bundled libopus build requires CMake. The `audio-output`
+feature adds CPAL, which requires the ALSA development files on Linux.
+Set `OBSCURA_AUDIO_OUTPUT=1` to use the default output device. The
+default is silent, including in builds with `audio-output`.
+
+```bash
+VPX_LIB_DIR=/path/to/lib VPX_VERSION=1.17.0 VPX_STATIC=1 \
+  cargo nextest run --release -p obscura-render --features audio,paint --test video
+VPX_LIB_DIR=/path/to/lib VPX_VERSION=1.17.0 VPX_STATIC=1 \
+  cargo nextest run --release -p obscura-cli --features audio-output --test video
+```
+
+The experimental `media-source` feature accepts WebM VP9 and, in `audio`
+builds, Opus in the same `SourceBuffer` or a separate `audio/webm` buffer.
+Playback can decode segments while the source is open. Seeking replays
+the retained data to reconstruct decoder state. Buffered ranges come from
+appended WebM blocks and intersect across active audio and video tracks.
+The seekable ranges are limited to retained media. Integration tests verify
+segmented input and capture output through the normal CLI entry point.
+
+```bash
+VPX_LIB_DIR=/path/to/lib VPX_VERSION=1.17.0 VPX_STATIC=1 \
+  cargo nextest run --release -p obscura-cli --features audio,media-source --test video
+```
+
+The experimental `mp4` feature enables H.264 video and mono or stereo
+AAC-LC in MP4 files. With `media-source`, it also decodes fragmented MP4
+with separate audio and video buffers. Buffered ranges are updated when
+fragment sample data is present. The local hls.js VOD smoke test uses an
+H.264/AAC fMP4 playlist. With both features, `<video src>` also accepts
+finite, unencrypted fMP4 HLS playlists within the existing media buffer
+limit. Master playlists select one compatible variant with in-band audio.
+The native path rejects live playlists, encryption, MPEG-TS, byte ranges,
+and discontinuities.
+
+```bash
+VPX_LIB_DIR=/path/to/lib VPX_VERSION=1.17.0 VPX_STATIC=1 \
+  cargo nextest run --release -p obscura-cli --features mp4,media-source,audio-output --test video
+```
+
 If you changed shared DOM, JavaScript, CDP, CLI, or feature-gated code, also
 run the affected tests without rendering and build the no-render variant. A
 render-only request made through a no-render binary must return a clear

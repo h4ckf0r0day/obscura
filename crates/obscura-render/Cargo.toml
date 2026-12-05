@@ -8,14 +8,25 @@ description = "Optional scoped render layer for Obscura: layout (taffy) and, wit
 
 [features]
 default = []
+mp4 = ["audio", "dep:openh264", "dep:symphonia"]
+audio = ["video", "dep:opus", "dep:opusic-sys"]
+video = ["dep:libvpx-native-sys", "dep:oxideav-core", "dep:oxideav-mkv", "dep:thiserror"]
 # Rasterize the laid-out tree to a pixmap (tiny-skia) with text (cosmic-text
 # shaping + line breaking, ab_glyph fallback) and images.
 # Off by default; the layout core (getBoundingClientRect etc.) works without it.
 paint = ["dep:obscura-ssrf", "dep:tiny-skia", "dep:ab_glyph", "dep:cosmic-text", "dep:swash", "dep:image", "dep:ureq", "dep:base64", "dep:resvg", "dep:usvg", "dep:url", "dep:wuff"]
 
 [dependencies]
+openh264 = { version = "=0.9.3", optional = true }
+symphonia = { version = "=0.6.1", default-features = false, features = ["aac", "isomp4"], optional = true }
+opus = { version = "=0.4.0", optional = true }
+opusic-sys = { version = "=0.7.8", optional = true }
 taffy = { workspace = true }
 obscura-dom = { workspace = true }
+libvpx-native-sys = { version = "=5.0.17", optional = true }
+oxideav-core = { version = "=0.1.43", optional = true }
+oxideav-mkv = { version = "=0.0.12", optional = true }
+thiserror = { workspace = true, optional = true }
 obscura-ssrf = { workspace = true, optional = true }
 tiny-skia = { workspace = true, optional = true }
 ab_glyph = { workspace = true, optional = true }
