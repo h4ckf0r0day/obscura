@@ -116,15 +116,19 @@ includes rendering. The HTTP endpoint binds only to `127.0.0.1`; a Selenium
 This first slice supports one active session, navigation, title, CSS and
 tag-name lookup (single, plural, and nested), active element, shadow-root
 lookup, element text, DOM attributes, primitive element properties, basic
-displayed state, typing, click, synchronous scripts with JSON and element
-arguments, timeouts, and viewport screenshots. Script results are limited to
-primitives; object and array results return `unsupported operation`. Sessions expire after 10
+displayed, enabled, and selected state, tag-name retrieval, clearing text
+inputs, textareas, and editable content, typing, click, synchronous scripts
+with JSON and element arguments, timeouts, and viewport screenshots. Script
+results are limited to primitives; object and array results return
+`unsupported operation`. Sessions expire after 10
 minutes of inactivity and can create up to 4,096 element or shadow-root IDs.
 The script and page-load defaults are 30 seconds; the largest accepted
 timeout is 60 seconds, and `null` timeouts are unsupported. Grid,
 WebDriver BiDi, and other locator strategies are not supported. This endpoint
 does not claim full Selenium compatibility. The displayed-state route uses
 native CSS visibility and hidden-state checks, not the full Selenium atom.
+File inputs, range inputs, and color inputs cannot yet be cleared through
+WebDriver.
 
 ## `obscura scrape [URLS]...`
 
