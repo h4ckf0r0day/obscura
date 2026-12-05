@@ -14199,6 +14199,11 @@ fn build_mixed_block(
                     }
                 }
                 let mut atoms: Vec<taffy::NodeId> = Vec::new();
+                let collapse_after_break = matches!(
+                    style.white_space.unwrap_or_default(),
+                    crate::WhiteSpace::Normal | crate::WhiteSpace::NoWrap,
+                );
+                let mut after_break = false;
                 if join_before {
                     atoms.extend(before_leaves.iter().copied());
                     before_pending = false;
@@ -14245,10 +14250,21 @@ fn build_mixed_block(
                             ..Default::default()
                         };
                         atoms.push(taffy_tree.new_leaf(breaker_style).ok()?);
+                        after_break = collapse_after_break;
                     } else {
-                        atoms.extend(build_any(
+                        if after_break && tree.borrow_node(rc).is_some_and(|node| {
+                            matches!(&node.data, obscura_dom::tree::NodeData::Text { contents }
+                                if contents.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)))
+                        }) {
+                            continue;
+                        }
+                        let built = build_any(
                             tree, rc, taffy_tree, id_map, words, engine, ifc_items, styles,
-                        ));
+                        );
+                        if !built.is_empty() {
+                            after_break = false;
+                        }
+                        atoms.extend(built);
                     }
                 }
                 if join_after {
@@ -21769,6 +21785,22 @@ mod tests {
             "A<br><br>B must form three 20px lines: {:?}",
             laid.rects[&consecutive]
         );
+    }
+
+    #[test]
+    fn collapsible_space_after_br_does_not_indent_native_control() {
+        let tree = parse_html(
+            "<form><input type=number><br>\n  <input id=indented type=range><br>\
+             <input id=plain type=range><br>\u{a0}<input id=nbsp type=range><br>\
+             <input id=first type=range> \
+             <input id=second type=range></form>",
+        );
+        let laid = layout_dom(&tree, (800.0, 400.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+
+        assert_eq!(rect("indented").x, rect("plain").x);
+        assert!(rect("nbsp").x > rect("plain").x);
+        assert!(rect("second").x > rect("first").x + rect("first").width);
     }
 
     #[test]
