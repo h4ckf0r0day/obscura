@@ -308,6 +308,7 @@ pub struct Page {
     /// latency does not incorrectly advance newly-created animations.
     document_timeline_origin: std::time::Instant,
     navigation_timing: NavigationTiming,
+    pending_load_deadline: Option<tokio::time::Instant>,
     navigation_blocked: bool,
     /// Optional page-scoped ceiling for an end-to-end navigation. Automation
     /// frontends set this from their request timeout so a caller asking for a
@@ -1154,6 +1155,7 @@ impl Page {
             content_type: String::new(),
             document_timeline_origin: std::time::Instant::now(),
             navigation_timing: NavigationTiming::default(),
+            pending_load_deadline: None,
             navigation_blocked: false,
             navigation_timeout: None,
             navigation_chain_limit: None,
@@ -2457,6 +2459,10 @@ impl Page {
     }
 
     async fn execute_scripts_with_module_budget(&mut self, module_budget_override: Option<u64>, navigation_deadline: Option<tokio::time::Instant>) {
+        self.execute_scripts_with_module_budget_deferred(module_budget_override, navigation_deadline, false).await;
+    }
+
+    async fn execute_scripts_with_module_budget_deferred(&mut self, module_budget_override: Option<u64>, navigation_deadline: Option<tokio::time::Instant>, defer_load_event: bool) {
         let scripts_started = std::time::Instant::now();
         tracing::info!(
             "execute_scripts called, js runtime exists: {}",
@@ -3261,31 +3267,11 @@ impl Page {
             if completed.is_ok() {
                 js.record_navigation_timing("domContentLoadedEventEnd");
             }
-
-            let load_blockers_finished =
-                Self::drive_load_delaying_scripts(js, script_deadline).await;
-            if !load_blockers_finished {
-                tracing::warn!(
-                    "script deadline reached with load-delaying dynamic scripts still pending"
-                );
-            }
-
-            // readyState becomes complete before the load event. A script
-            // inserted by an onload handler is therefore post-load work and
-            // remains pending until an explicit caller settle/wait.
-            js.record_navigation_timing("domComplete");
-            js.record_navigation_timing("loadEventStart");
-            let completed = js.execute_script(
-                "<load-event>",
-                "globalThis.__documentReadyState__ = 'complete';\n\
-                 try {\n\
-                   const loadEvent = new Event('load', {bubbles:false,cancelable:false});\n\
-                   try { window.dispatchEvent(loadEvent); } catch(e) {}\n\
-                 } catch(e) {}",
-            );
-            if completed.is_ok() {
-                js.record_navigation_timing("loadEventEnd");
-            }
+        }
+        if defer_load_event {
+            self.pending_load_deadline = Some(script_deadline);
+        } else {
+            self.finish_load_event(script_deadline).await;
         }
         if let Some(token) = exec_wd {
             if let Some(js) = self.js.as_mut() {
@@ -3299,6 +3285,40 @@ impl Page {
             "script execution phase complete",
         );
         self.sync_js_network_events();
+    }
+
+    async fn finish_load_event(&mut self, script_deadline: tokio::time::Instant) {
+        let Some(js) = &mut self.js else { return; };
+        let load_blockers_finished = Self::drive_load_delaying_scripts(js, script_deadline).await;
+        if !load_blockers_finished {
+            tracing::warn!("script deadline reached with load-delaying dynamic scripts still pending");
+        }
+        js.record_navigation_timing("domComplete");
+        js.record_navigation_timing("loadEventStart");
+        let completed = js.execute_script(
+            "<load-event>",
+            "globalThis.__documentReadyState__ = 'complete';\n\
+             try {\n\
+               const loadEvent = new Event('load', {bubbles:false,cancelable:false});\n\
+               try { window.dispatchEvent(loadEvent); } catch(e) {}\n\
+             } catch(e) {}",
+        );
+        if completed.is_ok() {
+            js.record_navigation_timing("loadEventEnd");
+        }
+    }
+
+    #[cfg(feature = "render")]
+    async fn finish_deferred_load_if_ready(&mut self) -> bool {
+        let Some(deadline) = self.pending_load_deadline else { return false; };
+        if self.has_pending_render_resources() || (tokio::time::Instant::now() < deadline
+            && self.js.as_mut().is_some_and(ObscuraJsRuntime::has_pending_load_delaying_scripts)) {
+            return false;
+        }
+        self.pending_load_deadline = None;
+        self.finish_load_event(deadline).await;
+        self.lifecycle = LifecycleState::Loaded;
+        true
     }
 
     /// Policy-refusal marker for target startup, before Page interception is enabled.
@@ -3529,6 +3549,10 @@ impl Page {
         {
             self.queue_pending_render_resources();
         }
+        #[cfg(feature = "render")]
+        if self.finish_deferred_load_if_ready().await {
+            return Ok(false);
+        }
         let reached_idle = match self.js.as_mut() {
             Some(js) => {
                 #[cfg(feature = "render")]
@@ -3581,11 +3605,17 @@ impl Page {
                     self.drain_render_resource_results();
                     return Ok(false);
                 }
+                if self.finish_deferred_load_if_ready().await {
+                    return Ok(false);
+                }
                 return Ok(true);
             }
             // Geometry this turn produced may have missed resources; start
             // their loads now.
             self.queue_pending_render_resources();
+            if self.finish_deferred_load_if_ready().await {
+                return Ok(false);
+            }
             return Ok(reached_idle && !frame_work);
         }
         #[cfg(not(feature = "render"))]
@@ -3837,6 +3867,7 @@ impl Page {
 
         // The previous document's background loads end with the document.
         self.retire_render_resources();
+        self.pending_load_deadline = None;
         self.lifecycle = LifecycleState::Loading;
         let page_id = self.id.as_str();
         self.network_events.retain(|event| event.intercepted && event.resource_type == "Document"
@@ -4078,7 +4109,9 @@ impl Page {
         // bounded: navigation should not wait indefinitely for decorative
         // resources.
         #[cfg(feature = "render")]
-        {
+        if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
+            self.spawn_pending_render_resources();
+        } else {
             let warmup_ms = std::env::var("OBSCURA_RENDER_RESOURCE_WARMUP_MS")
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
@@ -4092,7 +4125,11 @@ impl Page {
         // listeners never registered, frameworks never bootstrapped,
         // page.click() handlers were no-ops. Now scripts run regardless
         // of waitUntil and DCL means "DOM parsed AND scripts executed".
-        self.execute_scripts_with_module_budget(None, Some(deadline)).await;
+        if cfg!(feature = "render") && wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
+            self.execute_scripts_with_module_budget_deferred(None, Some(deadline), true).await;
+        } else {
+            self.execute_scripts_with_module_budget(None, Some(deadline)).await;
+        }
         // A terminated synchronous V8 script can return without yielding to Tokio's timeout.
         if tokio::time::Instant::now() >= deadline {
             self.lifecycle = LifecycleState::Failed;
@@ -4105,7 +4142,10 @@ impl Page {
         self.context.save_local_storage();
 
         #[cfg(feature = "render")]
-        {
+        if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
+            self.spawn_pending_render_resources();
+            self.drain_render_resource_results();
+        } else {
             // Page scripts and their bounded post-script event-loop pass can
             // create responsive images, inline styles, and @font-face rules
             // that did not exist during the parser warmup above. Discover them
@@ -4128,7 +4168,12 @@ impl Page {
         // client seeing a page with no frames at all.
         self.build_document_frames().await;
 
+        #[cfg(feature = "render")]
+        self.finish_deferred_load_if_ready().await;
+
         if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
+            #[cfg(not(feature = "render"))]
+            { self.lifecycle = LifecycleState::Loaded; }
             return Ok(());
         }
 
@@ -4267,6 +4312,7 @@ impl Page {
     pub fn navigate_blank(&mut self) {
         self.navigation_blocked = false;
         self.navigation_timing = NavigationTiming::default();
+        self.pending_load_deadline = None;
         self.retire_render_resources();
         self.pending_frame_work.clear();
         self.frames.clear();
@@ -5344,6 +5390,7 @@ impl Page {
     /// The CDP processor separately cancels its borrowed navigation future.
     pub fn stop_loading(&mut self) {
         self.take_pending_navigation_request();
+        self.pending_load_deadline = None;
         #[cfg(feature = "render")]
         if let Some(js) = &mut self.js { js.stop_render_resource_loading(); }
     }
@@ -11030,6 +11077,82 @@ mod tests {
             }
         });
         (address, seen_rx)
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn domcontentloaded_returns_before_a_slow_image_and_load_waits_for_it() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        std::thread::spawn(move || {
+                            stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+                            let mut request = [0u8; 2048];
+                            let read = stream.read(&mut request).unwrap_or(0);
+                            let is_image = String::from_utf8_lossy(&request[..read]).starts_with("GET /slow.svg ");
+                            let (content_type, body): (&str, &[u8]) = if is_image {
+                                std::thread::sleep(std::time::Duration::from_millis(700));
+                                ("image/svg+xml", br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"/>"#)
+                            } else {
+                                ("text/html", br#"<script>window.__loaded=false;addEventListener('load',()=>window.__loaded=true);setTimeout(()=>window.__tick=true,300)</script><img src="/slow.svg">"#)
+                            };
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.write_all(body);
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let context = std::sync::Arc::new(crate::BrowserContext::with_storage_and_network(
+            "dcl-image".into(), None, false, None, None, true,
+        ));
+        let url = format!("http://{address}/page");
+        let mut page = super::Page::new("dcl-image".into(), context.clone());
+        page.set_navigation_timeout(std::time::Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        page.navigate_with_wait(&url, crate::lifecycle::WaitUntil::DomContentLoaded).await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(400),
+            "DOMContentLoaded waited for an image: {:?}", started.elapsed());
+        assert_eq!(page.lifecycle, super::LifecycleState::DomContentLoaded);
+        assert_eq!(page.evaluate_script("document.readyState + ':' + window.__loaded").unwrap(),
+            serde_json::json!("interactive:false"));
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(page.has_pending_render_resources());
+        assert!(!page.finish_deferred_load_if_ready().await,
+            "a script deadline must not release the image load blocker");
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while page.lifecycle != super::LifecycleState::Loaded {
+                page.run_autonomous_event_loop_turn().await.unwrap();
+            }
+        }).await.unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(650),
+            "load fired while the image was still pending: {:?}", started.elapsed());
+        assert_eq!(page.evaluate_script("document.readyState + ':' + window.__loaded").unwrap(),
+            serde_json::json!("complete:true"));
+
+        let mut load_page = super::Page::new("load-image".into(), context);
+        let started = std::time::Instant::now();
+        load_page.navigate_with_wait(&url, crate::lifecycle::WaitUntil::Load).await.unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(650),
+            "load returned before the image: {:?}", started.elapsed());
+        assert_eq!(load_page.evaluate_script("document.readyState + ':' + window.__loaded").unwrap(),
+            serde_json::json!("complete:true"));
     }
 
     /// A page with a transport and one `<img>`, wired the way `init_js` does

@@ -1858,17 +1858,17 @@ fn sync_live_page_background_events(ctx: &mut CdpContext) {
                 ctx, &session_id, &frame_id, &page_url,
             );
         }
-        if network_events.is_empty() {
-            continue;
+        if !network_events.is_empty() {
+            crate::domains::page::emit_runtime_network_events(
+                ctx,
+                &session_id,
+                &frame_id,
+                &page_url,
+                &page_id,
+                &network_events,
+            );
         }
-        crate::domains::page::emit_runtime_network_events(
-            ctx,
-            &session_id,
-            &frame_id,
-            &page_url,
-            &page_id,
-            &network_events,
-        );
+        crate::domains::page::emit_deferred_load_events(ctx, &page_id);
     }
 }
 
@@ -4231,6 +4231,33 @@ mod tests {
             let image = image::load_from_memory(&bytes).unwrap().to_rgba8();
             assert_eq!(image.get_pixel(image.width()/2, image.height()/2).0, [0,0,255,255]);
         }).await;
+    }
+
+    #[test]
+    fn domcontentloaded_navigation_emits_load_only_after_the_page_loads() {
+        let mut ctx = crate::dispatch::CdpContext::new();
+        let page_id = ctx.create_page();
+        let session_id = Some(format!("{page_id}-session"));
+        ctx.sessions.insert(session_id.clone().unwrap(), page_id.clone());
+        let page = ctx.get_page_mut(&page_id).unwrap();
+        page.resume_js();
+        page.lifecycle = obscura_browser::LifecycleState::DomContentLoaded;
+
+        crate::domains::page::emit_navigation_events(&mut ctx, &session_id,
+            &page_id, "loader-dcl", "https://example.test/", &page_id, &[],
+            obscura_browser::WaitUntil::DomContentLoaded, false);
+        assert!(ctx.pending_events.iter().any(|event| event.method == "Page.domContentEventFired"));
+        assert!(!ctx.pending_events.iter().any(|event| event.method == "Page.loadEventFired"));
+        assert!(!ctx.pending_events.iter().any(|event| event.method == "Page.frameStoppedLoading"));
+        ctx.pending_events.clear();
+
+        ctx.get_page_mut(&page_id).unwrap().lifecycle = obscura_browser::LifecycleState::Loaded;
+        super::sync_live_page_background_events(&mut ctx);
+        assert_eq!(ctx.pending_events.iter().filter(|event| event.method == "Page.loadEventFired").count(), 1);
+        assert_eq!(ctx.pending_events.iter().filter(|event| event.method == "Page.frameStoppedLoading").count(), 1);
+        ctx.pending_events.clear();
+        super::sync_live_page_background_events(&mut ctx);
+        assert!(ctx.pending_events.is_empty(), "load events must not repeat");
     }
 
     #[tokio::test(flavor = "current_thread")]
