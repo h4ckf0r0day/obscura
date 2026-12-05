@@ -91,7 +91,7 @@ await page.goto('https://example.com', { waitUntil: 'load' });
 
 | Value              | Returns when                            |
 | ------------------ | --------------------------------------- |
-| `domcontentloaded` | HTML parsed, scripts ran      |
+| `domcontentloaded` | HTML parsed and blocking scripts ran; images may still load |
 | `load`             | All subresources finished (default)     |
 | `networkidle2`     | ≤2 network connections active for 500ms |
 | `networkidle0`     | 0 network connections active for 500ms  |
