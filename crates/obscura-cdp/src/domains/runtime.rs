@@ -907,8 +907,16 @@ mod tests {
         assert_eq!(object_context(&json!({"result":resolved["object"]})).1, isolated);
         assert!(crate::domains::dom::handle("resolveNode", &json!({"nodeId":node,"executionContextId":999999}), &mut ctx, &session).await.is_err());
         ctx.get_page_mut(&page).unwrap().evaluate("globalThis._wrap=()=>null");
-        let error = crate::domains::dom::handle("resolveNode", &json!({"nodeId":node}), &mut ctx, &session).await.unwrap_err();
-        assert!(error.contains("Could not resolve node"), "no fabricated node handle: {error}");
+        let resolved = crate::domains::dom::handle("resolveNode", &json!({"nodeId":node}), &mut ctx, &session).await.unwrap();
+        let object_id = resolved["object"]["objectId"].as_str().unwrap();
+        let expression = format!("globalThis.__obscura_objects[{}] === document",
+            serde_json::to_string(object_id).unwrap());
+        assert_eq!(ctx.get_page_mut(&page).unwrap().evaluate(&expression), json!(true));
+        for invalid in [999999, u32::MAX as u64 + 1] {
+            let error = crate::domains::dom::handle("resolveNode",
+                &json!({"nodeId":invalid}), &mut ctx, &session).await.unwrap_err();
+            assert!(error.contains("Could not find node"), "no fabricated node handle: {error}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

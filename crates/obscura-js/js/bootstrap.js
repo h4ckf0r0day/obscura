@@ -26,6 +26,7 @@ const __obscuraCore = globalThis.Deno.core;
     // before the snapshot hide list is captured, just like the other internals.
     '__obscura_await_rejected', '__obscura_click_target',
     '__obscura_webdriverClear', '__obscura_webdriverClearEligibility',
+    '__obscura_webdriverLinkTextMatches', '__obscura_wrapNode',
     '__obscura_screen_emulated', '__obscura_screen_w', '__obscura_screen_h',
     '__obscura_viewport_w', '__obscura_viewport_h',
     '__obscura_frameId', '__obscura_parentFrameId', '__obscura_frameWindows',
@@ -4272,14 +4273,14 @@ const _innerTextBlockDisplays = new Set([
   'block', 'flow-root', 'flex', 'grid', 'list-item', 'table', 'table-caption',
 ]);
 
-function _collectInnerText(node, items, inheritedVisibility = 'visible') {
+function _collectInnerText(node, items, inheritedVisibility = 'visible', styleOf = getComputedStyle) {
   if (node.nodeType === 3) {
     if (inheritedVisibility === 'visible') items.push(node.data ?? '');
     return;
   }
   if (node.nodeType !== 1) return;
 
-  const style = getComputedStyle(node);
+  const style = styleOf(node);
   const display = style.display;
   if (display === 'none') return;
   const visibility = style.visibility || inheritedVisibility;
@@ -4292,7 +4293,7 @@ function _collectInnerText(node, items, inheritedVisibility = 'visible') {
     : 0;
   if (breaks) items.push(breaks);
   for (const child of node.childNodes) {
-    _collectInnerText(child, items, visibility);
+    _collectInnerText(child, items, visibility, styleOf);
   }
   if (visibility !== 'visible') return;
   if (display === 'table-cell') items.push('\t');
@@ -4300,10 +4301,10 @@ function _collectInnerText(node, items, inheritedVisibility = 'visible') {
   if (breaks) items.push(breaks);
 }
 
-function _renderedInnerText(element) {
+function _renderedInnerText(element, inheritedVisibility = 'visible', styleOf = getComputedStyle) {
   const items = [];
   for (const child of element.childNodes) {
-    _collectInnerText(child, items);
+    _collectInnerText(child, items, inheritedVisibility, styleOf);
   }
   let result = '';
   let pendingBreaks = 0;
@@ -8184,6 +8185,9 @@ const _wrapEl = (function _wrapEl(nid) {
 });
 
 globalThis._wrap = _wrap;
+Object.defineProperty(globalThis, '__obscura_wrapNode', {
+  value: _wrap, writable: false, configurable: false,
+});
 globalThis.self = globalThis;
 
 // Match Window's read-only document attribute. Script assignment is ignored in
@@ -14859,6 +14863,10 @@ const _webdriverNamespace = Object.getOwnPropertyDescriptor(Element.prototype, '
 const _webdriverGetAttribute = Element.prototype.getAttribute;
 const _webdriverHasAttribute = Element.prototype.hasAttribute;
 const _webdriverParentNode = Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode').get;
+const _webdriverShadowRoot = ShadowRoot;
+const _webdriverShadowHost = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'host').get;
+const _webdriverComputedStyle = globalThis.getComputedStyle;
+const _webdriverWeakMap = WeakMap;
 const _webdriverScroll = Element.prototype._scrollIntoView;
 const _webdriverFocus = Element.prototype.focus;
 const _webdriverBlur = Element.prototype.blur;
@@ -14903,6 +14911,35 @@ globalThis.__obscura_webdriverClear = function(el, kind) {
   return true;
 };
 Object.defineProperty(globalThis, '__obscura_webdriverClear', { writable: false, configurable: false });
+globalThis.__obscura_webdriverLinkTextMatches = function(ids, needle, partial) {
+  const found = [];
+  const displayed = new _webdriverWeakMap();
+  const styleOf = _webdriverComputedStyle;
+  function isRendered(node) {
+    if (!node || node.nodeType !== 1) return true;
+    if (displayed.has(node)) return displayed.get(node);
+    let parent = _webdriverParentNode.call(node);
+    if (parent instanceof _webdriverShadowRoot) parent = _webdriverShadowHost.call(parent);
+    const visible = styleOf(node).display !== 'none' && isRendered(parent);
+    displayed.set(node, visible);
+    return visible;
+  }
+  for (let i = 0; i < ids.length; i++) {
+    if (partial && needle === '') { found.push(i); continue; }
+    const element = _wrapEl(ids[i]);
+    const style = styleOf(element);
+    if (style.display === 'none') {
+      if (!partial && needle === '') found.push(i);
+      continue;
+    }
+    let text = _renderedInnerText(element, style.visibility, styleOf);
+    if (needle !== '' && !(partial ? text.includes(needle) : text.trim() === needle)) continue;
+    if (!isRendered(element)) text = '';
+    if (partial ? text.includes(needle) : text.trim() === needle) found.push(i);
+  }
+  return found;
+};
+Object.defineProperty(globalThis, '__obscura_webdriverLinkTextMatches', { writable: false, configurable: false });
 // <iframe> needs its own brand: with `HTMLIFrameElement = Element` every
 // element passed `instanceof HTMLIFrameElement`, so style-loader's
 // "insert target is an iframe" branch took `contentDocument.head` of <head>
