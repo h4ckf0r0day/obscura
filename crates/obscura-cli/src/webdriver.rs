@@ -486,6 +486,18 @@ impl Session {
         Ok(Value::String(name))
     }
 
+    async fn element_info(&mut self, id: &str, property: Option<&str>) -> WdResult {
+        self.element(id).await?;
+        let node_id = self.elements[id].node_id;
+        let result = self.page().call_function_on_for_cdp_with_timeout(
+            "function(nid, property) { return globalThis.__obscura_webdriverElementInfo(nid, property); }",
+            None, &[json!({"value": node_id}), json!({"value": property})],
+            true, false, SCRIPT_TIMEOUT_MS,
+        ).await.map_err(WdError::javascript)?;
+        if result.thrown { return Err(WdError::javascript(result.description)); }
+        result.value.ok_or_else(|| WdError::new(500, "unknown error", "Element information is unavailable"))
+    }
+
     // shortcut: state probes still call author-overridable DOM methods; use native state if real pages override them.
     async fn element_state(&mut self, id: &str, function: &str) -> WdResult {
         let object_id = self.element(id).await?;
@@ -574,6 +586,10 @@ impl Session {
                 self.element_property(element, name).await,
             ("GET", ["session", _, "element", element, "name"]) =>
                 self.element_name(element).await,
+            ("GET", ["session", _, "element", element, "rect"]) =>
+                self.element_info(element, None).await,
+            ("GET", ["session", _, "element", element, "css", property]) =>
+                self.element_info(element, Some(property)).await,
             ("GET", ["session", _, "element", element, "enabled"]) =>
                 self.element_state(element, "function() {
                     var contentType = document.contentType;
@@ -952,6 +968,42 @@ mod tests {
                 body: Value::Null,
             }).await.unwrap();
             assert_eq!(name, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn element_rect_returns_document_coordinates_after_scrolling() {
+        let (mut server, session) = server_with_markup(
+            "<div style='height:2000px'></div><div id=box style='position:absolute;left:42px;top:155px;width:80px;height:25px'></div>",
+        ).await;
+        let element = find_id(&mut server, &session, "box").await;
+        server.session.as_mut().unwrap().page().evaluate_script(
+            "scrollTo(0, 75); Element.prototype.getBoundingClientRect = function() { throw Error('author override'); }",
+        ).unwrap();
+        let rect = server.handle(Request {
+            method: "GET".into(), path: format!("/session/{session}/element/{element}/rect"),
+            body: Value::Null,
+        }).await.unwrap();
+        for (name, expected) in [("x", 42.0), ("y", 155.0), ("width", 80.0), ("height", 25.0)] {
+            assert_eq!(rect[name].as_f64(), Some(expected), "{name}: {rect}");
+        }
+    }
+
+    #[tokio::test]
+    async fn element_css_value_uses_computed_style_without_author_overrides() {
+        let (mut server, session) = server_with_markup(
+            "<style>#box { font-size:13px; color:rgb(12, 34, 56) }</style><div id=box>Text</div>",
+        ).await;
+        let element = find_id(&mut server, &session, "box").await;
+        server.session.as_mut().unwrap().page().evaluate_script(
+            "window.getComputedStyle = function() { throw Error('author override'); }",
+        ).unwrap();
+        for (name, expected) in [("font-size", "13px"), ("color", "rgb(12, 34, 56)"), ("--missing", "")] {
+            let value = server.handle(Request {
+                method: "GET".into(), path: format!("/session/{session}/element/{element}/css/{name}"),
+                body: Value::Null,
+            }).await.unwrap();
+            assert_eq!(value, expected, "{name}");
         }
     }
 
