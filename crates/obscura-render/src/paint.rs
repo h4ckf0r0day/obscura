@@ -9913,9 +9913,57 @@ fn paint_positioned_pseudo(
     base_url: Option<&str>,
     image_cache: &mut RenderResourceCache,
     raster_scale: f32,
-) {
+) -> Option<crate::Rect> {
     if style.position != Some(taffy::Position::Absolute) {
-        return;
+        return None;
+    }
+    // A generated box is its own stacking context when its opacity is below 1,
+    // exactly like an element. Material's state layer is an absolutely
+    // positioned `::before` with `opacity:0` over the whole button; painting it
+    // opaque covered every icon button with a solid block.
+    let opacity = style.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        return None;
+    }
+    if opacity < 1.0 {
+        let mut layer = Pixmap::new(pixmap.width(), pixmap.height())?;
+        let mut opaque = style.clone();
+        opaque.opacity = None;
+        let ink = paint_positioned_pseudo(
+            text_engine,
+            &mut layer,
+            &opaque,
+            containing_block,
+            static_position_rect,
+            viewport,
+            root_font_size,
+            clip_extent,
+            ancestor_overflow_clip,
+            base_url,
+            image_cache,
+            raster_scale,
+        )?;
+        // Composite only the pixels the pseudo can have touched. Blending the
+        // whole viewport-sized layer per translucent pseudo made pages with
+        // many Material buttons an order of magnitude slower to capture.
+        let device = crate::Rect {
+            x: ink.x * raster_scale,
+            y: ink.y * raster_scale,
+            width: ink.width * raster_scale,
+            height: ink.height * raster_scale,
+        };
+        let left = device.x.floor().max(0.0) as i32;
+        let top = device.y.floor().max(0.0) as i32;
+        let right = ((device.x + device.width).ceil() as i32).min(pixmap.width() as i32);
+        let bottom = ((device.y + device.height).ceil() as i32).min(pixmap.height() as i32);
+        let area = tiny_skia::IntRect::from_ltrb(left, top, right, bottom)?;
+        let patch = layer.clone_rect(area)?;
+        let group_paint = tiny_skia::PixmapPaint {
+            opacity,
+            ..tiny_skia::PixmapPaint::default()
+        };
+        pixmap.draw_pixmap(left, top, patch.as_ref(), &group_paint, Transform::identity(), None);
+        return Some(ink);
     }
     let em = style.font_size.unwrap_or(16.0);
     let resolve = |dimension: crate::Dimension, basis: f32| match dimension.resolve(
@@ -9949,10 +9997,10 @@ fn paint_positioned_pseudo(
         .or_else(|| Some(containing_block.height - top? - bottom?))
         .or_else(|| generated_intrinsic.map(|size| size.1));
     let (Some(width), Some(height)) = (width, height) else {
-        return;
+        return None;
     };
     if width <= 0.0 || height <= 0.0 {
-        return;
+        return None;
     }
     let x = left
         .map(|value| containing_block.x + value)
@@ -9975,9 +10023,9 @@ fn paint_positioned_pseudo(
         Some(clip) => rect.intersect(&clip),
         None => Some(rect),
     };
-    let Some(visible) = visible else { return };
+    let Some(visible) = visible else { return None };
     if !rect_intersects_paint_surface(&non_text_ink_bounds(&rect, style), pixmap, raster_scale) {
-        return;
+        return None;
     }
     let ancestor_clip_mask = ancestor_overflow_clip
         .and_then(|clip| overflow_clip_mask(pixmap.width(), pixmap.height(), clip, clip_extent));
@@ -10180,6 +10228,7 @@ fn paint_positioned_pseudo(
             raster_scale,
         );
     }
+    Some(non_text_ink_bounds(&rect, style).union(&visible))
 }
 
 /// Fetch every `<img>` once (seeding `cache` for the paint pass) and record its
@@ -16914,6 +16963,35 @@ mod tests {
             })
             .count();
         assert_eq!(red_pixels, 0, "::before must not bleed through ::after");
+    }
+
+    #[test]
+    fn positioned_pseudo_honours_its_own_opacity() {
+        let tree = parse_html(
+            r#"<html><head><style>
+               body { margin:0; background:white }
+               .host { position:relative; width:40px; height:40px }
+               .host::before { content:""; position:absolute; inset:0; background:rgb(0,0,255) }
+               #hidden::before { opacity:0 }
+               #half::before { opacity:.5 }
+               </style></head><body>
+               <div id="hidden" class="host"></div>
+               <div id="half" class="host"></div>
+               <div id="opaque" class="host"></div></body></html>"#,
+        );
+        let pixmap = paint_dom(&tree, (60.0, 140.0), None).expect("pixmap");
+        let rgb = |y: u32| {
+            let pixel = pixmap.pixel(20, y).unwrap();
+            (pixel.red(), pixel.green(), pixel.blue())
+        };
+        assert_eq!(rgb(20), (255, 255, 255), "opacity:0 ::before must paint nothing");
+        let (red, green, blue) = rgb(60);
+        assert!(
+            (120..=135).contains(&red) && (120..=135).contains(&green) && blue == 255,
+            "opacity:.5 ::before must blend blue over white, got {:?}",
+            (red, green, blue)
+        );
+        assert_eq!(rgb(100), (0, 0, 255), "an opaque ::before is unchanged");
     }
 
     #[test]
