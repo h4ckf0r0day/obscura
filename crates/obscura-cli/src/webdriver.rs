@@ -375,8 +375,18 @@ impl Session {
                 var top=Math.max(0,r.top), bottom=Math.min(h,r.bottom);
                 if (left>=right || top>=bottom) return {error:'element not interactable'};
                 var x=(left+right)/2, y=(top+bottom)/2;
-                var hit=document.elementFromPoint(x,y);
-                if (!hit || (hit!==this && !this.contains(hit))) return {error:'element click intercepted'};
+                var hit=__obscura_deepElementFromPoint(x,y);
+                if (!hit) return {error:'element click intercepted'};
+                if (hit!==this && !this.contains(hit)) {
+                    var node=hit, seen=new Set();
+                    while (node && !seen.has(node)) {
+                        if (node===this || this.contains(node)) break;
+                        seen.add(node);
+                        var root=node.getRootNode();
+                        node=root instanceof ShadowRoot ? root.host : null;
+                    }
+                    if (!node || seen.has(node)) return {error:'element click intercepted'};
+                }
                 return {x:x,y:y};
             }",
             Some(&object_id), &[], true, false, SCRIPT_TIMEOUT_MS,
@@ -984,6 +994,71 @@ mod tests {
             body: Value::Null,
         }).await.unwrap();
         assert_eq!(displayed, json!(false));
+    }
+
+    #[tokio::test]
+    async fn click_reaches_button_inside_open_shadow_root() {
+        let (mut server, id) = server_with_markup(
+            "<div id=host style='position:absolute;left:20px;top:20px;width:140px;height:50px'></div>",
+        ).await;
+        server.session.as_mut().unwrap().page().evaluate_script(
+            "globalThis.shadowClicks = 0; globalThis.hostClicks = 0; \
+             document.getElementById('host').addEventListener('click', () => hostClicks++); \
+             const root = document.getElementById('host').attachShadow({mode:'open'}); \
+             root.innerHTML = '<button id=inside style=\"width:120px;height:40px\">Click</button>'; \
+             root.getElementById('inside').addEventListener('click', () => shadowClicks++)",
+        ).unwrap();
+        let host = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/element"),
+            body: json!({"using": "css selector", "value": "#host"}),
+        }).await.unwrap();
+        let host_id = host[ELEMENT_KEY].as_str().unwrap();
+        let shadow = server.handle(Request {
+            method: "GET".into(), path: format!("/session/{id}/element/{host_id}/shadow"),
+            body: Value::Null,
+        }).await.unwrap();
+        let shadow_id = shadow["shadow-6066-11e4-a52e-4f735466cecf"].as_str().unwrap();
+        let button = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/shadow/{shadow_id}/element"),
+            body: json!({"using": "css selector", "value": "#inside"}),
+        }).await.unwrap();
+        let button_id = button[ELEMENT_KEY].as_str().unwrap();
+        server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/element/{button_id}/click"),
+            body: Value::Null,
+        }).await.unwrap();
+        let count = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/execute/sync"),
+            body: json!({"script": "return shadowClicks", "args": []}),
+        }).await.unwrap();
+        assert_eq!(count.as_f64(), Some(1.0));
+        server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/element/{host_id}/click"),
+            body: Value::Null,
+        }).await.unwrap();
+        let host_count = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/execute/sync"),
+            body: json!({"script": "return hostClicks", "args": []}),
+        }).await.unwrap();
+        assert_eq!(host_count.as_f64(), Some(2.0));
+    }
+
+    #[tokio::test]
+    async fn click_rejects_unrelated_overlay_at_center() {
+        let (mut server, id) = server_with_markup(
+            "<button id=target style='position:absolute;left:20px;top:20px;width:120px;height:40px'>Click</button>\
+             <div id=overlay style='position:absolute;left:20px;top:20px;width:120px;height:40px;z-index:2'>Cover</div>",
+        ).await;
+        let target = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/element"),
+            body: json!({"using": "css selector", "value": "#target"}),
+        }).await.unwrap();
+        let target_id = target[ELEMENT_KEY].as_str().unwrap();
+        let error = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/element/{target_id}/click"),
+            body: Value::Null,
+        }).await.unwrap_err();
+        assert_eq!(error.code, "element click intercepted");
     }
 
     #[tokio::test]
