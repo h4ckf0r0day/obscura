@@ -497,6 +497,13 @@ fn form_cache_observer(
     })
 }
 
+pub struct PendingNavigation {
+    pub url: String,
+    pub method: String,
+    pub body: Vec<u8>,
+    pub content_type: Option<String>,
+}
+
 pub struct ObscuraState {
     pub dom: Option<DomTree>,
     pub(crate) current_script: Option<NodeId>,
@@ -545,7 +552,7 @@ pub struct ObscuraState {
     /// hints instead of the rustls ClientHello op_fetch_url would otherwise send.
     #[cfg(feature = "stealth")]
     pub stealth_client: Option<Arc<StealthHttpClient>>,
-    pub pending_navigation: Option<(String, String, String)>,
+    pub pending_navigation: Option<PendingNavigation>,
     /// The tab's session history as the owning page sees it: entry URLs, the
     /// index of this document's first entry, and the current index. Empty
     /// for frames and for runtimes outside a page, where `history` only
@@ -1707,9 +1714,9 @@ impl RealmStates {
         self.entries.iter().any(|(_, _, state)| state.borrow().pending_navigation.is_some())
     }
 
-    pub(crate) fn take_pending_navigations(&self) -> Vec<(u32, String, String, String)> {
+    pub(crate) fn take_pending_navigations(&self) -> Vec<(u32, PendingNavigation)> {
         self.entries.iter().filter_map(|(_, id, state)| {
-            state.borrow_mut().pending_navigation.take().map(|(url, method, body)| (*id, url, method, body))
+            state.borrow_mut().pending_navigation.take().map(|navigation| (*id, navigation))
         }).collect()
     }
 
@@ -7511,7 +7518,9 @@ fn op_history_traverse(state: &OpState, index: u32, frame_id: u32) -> bool {
     let Some(url) = gs.session_history.urls.get(index).cloned() else {
         return false;
     };
-    gs.pending_navigation = Some((url, "GET".to_string(), String::new()));
+    gs.pending_navigation = Some(PendingNavigation {
+        url, method: "GET".into(), body: Vec::new(), content_type: None,
+    });
     gs.pending_history_traversal = Some(index);
     true
 }
@@ -7536,7 +7545,27 @@ fn op_navigate(
     // Moving it early let synchronous JS run between two navigations read and
     // write another origin's cookies through document.cookie, whose ops derive
     // the cookie domain from this URL (SOP bypass, #940).
-    gs.pending_navigation = Some((url.to_string(), method.to_string(), body.to_string()));
+    gs.pending_navigation = Some(PendingNavigation {
+        url: url.into(), method: method.into(), body: body.as_bytes().to_vec(), content_type: None,
+    });
+}
+
+#[op2]
+fn op_navigate_post(
+    state: &OpState,
+    #[string] url: &str,
+    #[buffer] body: JsBuffer,
+    #[string] content_type: &str,
+    frame_id: u32,
+) -> bool {
+    // Frame navigations currently re-enter author-observable parent JavaScript.
+    if frame_id != 0 { return false; }
+    let Some(gs) = navigation_state(state, frame_id) else { return false; };
+    gs.borrow_mut().pending_navigation = Some(PendingNavigation {
+        url: url.into(), method: "POST".into(), body: body.to_vec(),
+        content_type: Some(content_type.into()),
+    });
+    true
 }
 
 fn frame_message_queue_entry_limit() -> usize {
@@ -9364,6 +9393,7 @@ pub fn build_extension() -> Extension {
         op_local_storage(),
         op_session_storage(),
         op_navigate(),
+        op_navigate_post(),
         op_session_history(),
         op_history_traverse(),
         op_frame_document_ready(),

@@ -5716,8 +5716,8 @@ class Element extends Node {
   // Conflating the two broke sites whose submit listener preventDefault()s the
   // native submit and then calls form.submit() from a callback (e.g. an
   // invisible-reCAPTCHA data-callback) to actually send the form.
-  submit(submitter) {
-    this._navigateSubmit(submitter);
+  submit() {
+    this._navigateSubmit();
   }
   requestSubmit(submitter) {
     // Per spec, a given submitter must be a submit button owned by this form;
@@ -5762,30 +5762,7 @@ class Element extends Node {
 
       let val;
       if (tag === 'select') {
-        const opts = _selectOptions(f);
-        const multiple = f.hasAttribute('multiple');
-        const chosen = [];
-        let explicit = false;
-        let firstEnabled = null;
-        for (const opt of opts) {
-          explicit ||= opt._selected !== undefined;
-          const parent = opt.parentElement;
-          const disabled = opt.hasAttribute('disabled')
-            || (parent && parent.namespaceURI === 'http://www.w3.org/1999/xhtml'
-                && parent.localName === 'optgroup' && parent.hasAttribute('disabled'));
-          if (!disabled && !firstEnabled) firstEnabled = opt;
-          if (opt.selected) {
-            if (!multiple) chosen.length = 0;
-            chosen.push([opt, disabled]);
-          }
-        }
-        if (!multiple && !chosen.length && !explicit
-            && (parseInt(f.getAttribute('size'), 10) || 0) <= 1 && firstEnabled) {
-          chosen.push([firstEnabled, false]);
-        }
-        for (const [opt, disabled] of chosen) {
-          if (!disabled) pairs.push(enc(name) + '=' + enc(opt.getAttribute('value') ?? opt.textContent));
-        }
+        for (const value of _successfulSelectValues(f)) pairs.push(enc(name) + '=' + enc(value));
         continue;
       } else if (tag === 'textarea') {
         val = f.value || f.textContent || '';
@@ -5796,12 +5773,14 @@ class Element extends Node {
     }
 
     const action = this.getAttribute('action') || '';
-    const method = (this.getAttribute('method') || 'GET').toUpperCase();
+    const method = (submitter?.getAttribute('formmethod') || this.getAttribute('method') || 'GET').toUpperCase();
     const baseUrl = globalThis.location?.href || 'about:blank';
     let targetUrl;
     try { targetUrl = new URL(action, baseUrl).href; } catch(e) { targetUrl = action; }
 
     const encoded = pairs.join('&');
+    const enctype = (submitter?.getAttribute('formenctype') || this.getAttribute('enctype') || '').trim().toLowerCase();
+    const multipart = method === 'POST' && enctype === 'multipart/form-data';
     if (method !== 'POST') {
       const sep = targetUrl.includes('?') ? '&' : '?';
       targetUrl += encoded ? sep + encoded : '';
@@ -5812,13 +5791,22 @@ class Element extends Node {
     if (target && !['_self', '_parent', '_top', '_blank'].includes(target.toLowerCase())) {
       for (const frame of owner.getElementsByTagName('iframe')) {
         if (frame.getAttribute('name') === target && frame.namespaceURI === 'http://www.w3.org/1999/xhtml') {
+          if (multipart) throw new DOMException('Multipart form submission to named frames is not supported.', 'NotSupportedError');
           frame._loadIframeSrc(targetUrl, { method: method === 'POST' ? 'POST' : 'GET', body: method === 'POST' ? encoded : '' });
           return;
         }
       }
     }
+    if (multipart && _realmFrameId) {
+      throw new DOMException('Multipart form submission from frames is not supported.', 'NotSupportedError');
+    }
     if (method === 'POST') {
-      __obscuraCore.ops.op_navigate(targetUrl, 'POST', encoded, _realmFrameId);
+      if (multipart) {
+        const post = _formDataToMultipart(new _nativeFormData(this, submitter ?? undefined));
+        if (!__obscuraCore.ops.op_navigate_post(targetUrl, post.body, 'multipart/form-data; boundary=' + post.boundary, _realmFrameId)) {
+          throw new DOMException('Multipart form submission from frames is not supported.', 'NotSupportedError');
+        }
+      } else __obscuraCore.ops.op_navigate(targetUrl, 'POST', encoded, _realmFrameId);
     } else {
       __obscuraCore.ops.op_navigate(targetUrl, 'GET', '', _realmFrameId);
     }
@@ -9008,17 +8996,19 @@ function _formDataToMultipart(fd) {
     chunks.push(bytes);
     length += bytes.byteLength;
   };
+  const lineBreaks = value => String(value).replace(/\r\n|\r|\n/g, '\r\n');
+  const headerValue = value => lineBreaks(value).replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
   const entries = fd._d || [];
   for (let i = 0; i < entries.length; i++) {
     const k = entries[i][0], v = entries[i][1];
     append('--' + bnd + '\r\n');
     if (v != null && typeof v === 'object' && v._bytes != null) {
-      append('Content-Disposition: form-data; name="' + k + '"; filename="' + (v.name || 'blob') + '"\r\n');
+      append('Content-Disposition: form-data; name="' + headerValue(k) + '"; filename="' + headerValue(v.name ?? 'blob') + '"\r\n');
       append('Content-Type: ' + (v.type || 'application/octet-stream') + '\r\n\r\n');
       append(v._bytes);
       append('\r\n');
     } else {
-      append('Content-Disposition: form-data; name="' + k + '"\r\n\r\n' + String(v) + '\r\n');
+      append('Content-Disposition: form-data; name="' + headerValue(k) + '"\r\n\r\n' + lineBreaks(v) + '\r\n');
     }
   }
   append('--' + bnd + '--\r\n');
@@ -12829,6 +12819,7 @@ if (typeof File === "undefined") globalThis.File = class File extends Blob {
   }
   get [Symbol.toStringTag]() { return "File"; }
 };
+const _nativeFile = File;
 // Issue #1232: `typeof FileList` was `undefined`, so apps that reference it
 // while booting crash with a ReferenceError. Not directly constructible,
 // matching Chrome (`new FileList()` throws "Illegal constructor").
@@ -12845,7 +12836,7 @@ function _isFormBlob(v) {
     (v._bytes !== undefined || (typeof Blob === "function" && v instanceof Blob));
 }
 if (typeof FormData === "undefined") globalThis.FormData = class FormData {
-  constructor(form) {
+  constructor(form, submitter) {
     this._d = [];
     // `new FormData(form)` reads the form's current successful controls (the
     // spec's "constructing the entry list"): skip disabled controls, buttons,
@@ -12855,21 +12846,38 @@ if (typeof FormData === "undefined") globalThis.FormData = class FormData {
     if (!isForm) {
       throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
     }
-    if (typeof form.querySelectorAll === "function") {
-      const controls = form.querySelectorAll("input,select,textarea");
-      for (let i = 0; i < controls.length; i++) {
-        const el = controls[i];
-        const name = el.getAttribute ? el.getAttribute("name") : el.name;
-        if (!name || el.disabled) continue;
-        const tag = (el.tagName || "").toLowerCase();
-        const type = (((el.getAttribute && el.getAttribute("type")) || el.type || "")).toLowerCase();
-        if (tag === "input" && (type === "checkbox" || type === "radio")) {
-          if (el.checked) this._d.push([name, el.value != null ? String(el.value) : "on"]);
-          continue;
-        }
-        if (type === "submit" || type === "reset" || type === "button" || type === "image" || type === "file") continue;
-        this._d.push([name, el.value != null ? String(el.value) : ""]);
+    if (submitter !== undefined) {
+      if (!_isSubmitButton(submitter)) throw new TypeError("Failed to construct 'FormData': parameter 2 is not a submit button.");
+      if (submitter.form !== form) throw new DOMException("The submitter is not owned by this form.", "NotFoundError");
+    }
+    const controls = _formControls(form);
+    for (let i = 0; i < controls.length; i++) {
+      const el = controls[i];
+      const name = el.getAttribute ? el.getAttribute("name") : el.name;
+      if (!name || _isActuallyDisabled(el)) continue;
+      const tag = (el.tagName || "").toLowerCase();
+      if (tag !== "input" && tag !== "select" && tag !== "textarea" && tag !== "button") continue;
+      const type = (((el.getAttribute && el.getAttribute("type")) || el.type || "")).toLowerCase();
+      if (tag === "button" || (tag === "input" && (type === "submit" || type === "image"))) {
+        if (el === submitter) this._d.push([name, el.value != null ? String(el.value) : ""]);
+        continue;
       }
+      if (tag === "input" && (type === "checkbox" || type === "radio")) {
+        if (el.checked) this._d.push([name, el.value != null ? String(el.value) : "on"]);
+        continue;
+      }
+      if (tag === "input" && type === "file") {
+        const files = el.files;
+        if (!files.length) this._d.push([name, new _nativeFile([], "", {type: "application/octet-stream"})]);
+        else for (const file of files) this._d.push([name, file]);
+        continue;
+      }
+      if (tag === "select") {
+        for (const value of _successfulSelectValues(el)) this._d.push([name, String(value)]);
+        continue;
+      }
+      if (tag === "input" && (type === "reset" || type === "button")) continue;
+      this._d.push([name, el.value != null ? String(el.value) : ""]);
     }
   }
   append(k, v) { this._d.push([String(k), _isFormBlob(v) ? v : String(v)]); }
@@ -12884,6 +12892,7 @@ if (typeof FormData === "undefined") globalThis.FormData = class FormData {
   forEach(cb) { this._d.forEach(([k, v]) => cb(v, k, this)); }
   [Symbol.iterator]() { return this.entries(); }
 };
+const _nativeFormData = FormData;
 // application/x-www-form-urlencoded serializer: like encodeURIComponent but
 // space -> '+' and also percent-encoding the chars encodeURIComponent leaves
 // bare ( ! ~ ' ( ) ), keeping the form-urlencoded safe set ( * - . _ ).
@@ -15316,6 +15325,30 @@ function _selectOptions(select) {
   const ids = _domParse('select_options', nid);
   if (ids === null) throw new TypeError('Illegal invocation');
   return ids.map(_wrapEl);
+}
+function _successfulSelectValues(select) {
+  const multiple = select.hasAttribute('multiple');
+  const chosen = [];
+  let explicit = false;
+  let firstEnabled = null;
+  for (const opt of _selectOptions(select)) {
+    explicit ||= opt._selected !== undefined;
+    const parent = opt.parentElement;
+    const disabled = opt.hasAttribute('disabled')
+      || (parent && parent.namespaceURI === 'http://www.w3.org/1999/xhtml'
+          && parent.localName === 'optgroup' && parent.hasAttribute('disabled'));
+    if (!disabled && !firstEnabled) firstEnabled = opt;
+    if (opt.selected) {
+      if (!multiple) chosen.length = 0;
+      chosen.push([opt, disabled]);
+    }
+  }
+  if (!multiple && !chosen.length && !explicit
+      && (parseInt(select.getAttribute('size'), 10) || 0) <= 1 && firstEnabled) {
+    chosen.push([firstEnabled, false]);
+  }
+  return chosen.filter(([, disabled]) => !disabled)
+    .map(([opt]) => opt.getAttribute('value') ?? opt.textContent);
 }
 const _selectIndexedSnapshots = new WeakMap();
 function _selectIndexedSnapshot() {
