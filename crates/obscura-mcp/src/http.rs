@@ -274,6 +274,10 @@ fn cors_header(origin: Option<&str>, allowlist: Option<&str>) -> String {
 /// MCP Streamable HTTP transport (POST /mcp → JSON response).
 ///
 pub async fn run(host: String, port: u16, proxy: Option<String>, user_agent: Option<String>, stealth: bool) -> Result<()> {
+    run_with_slim(host, port, proxy, user_agent, stealth, false).await
+}
+
+pub async fn run_with_slim(host: String, port: u16, proxy: Option<String>, user_agent: Option<String>, stealth: bool, slim: bool) -> Result<()> {
     let addr: std::net::SocketAddr = format!("{}:{}", host, port).parse()?;
     let auth_token = token_from_env()?;
     if !addr.ip().is_loopback() && auth_token.is_none() {
@@ -288,6 +292,7 @@ pub async fn run(host: String, port: u16, proxy: Option<String>, user_agent: Opt
     }
 
     let mut state = BrowserState::new(proxy, user_agent, stealth);
+    state.slim_tools = slim;
     let allowed_origins = Arc::new(allowed_origins_env());
     let auth_token = Arc::new(auth_token);
     let connection_slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));

@@ -221,6 +221,10 @@ enum Command {
     },
 
     Mcp {
+        /// Advertise a compact set of MCP tools for basic agent tasks.
+        #[arg(long)]
+        slim: bool,
+
         /// Recursively load additional font files before the first render.
         #[arg(long = "font-dir", value_name = "DIR")]
         font_dirs: Vec<std::path::PathBuf>,
@@ -677,6 +681,7 @@ async fn run_cli() -> anyhow::Result<()> {
             .await?;
         }
         Some(Command::Mcp {
+            slim,
             font_dirs,
             http,
             host,
@@ -696,9 +701,9 @@ async fn run_cli() -> anyhow::Result<()> {
                 }
             }
             if http {
-                obscura_mcp::http::run(host, port, mcp_proxy, user_agent, stealth).await?;
+                obscura_mcp::http::run_with_slim(host, port, mcp_proxy, user_agent, stealth, slim).await?;
             } else {
-                obscura_mcp::run(mcp_proxy, user_agent, stealth).await?;
+                obscura_mcp::run_with_slim(mcp_proxy, user_agent, stealth, slim).await?;
             }
         }
         None => {
@@ -2898,6 +2903,12 @@ mod tests {
             ),
             _ => panic!("expected Mcp command"),
         }
+    }
+
+    #[test]
+    fn parsed_mcp_accepts_slim_tool_list() {
+        let args = Args::try_parse_from(["obscura", "mcp", "--slim"]).unwrap();
+        assert!(matches!(args.command, Some(Command::Mcp { slim: true, .. })));
     }
 
     #[test]
