@@ -116,9 +116,9 @@ includes rendering. The HTTP endpoint binds only to `127.0.0.1`; a Selenium
 This first slice supports one active session, navigation, title, CSS,
 tag-name, link-text, and partial-link-text lookup (single, plural, and
 nested), active element, shadow-root lookup, element text, DOM attributes,
-primitive element properties, basic displayed, enabled, and selected state,
-tag-name retrieval, clearing text inputs, textareas, and editable content,
-typing, click, synchronous scripts
+primitive element properties, element rectangles and computed CSS values,
+basic displayed, enabled, and selected state, tag-name retrieval, clearing
+text inputs, textareas, and editable content, typing, click, synchronous scripts
 with JSON and element arguments, timeouts, and viewport screenshots. Script
 results are limited to primitives; object and array results return
 `unsupported operation`. Sessions expire after 10

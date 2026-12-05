@@ -26,7 +26,8 @@ const __obscuraCore = globalThis.Deno.core;
     // before the snapshot hide list is captured, just like the other internals.
     '__obscura_await_rejected', '__obscura_click_target',
     '__obscura_webdriverClear', '__obscura_webdriverClearEligibility',
-    '__obscura_webdriverLinkTextMatches', '__obscura_wrapNode',
+    '__obscura_webdriverLinkTextMatches', '__obscura_webdriverElementInfo',
+    '__obscura_wrapNode',
     '__obscura_screen_emulated', '__obscura_screen_w', '__obscura_screen_h',
     '__obscura_viewport_w', '__obscura_viewport_h',
     '__obscura_frameId', '__obscura_parentFrameId', '__obscura_frameWindows',
@@ -14940,6 +14941,19 @@ globalThis.__obscura_webdriverLinkTextMatches = function(ids, needle, partial) {
   return found;
 };
 Object.defineProperty(globalThis, '__obscura_webdriverLinkTextMatches', { writable: false, configurable: false });
+globalThis.__obscura_webdriverElementInfo = function(nid, property) {
+  if (property !== null) {
+    if (_isXMLDocument(document)) return '';
+    const name = property.startsWith('--') ? property : property.toLowerCase();
+    return _webdriverComputedStyle(_wrapEl(nid)).getPropertyValue(name);
+  }
+  const raw = __obscuraCore.ops.op_layout_geometry(String(nid), _realmFrameId);
+  const rect = raw ? JSON.parse(raw) : { x: 0, y: 0, width: 0, height: 0 };
+  const scroll = JSON.parse(__obscuraCore.ops.op_scroll_offset(_realmFrameId));
+  return { x: rect.x + scroll.x, y: rect.y + scroll.y,
+    width: rect.width, height: rect.height };
+};
+Object.defineProperty(globalThis, '__obscura_webdriverElementInfo', { writable: false, configurable: false });
 // <iframe> needs its own brand: with `HTMLIFrameElement = Element` every
 // element passed `instanceof HTMLIFrameElement`, so style-loader's
 // "insert target is an iframe" branch took `contentDocument.head` of <head>
