@@ -1412,14 +1412,17 @@ async fn cdp_processor(
                     dispatch::drain_binding_calls(&mut ctx);
                     dispatch::drain_frame_events(&mut ctx);
                     forward_pending_events(&mut ctx, connection_reply_tx.as_ref());
-                    if let (Some(reply_tx), Some((session_id, url, method, body))) = (
+                    if let (Some(reply_tx), Some((session_id, url, method, body, content_type))) = (
                         connection_reply_tx.as_ref(),
                         take_live_pending_navigation(&ctx),
                     ) {
+                        let body_base64 = content_type.as_ref().map(|_| BASE64.encode(&body));
                         let navigation = json!({
                             "id": 0,
                             "method": "Page.navigate",
-                            "params": {"url": url, "__method": method, "__body": body},
+                            "params": {"url": url, "__method": method,
+                                "__body": if body_base64.is_none() { String::from_utf8_lossy(&body).into_owned() } else { String::new() },
+                                "__bodyBase64": body_base64, "__contentType": content_type},
                             "sessionId": session_id,
                         })
                         .to_string();
@@ -1543,14 +1546,17 @@ async fn cdp_processor(
             }
         }
 
-        if let (Some(reply_tx), Some((session_id, url, method, body))) = (
+        if let (Some(reply_tx), Some((session_id, url, method, body, content_type))) = (
             connection_reply_tx.as_ref(),
             take_live_pending_navigation(&ctx),
         ) {
+            let body_base64 = content_type.as_ref().map(|_| BASE64.encode(&body));
             let navigation = json!({
                 "id": 0,
                 "method": "Page.navigate",
-                "params": {"url": url, "__method": method, "__body": body},
+                "params": {"url": url, "__method": method,
+                    "__body": if body_base64.is_none() { String::from_utf8_lossy(&body).into_owned() } else { String::new() },
+                    "__bodyBase64": body_base64, "__contentType": content_type},
                 "sessionId": session_id,
             }).to_string();
             process_with_interception(
@@ -1868,7 +1874,7 @@ fn sync_live_page_background_events(ctx: &mut CdpContext) {
 
 fn take_live_pending_navigation(
     ctx: &CdpContext,
-) -> Option<(String, String, String, String)> {
+) -> Option<(String, String, String, Vec<u8>, Option<String>)> {
     // With several live pages, a pending navigation may belong to any of them,
     // not just the first live page — scan until one yields a navigation (#872).
     for page in ctx.pages.iter().filter(|page| page.has_js()) {
@@ -1880,8 +1886,8 @@ fn take_live_pending_navigation(
         else {
             continue;
         };
-        if let Some((url, method, body)) = page.take_pending_navigation() {
-            return Some((session_id, url, method, body));
+        if let Some((url, method, body, content_type)) = page.take_pending_navigation_request() {
+            return Some((session_id, url, method, body, content_type));
         }
     }
     None
@@ -2171,6 +2177,21 @@ async fn process_with_interception(
     let wait_until = crate::domains::page::parse_wait_until(&req.params);
     let nav_method = req.params.get("__method").and_then(|v| v.as_str()).unwrap_or("GET").to_string();
     let nav_body = req.params.get("__body").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let nav_content_type = (!send_command_response).then(|| req.params.get("__contentType")
+        .and_then(|v| v.as_str()).map(str::to_string)).flatten();
+    let nav_body_bytes = if !send_command_response {
+        match req.params.get("__bodyBase64").and_then(|v| v.as_str()) {
+            Some(body) => match BASE64.decode(body) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    tracing::warn!("invalid pending navigation body: {error}");
+                    ctx.pages.push(page);
+                    return;
+                }
+            },
+            None => nav_body.as_bytes().to_vec(),
+        }
+    } else { nav_body.as_bytes().to_vec() };
 
     let preload_scripts = ctx.preload_sources_for_page(&page_id);
 
@@ -2208,7 +2229,7 @@ async fn process_with_interception(
         let (result, cancelled) = tokio::select! {
             result = async {
                 if !send_command_response {
-                    page.navigate_from_document(&url_owned, &nav_method, &nav_body).await
+                    page.navigate_from_document_request(&url_owned, &nav_method, &nav_body_bytes, nav_content_type.as_deref()).await
                 } else if nav_method == "POST" && !nav_body.is_empty() {
                     page.navigate_with_wait_post(&url_owned, wait_until, &nav_method, &nav_body).await
                 } else {

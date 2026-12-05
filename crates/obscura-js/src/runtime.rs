@@ -1275,7 +1275,7 @@ impl ObscuraJsRuntime {
     }
 
     #[doc(hidden)]
-    pub fn take_pending_frame_navigations(&self) -> Vec<(u32, String, String, String)> {
+    pub fn take_pending_frame_navigations(&self) -> Vec<(u32, crate::ops::PendingNavigation)> {
         self.realm_states().borrow().take_pending_navigations()
     }
 
@@ -1500,6 +1500,12 @@ impl ObscuraJsRuntime {
     }
 
     pub fn take_pending_navigation(&self) -> Option<(String, String, String)> {
+        self.take_pending_navigation_request().map(|navigation| (
+            navigation.url, navigation.method, String::from_utf8_lossy(&navigation.body).into_owned(),
+        ))
+    }
+
+    pub fn take_pending_navigation_request(&self) -> Option<crate::ops::PendingNavigation> {
         self.state.borrow_mut().pending_navigation.take()
     }
 
@@ -5345,6 +5351,90 @@ mod tests {
             "invalid":false, "forged":false,
             "events":[["input",true],["change",true],["input",true],["change",true]], "empty":0,
         }));
+    }
+
+    #[test]
+    fn form_data_includes_selected_and_empty_file_controls() {
+        let mut rt = setup_runtime("<form id=f><input name=upload type=file multiple><input name=empty type=file><input name=disabled type=file disabled></form><input name=external type=file form=f>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const form = document.getElementById('f');
+            const upload = form.querySelector('[name=upload]');
+            const external = document.querySelector('[name=external]');
+            __obscura_setInputFiles(upload, [
+              {name:'one.bin', type:'application/octet-stream', b64:'AID/'},
+              {name:'two.txt', type:'text/plain', b64:'aGk='}
+            ]);
+            __obscura_setInputFiles(external, [{name:'three.txt', type:'text/plain', b64:'b2s='}]);
+            const fd = new FormData(form);
+            return [...fd].map(([name, value]) => [name, value instanceof File,
+              value.name, value.type, value.size]);
+        })()"#).unwrap(), serde_json::json!([
+            ["upload", true, "one.bin", "application/octet-stream", 3],
+            ["upload", true, "two.txt", "text/plain", 2],
+            ["empty", true, "", "application/octet-stream", 0],
+            ["external", true, "three.txt", "text/plain", 2]
+        ]));
+    }
+
+    #[test]
+    fn form_data_includes_the_selected_submitter_in_tree_order() {
+        let mut rt = setup_runtime("<form id=f><input name=before value=one><button name=send value=yes>Send</button><input name=after value=two></form>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const form = document.getElementById('f');
+            return [...new FormData(form, form.querySelector('button'))];
+        })()"#).unwrap(), serde_json::json!([
+            ["before", "one"], ["send", "yes"], ["after", "two"]
+        ]));
+    }
+
+    #[test]
+    fn named_frame_multipart_does_not_pass_file_bytes_to_author_method() {
+        let mut rt = setup_runtime("<form id=f method=post enctype=multipart/form-data target=sink><input name=upload type=file></form><iframe name=sink></iframe>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const input = document.querySelector('[type=file]');
+            __obscura_setInputFiles(input, [{name:'private.bin', b64:'AID/'}]);
+            const frame = document.querySelector('iframe');
+            let leaked = false;
+            let randomCalls = 0;
+            Math.random = () => { randomCalls++; return 0; };
+            frame._loadIframeSrc = (url, submission) => { leaked = submission.body instanceof Uint8Array; };
+            let error = '';
+            try { document.getElementById('f').submit(); }
+            catch (e) { error = e.name; }
+            return [error, leaked, randomCalls];
+        })()"#).unwrap(), serde_json::json!(["NotSupportedError", false, 0]));
+    }
+
+    #[test]
+    fn native_submit_ignores_arguments_for_multipart_forms() {
+        let mut rt = setup_runtime("<form id=f method=post enctype=multipart/form-data><input name=value value=one></form>");
+        assert_eq!(rt.evaluate(r#"(() => { try { document.getElementById('f').submit('ignored'); return 'ok'; } catch (error) { return error.name; } })()"#).unwrap(),
+            serde_json::json!("ok"));
+        let request = rt.take_pending_navigation_request().unwrap();
+        assert_eq!(request.method, "POST");
+        assert!(request.content_type.as_deref().unwrap().starts_with("multipart/form-data; boundary="));
+    }
+
+    #[test]
+    fn request_submit_uses_submitter_method_for_multipart_choice() {
+        let mut rt = setup_runtime("<form id=f method=post enctype=multipart/form-data><button id=b name=send value=yes formmethod=get>Send</button></form>");
+        rt.evaluate("document.getElementById('f').requestSubmit(document.getElementById('b'))").unwrap();
+        let request = rt.take_pending_navigation_request().unwrap();
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.content_type, None);
+
+        let mut rt = setup_runtime("<form id=f method=get><button id=b name=send value=yes formmethod=post formenctype=multipart/form-data>Send</button></form>");
+        rt.evaluate("document.getElementById('f').requestSubmit(document.getElementById('b'))").unwrap();
+        let request = rt.take_pending_navigation_request().unwrap();
+        assert_eq!(request.method, "POST");
+        assert!(request.content_type.as_deref().unwrap().starts_with("multipart/form-data; boundary="));
+    }
+
+    #[test]
+    fn form_data_ignores_input_type_tokens_on_other_controls() {
+        let mut rt = setup_runtime("<form id=f><select name=choice type=file><option value=one selected>One</option></select><textarea name=message type=submit>hello</textarea></form>");
+        assert_eq!(rt.evaluate(r#"(() => [...new FormData(document.getElementById('f'))])()"#).unwrap(),
+            serde_json::json!([["choice", "one"], ["message", "hello"]]));
     }
 
     #[test]

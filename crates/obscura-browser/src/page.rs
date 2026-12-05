@@ -1667,11 +1667,14 @@ impl Page {
         if self.frames.is_empty() { return false; }
         let pending = match &self.js { Some(js) => js.take_pending_frame_navigations(), None => return false };
         let changed = !pending.is_empty();
-        for (id, url, method, body) in pending {
+        for (id, navigation) in pending {
+            if navigation.content_type.is_some() { continue; }
+            let Ok(body) = String::from_utf8(navigation.body) else { continue; };
             let Some(frame) = self.frames.iter().find(|frame| frame.frame_id() == id) else { continue; };
             let owner = frame.parent_frame_id();
             let script = format!("(function(){{const frame=globalThis.__obscura_frameElements[{id}];                if(frame && frame._frameId==={id} && frame.isConnected) frame._loadIframeSrc({},{{method:{},body:{}}});}})()",
-                serde_json::to_string(&url).unwrap(), serde_json::to_string(&method).unwrap(), serde_json::to_string(&body).unwrap());
+                serde_json::to_string(&navigation.url).unwrap(), serde_json::to_string(&navigation.method).unwrap(),
+                serde_json::to_string(&body).unwrap());
             self.execute_frame_owner_script(owner, &script);
         }
         changed
@@ -1823,14 +1826,20 @@ impl Page {
             .unwrap_or([255, 255, 255, 255])
     }
 
-    async fn intercept_navigation(&self, url: &Url, method: &str, body: &str, initiator: Option<&Url>) -> Result<Option<Response>, PageError> {
+    async fn intercept_navigation(&self, url: &Url, method: &str, body: &[u8], content_type: Option<&str>, initiator: Option<&Url>) -> Result<Option<Response>, PageError> {
         use obscura_js::ops::{InterceptedRequest, InterceptResolution};
         if !self.intercept_enabled || !matches!(url.scheme(), "http" | "https")
             || (!self.intercept_block_patterns.is_empty() && !self.intercept_block_patterns.iter().any(|pattern| url_matches_cdp_pattern(pattern, url.as_str()))) {
             return Ok(None);
         }
         let Some(tx) = &self.intercept_tx else { return Ok(None); };
-        let request_headers = self.http_client.extra_headers.read().await.clone();
+        let mut request_headers = self.http_client.extra_headers.read().await.clone();
+        #[cfg(feature = "stealth")]
+        if let Some(client) = &self.stealth_client { request_headers = client.extra_headers.read().await.clone(); }
+        if let Some(content_type) = content_type {
+            request_headers.retain(|name, _| !name.eq_ignore_ascii_case("content-type"));
+            request_headers.insert("Content-Type".into(), content_type.into());
+        }
         let (resolver, resolution) = tokio::sync::oneshot::channel();
         let request = InterceptedRequest {request_id: format!("{}.{}", self.id, self.network_event_counter + 1),
             page_id: self.id.clone(), url: url.to_string(), method: method.into(), headers: request_headers.clone(),
@@ -1875,7 +1884,8 @@ impl Page {
                 }
                 DocumentProgress::mark_intercepted((target != *url).then_some(url));
                 let method = changed_method.as_deref().unwrap_or(method);
-                let body = changed_body.or_else(|| (method == "POST" || !body.is_empty()).then(|| body.as_bytes().to_vec()));
+                let body = changed_body.or_else(|| (method == "POST" || !body.is_empty()).then(|| body.to_vec()));
+                let headers = headers.or_else(|| content_type.map(|_| request_headers.clone()));
                 self.fetch_navigation_from_document(&target, method, body, headers, initiator).await
                     .map_err(|error| PageError::NetworkError(error.to_string()))?
             }
@@ -3327,7 +3337,7 @@ impl Page {
         // one slow primary GET plus one slow JS-redirect chain step. Override
         // with `OBSCURA_NAV_TIMEOUT_MS=NN`, or set a page-scoped deadline when
         // the automation request already has an explicit timeout.
-        let result = self.within_navigation_deadline(url_str, wait_until, method, body, "", None).await;
+        let result = self.within_navigation_deadline(url_str, wait_until, method, body.as_bytes(), None, "", None).await;
         if result.is_ok() {
             self.push_history(self.url_string());
         }
@@ -3335,14 +3345,14 @@ impl Page {
     }
 
     async fn within_navigation_deadline(
-        &mut self, url: &str, wait: crate::lifecycle::WaitUntil, method: &str, body: &str,
-        referrer: &str, initiator: Option<&Url>,
+        &mut self, url: &str, wait: crate::lifecycle::WaitUntil, method: &str, body: &[u8],
+        content_type: Option<&str>, referrer: &str, initiator: Option<&Url>,
     ) -> Result<(), PageError> {
         self.navigation_blocked = false;
         let timeout = self.navigation_timeout();
         let progress = DocumentProgress::default();
         let outcome = tokio::time::timeout(timeout,
-            self.navigate_with_wait_post_inner(url, wait, method, body, referrer, initiator, &progress)).await;
+            self.navigate_with_wait_post_inner(url, wait, method, body, content_type, referrer, initiator, &progress)).await;
         let expired = outcome.is_err();
         let mut result = outcome.unwrap_or_else(|_| {
             self.lifecycle = LifecycleState::Failed;
@@ -3446,7 +3456,7 @@ impl Page {
             let frame_work = self.advance_frames().await;
             if self.has_pending_navigation() {
                 if navigations >= self.navigation_chain_limit() {
-                    self.take_pending_navigation();
+                    self.take_pending_navigation_request();
                     tracing::warn!("settle stopped after {} document navigations", navigations);
                     break;
                 }
@@ -3722,7 +3732,8 @@ impl Page {
         url_str: &str,
         wait_until: crate::lifecycle::WaitUntil,
         method: &str,
-        body: &str,
+        body: &[u8],
+        content_type: Option<&str>,
         initial_referrer: &str,
         initial_initiator: Option<&Url>,
         progress: &DocumentProgress,
@@ -3742,7 +3753,8 @@ impl Page {
         self.network_events.clear();
         let mut current_url = url_str.to_string();
         let mut current_method = method.to_string();
-        let mut current_body = body.to_string();
+        let mut current_body = body.to_vec();
+        let mut current_content_type = content_type.map(str::to_string);
         let mut document_referrer = initial_referrer.to_string();
         let mut document_initiator = initial_initiator.cloned();
         let chain_limit = self.navigation_chain_limit();
@@ -3752,13 +3764,14 @@ impl Page {
                 wait_until,
                 &current_method,
                 &current_body,
+                current_content_type.as_deref(),
                 &document_referrer,
                 document_initiator.as_ref(),
                 deadline,
                 progress,
             )
             .await?;
-            if let Some((next_url, next_method, next_body)) = self.take_pending_navigation() {
+            if let Some((next_url, next_method, next_body, next_content_type)) = self.take_pending_navigation_request() {
                 if cross_scheme_to_file(&current_url, &next_url) {
                     // SOP gate. A web page must not be able to drive
                     // a navigation to file:// and then read the loaded
@@ -3792,6 +3805,7 @@ impl Page {
                 current_url = next_url;
                 current_method = next_method;
                 current_body = next_body;
+                current_content_type = next_content_type;
                 if chain + 1 == chain_limit {
                     // Hit the cap and the page still wants to keep
                     // chaining. Surface that as an error instead of
@@ -3811,7 +3825,8 @@ impl Page {
         url_str: &str,
         wait_until: crate::lifecycle::WaitUntil,
         method: &str,
-        body: &str,
+        body: &[u8],
+        content_type: Option<&str>,
         referrer: &str,
         initiator: Option<&Url>,
         deadline: tokio::time::Instant,
@@ -3887,7 +3902,7 @@ impl Page {
 
         self.navigation_timing.record("fetchStart");
         let response = progress.scope(async {
-            let intercepted = self.intercept_navigation(&url, method, body, initiator).await.map_err(|error| {
+            let intercepted = self.intercept_navigation(&url, method, body, content_type, initiator).await.map_err(|error| {
                 self.lifecycle = LifecycleState::Failed; error
             })?;
             let was_intercepted = intercepted.is_some();
@@ -3911,9 +3926,17 @@ impl Page {
                     redirected_from: Vec::new(),
                 })
             } else if method == "POST" || initiator.is_some() {
+                let headers = if let Some(content_type) = content_type {
+                    let mut headers = self.http_client.extra_headers.read().await.clone();
+                    #[cfg(feature = "stealth")]
+                    if let Some(client) = &self.stealth_client { headers = client.extra_headers.read().await.clone(); }
+                    headers.retain(|name, _| !name.eq_ignore_ascii_case("content-type"));
+                    headers.insert("Content-Type".into(), content_type.into());
+                    Some(headers)
+                } else { None };
                 self.fetch_navigation_from_document(
                     &url, if method == "POST" { "POST" } else { "GET" },
-                    (method == "POST").then(|| body.as_bytes().to_vec()), None, initiator,
+                    (method == "POST").then(|| body.to_vec()), headers, initiator,
                 ).await
             } else {
                 self.do_fetch(&url).await
@@ -5297,12 +5320,18 @@ impl Page {
     }
 
     pub fn take_pending_navigation(&self) -> Option<(String, String, String)> {
+        self.take_pending_navigation_request().map(|(url, method, body, _)| (
+            url, method, String::from_utf8_lossy(&body).into_owned(),
+        ))
+    }
+
+    pub fn take_pending_navigation_request(&self) -> Option<(String, String, Vec<u8>, Option<String>)> {
         let js = self.js.as_ref()?;
-        let navigation = js.take_pending_navigation()?;
+        let navigation = js.take_pending_navigation_request()?;
         if let Ok(mut traversal) = self.pending_history_traversal.lock() {
             *traversal = js.take_pending_history_traversal();
         }
-        Some(navigation)
+        Some((navigation.url, navigation.method, navigation.body, navigation.content_type))
     }
 
     pub fn has_pending_navigation(&self) -> bool {
@@ -5314,7 +5343,7 @@ impl Page {
     /// Discard a queued document navigation and cancel retained resource loads.
     /// The CDP processor separately cancels its borrowed navigation future.
     pub fn stop_loading(&mut self) {
-        self.take_pending_navigation();
+        self.take_pending_navigation_request();
         #[cfg(feature = "render")]
         if let Some(js) = &mut self.js { js.stop_render_resource_loading(); }
     }
@@ -5439,7 +5468,7 @@ impl Page {
     pub async fn process_pending_navigation_outcome(
         &mut self,
     ) -> Result<PendingNavigationOutcome, PageError> {
-        if let Some((url, method, body)) = self.take_pending_navigation() {
+        if let Some((url, method, body, content_type)) = self.take_pending_navigation_request() {
             // SOP gate for navigations the page queued itself (a timer or
             // handler assigning location, a link click, a form submit). They
             // arrive here as a fresh first URL, so the chain gate in
@@ -5449,7 +5478,7 @@ impl Page {
             if self.reject_page_initiated_file_navigation(&url) {
                 return Ok(PendingNavigationOutcome::None);
             }
-            self.navigate_from_document(&url, &method, &body).await?;
+            self.navigate_from_document_request(&url, &method, &body, content_type.as_deref()).await?;
             Ok(PendingNavigationOutcome::Document)
         } else {
             // Fork: a page that routed itself through history has still
@@ -5470,13 +5499,23 @@ impl Page {
         method: &str,
         body: &str,
     ) -> Result<(), PageError> {
+        self.navigate_from_document_request(url, method, body.as_bytes(), None).await
+    }
+
+    pub async fn navigate_from_document_request(
+        &mut self,
+        url: &str,
+        method: &str,
+        body: &[u8],
+        content_type: Option<&str>,
+    ) -> Result<(), PageError> {
         self.sync_history_updates();
         let initiator = self.url.clone();
         let source_url = initiator.as_ref().and_then(|source| {
             Url::parse(url).ok().map(|target| navigation_referrer(source, &target))
         }).unwrap_or_default();
         self.within_navigation_deadline(url, crate::lifecycle::WaitUntil::Load,
-            method, body, &source_url, initiator.as_ref()).await?;
+            method, body, content_type, &source_url, initiator.as_ref()).await?;
         self.push_history(self.url_string());
         Ok(())
     }
@@ -6346,6 +6385,88 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn form_navigation_interception_preserves_empty_post() {
         assert_form_navigation_preserves_owning_document_metadata(false, true, true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_multipart_form_preserves_file_bytes_and_content_type() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut submitted = Vec::new();
+            for index in 0..2 {
+                let (mut socket, _) = tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+                let mut request = Vec::new();
+                loop {
+                    let mut chunk = [0; 2048];
+                    let count = tokio::time::timeout(std::time::Duration::from_secs(5), socket.read(&mut chunk)).await.unwrap().unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&chunk[..count]);
+                    if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                        let length = head.lines().find_map(|line| line.strip_prefix("content-length:")
+                            .map(|value| value.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                        if request.len() >= end + 4 + length { break; }
+                    }
+                }
+                let body = if index == 0 {
+                    "<form id=f method=post action=/upload enctype=multipart/form-data><input name=note value=hello><select name=choices multiple><option value=one selected>One</option><option value=two selected>Two</option></select><input name=upload type=file><input name=empty type=file></form><script>__obscura_setInputFiles(document.querySelector('[name=upload]'),[{name:'raw\"line\\n.bin',type:'application/octet-stream',b64:'AID/'}]);globalThis.FormData=function(){throw Error('overridden')};globalThis.File=function(){throw Error('overridden')};document.getElementById('f').querySelectorAll=null;document.getElementById('f').submit()</script>"
+                } else { submitted = request; "ok" };
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+            submitted
+        });
+        let context = Arc::new(BrowserContext::with_storage_and_network("multipart-form".into(), None, false, None, None, true));
+        let mut page = Page::new("multipart-form".into(), context);
+        page.navigate(&origin).await.unwrap();
+        let request = server.await.unwrap();
+        let end = request.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+        let body = &request[end + 4..];
+        assert!(head.starts_with("post /upload "));
+        assert!(head.contains("content-type: multipart/form-data; boundary="));
+        assert!(body.windows(b"name=\"note\"".len()).any(|part| part == b"name=\"note\""));
+        for value in [b"one".as_slice(), b"two".as_slice()] {
+            let part = [b"name=\"choices\"\r\n\r\n".as_slice(), value].concat();
+            assert!(body.windows(part.len()).any(|bytes| bytes == part), "missing selected option");
+        }
+        assert!(body.windows(b"filename=\"raw%22line%0D%0A.bin\"".len()).any(|part| part == b"filename=\"raw%22line%0D%0A.bin\""));
+        assert!(body.windows(b"name=\"empty\"; filename=\"\"".len()).any(|part| part == b"name=\"empty\"; filename=\"\""));
+        assert!(body.windows(3).any(|part| part == [0, 128, 255]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn intercepted_multipart_continue_respects_explicit_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = url::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let mut bytes = [0; 2048];
+                let read = socket.read(&mut bytes).await.unwrap();
+                assert!(read > 0 && request.len() < 8192);
+                request.extend_from_slice(&bytes[..read]);
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
+            String::from_utf8_lossy(&request).to_ascii_lowercase()
+        });
+        let context = Arc::new(BrowserContext::with_storage_and_network("multipart-intercept".into(), None, false, None, None, true));
+        let mut page = Page::new("multipart-intercept".into(), context);
+        let mut requests = page.enable_interception();
+        let resolver = tokio::spawn(async move {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.headers.get("Content-Type").map(String::as_str), Some("multipart/form-data; boundary=test"));
+            request.resolver.send(obscura_js::ops::InterceptResolution::Continue {
+                url: None, method: None, headers: Some(std::collections::HashMap::new()), body: None,
+            }).unwrap();
+        });
+        page.intercept_navigation(&url, "POST", b"body", Some("multipart/form-data; boundary=test"), None).await.unwrap();
+        resolver.await.unwrap();
+        let request = server.await.unwrap();
+        assert!(request.contains("content-type: application/x-www-form-urlencoded\r\n"));
+        assert!(!request.contains("multipart/form-data"));
     }
 
     #[cfg(feature = "stealth")]
@@ -8655,6 +8776,24 @@ mod tests {
         page.advance_frames().await;
         page.evaluate_script("stale.location.assign('https://other.test/');1").unwrap();
         assert!(!page.has_pending_navigation(),"a discarded child cannot navigate the top document");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn frame_multipart_submission_does_not_expose_file_bytes_to_parent() {
+        let mut page = import_map_test_page("frame-multipart-isolation", "https://parent.test",
+            "<iframe sandbox='allow-scripts allow-forms' srcdoc='<form action=/upload method=post enctype=multipart/form-data><input name=file type=file></form>'></iframe>");
+        pump_srcdoc_frames(&mut page).await;
+        page.evaluate_script("globalThis.leaked=false;document.querySelector('iframe')._loadIframeSrc=function(url,submission){globalThis.leaked=JSON.stringify(submission)};true").unwrap();
+        assert_eq!(page.evaluate_in_frame(0, r#"(() => {
+            const input = document.querySelector('[type=file]');
+            __obscura_setInputFiles(input, [{name:'private.bin', b64:'AID/'}]);
+            let randomCalls = 0;
+            Math.random = () => { randomCalls++; return 0; };
+            try { document.querySelector('form').submit(); return ['submitted', randomCalls]; }
+            catch (error) { return [error.name, randomCalls]; }
+        })()"#).unwrap(), serde_json::json!(["NotSupportedError", 0]));
+        page.advance_frames().await;
+        assert_eq!(page.evaluate_script("globalThis.leaked").unwrap(), serde_json::json!(false));
     }
 
     #[tokio::test(flavor = "current_thread")]

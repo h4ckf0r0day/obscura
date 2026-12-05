@@ -235,6 +235,9 @@ early parent abort listener, before dependent abort steps run.
 
 ## Current limits
 
+- Native multipart file form submission works for top-level navigation.
+  Submissions from frames or to named frames currently raise `NotSupportedError`
+  to keep file bytes out of parent-page JavaScript.
 - `document.queryCommandSupported()` reports editing commands as unsupported.
   `execCommand()` does not perform clipboard or rich-text editing operations.
   Capability detection allows editor libraries to initialize; it is not full
