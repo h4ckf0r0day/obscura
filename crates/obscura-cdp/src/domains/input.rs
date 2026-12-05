@@ -143,8 +143,32 @@ pub async fn handle(
     ctx: &mut CdpContext,
     session_id: &Option<String>,
 ) -> Result<Value, String> {
+    handle_with_hit_source(method, params, ctx, session_id, false).await
+}
+
+pub async fn handle_with_native_hit(
+    method: &str,
+    params: &Value,
+    ctx: &mut CdpContext,
+    session_id: &Option<String>,
+) -> Result<Value, String> {
+    handle_with_hit_source(method, params, ctx, session_id, true).await
+}
+
+async fn handle_with_hit_source(
+    method: &str,
+    params: &Value,
+    ctx: &mut CdpContext,
+    session_id: &Option<String>,
+    native_hit: bool,
+) -> Result<Value, String> {
     match method {
         "dispatchMouseEvent" => {
+            let point_lookup = if native_hit {
+                "__obscura_deepElementFromPoint"
+            } else {
+                "__obscura_inputElementFromPoint"
+            };
             let event_type = params.get("type").and_then(|v| v.as_str()).unwrap_or("");
             let x = params.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let y = params.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -162,7 +186,7 @@ pub async fn handle(
                 if let Some(page) = ctx.get_session_page_mut(session_id) {
                     let code = format!(
                         "(function() {{\
-                            var target = globalThis.__obscura_inputElementFromPoint({x},{y}) || document.body;\
+                            var target = globalThis.{point_lookup}({x},{y}) || document.body;\
                             if (!target) return;\
                             var old = globalThis.__obscura_hover_target || null;\
                             globalThis.__obscura_hover_target = target;\
@@ -177,6 +201,7 @@ pub async fn handle(
                         }})()",
                         x = x,
                         y = y,
+                        point_lookup = point_lookup,
                         button_code = button_code,
                         buttons = buttons,
                         alt_key = alt_key,
@@ -190,7 +215,7 @@ pub async fn handle(
                 if let Some(page) = ctx.get_session_page_mut(session_id) {
                     let code = format!(
                         "(function() {{\
-                            var target = globalThis.__obscura_inputElementFromPoint({x},{y}) || globalThis.__obscura_click_target || document.activeElement || document.body;\
+                            var target = globalThis.{point_lookup}({x},{y}) || globalThis.__obscura_click_target || document.activeElement || document.body;\
                             if (!target) return;\
                             globalThis.__obscura_click_target = target;\
                             globalThis.__obscura_mouse_down = {{target:target,button:{button_code},clickCount:{click_count}}};\
@@ -227,6 +252,7 @@ pub async fn handle(
                         }})()",
                         x = x,
                         y = y,
+                        point_lookup = point_lookup,
                         button_code = button_code,
                         buttons = buttons,
                         click_count = click_count,
@@ -242,7 +268,7 @@ pub async fn handle(
                 let moved_frame = if let Some(page) = ctx.get_session_page_mut(session_id) {
                     let code = format!(
                         "(function() {{\
-                            var target = globalThis.__obscura_inputElementFromPoint({x},{y}) || globalThis.__obscura_click_target || document.activeElement || document.body;\
+                            var target = globalThis.{point_lookup}({x},{y}) || globalThis.__obscura_click_target || document.activeElement || document.body;\
                             if (!target) return;\
                             var down = globalThis.__obscura_mouse_down;\
                             globalThis.__obscura_mouse_down = null;\
@@ -328,6 +354,7 @@ pub async fn handle(
                         }})()",
                         x = x,
                         y = y,
+                        point_lookup = point_lookup,
                         button_code = button_code,
                         click_count = click_count,
                         alt_key = alt_key,

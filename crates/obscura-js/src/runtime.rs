@@ -4510,6 +4510,19 @@ impl ObscuraJsRuntime {
     }
 
     #[cfg(feature = "render")]
+    pub fn native_hit_is_within(&self, target: NodeId, x: f64, y: f64) -> Option<bool> {
+        if !x.is_finite() || !y.is_finite() { return Some(false); }
+        let mut state = self.state.borrow_mut();
+        crate::ops::sample_live_document_animations(&mut state);
+        crate::ops::ensure_resolved_scroll_for_geometry(&mut state)?;
+        let (_, scroll) = state.resolved_scroll.as_ref()?;
+        let prepared = state.prepared_render.as_ref()?;
+        let dom = state.dom.as_ref()?;
+        let hit = prepared.hit_test(dom, scroll, x as f32, y as f32);
+        Some(hit.is_some_and(|hit| dom.is_host_including_inclusive_ancestor(target, hit)))
+    }
+
+    #[cfg(feature = "render")]
     pub fn accessibility_visibility(&self, id: NodeId) -> Option<bool> {
         let mut state = self.state.borrow_mut();
         crate::ops::sample_live_document_animations(&mut state);

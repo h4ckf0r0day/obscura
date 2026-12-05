@@ -9931,7 +9931,7 @@ pub(crate) fn ensure_resolved_scroll(state: &mut ObscuraState) -> Option<()> {
 }
 
 #[cfg(feature = "render")]
-fn ensure_resolved_scroll_for_geometry(state: &mut ObscuraState) -> Option<()> {
+pub(crate) fn ensure_resolved_scroll_for_geometry(state: &mut ObscuraState) -> Option<()> {
     ensure_resolved_scroll_for_consumer(state, true)
 }
 

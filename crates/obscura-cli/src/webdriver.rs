@@ -375,18 +375,6 @@ impl Session {
                 var top=Math.max(0,r.top), bottom=Math.min(h,r.bottom);
                 if (left>=right || top>=bottom) return {error:'element not interactable'};
                 var x=(left+right)/2, y=(top+bottom)/2;
-                var hit=__obscura_deepElementFromPoint(x,y);
-                if (!hit) return {error:'element click intercepted'};
-                if (hit!==this && !this.contains(hit)) {
-                    var node=hit, seen=new Set();
-                    while (node && !seen.has(node)) {
-                        if (node===this || this.contains(node)) break;
-                        seen.add(node);
-                        var root=node.getRootNode();
-                        node=root instanceof ShadowRoot ? root.host : null;
-                    }
-                    if (!node || seen.has(node)) return {error:'element click intercepted'};
-                }
                 return {x:x,y:y};
             }",
             Some(&object_id), &[], true, false, SCRIPT_TIMEOUT_MS,
@@ -403,8 +391,15 @@ impl Session {
             .ok_or_else(|| WdError::new(500, "unknown error", "Click point has no x coordinate"))?;
         let y = point.get("y").and_then(Value::as_f64)
             .ok_or_else(|| WdError::new(500, "unknown error", "Click point has no y coordinate"))?;
+        let target = NodeId::new(self.elements[id].node_id);
+        if !self.page().js.as_ref()
+            .and_then(|js| js.native_hit_is_within(target, x, y))
+            .unwrap_or(false) {
+            return Err(WdError::new(400, "element click intercepted",
+                "Element has no unobscured in-view center"));
+        }
         for event_type in ["mouseMoved", "mousePressed", "mouseReleased"] {
-            input::handle("dispatchMouseEvent", &json!({
+            input::handle_with_native_hit("dispatchMouseEvent", &json!({
                 "type": event_type, "x": x, "y": y, "button": "left",
                 "buttons": if event_type == "mouseReleased" { 0 } else { 1 }, "clickCount": 1,
             }), &mut self.ctx, &self.cdp_session_id).await
@@ -1059,6 +1054,87 @@ mod tests {
             body: Value::Null,
         }).await.unwrap_err();
         assert_eq!(error.code, "element click intercepted");
+    }
+
+    #[tokio::test]
+    async fn click_does_not_trust_author_contains_to_bypass_overlay() {
+        let (mut server, id) = server_with_markup(
+            "<button id=target style='position:absolute;left:20px;top:20px;width:120px;height:40px'>Click</button>\
+             <div id=overlay style='position:absolute;left:20px;top:20px;width:120px;height:40px;z-index:2'>Cover</div>",
+        ).await;
+        let target = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/element"),
+            body: json!({"using": "css selector", "value": "#target"}),
+        }).await.unwrap();
+        let target_id = target[ELEMENT_KEY].as_str().unwrap();
+        server.session.as_mut().unwrap().page().evaluate_script(
+            "globalThis.clicks = 0; document.getElementById('overlay').onclick = () => clicks++; \
+             Element.prototype.contains = () => true",
+        ).unwrap();
+        let error = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/element/{target_id}/click"),
+            body: Value::Null,
+        }).await.unwrap_err();
+        assert_eq!(error.code, "element click intercepted");
+        let count = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/execute/sync"),
+            body: json!({"script": "return clicks", "args": []}),
+        }).await.unwrap();
+        assert_eq!(count.as_f64(), Some(0.0));
+    }
+
+    #[tokio::test]
+    async fn click_ignores_author_overrides_of_dom_ancestry_methods() {
+        let (mut server, id) = server_with_markup(
+            "<button id=target style='position:absolute;left:20px;top:20px;width:140px;height:50px'>\
+             <span style='display:block;width:100%;height:100%'>Click</span></button>",
+        ).await;
+        let target = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/element"),
+            body: json!({"using": "css selector", "value": "#target"}),
+        }).await.unwrap();
+        let target_id = target[ELEMENT_KEY].as_str().unwrap();
+        server.session.as_mut().unwrap().page().evaluate_script(
+            "globalThis.clicks = 0; document.getElementById('target').onclick = () => clicks++; \
+             Element.prototype.contains = () => false; Node.prototype.getRootNode = () => null",
+        ).unwrap();
+        server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/element/{target_id}/click"),
+            body: Value::Null,
+        }).await.unwrap();
+        let count = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/execute/sync"),
+            body: json!({"script": "return clicks", "args": []}),
+        }).await.unwrap();
+        assert_eq!(count.as_f64(), Some(1.0));
+    }
+
+    #[tokio::test]
+    async fn click_dispatch_uses_native_hit_target_when_point_api_is_overridden() {
+        let (mut server, id) = server_with_markup(
+            "<button id=target style='position:absolute;left:20px;top:20px;width:120px;height:40px'>Target</button>\
+             <button id=other style='position:absolute;left:200px;top:20px;width:120px;height:40px'>Other</button>",
+        ).await;
+        let target = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/element"),
+            body: json!({"using": "css selector", "value": "#target"}),
+        }).await.unwrap();
+        let target_id = target[ELEMENT_KEY].as_str().unwrap();
+        server.session.as_mut().unwrap().page().evaluate_script(
+            "globalThis.targetClicks = 0; globalThis.otherClicks = 0; \
+             document.getElementById('target').onclick = () => targetClicks++; \
+             document.getElementById('other').onclick = () => otherClicks++; \
+             document.elementFromPoint = () => document.getElementById('other')",
+        ).unwrap();
+        server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/element/{target_id}/click"),
+            body: Value::Null,
+        }).await.unwrap();
+        let count = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/execute/sync"),
+            body: json!({"script": "return targetClicks + ',' + otherClicks", "args": []}),
+        }).await.unwrap();
+        assert_eq!(count, "1,0");
     }
 
     #[tokio::test]
