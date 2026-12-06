@@ -899,6 +899,9 @@ fn run_connection(
         .name("obscura-cdp-conn".into())
         .stack_size(CDP_CONN_STACK_BYTES)
         .spawn(move || {
+            // A connection is about to create page runtimes: from here on
+            // V8's shared read-only heap is worth keeping between them.
+            obscura_js::runtime::retain_read_only_heap();
             let mut slot_guard = SlotGuard(Some(slot));
             let default_context = Arc::new(
                 context_template.connection_copy("default".to_string()),

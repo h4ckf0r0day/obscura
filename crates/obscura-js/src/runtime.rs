@@ -62,6 +62,35 @@ static ISOLATE_CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static ISOLATE_CREATE_SECOND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static NEXT_ISOLATE_CREATE_SLOT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+static READ_ONLY_HEAP_RETAINED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Keep V8's read-only heap alive for the rest of the process.
+///
+/// Isolates restored from the same snapshot share one read-only heap, but V8
+/// frees it when the last of them is disposed. A page that navigates disposes
+/// its isolate before creating the next, so a process with one page rebuilt
+/// that heap from the snapshot on every navigation. One idle runtime on a
+/// parked thread holds a reference, so every later isolate reuses it.
+///
+/// Idempotent, and returns at once: the runtime is created on its own thread.
+pub fn retain_read_only_heap() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("obscura-v8-keepalive".into()).spawn(|| {
+            let _runtime = ObscuraJsRuntime::new();
+            READ_ONLY_HEAP_RETAINED.store(true, std::sync::atomic::Ordering::Release);
+            // Never dropped: the thread parks until the process exits.
+            loop {
+                std::thread::park();
+            }
+        });
+        if let Err(error) = spawned {
+            tracing::debug!("read-only heap keepalive thread did not start: {error}");
+        }
+    });
+}
+
 static ISOLATE_INITIALIZED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static NEXT_CDP_OBJECT_ID: std::sync::atomic::AtomicU64 =
@@ -6263,6 +6292,31 @@ mod tests {
             "enough": true,
             "mismatches": [],
         }));
+    }
+
+    #[test]
+    fn retained_read_only_heap_coexists_with_page_runtimes() {
+        retain_read_only_heap();
+        retain_read_only_heap();
+        for _ in 0..500 {
+            if READ_ONLY_HEAP_RETAINED.load(std::sync::atomic::Ordering::Acquire) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(READ_ONLY_HEAP_RETAINED.load(std::sync::atomic::Ordering::Acquire));
+        // Create and dispose runtimes one after another, as a navigating page
+        // does, on this thread and on others at once.
+        let workers = (0..4).map(|id| std::thread::spawn(move || {
+            for round in 0..5 {
+                let mut rt = ObscuraJsRuntime::new();
+                rt.set_dom(parse_html("<p id='value'>fresh</p>"));
+                rt.run_page_init();
+                assert_eq!(rt.evaluate("typeof globalThis.mark").unwrap(), serde_json::json!("undefined"));
+                rt.execute_script("mark", &format!("globalThis.mark={};", id * 10 + round)).unwrap();
+                assert_eq!(rt.evaluate("[mark,document.getElementById('value').textContent]").unwrap(),
+                    serde_json::json!([id * 10 + round, "fresh"]));
+            }
+        })).collect::<Vec<_>>();
+        for worker in workers { worker.join().unwrap(); }
     }
 
     #[test]
