@@ -946,7 +946,7 @@ impl DomTree {
 
     /// Whether an element with this local name was ever allocated in this
     /// tree. `false` is exact; `true` may refer to a detached or freed node.
-    pub(crate) fn may_contain_element_named(&self, local: &LocalName) -> bool {
+    pub fn may_contain_element_named(&self, local: &LocalName) -> bool {
         self.inner.borrow().element_names.contains(local)
     }
 
