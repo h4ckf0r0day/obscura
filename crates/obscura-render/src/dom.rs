@@ -4680,11 +4680,7 @@ impl NonGeometricStyleCache {
     }
 
     fn from_sheet(tree: &DomTree, viewport: (f32, f32), sheet: std::sync::Arc<crate::css::Stylesheet>) -> Self {
-        let quirks = !tree.children(tree.document()).iter().any(|node| {
-            tree.borrow_node(*node).is_some_and(|node| {
-                matches!(node.data, obscura_dom::tree::NodeData::Doctype { .. })
-            })
-        });
+        let quirks = tree.is_quirks();
         Self {
             has_container_queries: sheet.has_container_queries(), sheet, viewport, quirks,
             styles: HashMap::new(), custom_properties: HashMap::new(), ancestors: HashMap::new(),
@@ -5383,11 +5379,7 @@ fn layout_dom_once(
     // into children, pop on the way back out. This is what lets descendant
     // combinators (".mw-body .firstHeading") fast-reject via the filter
     // instead of falling back to the always-true "can't reject" case.
-    let quirks_mode = !tree.descendants(tree.document()).into_iter().any(|id| {
-        tree.with_node(id, |node| {
-            matches!(node.data, obscura_dom::tree::NodeData::Doctype { .. })
-        }).unwrap_or(false)
-    });
+    let quirks_mode = tree.is_quirks();
     cascade_walk(
         tree,
         tree.document(),
@@ -10160,16 +10152,16 @@ pub fn rendered_parent(tree: &DomTree, id: NodeId) -> Option<NodeId> {
 /// This is the traversal paint and resource discovery must use: ordinary DOM
 /// descendants omit native shadow trees, while walking both light and shadow
 /// subtrees would paint slotted nodes twice and expose unslotted light DOM.
-/// The live-node bound and visited set are defense in depth against a corrupt
-/// assignment/tree graph; a valid flat tree visits every generated node once.
+/// The live-node bound is defense in depth against a corrupt tree graph.
+/// Slot assignment can revisit nodes, so shadow documents also track visits.
 pub(crate) fn rendered_descendants(tree: &DomTree, root: NodeId) -> Vec<NodeId> {
     let limit = tree.len();
     let mut result = Vec::new();
-    let mut visited = HashSet::new();
+    let mut visited = tree.has_shadow_roots().then(HashSet::new);
     let mut stack = rendered_children(tree, root);
     stack.reverse();
     while let Some(id) = stack.pop() {
-        if !visited.insert(id) {
+        if visited.as_mut().is_some_and(|visited| !visited.insert(id)) {
             continue;
         }
         result.push(id);
@@ -15862,6 +15854,26 @@ mod tests {
     use super::*;
     use obscura_dom::tree::ShadowRootMode;
     use obscura_dom::tree_sink::parse_html;
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn malformed_doctype_uses_parser_quirks_in_layout_and_cold_style_reads() {
+        let tree = parse_html("<!doctype legacy><input id=subject>");
+        assert!(tree.is_quirks());
+        let input = tree.get_element_by_id("subject").unwrap();
+
+        let layout = layout_dom(&tree, (400.0, 200.0));
+        assert_eq!(layout.styles[&input].box_sizing, crate::BoxSizing::BorderBox);
+
+        let mut sheets = crate::StylesheetCache::default();
+        let mut cold = NonGeometricStyleCache::new_cold(
+            &tree, (400.0, 200.0), crate::CssMediaType::Screen, &mut sheets,
+        );
+        assert_eq!(
+            cold.resolve_style(&tree, input, "display").unwrap().box_sizing,
+            crate::BoxSizing::BorderBox,
+        );
+    }
 
     #[cfg(feature = "paint")]
     #[test]
