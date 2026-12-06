@@ -2225,10 +2225,14 @@ impl ObscuraJsRuntime {
     #[cfg(feature = "render")]
     pub fn pending_render_image_urls(&self) -> Vec<(String, crate::ops::ImageRequestProfile)> {
         let state = self.state.borrow();
-        let base_url = document_base_url(&state);
         let Some(dom) = state.dom.as_ref() else {
             return Vec::new();
         };
+        if !dom.may_contain_element_named(&html5ever::LocalName::from("img"))
+            && !dom.may_contain_element_named(&html5ever::LocalName::from("video")) {
+            return Vec::new();
+        }
+        let base_url = document_base_url(&state);
         let mut urls = Vec::new();
         for id in dom.descendants(dom.document()) {
             // Read in place: `get_node` clones the node, and this scan visits
