@@ -294,7 +294,7 @@ V8 flags are passed via `--v8-flags`, not environment variables:
 obscura --v8-flags "--max-old-space-size=2048 --expose-gc" serve
 ```
 
-Defaults are `--max-old-space-size=4096 --max-semi-space-size=4 --optimize-for-size` on 64-bit systems. In the current V8, `--optimize-for-size` overrides the requested semi-space cap to **1 MiB**, not 4 MiB. The old-generation ceiling remains 4 GB.
+Defaults are `--max-old-space-size=4096 --max-semi-space-size=4 --optimize-for-size --baseline-batch-compilation-threshold=131072` on 64-bit systems. The last one keeps V8 from baseline-compiling a small page's functions in the background, where the page is gone before the code is used; pass `--baseline-batch-compilation-threshold=4096` to restore V8's own default. In the current V8, `--optimize-for-size` overrides the requested semi-space cap to **1 MiB**, not 4 MiB. The old-generation ceiling remains 4 GB.
 
 User flags are appended after the defaults, but V8 applies flag implications afterwards. To change the young-generation cap, also disable size optimization, for example `obscura --v8-flags "--no-optimize-for-size --max-semi-space-size=8" serve`. This can reduce GC CPU at the cost of more memory; measure the complete workload before adopting it. Use `--v8-flags "--print-flag-values"` to inspect the effective settings after V8 initialization.
 
