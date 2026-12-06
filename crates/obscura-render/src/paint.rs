@@ -8061,6 +8061,23 @@ fn collect_web_fonts(
         }).unwrap_or(false) {
             continue;
         }
+        let mut text_nodes = 0;
+        let has_font_face = tree.descendants(nid).into_iter().any(|child| {
+            tree.with_node(child, |node| {
+                if let obscura_dom::tree::NodeData::Text { contents } = &node.data {
+                    text_nodes += 1;
+                    contents.as_bytes().split(|byte| *byte == b'@').skip(1)
+                        .any(|tail| tail.get(..b"font-face".len())
+                            .is_some_and(|part| part.eq_ignore_ascii_case(b"font-face")))
+                } else {
+                    false
+                }
+            }).unwrap_or(false)
+        });
+        // Adjacent text nodes may split the at-rule token.
+        if !has_font_face && text_nodes <= 1 {
+            continue;
+        }
         let css = tree.text_content(nid);
         for face in font_face_blocks(&css) {
             if !font_face_covers_ascii(face) {

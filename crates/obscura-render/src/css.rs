@@ -2612,6 +2612,8 @@ struct CachedStylesheet {
     sources: Vec<String>,
     viewport_bits: (u32, u32),
     media_type: CssMediaType,
+    tree_identity: Arc<std::sync::atomic::AtomicU64>,
+    external_generation: u64,
     source_bytes: usize,
     sheet: Arc<Stylesheet>,
 }
@@ -2631,6 +2633,24 @@ impl StylesheetCache {
             .then(|| Arc::clone(&entry.sheet))
     }
 
+    pub(crate) fn get_for_unchanged_sources(
+        &mut self,
+        tree: &DomTree,
+        viewport: (f32, f32),
+        media_type: CssMediaType,
+    ) -> Option<Arc<Stylesheet>> {
+        let entry = self.entry.as_ref()?;
+        if entry.viewport_bits != (viewport.0.to_bits(), viewport.1.to_bits())
+            || entry.media_type != media_type
+            || !Arc::ptr_eq(&entry.tree_identity, &tree.form_cache_generation_handle())
+            || entry.external_generation != tree.external_stylesheet_generation()
+        {
+            return None;
+        }
+        self.hits = self.hits.saturating_add(1);
+        Some(Arc::clone(&entry.sheet))
+    }
+
     pub(crate) fn get_or_parse(
         &mut self,
         tree: &DomTree,
@@ -2641,6 +2661,10 @@ impl StylesheetCache {
         let viewport_bits = (viewport.0.to_bits(), viewport.1.to_bits());
         if let Some(sheet) = self.get(sources, viewport, media_type) {
             self.hits = self.hits.saturating_add(1);
+            if let Some(entry) = self.entry.as_mut() {
+                entry.tree_identity = tree.form_cache_generation_handle();
+                entry.external_generation = tree.external_stylesheet_generation();
+            }
             return (sheet, true);
         }
 
@@ -2666,6 +2690,8 @@ impl StylesheetCache {
                 sources: sources.to_vec(),
                 viewport_bits,
                 media_type,
+                tree_identity: tree.form_cache_generation_handle(),
+                external_generation: tree.external_stylesheet_generation(),
                 source_bytes,
                 sheet: Arc::clone(&sheet),
             });
@@ -7698,6 +7724,22 @@ fn split_media_query_list(query: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_source_cache_rejects_other_trees_and_external_css_changes() {
+        let tree = obscura_dom::parse_html("<style>div { height: 10px }</style><div></div>");
+        let other_tree = obscura_dom::parse_html("<style>div { height: 20px }</style><div></div>");
+        let viewport = (400.0, 300.0);
+        let mut cache = StylesheetCache::default();
+        let sources = vec!["div { height: 10px }".to_string()];
+        cache.get_or_parse(&tree, &sources, viewport, CssMediaType::Screen);
+        assert!(cache.get_for_unchanged_sources(&tree, viewport, CssMediaType::Screen).is_some());
+        assert!(cache.get_for_unchanged_sources(&other_tree, viewport, CssMediaType::Screen).is_none());
+
+        let style = tree.query_selector("style").unwrap().unwrap();
+        assert!(tree.replace_external_stylesheet(style, "div { height: 20px }".to_string(), true));
+        assert!(cache.get_for_unchanged_sources(&tree, viewport, CssMediaType::Screen).is_none());
+    }
 
     fn test_invalidation_map(css: &str) -> InvalidationMap {
         let tree = obscura_dom::parse_html("<html><body></body></html>");
