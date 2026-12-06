@@ -2203,6 +2203,7 @@ pub(crate) struct ContainerQueryEvaluator<'a> {
     snapshot: &'a ContainerSnapshot,
     style_containers: Option<Vec<StyleQueryContainer>>,
     cache: HashMap<ContainerQueryCacheKey, ContainerQueryDecision>,
+    unnamed_size_containers: HashMap<(NodeId, u8), Option<NodeId>>,
     stats: ContainerQueryStats,
 }
 
@@ -2213,6 +2214,7 @@ impl<'a> ContainerQueryEvaluator<'a> {
             snapshot,
             style_containers: None,
             cache: HashMap::new(),
+            unnamed_size_containers: HashMap::new(),
             stats: ContainerQueryStats::default(),
         }
     }
@@ -2361,11 +2363,21 @@ impl<'a> ContainerQueryEvaluator<'a> {
             }
             return (ContainerQueryTruth::False, None);
         }
-        let mut candidate = match kind {
+        let start = match kind {
             ContainerQuerySubjectKind::Element => {
                 self.tree.borrow_node(subject).and_then(|node| node.parent)
             }
             ContainerQuerySubjectKind::OriginatingPseudo => Some(subject),
+        };
+        let cache_key = if query.name.is_none() {
+            start.map(|id| (id, (required_axes.inline as u8) | ((required_axes.block as u8) << 1)))
+        } else {
+            None
+        };
+        let mut candidate = match cache_key.and_then(|key| self.unnamed_size_containers.get(&key)) {
+            Some(Some(id)) => Some(*id),
+            Some(None) => return (ContainerQueryTruth::False, None),
+            None => start,
         };
         while let Some(id) = candidate {
             self.stats.ancestor_steps += 1;
@@ -2381,6 +2393,9 @@ impl<'a> ContainerQueryEvaluator<'a> {
                     .as_ref()
                     .map_or(true, |name| container.names.iter().any(|item| item == name));
                 if supports_axis && name_matches {
+                    if let Some(key) = cache_key {
+                        self.unnamed_size_containers.insert(key, Some(id));
+                    }
                     let axis_available = match container.available_type {
                         crate::ContainerType::Normal => {
                             !required_axes.inline && !required_axes.block
@@ -2407,6 +2422,9 @@ impl<'a> ContainerQueryEvaluator<'a> {
                 }
             }
             candidate = parent;
+        }
+        if let Some(key) = cache_key {
+            self.unnamed_size_containers.insert(key, None);
         }
         (ContainerQueryTruth::False, None)
     }
@@ -10049,6 +10067,58 @@ mod tests {
         assert_eq!(at.height, crate::Dimension::Px(2.0));
         assert_eq!(stats.evaluations, 1);
         assert!(stats.cache_hits >= 1);
+    }
+
+    #[test]
+    fn unnamed_size_queries_share_nearest_container_across_siblings_and_rules() {
+        let tree = obscura_dom::parse_html(
+            r#"<div id="container"><div><div><div id="a" class="item"></div><div id="b" class="item"></div></div></div></div>"#,
+        );
+        let container = tree.get_element_by_id("container").unwrap();
+        let sheet = Stylesheet::parse(&tree, &[r#"
+            @container (min-width: 200px) { .item { width: 11px } }
+            @container (max-width: 600px) { .item { height: 22px } }
+        "#.to_string()]);
+        let mut snapshot = ContainerSnapshot::default();
+        snapshot.boxes.insert(
+            container,
+            container_box(crate::ContainerType::InlineSize, &[], 500.0, 16.0),
+        );
+        let mut evaluator = ContainerQueryEvaluator::new(&tree, &snapshot);
+        for id in ["a", "b"] {
+            let target = tree.get_element_by_id(id).unwrap();
+            let mut style = LayoutStyle::default();
+            sheet.apply_with_container_queries(
+                &tree, &mut tree.matcher(), target, Some(id), &["item".to_string()],
+                "div", &mut style, &HashMap::new(), None, &mut evaluator,
+            );
+            assert_eq!(style.width, crate::Dimension::Px(11.0));
+            assert_eq!(style.height, crate::Dimension::Px(22.0));
+        }
+        let (_, stats) = evaluator.finish();
+        assert_eq!(stats.evaluations, 4);
+        assert!(stats.ancestor_steps <= 6, "{} repeated ancestor steps", stats.ancestor_steps);
+    }
+
+    #[test]
+    fn unnamed_size_query_cache_keeps_axis_specific_container() {
+        let tree = obscura_dom::parse_html(
+            r#"<div id="outer"><div id="inner"><div id="target"></div></div></div>"#,
+        );
+        let outer = tree.get_element_by_id("outer").unwrap();
+        let inner = tree.get_element_by_id("inner").unwrap();
+        let target = tree.get_element_by_id("target").unwrap();
+        let sheet = Stylesheet::parse(&tree, &[r#"
+            @container (min-width: 200px) { #target { width: 11px } }
+            @container (min-height: 50px) { #target { height: 22px } }
+        "#.to_string()]);
+        let mut snapshot = ContainerSnapshot::default();
+        snapshot.boxes.insert(outer, container_box(crate::ContainerType::Size, &[], 500.0, 16.0));
+        snapshot.boxes.insert(inner, container_box(crate::ContainerType::InlineSize, &[], 300.0, 16.0));
+        let (style, _, stats) = evaluate_container_styles(&tree, &sheet, target, &snapshot);
+        assert_eq!(style.width, crate::Dimension::Px(11.0));
+        assert_eq!(style.height, crate::Dimension::Px(22.0));
+        assert_eq!(stats.evaluations, 2);
     }
 
     #[test]
