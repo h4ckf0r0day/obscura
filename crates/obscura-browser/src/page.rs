@@ -2043,11 +2043,18 @@ impl Page {
         if self.stealth_client.is_some() {
             rt.set_stealth(true);
             rt.set_user_agent(self.context.user_agent_override.as_deref().unwrap_or(obscura_net::STEALTH_USER_AGENT));
-            rt.set_platform(
-                obscura_net::STEALTH_NAVIGATOR_PLATFORM,
-                obscura_net::STEALTH_UA_PLATFORM,
-                obscura_net::STEALTH_UA_PLATFORM_VERSION,
-            );
+            // An explicit User-Agent also decides the stealth client's
+            // sec-ch-ua-platform, so a UA for another OS reports that OS.
+            match self.context.user_agent_override.as_deref().and_then(crate::profiles::profile_for_user_agent) {
+                Some(profile) if profile.ua_platform != obscura_net::STEALTH_UA_PLATFORM => {
+                    rt.set_platform(profile.platform, profile.ua_platform, profile.ua_platform_version)
+                }
+                _ => rt.set_platform(
+                    obscura_net::STEALTH_NAVIGATOR_PLATFORM,
+                    obscura_net::STEALTH_UA_PLATFORM,
+                    obscura_net::STEALTH_UA_PLATFORM_VERSION,
+                ),
+            }
         } else {
             if let Ok(ua) = self.http_client.user_agent.try_read() {
                 rt.set_user_agent(&ua);
@@ -5629,6 +5636,21 @@ mod tests {
         page.url=Some(url::Url::parse("https://example.test/").unwrap());
         page.dom=Some(parse_html("<html><body></body></html>"));page.init_js();
         assert_eq!(page.evaluate_script("navigator.userAgent").unwrap(),serde_json::json!("TestingUA/1.0"));
+    }
+
+    #[cfg(feature = "stealth")]
+    #[test]
+    fn stealth_navigator_platform_follows_the_explicit_user_agent_os() {
+        let platform=|ua:&str|{
+            let context=std::sync::Arc::new(crate::BrowserContext::with_storage_and_network("stealth-platform".into(),None,true,Some(ua.into()),None,false));
+            let mut page=super::Page::new("stealth-platform".into(),context);
+            page.url=Some(url::Url::parse("https://example.test/").unwrap());
+            page.dom=Some(parse_html("<html><body></body></html>"));page.init_js();
+            page.evaluate_script("[navigator.platform, navigator.userAgentData.platform]").unwrap()
+        };
+        let mac="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36";
+        assert_eq!(platform(mac),serde_json::json!(["MacIntel","macOS"]));
+        assert_eq!(platform("TestingUA/1.0"),serde_json::json!(["Win32","Windows"]));
     }
 
 

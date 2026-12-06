@@ -90,6 +90,24 @@ pub fn select_profile() -> &'static BrowserProfile {
     &PROFILES[0]
 }
 
+/// The newest profile for the operating system `user_agent` names, or `None`
+/// when the pool has no profile for it (any UA other than Windows or macOS).
+///
+/// The HTTP clients derive `sec-ch-ua-platform` from an explicit User-Agent,
+/// so the platform a page reports through `navigator.platform` and
+/// `navigator.userAgentData` has to follow it too. A macOS User-Agent next to
+/// `navigator.platform == "Win32"` is a mismatch fingerprinting scripts check.
+pub(crate) fn profile_for_user_agent(user_agent: &str) -> Option<&'static BrowserProfile> {
+    let ua_platform = if user_agent.contains("Windows NT") {
+        "Windows"
+    } else if user_agent.contains("Macintosh") {
+        "macOS"
+    } else {
+        return None;
+    };
+    PROFILES.iter().rev().find(|profile| profile.ua_platform == ua_platform)
+}
+
 fn env_enabled(key: &str) -> bool {
     matches!(
         std::env::var(key)
