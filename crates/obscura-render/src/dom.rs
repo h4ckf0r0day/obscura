@@ -4219,11 +4219,14 @@ pub(crate) fn can_retain_layout_for_metadata(
         || !mutations.iter().all(|mutation| {
             matches!(mutation, RetainedStyleMutation::Attribute(attribute)
                 if (attribute.name.eq_ignore_ascii_case("tabindex")
+                    || attribute.name.eq_ignore_ascii_case("class")
                     || attribute
                         .name
                         .get(..5)
                         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data-")
                             || prefix.eq_ignore_ascii_case("aria-")))
+                    && (!attribute.name.eq_ignore_ascii_case("class")
+                        || (!tree.has_shadow_roots() && !tree.is_quirks()))
                     && retained_attribute_mutation_kind(tree, attribute.node, &attribute.name)
                         == RetainedAttributeMutationKind::Selector)
         })
@@ -18780,6 +18783,66 @@ mod tests {
                 &[mutation(name)],
             ));
         }
+    }
+
+    #[test]
+    fn unreferenced_class_can_retain_layout_but_stylesheet_and_shadow_dependencies_cannot() {
+        let viewport = (500.0, 300.0);
+        for (css, reusable) in [
+            ("#target { width: 80px }", true),
+            (".active { width: 160px }", false),
+            ("section:has(.active) { height: 50px }", false),
+            ("p::before { content: attr(class) }", false),
+        ] {
+            let tree = parse_html(&format!(
+                "<!doctype html><style>{css}</style><section><p id=target>text</p></section>"
+            ));
+            let target = tree.get_element_by_id("target").unwrap();
+            let mut cache = crate::css::StylesheetCache::default();
+            let _ = layout_dom_with_web_fonts_and_stylesheet_cache(
+                &tree, viewport, &HashMap::new(), &[], &mut cache,
+            );
+            tree.with_node_mut(target, |node| node.set_attribute("class", "active".into()));
+            let mutation = RetainedStyleMutation::Attribute(AttributeStyleMutation {
+                node: target, name: "class".into(), old_value: None, new_value: Some("active".into()),
+            });
+            assert_eq!(
+                can_retain_layout_for_metadata(&tree, viewport, &mut cache, &[mutation]),
+                reusable, "{css}"
+            );
+        }
+
+        let tree = parse_html("<!doctype html><x-host id=host><template shadowrootmode=open><style>:host(.active) { width: 160px }</style><slot></slot></template></x-host>");
+        let host = tree.get_element_by_id("host").unwrap();
+        let mut cache = crate::css::StylesheetCache::default();
+        let _ = layout_dom_with_web_fonts_and_stylesheet_cache(
+            &tree, viewport, &HashMap::new(), &[], &mut cache,
+        );
+        tree.with_node_mut(host, |node| node.set_attribute("class", "active".into()));
+        assert!(!can_retain_layout_for_metadata(&tree, viewport, &mut cache,
+            &[RetainedStyleMutation::Attribute(AttributeStyleMutation {
+                node: host, name: "class".into(), old_value: None, new_value: Some("active".into()),
+            })]));
+    }
+
+    #[test]
+    fn quirks_class_change_does_not_reuse_prepared_layout() {
+        let viewport = (500.0, 300.0);
+        let tree = parse_html("<style>.ACTIVE { width: 160px }</style><div id=target></div>");
+        assert!(tree.is_quirks());
+        let target = tree.get_element_by_id("target").unwrap();
+        let mut cache = crate::css::StylesheetCache::default();
+        let _ = layout_dom_with_web_fonts_and_stylesheet_cache(
+            &tree, viewport, &HashMap::new(), &[], &mut cache,
+        );
+        tree.with_node_mut(target, |node| node.set_attribute("class", "active".into()));
+        assert!(!can_retain_layout_for_metadata(
+            &tree, viewport, &mut cache,
+            &[RetainedStyleMutation::Attribute(AttributeStyleMutation {
+                node: target, name: "class".into(), old_value: None,
+                new_value: Some("active".into()),
+            })],
+        ));
     }
 
     #[test]
