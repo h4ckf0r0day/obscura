@@ -344,18 +344,15 @@ fn merge_proxy(global_proxy: Option<String>, command_proxy: Option<String>) -> O
 // Proxy URLs often carry USER:PASS; keep them out of logs. Uses the last '@' so
 // an unencoded '@' or '/' in the password still cannot leak.
 fn redact_proxy_url(proxy: &str) -> String {
-    let (scheme, rest) = match proxy.split_once("://") {
-        Some((scheme, rest)) => (Some(scheme), rest),
-        None => (None, proxy),
-    };
-    let tail = match rest.rfind('@') {
-        Some(at) => &rest[at + 1..],
-        None => rest,
-    };
-    match scheme {
-        Some(scheme) => format!("{scheme}://{tail}"),
-        None => tail.to_string(),
+    obscura_net::redact_proxy_url(proxy)
+}
+
+fn validate_optional_proxy(proxy: Option<&str>) -> anyhow::Result<()> {
+    if let Some(proxy) = proxy {
+        obscura_net::validate_proxy_url(proxy)
+            .map_err(|err| anyhow::anyhow!("Invalid --proxy: {err}"))?;
     }
+    Ok(())
 }
 
 fn merge_user_agent(
@@ -505,6 +502,7 @@ async fn run_cli() -> anyhow::Result<()> {
     match args.command {
         #[cfg(feature = "webdriver")]
         Some(Command::Webdriver { port }) => {
+            validate_optional_proxy(global_proxy.as_deref())?;
             webdriver::run(
                 port,
                 global_proxy,
@@ -533,6 +531,7 @@ async fn run_cli() -> anyhow::Result<()> {
         }) => {
             let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
             let storage_dir = merge_storage_dir(global_storage_dir.clone(), storage_dir);
+            validate_optional_proxy(global_proxy.as_deref())?;
             let policy = pool::RecyclePolicy {
                 max_connections: worker_max_connections,
                 max_rss_mb: worker_max_rss,
@@ -552,6 +551,7 @@ async fn run_cli() -> anyhow::Result<()> {
                     .ok()
                     .filter(|s| !s.is_empty())
             });
+            validate_optional_proxy(proxy.as_deref())?;
             configure_font_directories(&font_dirs)?;
             if ready_file.is_some() && workers != 1 {
                 anyhow::bail!("--ready-file requires --workers 1");
@@ -629,6 +629,7 @@ async fn run_cli() -> anyhow::Result<()> {
         }) => {
             let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
             let storage_dir = merge_storage_dir(global_storage_dir.clone(), storage_dir);
+            validate_optional_proxy(global_proxy.as_deref())?;
             if let Some(file) = file {
                 if url.is_some() {
                     anyhow::bail!("Pass URLs via a positional argument or --file, not both.");
@@ -693,6 +694,7 @@ async fn run_cli() -> anyhow::Result<()> {
             timeout,
             quiet,
         }) => {
+            validate_optional_proxy(global_proxy.as_deref())?;
             run_parallel_scrape(
                 urls,
                 eval,
@@ -719,6 +721,7 @@ async fn run_cli() -> anyhow::Result<()> {
             let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
             configure_font_directories(&font_dirs)?;
             let mcp_proxy = merge_proxy(global_proxy.clone(), proxy);
+            validate_optional_proxy(mcp_proxy.as_deref())?;
             // `obscura mcp` builds its BrowserContext from the environment, so
             // the global profile flag has to be handed over explicitly.
             if let Some(ref dir) = global_storage_dir {
@@ -734,6 +737,7 @@ async fn run_cli() -> anyhow::Result<()> {
             }
         }
         None => {
+            validate_optional_proxy(args.proxy.as_deref())?;
             print_banner(args.port);
             if let Some(ref proxy) = args.proxy {
                 tracing::info!("Using proxy: {}", redact_proxy_url(proxy));
@@ -1665,11 +1669,12 @@ async fn fetch_original_response(
             // CLI mirrors --allow-private-network into
             // OBSCURA_ALLOW_PRIVATE_NETWORK at startup, which this client
             // honours.
-            let client = obscura_net::StealthHttpClient::with_proxy(
+            let client = obscura_net::StealthHttpClient::try_with_proxy(
                 Arc::new(obscura_net::CookieJar::new()),
                 proxy.as_deref(),
                 false,
             )
+            .map_err(|err| anyhow::anyhow!("Invalid --proxy: {err}"))?
             .with_user_agent(user_agent);
             return match timeout(Duration::from_secs(timeout_secs), client.fetch(&url)).await {
                 Ok(Ok(resp)) => Ok(resp),
@@ -2506,8 +2511,8 @@ mod tests {
         configure_fetch_navigation_timeout, effective_v8_flags, extract_assets,
         extract_readable_text, fetch_original_bytes, is_quiet_command, link_kind_from_rel,
         merge_proxy, merge_storage_dir, merge_user_agent, normalize_v8_flags, read_urls_from_file,
-        redact_proxy_url, resolve_asset_url, select_log_filter, write_or_print,
-        write_or_print_bytes, Args, Command, DumpFormat, DEFAULT_V8_FLAGS,
+        redact_proxy_url, resolve_asset_url, select_log_filter, validate_optional_proxy,
+        write_or_print, write_or_print_bytes, Args, Command, DumpFormat, DEFAULT_V8_FLAGS,
     };
     use clap::Parser;
     use obscura_dom::parse_html;
@@ -3250,6 +3255,18 @@ mod tests {
         assert_eq!(
             redact_proxy_url("http://gate.example:8080"),
             "http://gate.example:8080"
+        );
+    }
+
+    #[test]
+    fn validate_optional_proxy_rejects_invalid_and_redacts_credentials() {
+        assert!(validate_optional_proxy(None).is_ok());
+        assert!(validate_optional_proxy(Some("http://gate.example:8080")).is_ok());
+        let err = validate_optional_proxy(Some("http://user:s3cr3t@:bad"))
+            .expect_err("malformed proxy must be rejected");
+        assert!(
+            !err.to_string().contains("s3cr3t"),
+            "error must not leak credentials: {err}"
         );
     }
 

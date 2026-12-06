@@ -78,6 +78,73 @@ pub(crate) fn custom_cert_store_requested(
     cert_file.is_some_and(|v| !v.is_empty()) || cert_dir.is_some_and(|v| !v.is_empty())
 }
 
+/// Strip embedded `user:pass@` credentials from a proxy URL before placing it
+/// in logs or error messages. Splits on the last `@` so an unencoded `@` or
+/// `/` in the password still cannot leak.
+pub fn redact_proxy_url(proxy: &str) -> String {
+    let (scheme, rest) = match proxy.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, proxy),
+    };
+    let tail = match rest.rfind('@') {
+        Some(at) => &rest[at + 1..],
+        None => rest,
+    };
+    match scheme {
+        Some(scheme) => format!("{scheme}://{tail}"),
+        None => tail.to_string(),
+    }
+}
+
+fn is_supported_proxy_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme,
+        "http" | "https" | "socks5" | "socks5h" | "socks4" | "socks4a"
+    )
+}
+
+pub(crate) fn invalid_proxy_error(proxy: &str) -> ObscuraNetError {
+    let redacted = redact_proxy_url(proxy);
+    match Url::parse(proxy) {
+        Err(parse_err) => ObscuraNetError::InvalidProxy(format!("'{}' ({})", redacted, parse_err)),
+        Ok(parsed) => {
+            if !is_supported_proxy_scheme(parsed.scheme()) {
+                ObscuraNetError::InvalidProxy(format!(
+                    "'{}' (unsupported proxy scheme '{}')",
+                    redacted,
+                    parsed.scheme()
+                ))
+            } else if parsed.host_str().is_none() {
+                ObscuraNetError::InvalidProxy(format!("'{}' (missing host)", redacted))
+            } else {
+                ObscuraNetError::InvalidProxy(format!(
+                    "'{}' (rejected by HTTP proxy transport)",
+                    redacted
+                ))
+            }
+        }
+    }
+}
+
+/// Validate a proxy URL against the compiled HTTP transport(s) so malformed
+/// `--proxy` / `OBSCURA_PROXY` values fail closed instead of silently falling
+/// back to direct connections.
+pub fn validate_proxy_url(proxy: &str) -> Result<(), ObscuraNetError> {
+    if proxy.trim().is_empty() {
+        return Err(ObscuraNetError::InvalidProxy(
+            "proxy URL must not be empty".to_string(),
+        ));
+    }
+    let parsed = Url::parse(proxy).map_err(|_| invalid_proxy_error(proxy))?;
+    if !is_supported_proxy_scheme(parsed.scheme()) || parsed.host_str().is_none() {
+        return Err(invalid_proxy_error(proxy));
+    }
+    reqwest::Proxy::all(proxy).map_err(|_| invalid_proxy_error(proxy))?;
+    #[cfg(feature = "stealth")]
+    wreq::Proxy::all(proxy).map_err(|_| invalid_proxy_error(proxy))?;
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct Response {
     pub url: Url,
@@ -1188,8 +1255,8 @@ impl ObscuraHttpClient {
         self.allow_file_access.store(allow, Ordering::Relaxed);
     }
 
-    async fn get_client(&self) -> &Client {
-        self.client.get_or_init(|| async {
+    async fn get_client(&self) -> Result<&Client, ObscuraNetError> {
+        self.client.get_or_try_init(|| async {
             let mut builder = Client::builder()
                 .redirect(Policy::none())
                 .timeout(self.timeout)
@@ -1198,8 +1265,7 @@ impl ObscuraHttpClient {
                 // failing the response.
                 .http1_allow_obsolete_multiline_headers_in_responses(true)
                 // SSRF guard: reject hostnames that resolve to a private/loopback IP.
-                .dns_resolver(Arc::new(SsrfGuardResolver::new(self.allow_private_network)))
-;
+                .dns_resolver(Arc::new(SsrfGuardResolver::new(self.allow_private_network)));
 
             if std::env::var_os("SSL_CERT_FILE").is_some()
                 || std::env::var_os("SSL_CERT_DIR").is_some()
@@ -1210,12 +1276,15 @@ impl ObscuraHttpClient {
             }
 
             if let Some(ref proxy) = self.proxy_url {
-                if let Ok(p) = reqwest::Proxy::all(proxy.as_str()) {
-                    builder = builder.proxy(p);
-                }
+                validate_proxy_url(proxy.as_str())?;
+                let p = reqwest::Proxy::all(proxy.as_str())
+                    .map_err(|_| invalid_proxy_error(proxy.as_str()))?;
+                builder = builder.proxy(p);
             }
 
-            builder.build().expect("failed to build HTTP client")
+            builder
+                .build()
+                .map_err(|err| ObscuraNetError::Network(format!("failed to build HTTP client: {err}")))
         }).await
     }
 
@@ -1224,8 +1293,8 @@ impl ObscuraHttpClient {
     /// Scripted fetch/XHR uses the same pool as navigation instead of a
     /// process-global client. This keeps its async network state inside the
     /// same ownership boundary as the V8 runtime (issue #453).
-    pub async fn request_client(&self) -> Client {
-        self.get_client().await.clone()
+    pub async fn request_client(&self) -> Result<Client, ObscuraNetError> {
+        Ok(self.get_client().await?.clone())
     }
 
     /// Read-only accessor for the proxy URL the client was configured with
@@ -1732,7 +1801,7 @@ impl ObscuraHttpClient {
 
             drop(extra_headers);
             let default_form_type = method == Method::POST && !headers.contains_key(reqwest::header::CONTENT_TYPE);
-            let mut req_builder = self.get_client().await.request(method.clone(), current_url.as_str())
+            let mut req_builder = self.get_client().await?.request(method.clone(), current_url.as_str())
                 .headers(headers);
 
             if let Some(ref b) = body {
@@ -1914,6 +1983,9 @@ pub enum ObscuraNetError {
 
     #[error("Response body exceeded {limit} byte limit: {url}")]
     ResponseTooLarge { url: String, limit: usize },
+
+    #[error("Invalid proxy URL: {0}")]
+    InvalidProxy(String),
 }
 
 #[cfg(test)]
@@ -3629,5 +3701,75 @@ mod file_access_tests {
         assert_eq!(client.fetch(&url).await.unwrap().body, b"local-secret");
         client.set_allow_file_access(false);
         assert!(client.fetch(&url).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod proxy_validation_tests {
+    use super::*;
+
+    #[test]
+    fn validate_proxy_url_accepts_supported_schemes() {
+        for proxy in [
+            "http://proxy.example:8080",
+            "https://user:pass@proxy.example:8443",
+            "socks5://127.0.0.1:1080",
+            "socks5h://user:p@ss@127.0.0.1:1080",
+        ] {
+            assert!(validate_proxy_url(proxy).is_ok(), "should accept {proxy}");
+        }
+    }
+
+    #[test]
+    fn validate_proxy_url_rejects_malformed_and_unsupported_without_leaking_credentials() {
+        for bad in [
+            "",
+            "   ",
+            "not-a-url",
+            "http://",
+            "http://user:topsecret@:badport",
+            "file:///etc/passwd",
+            "ftp://user:topsecret@proxy.example:21",
+        ] {
+            let err = validate_proxy_url(bad).expect_err(&format!("must reject {bad}"));
+            assert!(matches!(err, ObscuraNetError::InvalidProxy(_)), "got {err:?}");
+            assert!(
+                !err.to_string().contains("topsecret"),
+                "proxy credentials leaked into error: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_client_fails_closed_on_invalid_proxy_without_panicking() {
+        let client = ObscuraHttpClient::with_full_options(
+            Arc::new(CookieJar::new()),
+            Some("http://user:topsecret@:badport"),
+            true,
+        );
+        let url = Url::parse("http://127.0.0.1:1/").unwrap();
+        let err = client.fetch(&url).await.expect_err("invalid proxy must fail closed");
+        assert!(matches!(err, ObscuraNetError::InvalidProxy(_)), "got {err:?}");
+        assert!(!err.to_string().contains("topsecret"), "credentials leaked: {err}");
+    }
+
+    #[test]
+    fn invalid_proxy_error_distinguishes_transport_rejection_from_unsupported_scheme() {
+        let transport_err = invalid_proxy_error("http://user:topsecret@proxy.example:8080");
+        assert!(
+            transport_err.to_string().contains("rejected by HTTP proxy transport"),
+            "unexpected message: {transport_err}"
+        );
+        assert!(
+            !transport_err.to_string().contains("topsecret"),
+            "credentials leaked: {transport_err}"
+        );
+
+        let scheme_err = invalid_proxy_error("ftp://user:topsecret@proxy.example:21");
+        assert!(
+            scheme_err.to_string().contains("unsupported proxy scheme 'ftp'"),
+            "unexpected message: {scheme_err}"
+        );
+        assert!(!scheme_err.to_string().contains("topsecret"));
     }
 }

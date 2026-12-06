@@ -80,6 +80,12 @@ async fn main() {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
+    if let Some(ref proxy_url) = proxy {
+        if let Err(err) = obscura_net::validate_proxy_url(proxy_url) {
+            eprintln!("Invalid OBSCURA_PROXY: {err}");
+            std::process::exit(1);
+        }
+    }
     let stealth = std::env::var("OBSCURA_STEALTH")
         .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false);

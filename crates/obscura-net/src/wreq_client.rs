@@ -198,8 +198,15 @@ async fn send_get_with_connection_reset_retry(
 }
 
 #[cfg(feature = "stealth")]
+enum StealthClientState {
+    Ready(wreq::Client),
+    InvalidProxy(String),
+    BuildFailed(String),
+}
+
+#[cfg(feature = "stealth")]
 pub struct StealthHttpClient {
-    client: wreq::Client,
+    client: StealthClientState,
     allow_private_network: bool,
     /// Lets `fetch_file_url` read local files. Off by default.
     pub allow_file_access: bool,
@@ -230,6 +237,37 @@ impl StealthHttpClient {
         proxy_url: Option<&str>,
         allow_private_network: bool,
     ) -> Self {
+        match Self::try_with_proxy(cookie_jar.clone(), proxy_url, allow_private_network) {
+            Ok(client) => client,
+            Err(err) => {
+                let state = match err {
+                    ObscuraNetError::InvalidProxy(msg) => StealthClientState::InvalidProxy(msg),
+                    other => StealthClientState::BuildFailed(other.to_string()),
+                };
+                StealthHttpClient {
+                    client: state,
+                    allow_private_network,
+                    allow_file_access: false,
+                    block_trackers: tracker_blocking_enabled(
+                        std::env::var("OBSCURA_BLOCK_TRACKERS").ok().as_deref(),
+                    ),
+                    cookie_jar,
+                    extra_headers: RwLock::new(HashMap::new()),
+                    in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                    user_agent: None,
+                    user_agent_hints: None,
+                }
+            }
+        }
+    }
+
+    /// Build a stealth HTTP client, failing closed with [`ObscuraNetError::InvalidProxy`]
+    /// if `proxy_url` is malformed instead of panicking or falling back to direct connections.
+    pub fn try_with_proxy(
+        cookie_jar: Arc<CookieJar>,
+        proxy_url: Option<&str>,
+        allow_private_network: bool,
+    ) -> Result<Self, ObscuraNetError> {
         let emulation_opts = wreq_util::Emulation::builder()
             .profile(wreq_util::Profile::Chrome145)
             .platform(wreq_util::Platform::Windows)
@@ -288,15 +326,18 @@ impl StealthHttpClient {
         }
 
         if let Some(proxy) = proxy_url {
-            if let Ok(p) = wreq::Proxy::all(proxy) {
-                builder = builder.proxy(p);
-            }
+            crate::client::validate_proxy_url(proxy)?;
+            let p = wreq::Proxy::all(proxy)
+                .map_err(|_| crate::client::invalid_proxy_error(proxy))?;
+            builder = builder.proxy(p);
         }
 
-        let client = builder.build().expect("failed to build wreq stealth client");
+        let client = builder
+            .build()
+            .map_err(|err| ObscuraNetError::Network(format!("failed to build wreq stealth client: {err}")))?;
 
-        StealthHttpClient {
-            client,
+        Ok(StealthHttpClient {
+            client: StealthClientState::Ready(client),
             allow_private_network,
             allow_file_access: false,
             block_trackers: tracker_blocking_enabled(
@@ -307,6 +348,14 @@ impl StealthHttpClient {
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             user_agent: None,
             user_agent_hints: None,
+        })
+    }
+
+    fn client(&self) -> Result<&wreq::Client, ObscuraNetError> {
+        match &self.client {
+            StealthClientState::Ready(client) => Ok(client),
+            StealthClientState::InvalidProxy(msg) => Err(ObscuraNetError::InvalidProxy(msg.clone())),
+            StealthClientState::BuildFailed(msg) => Err(ObscuraNetError::Network(msg.clone())),
         }
     }
 
@@ -421,7 +470,7 @@ impl StealthHttpClient {
         // 21 requests, so the 20th hop is followed and only the 21st fails.
         for _ in 0..=20 {
             validate_request_mode(&request, &current_url)?;
-            let mut req = self.client.request(method.clone(), current_url.as_str());
+            let mut req = self.client()?.request(method.clone(), current_url.as_str());
 
             req = req
                 .header("accept", request.accept())
@@ -662,7 +711,7 @@ impl StealthHttpClient {
         let req_method = method
             .parse::<wreq::Method>()
             .map_err(|e| ObscuraNetError::Network(format!("invalid method '{}': {}", method, e)))?;
-        let mut req = self.client.request(req_method, url.as_str());
+        let mut req = self.client()?.request(req_method, url.as_str());
 
         if let Some(context) = cookie_context {
             let cookie_header = self.cookie_jar.get_cookie_header_in_context(url, context);
@@ -752,8 +801,8 @@ mod tests {
     use url::Url;
 
     use super::{
-        StealthHttpClient, is_tracker_blocked, send_get_with_connection_reset_retry,
-        tracker_blocking_enabled,
+        StealthClientState, StealthHttpClient, is_tracker_blocked,
+        send_get_with_connection_reset_retry, tracker_blocking_enabled,
     };
     use crate::client::{ObscuraNetError, SsrfGuardResolver};
     use crate::cookies::CookieJar;
@@ -777,8 +826,8 @@ mod tests {
         }
         for blocked in [true, false] {
             let mut client = StealthHttpClient::new(Arc::new(CookieJar::new()));
-            client.client = wreq::Client::builder().no_proxy()
-                .dns_resolver(Arc::new(Resolver(blocked))).build().unwrap();
+            client.client = StealthClientState::Ready(wreq::Client::builder().no_proxy()
+                .dns_resolver(Arc::new(Resolver(blocked))).build().unwrap());
             let error = client.fetch(&Url::parse("http://policy.example.test/").unwrap()).await.unwrap_err();
             assert_eq!(matches!(error, ObscuraNetError::Blocked(_)), blocked, "{error}");
         }
@@ -1097,7 +1146,7 @@ mod tests {
     async fn stealth_post_does_not_retry_connection_reset() {
         let (port, server) = reset_fixture(false);
         let client = StealthHttpClient {
-            client: wreq::Client::builder().no_proxy().build().unwrap(),
+            client: StealthClientState::Ready(wreq::Client::builder().no_proxy().build().unwrap()),
             allow_private_network: true,
             allow_file_access: false,
             block_trackers: true,
@@ -1220,5 +1269,46 @@ mod tests {
             .await
             .expect("loopback hostname must be reachable with the opt-in");
         assert_eq!(resp.status, 200);
+    }
+
+    #[tokio::test]
+    async fn stealth_client_fails_closed_on_invalid_proxy_without_panicking() {
+        let err = match StealthHttpClient::try_with_proxy(
+            Arc::new(CookieJar::new()),
+            Some("http://user:topsecret@:badport"),
+            true,
+        ) {
+            Ok(_) => panic!("try_with_proxy must reject invalid proxy"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, ObscuraNetError::InvalidProxy(_)), "got {err:?}");
+        assert!(!err.to_string().contains("topsecret"), "credentials leaked: {err}");
+
+        let client = StealthHttpClient::with_proxy(
+            Arc::new(CookieJar::new()),
+            Some("http://user:topsecret@:badport"),
+            true,
+        );
+        let url = Url::parse("http://127.0.0.1:1/").unwrap();
+        let err = client.fetch(&url).await.expect_err("with_proxy must fail closed on fetch");
+        assert!(matches!(err, ObscuraNetError::InvalidProxy(_)), "got {err:?}");
+        assert!(!err.to_string().contains("topsecret"), "credentials leaked: {err}");
+
+        let failed_builder = StealthHttpClient {
+            client: StealthClientState::BuildFailed("synthetic tls build error".to_string()),
+            allow_private_network: true,
+            allow_file_access: false,
+            block_trackers: false,
+            cookie_jar: Arc::new(CookieJar::new()),
+            extra_headers: tokio::sync::RwLock::new(std::collections::HashMap::new()),
+            in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            user_agent: None,
+            user_agent_hints: None,
+        };
+        let err = failed_builder
+            .fetch(&url)
+            .await
+            .expect_err("build failure must surface as Network error");
+        assert!(matches!(err, ObscuraNetError::Network(_)), "got {err:?}");
     }
 }

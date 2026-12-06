@@ -23,6 +23,9 @@ impl Browser {
     }
 
     pub fn build(config: BrowserConfig) -> Result<Self, Error> {
+        if let Some(ref proxy) = config.proxy {
+            obscura_net::validate_proxy_url(proxy).map_err(|err| Error::Internal(err.into()))?;
+        }
         let context = if let Some(ref dir) = config.storage_dir {
             BrowserContext::with_storage_full(
                 "api".to_string(),
