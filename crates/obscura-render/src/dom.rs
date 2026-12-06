@@ -4958,7 +4958,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
     intrinsic: &ReplacedIntrinsicMap,
     fonts: &[crate::inline::WebFont],
     pass_limit: Option<usize>,
-    stylesheet_cache: Option<&mut crate::css::StylesheetCache>,
+    mut stylesheet_cache: Option<&mut crate::css::StylesheetCache>,
     retained: Option<RetainedStyleMaps>,
     mutations: &[RetainedStyleMutation],
     media_type: crate::CssMediaType,
@@ -4968,20 +4968,27 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
 ) -> (DomLayout, ContainerLayoutTelemetry) {
     let timing = std::env::var("OBSCURA_RENDER_TIMING").is_ok();
 
-    let css_sources = document_stylesheet_sources(tree, viewport, media_type);
-
     let t0 = std::time::Instant::now();
-    let (sheet, stylesheet_cache_hit) = match stylesheet_cache {
-        Some(cache) => cache.get_or_parse(tree, &css_sources, viewport, media_type),
-        None => (
-            std::sync::Arc::new(crate::css::Stylesheet::parse_for_viewport_and_media(
-                tree,
-                &css_sources,
-                viewport,
-                media_type,
-            )),
-            false,
-        ),
+    let unchanged_sources = retained.is_some() && !mutations.is_empty()
+        && mutations.iter().all(|mutation| matches!(mutation,
+            RetainedStyleMutation::Resource
+                | RetainedStyleMutation::Animation { .. }
+                | RetainedStyleMutation::WaapiAnimation { .. }));
+    let cached = unchanged_sources.then(|| stylesheet_cache.as_deref_mut()
+        .and_then(|cache| cache.get_for_unchanged_sources(tree, viewport, media_type))).flatten();
+    let (sheet, stylesheet_cache_hit) = if let Some(sheet) = cached {
+        (sheet, true)
+    } else {
+        let css_sources = document_stylesheet_sources(tree, viewport, media_type);
+        match stylesheet_cache {
+            Some(cache) => cache.get_or_parse(tree, &css_sources, viewport, media_type),
+            None => (
+                std::sync::Arc::new(crate::css::Stylesheet::parse_for_viewport_and_media(
+                    tree, &css_sources, viewport, media_type,
+                )),
+                false,
+            ),
+        }
     };
     let shadow_sheets = collect_shadow_stylesheets(tree, viewport, media_type);
     let t_parse = t0.elapsed();
