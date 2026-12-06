@@ -7735,8 +7735,6 @@ class HTMLImageElement extends Element {
   set srcset(value) { this.setAttribute("srcset", value); }
   get sizes() { return this.getAttribute("sizes") || ""; }
   set sizes(value) { this.setAttribute("sizes", value); }
-  get loading() { return this.getAttribute("loading") || "eager"; }
-  set loading(value) { this.setAttribute("loading", value); }
   get decoding() { return this.getAttribute("decoding") || "auto"; }
   set decoding(value) { this.setAttribute("decoding", value); }
   get fetchPriority() { return this.getAttribute("fetchpriority") || "auto"; }
@@ -14987,6 +14985,24 @@ globalThis.HTMLIFrameElement = class HTMLIFrameElement extends Element {
   get srcdoc() { return this.getAttribute('srcdoc') || ''; }
   set srcdoc(value) { this.setAttribute('srcdoc', value); }
 };
+// Chrome reflects `loading` on <img> and <iframe> as one of "lazy", "eager"
+// or "auto", reporting "auto" for a missing or invalid value.
+for (const [Interface, tag] of [[HTMLImageElement, 'img'], [HTMLIFrameElement, 'iframe']]) {
+  Object.defineProperty(Interface.prototype, 'loading', {
+    ...Object.getOwnPropertyDescriptor({
+      get loading() {
+        if (_tableElementTag(this) !== tag) throw new TypeError('Illegal invocation');
+        const value = (this.getAttribute('loading') || '').toLowerCase();
+        return value === 'lazy' || value === 'eager' ? value : 'auto';
+      },
+      set loading(value) {
+        if (_tableElementTag(this) !== tag) throw new TypeError('Illegal invocation');
+        this.setAttribute('loading', value);
+      },
+    }, 'loading'),
+    enumerable: true,
+  });
+}
 globalThis.HTMLCanvasElement = Element;
 // HTMLVideoElement and HTMLAudioElement are defined above with canPlayType support.
 globalThis.HTMLScriptElement = Element;
