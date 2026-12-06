@@ -4149,21 +4149,25 @@ impl Stylesheet {
             // then pass those substituted values to descendants. Re-resolving an
             // inherited `--b:var(--a)` after a child overrides `--a` is observably
             // wrong: browsers keep the parent's already-computed `--b`.
-            let resolution_environment = resolved_props.clone();
-            for name in own_names {
-                let Some(value) = resolution_environment.get(&name) else {
-                    continue;
-                };
-                if let Some(computed) = substitute_var_value(value, &resolution_environment, 0) {
-                    resolved_props.insert(name, computed);
-                } else if let Some(initial) = self
-                    .registered_custom_properties
-                    .get(&name)
-                    .and_then(|entry| entry.initial_value.clone())
-                {
-                    resolved_props.insert(name, initial);
-                } else {
-                    resolved_props.remove(&name);
+            if own_names.iter().any(|name| {
+                resolved_props.get(name).is_some_and(|value| value.contains("var("))
+            }) {
+                let resolution_environment = resolved_props.clone();
+                for name in own_names {
+                    let Some(value) = resolution_environment.get(&name) else {
+                        continue;
+                    };
+                    if let Some(computed) = substitute_var_value(value, &resolution_environment, 0) {
+                        resolved_props.insert(name, computed);
+                    } else if let Some(initial) = self
+                        .registered_custom_properties
+                        .get(&name)
+                        .and_then(|entry| entry.initial_value.clone())
+                    {
+                        resolved_props.insert(name, initial);
+                    } else {
+                        resolved_props.remove(&name);
+                    }
                 }
             }
             if has_own || registration_changed_props {
@@ -9565,6 +9569,26 @@ mod tests {
             None,
         );
         (style, effective.unwrap_or_else(|| parent_props.clone()))
+    }
+
+    #[test]
+    fn own_custom_properties_preserve_constant_and_referenced_values() {
+        let tree = obscura_dom::parse_html(
+            r#"<div id="constant"></div><div id="reference"></div>"#,
+        );
+        let sheet = Stylesheet::parse(&tree, &[r#"
+            #constant { --local:8px; width:var(--local) }
+            #reference { --local:var(--root); width:var(--local) }
+        "#.to_string()]);
+        let parent = HashMap::from([("--root".to_string(), "5px".to_string())]);
+        let constant = tree.get_element_by_id("constant").unwrap();
+        let reference = tree.get_element_by_id("reference").unwrap();
+        let (style, props) = apply_registered_property_test_style(&sheet, &tree, constant, &parent);
+        assert_eq!(style.width, crate::Dimension::Px(8.0));
+        assert_eq!(props.get("--local").map(String::as_str), Some("8px"));
+        let (style, props) = apply_registered_property_test_style(&sheet, &tree, reference, &parent);
+        assert_eq!(style.width, crate::Dimension::Px(5.0));
+        assert_eq!(props.get("--local").map(String::as_str), Some("5px"));
     }
 
     #[test]
