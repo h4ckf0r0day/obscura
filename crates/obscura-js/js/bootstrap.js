@@ -169,6 +169,9 @@ const _DOM_TREE_MUTATION_COMMANDS = new Set([
 // the caller's. Set by __obscura_init; 0 is the page.
 let _realmFrameId = 0;
 let _realmContextId = 0;
+// This realm's SharedArrayBuffer constructor. __obscura_init removes the
+// global, but shared WebAssembly memory still creates instances.
+let _realmSharedArrayBuffer = null;
 
 const _dom = (cmd, a1, a2) => {
   let result = __obscuraCore.ops.op_dom(cmd, String(a1 ?? ""), String(a2 ?? ""), _realmFrameId);
@@ -8484,6 +8487,13 @@ Object.defineProperty(globalThis, 'constructor', {
 });
 
 
+// Obscura documents are never cross-origin isolated (see __obscura_init).
+Object.defineProperty(globalThis, 'crossOriginIsolated', {
+  get: _markNative(Object.getOwnPropertyDescriptor({ get crossOriginIsolated() { return false; } }, 'crossOriginIsolated').get),
+  enumerable: true,
+  configurable: true,
+});
+
 // Remove the static _iframeRegistry and replace with dynamic getters.
 Object.defineProperty(globalThis, 'length', {
   get() {
@@ -13719,8 +13729,10 @@ function _structuredClone(value, seen, crossRealm = false) {
     seen.set(value, copy);
     return copy;
   }
-  if (value instanceof SharedArrayBuffer || tag === '[object SharedArrayBuffer]') {
-    return value; // transferable, not copyable
+  // Shared memory is only cloned into cross-origin isolated agents, which
+  // Obscura documents never are (see __obscura_init).
+  if ((_realmSharedArrayBuffer && value instanceof _realmSharedArrayBuffer) || tag === '[object SharedArrayBuffer]') {
+    throw new DOMException("Failed to execute 'structuredClone': SharedArrayBuffer transfer requires self.crossOriginIsolated.", "DataCloneError");
   }
   if (value instanceof Date || tag === '[object Date]') return new Date(Date.prototype.getTime.call(value));
   if (value instanceof RegExp || tag === '[object RegExp]') return new RegExp(value.source, value.flags);
@@ -18445,7 +18457,7 @@ const WORKER_GLOBALS = [
   'Object', 'Function', 'Array', 'Number', 'parseFloat', 'parseInt', 'Infinity', 'NaN', 'undefined',
   'Boolean', 'String', 'Symbol', 'Date', 'Promise', 'RegExp', 'Error', 'AggregateError', 'EvalError',
   'RangeError', 'ReferenceError', 'SyntaxError', 'TypeError', 'URIError', 'JSON', 'Math', 'Intl',
-  'ArrayBuffer', 'SharedArrayBuffer', 'Atomics', 'Uint8Array', 'Int8Array', 'Uint16Array', 'Int16Array',
+  'ArrayBuffer', 'Atomics', 'Uint8Array', 'Int8Array', 'Uint16Array', 'Int16Array',
   'Uint32Array', 'Int32Array', 'Float32Array', 'Float64Array', 'Uint8ClampedArray', 'BigUint64Array',
   'BigInt64Array', 'DataView', 'Map', 'BigInt', 'Set', 'WeakMap', 'WeakSet', 'WeakRef',
   'FinalizationRegistry', 'Proxy', 'Reflect', 'WebAssembly', 'decodeURI', 'decodeURIComponent',
@@ -18454,6 +18466,7 @@ const WORKER_GLOBALS = [
   'Request', 'Response', 'AbortController', 'AbortSignal', 'Event', 'CustomEvent', 'EventTarget',
   'MessageChannel', 'MessagePort', 'BroadcastChannel', 'ReadableStream', 'WritableStream',
   'TransformStream', 'XMLHttpRequest', 'WebSocket', 'indexedDB', 'navigator', 'DOMException',
+  'crossOriginIsolated',
 ];
 
 globalThis.Worker = class Worker {
@@ -20551,6 +20564,11 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   // The host sets __obscura_frameId on a frame realm before calling this.
   _realmFrameId = globalThis.__obscura_frameId >>> 0;
   _realmContextId = __obscuraCore.ops.op_frame_context(_realmFrameId);
+  // Chrome exposes SharedArrayBuffer only to cross-origin isolated documents,
+  // and Obscura documents never are (CDP reports every frame NotIsolated). V8
+  // installs it on each context created from the snapshot, so remove it here.
+  _realmSharedArrayBuffer = globalThis.SharedArrayBuffer;
+  delete globalThis.SharedArrayBuffer;
   if (globalThis.__obscura_initialFrame) {
     delete globalThis.__obscura_initialFrame;
     globalThis.postMessage = _markNative(function postMessage(data, targetOrigin, transfer) {
