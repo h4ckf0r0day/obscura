@@ -10152,16 +10152,16 @@ pub fn rendered_parent(tree: &DomTree, id: NodeId) -> Option<NodeId> {
 /// This is the traversal paint and resource discovery must use: ordinary DOM
 /// descendants omit native shadow trees, while walking both light and shadow
 /// subtrees would paint slotted nodes twice and expose unslotted light DOM.
-/// The live-node bound and visited set are defense in depth against a corrupt
-/// assignment/tree graph; a valid flat tree visits every generated node once.
+/// The live-node bound is defense in depth against a corrupt tree graph.
+/// Slot assignment can revisit nodes, so shadow documents also track visits.
 pub(crate) fn rendered_descendants(tree: &DomTree, root: NodeId) -> Vec<NodeId> {
     let limit = tree.len();
     let mut result = Vec::new();
-    let mut visited = HashSet::new();
+    let mut visited = tree.has_shadow_roots().then(HashSet::new);
     let mut stack = rendered_children(tree, root);
     stack.reverse();
     while let Some(id) = stack.pop() {
-        if !visited.insert(id) {
+        if visited.as_mut().is_some_and(|visited| !visited.insert(id)) {
             continue;
         }
         result.push(id);
