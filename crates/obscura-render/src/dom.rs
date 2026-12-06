@@ -4222,7 +4222,8 @@ pub(crate) fn can_retain_layout_for_metadata(
                     || attribute
                         .name
                         .get(..5)
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data-")))
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data-")
+                            || prefix.eq_ignore_ascii_case("aria-")))
                     && retained_attribute_mutation_kind(tree, attribute.node, &attribute.name)
                         == RetainedAttributeMutationKind::Selector)
         })
@@ -18722,6 +18723,14 @@ mod tests {
             (
                 "data-state",
                 "section:has([data-state]) p { height: 50px }",
+                false,
+            ),
+            ("aria-label", "#target { width: 80px }", true),
+            ("aria-label", "[aria-label] { width: 160px }", false),
+            ("aria-label", "p::before { content: attr(aria-label) }", false),
+            (
+                "aria-label",
+                "section:has([aria-label]) p { height: 50px }",
                 false,
             ),
         ] {
