@@ -15501,6 +15501,28 @@ for (const name of ['length', 'item', 'namedItem', 'remove']) {
   }
 }
 _markNative(_optionIndexGetter);
+for (const [proto, validate] of [
+  [HTMLInputElement.prototype, function() { if (_tableElementTag(this) !== 'input') throw new TypeError('Illegal invocation'); }],
+  [HTMLSelectElement.prototype, _validateSelect],
+]) {
+  const descriptor = Object.getOwnPropertyDescriptor({
+    get multiple() {
+      _selectApply(validate, this, []);
+      return this.hasAttribute('multiple');
+    },
+    set multiple(value) {
+      _selectApply(validate, this, []);
+      if (value) this.setAttribute('multiple', '');
+      else this.removeAttribute('multiple');
+    },
+  }, 'multiple');
+  Object.defineProperty(proto, 'multiple', {
+    get: descriptor.get,
+    set: descriptor.set,
+    enumerable: true,
+    configurable: true,
+  });
+}
 
 // SVGAnimatedString backs the className and href reflections on SVG elements.
 // baseVal and animVal both read the live attribute (no SMIL animation), and
