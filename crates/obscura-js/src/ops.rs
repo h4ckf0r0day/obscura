@@ -3280,9 +3280,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         "get_element_by_id" => {
             // The id index lists every element with the id, so a lookup that
             // finds no element in the live document has no match to scan for.
-            let doc = dom.document();
-            dom.get_element_by_id(&arg1)
-                .filter(|&n| n != doc && dom.is_inclusive_ancestor(doc, n))
+            dom.document_element_by_id(&arg1)
                 .map(|n| n.index().to_string())
                 .unwrap_or("-1".into())
         }

@@ -2135,6 +2135,45 @@ impl DomTree {
         connected.or(inert)
     }
 
+    /// `document.getElementById`: the first element in tree order of the
+    /// document's light tree whose id is `id`. Scripts call this in hot loops,
+    /// so it reads the index in place and makes one parent walk per candidate:
+    /// a parentless root other than the document is a shadow root, a detached
+    /// subtree or another document.
+    pub fn document_element_by_id(&self, id: &str) -> Option<NodeId> {
+        let inner = self.inner.borrow();
+        let candidates = inner.id_index.get(id)?;
+        let in_light_document = |node: NodeId| {
+            let mut current = node;
+            for _ in 0..=inner.nodes.len() {
+                let Some(entry) = inner.nodes.get(current.index()).and_then(Option::as_ref) else {
+                    return false;
+                };
+                match entry.parent {
+                    Some(parent) => current = parent,
+                    None => return current == inner.document,
+                }
+            }
+            false
+        };
+        let mut found: Option<NodeId> = None;
+        for &node in candidates {
+            let matches = inner
+                .nodes
+                .get(node.index())
+                .and_then(Option::as_ref)
+                .is_some_and(|entry| entry.connected && entry.element_id() == Some(id));
+            if !matches || !in_light_document(node) {
+                continue;
+            }
+            found = Some(match found {
+                Some(current) if self.precedes_in_tree_order(current, node) => current,
+                _ => node,
+            });
+        }
+        found
+    }
+
     /// Every live element whose id attribute is `id`, in no particular order.
     pub fn elements_with_id(&self, id: &str) -> Vec<NodeId> {
         let inner = self.inner.borrow();
@@ -3445,6 +3484,32 @@ mod tests {
         tree.append_child(list, reused);
         assert_eq!(tree.get_element_by_id("a"), None);
         assert!(tree.elements_with_id("a").is_empty());
+    }
+
+    #[test]
+    fn document_element_by_id_returns_only_the_light_document_tree() {
+        let tree = crate::parse_html(
+            "<div id=host></div><p id=dup></p><p id=dup></p><template><i id=t></i></template>",
+        );
+        let host = tree.get_element_by_id("host").unwrap();
+        let first = tree.query_selector("#dup").unwrap().unwrap();
+        assert_eq!(tree.document_element_by_id("host"), Some(host));
+        assert_eq!(tree.document_element_by_id("dup"), Some(first));
+
+        // A shadow-tree, detached or template-content element is not found.
+        let root = tree.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+        let shadowed = element(&tree, "b");
+        tree.with_node_mut(shadowed, |node| node.set_attribute("id", "s".into()));
+        tree.append_child(root, shadowed);
+        assert_eq!(tree.document_element_by_id("s"), None);
+        assert_eq!(tree.document_element_by_id("t"), None);
+        tree.remove_child(first);
+        assert_ne!(tree.document_element_by_id("dup"), Some(first));
+        assert!(tree.document_element_by_id("dup").is_some());
+
+        // A later duplicate inserted first in tree order wins.
+        tree.insert_before(host, first);
+        assert_eq!(tree.document_element_by_id("dup"), Some(first));
     }
 
     #[test]
