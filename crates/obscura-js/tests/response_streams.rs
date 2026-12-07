@@ -9,6 +9,45 @@ async fn evaluate(source: &str) -> Value {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn queuing_strategies_measure_chunks_and_require_a_high_water_mark() {
+    let value = evaluate(r#"(() => {
+        const bytes = new ByteLengthQueuingStrategy({highWaterMark: '16'});
+        const count = new CountQueuingStrategy({highWaterMark: -1});
+        const chunk = new Uint8Array(4);
+        const size = bytes.size;
+        function rejectsInvalidInit(Strategy) {
+            for (const args of [[], [{}], [null]]) {
+                try { new Strategy(...args); return false; } catch (e) { if (!(e instanceof TypeError)) return false; }
+            }
+            return ['highWaterMark', 'size'].every((prop) => {
+                try { Object.getOwnPropertyDescriptor(Strategy.prototype, prop).get.call({}); return false; }
+                catch (e) { return e instanceof TypeError; }
+            });
+        }
+        let streamDesiredSize = null;
+        new ReadableStream({ start(c) { streamDesiredSize = c.desiredSize; } }, bytes);
+        return {
+            marks: [bytes.highWaterMark, count.highWaterMark],
+            sizes: [size(chunk), size({byteLength: 'raw'}), count.size(chunk)],
+            sharedSize: size === new ByteLengthQueuingStrategy({highWaterMark: 0}).size,
+            nativeSize: Function.prototype.toString.call(size).includes('[native code]'),
+            tags: [Object.prototype.toString.call(bytes), Object.prototype.toString.call(count)],
+            required: [ByteLengthQueuingStrategy, CountQueuingStrategy].every(rejectsInvalidInit),
+            streamDesiredSize,
+        };
+    })()"#).await;
+    assert_eq!(value, json!({
+        "marks": [16, -1],
+        "sizes": [4, "raw", 1],
+        "sharedSize": true,
+        "nativeSize": true,
+        "tags": ["[object ByteLengthQueuingStrategy]", "[object CountQueuingStrategy]"],
+        "required": true,
+        "streamDesiredSize": 16
+    }));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn response_streams_preserve_bytes_errors_and_clone_consumption() {
     let value = evaluate(r#"(async () => {
         const original = new Response('{"ok":true}');

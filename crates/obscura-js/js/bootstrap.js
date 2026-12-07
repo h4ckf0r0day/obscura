@@ -18467,6 +18467,7 @@ const WORKER_GLOBALS = [
   'queueMicrotask', 'structuredClone', 'URL', 'URLSearchParams', 'Blob', 'File', 'FormData', 'Headers',
   'Request', 'Response', 'AbortController', 'AbortSignal', 'Event', 'CustomEvent', 'EventTarget',
   'MessageChannel', 'MessagePort', 'BroadcastChannel', 'ReadableStream', 'WritableStream',
+  'ByteLengthQueuingStrategy', 'CountQueuingStrategy',
   'TransformStream', 'XMLHttpRequest', 'WebSocket', 'indexedDB', 'navigator', 'DOMException',
 ];
 
@@ -18783,6 +18784,34 @@ globalThis.postMessage = function(data, targetOrigin, transfer) {
 _markNative(globalThis.postMessage);
 globalThis.requestIdleCallback = globalThis.requestIdleCallback || function(cb) { return setTimeout(cb, 0); };
 globalThis.cancelIdleCallback = globalThis.cancelIdleCallback || function(id) { clearTimeout(id); };
+function installQueuingStrategy(name, size) {
+  if (typeof globalThis[name] !== 'undefined') return;
+  _markNative(size);
+  class Strategy {
+    #highWaterMark;
+    constructor(init) {
+      if (Object(init) !== init) throw new TypeError(name + ' requires a strategy initializer');
+      const mark = init.highWaterMark;
+      if (mark === undefined) throw new TypeError('highWaterMark is required');
+      this.#highWaterMark = +mark;
+    }
+    get highWaterMark() { return this.#highWaterMark; }
+    get size() {
+      if (!(#highWaterMark in this)) throw new TypeError('Illegal invocation');
+      return size;
+    }
+  }
+  Object.defineProperty(Strategy, 'name', { value: name, configurable: true });
+  Object.defineProperties(Strategy.prototype, {
+    highWaterMark: { enumerable: true },
+    size: { enumerable: true },
+    [Symbol.toStringTag]: { value: name, configurable: true },
+  });
+  Object.defineProperty(globalThis, name, { value: Strategy, writable: true, configurable: true });
+}
+installQueuingStrategy('ByteLengthQueuingStrategy', { size(chunk) { return chunk.byteLength; } }.size);
+installQueuingStrategy('CountQueuingStrategy', { size() { return 1; } }.size);
+
 if (typeof ReadableStream === 'undefined') {
   globalThis.ReadableStream = class ReadableStream {
     constructor(source = {}, strategy = {}) {
