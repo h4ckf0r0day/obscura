@@ -4319,6 +4319,20 @@ function _collectInnerText(node, items, inheritedVisibility = 'visible', styleOf
 }
 
 function _renderedInnerText(element, inheritedVisibility = 'visible', styleOf = getComputedStyle) {
+  // A render build answers in one native call (op_inner_text, which mirrors
+  // the script below) when the caller wants the default: the element taken as
+  // visible and styles from this realm's getComputedStyle. CDATA sections
+  // exist only as wrappers over text nodes, and only in XML documents, so the
+  // native walk cannot tell them from text there.
+  if (arguments.length === 1 && typeof __obscuraCore.ops.op_inner_text === 'function'
+      && element.ownerDocument === globalThis.document && !_isXMLDocument(globalThis.document)) {
+    const text = __obscuraCore.ops.op_inner_text(element._nid | 0, _realmFrameId);
+    if (typeof text === 'string') return text;
+  }
+  return _renderedInnerTextFromScript(element, inheritedVisibility, styleOf);
+}
+
+function _renderedInnerTextFromScript(element, inheritedVisibility = 'visible', styleOf = getComputedStyle) {
   const items = [];
   for (const child of element.childNodes) {
     _collectInnerText(child, items, inheritedVisibility, styleOf);

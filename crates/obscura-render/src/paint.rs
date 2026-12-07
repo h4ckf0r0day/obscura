@@ -2114,6 +2114,18 @@ impl PreparedRender {
         Some(non_geometric_computed_style(self.layout.styles.get(&id)?))
     }
 
+    /// The `display` and `visibility` entries of `computed_non_geometric_style`
+    /// without building the other ten. Callers that walk a whole subtree for
+    /// these two values (`innerText`) would otherwise format and hash a full
+    /// snapshot per element.
+    pub fn computed_display_and_visibility(
+        &self,
+        id: obscura_dom::tree::NodeId,
+    ) -> Option<(&'static str, &'static str)> {
+        let style = self.layout.styles.get(&id)?;
+        Some((computed_display(style), computed_visibility(style)))
+    }
+
     /// CSSOM insets use containing-block distances, before transforms and
     /// scrolling. Keep this separate from size/observer snapshots, which do
     /// not need to find a positioned element's containing block.
@@ -2871,15 +2883,7 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
             .z_index
             .map_or_else(|| "auto".to_string(), |v| v.to_string()),
     );
-    out.insert(
-        "visibility",
-        if style.visibility_hidden.unwrap_or(style.computed_visibility_hidden) {
-            "hidden"
-        } else {
-            "visible"
-        }
-        .to_string(),
-    );
+    out.insert("visibility", computed_visibility(style).to_string());
     out.insert(
         "pointer-events",
         if style.pointer_events_none.unwrap_or(false) {
@@ -2917,7 +2921,15 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
     out
 }
 
-fn computed_display(style: &crate::LayoutStyle) -> &'static str {
+pub(crate) fn computed_visibility(style: &crate::LayoutStyle) -> &'static str {
+    if style.visibility_hidden.unwrap_or(style.computed_visibility_hidden) {
+        "hidden"
+    } else {
+        "visible"
+    }
+}
+
+pub(crate) fn computed_display(style: &crate::LayoutStyle) -> &'static str {
     let active_webkit_clamp = style.webkit_box_display.is_some()
         && style.webkit_box_orient_vertical
         && style.webkit_line_clamp.is_some();
