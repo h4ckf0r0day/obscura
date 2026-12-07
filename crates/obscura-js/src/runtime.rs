@@ -62,6 +62,35 @@ static ISOLATE_CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static ISOLATE_CREATE_SECOND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static NEXT_ISOLATE_CREATE_SLOT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+static READ_ONLY_HEAP_RETAINED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Keep V8's read-only heap alive for the rest of the process.
+///
+/// Isolates restored from the same snapshot share one read-only heap, but V8
+/// frees it when the last of them is disposed. A page that navigates disposes
+/// its isolate before creating the next, so a process with one page rebuilt
+/// that heap from the snapshot on every navigation. One idle runtime on a
+/// parked thread holds a reference, so every later isolate reuses it.
+///
+/// Idempotent, and returns at once: the runtime is created on its own thread.
+pub fn retain_read_only_heap() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("obscura-v8-keepalive".into()).spawn(|| {
+            let _runtime = ObscuraJsRuntime::new();
+            READ_ONLY_HEAP_RETAINED.store(true, std::sync::atomic::Ordering::Release);
+            // Never dropped: the thread parks until the process exits.
+            loop {
+                std::thread::park();
+            }
+        });
+        if let Err(error) = spawned {
+            tracing::debug!("read-only heap keepalive thread did not start: {error}");
+        }
+    });
+}
+
 static ISOLATE_INITIALIZED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static NEXT_CDP_OBJECT_ID: std::sync::atomic::AtomicU64 =
@@ -2225,10 +2254,14 @@ impl ObscuraJsRuntime {
     #[cfg(feature = "render")]
     pub fn pending_render_image_urls(&self) -> Vec<(String, crate::ops::ImageRequestProfile)> {
         let state = self.state.borrow();
-        let base_url = document_base_url(&state);
         let Some(dom) = state.dom.as_ref() else {
             return Vec::new();
         };
+        if !dom.may_contain_element_named(&html5ever::LocalName::from("img"))
+            && !dom.may_contain_element_named(&html5ever::LocalName::from("video")) {
+            return Vec::new();
+        }
+        let base_url = document_base_url(&state);
         let mut urls = Vec::new();
         for id in dom.descendants(dom.document()) {
             // Read in place: `get_node` clones the node, and this scan visits
@@ -6210,6 +6243,80 @@ mod tests {
         drop(warmup);
         assert!(independent, "one busy isolate constructor blocked every page");
         assert_eq!(rx.try_iter().count(), 31);
+    }
+
+    // Builtin accessors keep only their property key and build the text on
+    // request. What a page reads must be exactly what a stored string gave.
+    #[test]
+    fn builtin_accessors_print_as_native_getters_and_setters() {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<p id='value'>text</p>"));
+        rt.run_page_init();
+        let result = rt.evaluate(r#"(() => {
+            const text = fn => Function.prototype.toString.call(fn);
+            const accessor = (proto, key) => Object.getOwnPropertyDescriptor(proto, key);
+            const mismatches = [];
+            let checked = 0;
+            for (const name of Object.getOwnPropertyNames(globalThis)) {
+                if (!/^[A-Z]/.test(name)) continue;
+                let ctor; try { ctor = globalThis[name]; } catch (error) { continue; }
+                if (typeof ctor !== 'function' || !ctor.prototype) continue;
+                for (const key of Object.getOwnPropertyNames(ctor.prototype)) {
+                    let d; try { d = accessor(ctor.prototype, key); } catch (error) { continue; }
+                    for (const [kind, fn] of [['get', d && d.get], ['set', d && d.set]]) {
+                        if (typeof fn !== 'function') continue;
+                        checked++;
+                        if (!/^function (get|set) .*\(\) \{ \[native code\] \}$/.test(text(fn))) {
+                            mismatches.push(name + '.' + key + ' ' + kind + ': ' + text(fn));
+                        }
+                    }
+                }
+            }
+            const own = function () { return 1; };
+            return {
+                getter: text(accessor(Node.prototype, 'nodeType').get),
+                setter: text(accessor(Node.prototype, 'textContent').set),
+                method: text(Node.prototype.appendChild),
+                viaInstance: String(accessor(Node.prototype, 'textContent').get),
+                pageFunction: text(own),
+                enough: checked > 1000,
+                mismatches: mismatches.slice(0, 5),
+            };
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!({
+            "getter": "function get nodeType() { [native code] }",
+            "setter": "function set textContent() { [native code] }",
+            "method": "function appendChild() { [native code] }",
+            "viaInstance": "function get textContent() { [native code] }",
+            "pageFunction": "function () { return 1; }",
+            "enough": true,
+            "mismatches": [],
+        }));
+    }
+
+    #[test]
+    fn retained_read_only_heap_coexists_with_page_runtimes() {
+        retain_read_only_heap();
+        retain_read_only_heap();
+        for _ in 0..500 {
+            if READ_ONLY_HEAP_RETAINED.load(std::sync::atomic::Ordering::Acquire) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(READ_ONLY_HEAP_RETAINED.load(std::sync::atomic::Ordering::Acquire));
+        // Create and dispose runtimes one after another, as a navigating page
+        // does, on this thread and on others at once.
+        let workers = (0..4).map(|id| std::thread::spawn(move || {
+            for round in 0..5 {
+                let mut rt = ObscuraJsRuntime::new();
+                rt.set_dom(parse_html("<p id='value'>fresh</p>"));
+                rt.run_page_init();
+                assert_eq!(rt.evaluate("typeof globalThis.mark").unwrap(), serde_json::json!("undefined"));
+                rt.execute_script("mark", &format!("globalThis.mark={};", id * 10 + round)).unwrap();
+                assert_eq!(rt.evaluate("[mark,document.getElementById('value').textContent]").unwrap(),
+                    serde_json::json!([id * 10 + round, "fresh"]));
+            }
+        })).collect::<Vec<_>>();
+        for worker in workers { worker.join().unwrap(); }
     }
 
     #[test]

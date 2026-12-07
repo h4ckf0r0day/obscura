@@ -4219,10 +4219,14 @@ pub(crate) fn can_retain_layout_for_metadata(
         || !mutations.iter().all(|mutation| {
             matches!(mutation, RetainedStyleMutation::Attribute(attribute)
                 if (attribute.name.eq_ignore_ascii_case("tabindex")
+                    || attribute.name.eq_ignore_ascii_case("class")
                     || attribute
                         .name
                         .get(..5)
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data-")))
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data-")
+                            || prefix.eq_ignore_ascii_case("aria-")))
+                    && (!attribute.name.eq_ignore_ascii_case("class")
+                        || (!tree.has_shadow_roots() && !tree.is_quirks()))
                     && retained_attribute_mutation_kind(tree, attribute.node, &attribute.name)
                         == RetainedAttributeMutationKind::Selector)
         })
@@ -4664,7 +4668,7 @@ impl NonGeometricStyleCache {
         cache: &crate::css::StylesheetCache,
     ) -> Option<Self> {
         let sources = document_stylesheet_sources(tree, viewport, media_type);
-        let sheet = cache.get(&sources, viewport, media_type)?;
+        let sheet = cache.get(tree, &sources, viewport, media_type)?;
         Some(Self::from_sheet(tree, viewport, sheet))
     }
 
@@ -4680,11 +4684,7 @@ impl NonGeometricStyleCache {
     }
 
     fn from_sheet(tree: &DomTree, viewport: (f32, f32), sheet: std::sync::Arc<crate::css::Stylesheet>) -> Self {
-        let quirks = !tree.children(tree.document()).iter().any(|node| {
-            tree.borrow_node(*node).is_some_and(|node| {
-                matches!(node.data, obscura_dom::tree::NodeData::Doctype { .. })
-            })
-        });
+        let quirks = tree.is_quirks();
         Self {
             has_container_queries: sheet.has_container_queries(), sheet, viewport, quirks,
             styles: HashMap::new(), custom_properties: HashMap::new(), ancestors: HashMap::new(),
@@ -4843,7 +4843,7 @@ pub fn accessibility_visibility_without_layout(
     cache: &crate::css::StylesheetCache,
 ) -> Option<bool> {
     let sources = document_stylesheet_sources(tree, viewport, media_type);
-    let sheet = cache.get(&sources, viewport, media_type).unwrap_or_else(|| std::sync::Arc::new(
+    let sheet = cache.get(tree, &sources, viewport, media_type).unwrap_or_else(|| std::sync::Arc::new(
         crate::css::Stylesheet::parse_for_viewport_and_media(tree, &sources, viewport, media_type),
     ));
     let mut cascade = NonGeometricStyleCache::from_sheet(tree, viewport, sheet);
@@ -4867,7 +4867,7 @@ pub fn accessibility_styles_without_layout(
     let sources = document_stylesheet_sources(tree, viewport, media_type);
     // This document-wide read checks every animation owner before returning.
     // Keep ordinary CSSOM cold-read behavior and retained-layout keys unchanged.
-    let sheet = cache.get(&sources, viewport, media_type).unwrap_or_else(|| std::sync::Arc::new(
+    let sheet = cache.get(tree, &sources, viewport, media_type).unwrap_or_else(|| std::sync::Arc::new(
         crate::css::Stylesheet::parse_for_viewport_and_media(tree, &sources, viewport, media_type),
     ));
     let mut cascade = NonGeometricStyleCache::from_sheet(tree, viewport, sheet);
@@ -4971,7 +4971,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
     intrinsic: &ReplacedIntrinsicMap,
     fonts: &[crate::inline::WebFont],
     pass_limit: Option<usize>,
-    stylesheet_cache: Option<&mut crate::css::StylesheetCache>,
+    mut stylesheet_cache: Option<&mut crate::css::StylesheetCache>,
     retained: Option<RetainedStyleMaps>,
     mutations: &[RetainedStyleMutation],
     media_type: crate::CssMediaType,
@@ -4981,20 +4981,27 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
 ) -> (DomLayout, ContainerLayoutTelemetry) {
     let timing = std::env::var("OBSCURA_RENDER_TIMING").is_ok();
 
-    let css_sources = document_stylesheet_sources(tree, viewport, media_type);
-
     let t0 = std::time::Instant::now();
-    let (sheet, stylesheet_cache_hit) = match stylesheet_cache {
-        Some(cache) => cache.get_or_parse(tree, &css_sources, viewport, media_type),
-        None => (
-            std::sync::Arc::new(crate::css::Stylesheet::parse_for_viewport_and_media(
-                tree,
-                &css_sources,
-                viewport,
-                media_type,
-            )),
-            false,
-        ),
+    let unchanged_sources = retained.is_some() && !mutations.is_empty()
+        && mutations.iter().all(|mutation| matches!(mutation,
+            RetainedStyleMutation::Resource
+                | RetainedStyleMutation::Animation { .. }
+                | RetainedStyleMutation::WaapiAnimation { .. }));
+    let cached = unchanged_sources.then(|| stylesheet_cache.as_deref_mut()
+        .and_then(|cache| cache.get_for_unchanged_sources(tree, viewport, media_type))).flatten();
+    let (sheet, stylesheet_cache_hit) = if let Some(sheet) = cached {
+        (sheet, true)
+    } else {
+        let css_sources = document_stylesheet_sources(tree, viewport, media_type);
+        match stylesheet_cache {
+            Some(cache) => cache.get_or_parse(tree, &css_sources, viewport, media_type),
+            None => (
+                std::sync::Arc::new(crate::css::Stylesheet::parse_for_viewport_and_media(
+                    tree, &css_sources, viewport, media_type,
+                )),
+                false,
+            ),
+        }
     };
     let shadow_sheets = collect_shadow_stylesheets(tree, viewport, media_type);
     let t_parse = t0.elapsed();
@@ -5392,11 +5399,7 @@ fn layout_dom_once(
     // into children, pop on the way back out. This is what lets descendant
     // combinators (".mw-body .firstHeading") fast-reject via the filter
     // instead of falling back to the always-true "can't reject" case.
-    let quirks_mode = !tree.descendants(tree.document()).into_iter().any(|id| {
-        tree.with_node(id, |node| {
-            matches!(node.data, obscura_dom::tree::NodeData::Doctype { .. })
-        }).unwrap_or(false)
-    });
+    let quirks_mode = tree.is_quirks();
     cascade_walk(
         tree,
         tree.document(),
@@ -10169,16 +10172,16 @@ pub fn rendered_parent(tree: &DomTree, id: NodeId) -> Option<NodeId> {
 /// This is the traversal paint and resource discovery must use: ordinary DOM
 /// descendants omit native shadow trees, while walking both light and shadow
 /// subtrees would paint slotted nodes twice and expose unslotted light DOM.
-/// The live-node bound and visited set are defense in depth against a corrupt
-/// assignment/tree graph; a valid flat tree visits every generated node once.
+/// The live-node bound is defense in depth against a corrupt tree graph.
+/// Slot assignment can revisit nodes, so shadow documents also track visits.
 pub(crate) fn rendered_descendants(tree: &DomTree, root: NodeId) -> Vec<NodeId> {
     let limit = tree.len();
     let mut result = Vec::new();
-    let mut visited = HashSet::new();
+    let mut visited = tree.has_shadow_roots().then(HashSet::new);
     let mut stack = rendered_children(tree, root);
     stack.reverse();
     while let Some(id) = stack.pop() {
-        if !visited.insert(id) {
+        if visited.as_mut().is_some_and(|visited| !visited.insert(id)) {
             continue;
         }
         result.push(id);
@@ -15874,6 +15877,26 @@ mod tests {
 
     #[cfg(feature = "paint")]
     #[test]
+    fn malformed_doctype_uses_parser_quirks_in_layout_and_cold_style_reads() {
+        let tree = parse_html("<!doctype legacy><input id=subject>");
+        assert!(tree.is_quirks());
+        let input = tree.get_element_by_id("subject").unwrap();
+
+        let layout = layout_dom(&tree, (400.0, 200.0));
+        assert_eq!(layout.styles[&input].box_sizing, crate::BoxSizing::BorderBox);
+
+        let mut sheets = crate::StylesheetCache::default();
+        let mut cold = NonGeometricStyleCache::new_cold(
+            &tree, (400.0, 200.0), crate::CssMediaType::Screen, &mut sheets,
+        );
+        assert_eq!(
+            cold.resolve_style(&tree, input, "display").unwrap().box_sizing,
+            crate::BoxSizing::BorderBox,
+        );
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
     fn accessibility_style_reads_preserve_visibility_and_the_retained_cache_key() {
         let tree = parse_html("<!doctype html><style>body{--conceal:hidden}.hidden{visibility:var(--conceal)}.shown{visibility:visible}.gone{display:none}</style><div class=hidden id=hidden><span class=shown id=shown>shown</span></div><div class=gone id=gone>gone</div>");
         let sheets = crate::StylesheetCache::default();
@@ -18714,6 +18737,14 @@ mod tests {
                 "section:has([data-state]) p { height: 50px }",
                 false,
             ),
+            ("aria-label", "#target { width: 80px }", true),
+            ("aria-label", "[aria-label] { width: 160px }", false),
+            ("aria-label", "p::before { content: attr(aria-label) }", false),
+            (
+                "aria-label",
+                "section:has([aria-label]) p { height: 50px }",
+                false,
+            ),
         ] {
             let tree = parse_html(&format!(
                 "<style>{css}</style><section><p id=target>text</p></section>"
@@ -18760,6 +18791,90 @@ mod tests {
                 &mut cache,
                 &[mutation(name)],
             ));
+        }
+    }
+
+    #[test]
+    fn unreferenced_class_can_retain_layout_but_stylesheet_and_shadow_dependencies_cannot() {
+        let viewport = (500.0, 300.0);
+        for (css, reusable) in [
+            ("#target { width: 80px }", true),
+            (".active { width: 160px }", false),
+            ("section:has(.active) { height: 50px }", false),
+            ("p::before { content: attr(class) }", false),
+        ] {
+            let tree = parse_html(&format!(
+                "<!doctype html><style>{css}</style><section><p id=target>text</p></section>"
+            ));
+            let target = tree.get_element_by_id("target").unwrap();
+            let mut cache = crate::css::StylesheetCache::default();
+            let _ = layout_dom_with_web_fonts_and_stylesheet_cache(
+                &tree, viewport, &HashMap::new(), &[], &mut cache,
+            );
+            tree.with_node_mut(target, |node| node.set_attribute("class", "active".into()));
+            let mutation = RetainedStyleMutation::Attribute(AttributeStyleMutation {
+                node: target, name: "class".into(), old_value: None, new_value: Some("active".into()),
+            });
+            assert_eq!(
+                can_retain_layout_for_metadata(&tree, viewport, &mut cache, &[mutation]),
+                reusable, "{css}"
+            );
+        }
+
+        let tree = parse_html("<!doctype html><x-host id=host><template shadowrootmode=open><style>:host(.active) { width: 160px }</style><slot></slot></template></x-host>");
+        let host = tree.get_element_by_id("host").unwrap();
+        let mut cache = crate::css::StylesheetCache::default();
+        let _ = layout_dom_with_web_fonts_and_stylesheet_cache(
+            &tree, viewport, &HashMap::new(), &[], &mut cache,
+        );
+        tree.with_node_mut(host, |node| node.set_attribute("class", "active".into()));
+        assert!(!can_retain_layout_for_metadata(&tree, viewport, &mut cache,
+            &[RetainedStyleMutation::Attribute(AttributeStyleMutation {
+                node: host, name: "class".into(), old_value: None, new_value: Some("active".into()),
+            })]));
+    }
+
+    #[test]
+    fn quirks_class_change_does_not_reuse_prepared_layout() {
+        let viewport = (500.0, 300.0);
+        let tree = parse_html("<style>.ACTIVE { width: 160px }</style><div id=target></div>");
+        assert!(tree.is_quirks());
+        let target = tree.get_element_by_id("target").unwrap();
+        let mut cache = crate::css::StylesheetCache::default();
+        let _ = layout_dom_with_web_fonts_and_stylesheet_cache(
+            &tree, viewport, &HashMap::new(), &[], &mut cache,
+        );
+        tree.with_node_mut(target, |node| node.set_attribute("class", "active".into()));
+        assert!(!can_retain_layout_for_metadata(
+            &tree, viewport, &mut cache,
+            &[RetainedStyleMutation::Attribute(AttributeStyleMutation {
+                node: target, name: "class".into(), old_value: None,
+                new_value: Some("active".into()),
+            })],
+        ));
+    }
+
+    #[test]
+    fn quirks_stylesheet_class_and_id_selectors_match_ascii_case_insensitively() {
+        let cases = [
+            (".ACTIVE", "<div id=target class=active></div>", "target"),
+            ("#ACTIVE", "<div id=active></div>", "active"),
+            (".ACTIVE div", "<section class=active><div id=target></div></section>", "target"),
+            ("#ACTIVE div", "<section id=active><div id=target></div></section>", "target"),
+        ];
+        for doctype in ["", "<!doctype html>"] {
+            for (selector, html, target_id) in cases {
+                let tree = parse_html(&format!(
+                    "{doctype}<style>div {{ width: 80px }} {selector} {{ width: 160px }}</style>{html}"
+                ));
+                let target = tree.get_element_by_id(target_id).unwrap();
+                let layout = layout_dom(&tree, (500.0, 300.0));
+                assert_eq!(
+                    layout.rects[&target].width,
+                    if doctype.is_empty() { 160.0 } else { 80.0 },
+                    "selector={selector} quirks={}", doctype.is_empty()
+                );
+            }
         }
     }
 

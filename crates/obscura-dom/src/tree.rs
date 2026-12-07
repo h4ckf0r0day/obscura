@@ -946,7 +946,7 @@ impl DomTree {
 
     /// Whether an element with this local name was ever allocated in this
     /// tree. `false` is exact; `true` may refer to a detached or freed node.
-    pub(crate) fn may_contain_element_named(&self, local: &LocalName) -> bool {
+    pub fn may_contain_element_named(&self, local: &LocalName) -> bool {
         self.inner.borrow().element_names.contains(local)
     }
 
@@ -1891,7 +1891,7 @@ impl DomTree {
             } else {
                 return None;
             };
-            self.descendants(root).into_iter().find(|candidate| {
+            self.descendants_iter(root).find(|candidate| {
                 self.is_html_slot_element(*candidate)
                     && self.with_node(*candidate, |slot| {
                         slot.get_attribute("name").unwrap_or("") == name
@@ -1919,8 +1919,7 @@ impl DomTree {
                     .unwrap_or(false)
         };
         if self
-            .descendants(root)
-            .into_iter()
+            .descendants_iter(root)
             .take_while(|candidate| *candidate != slot)
             .any(is_same_name_slot)
         {

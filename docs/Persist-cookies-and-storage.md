@@ -35,6 +35,11 @@ Inside `./obscura-data`:
   hash of the origin, avoiding collisions caused by filename sanitization.
   This implementation retains entries in insertion order.
 
+The cookie jar retains at most 180 cookies per exact domain and 3,300 overall.
+Cookie names and values together may use up to 4,096 bytes; Domain and Path
+attributes may use up to 1,024 bytes each. When full, the jar evicts the oldest
+stored cookie. These limits also apply when loading a saved profile.
+
 Inspect one with `jq`:
 
 ```bash
