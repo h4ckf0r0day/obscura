@@ -1105,8 +1105,9 @@ impl ObscuraJsRuntime {
     ) {
         use deno_core::v8;
 
-        const IDENTITY_GLOBALS: [&str; 7] = [
+        const IDENTITY_GLOBALS: [&str; 8] = [
             "__obscura_ua",
+            "__obscura_languages",
             "__obscura_platform",
             "__obscura_ua_platform",
             "__obscura_ua_platform_version",
@@ -1744,6 +1745,28 @@ impl ObscuraJsRuntime {
                 "globalThis.__obscura_language = {};",
                 js_string_literal(locale)
             ),
+        );
+    }
+
+    /// Overrides `navigator.language` and `navigator.languages`, or with an
+    /// empty list lets them follow the locale again.
+    ///
+    /// The list is held as one comma-separated string, which no language tag
+    /// contains, so it can be handed to a frame's realm as it is and each
+    /// realm builds its own array from it.
+    pub fn set_languages(&mut self, languages: &[String]) {
+        let value = if languages.is_empty() { "undefined".to_string() } else { js_string_literal(&languages.join(",")) };
+        let _ = self.execute_runtime_script(
+            "<set-languages>",
+            format!("globalThis.__obscura_languages = {value};"),
+        );
+    }
+
+    /// Overrides `navigator.platform` alone, leaving the client-hint platform.
+    pub fn set_navigator_platform(&mut self, platform: &str) {
+        let _ = self.execute_runtime_script(
+            "<set-navigator-platform>",
+            format!("globalThis.__obscura_platform = {};", js_string_literal(platform)),
         );
     }
 
@@ -7687,6 +7710,55 @@ mod tests {
         assert_eq!(exceptions.len(), 1);
         assert_eq!(exceptions[0].name, "TypeError");
         assert!(exceptions[0].description.contains("uncanceled failure"));
+    }
+
+    // A page's own requests carry an overridden Accept-Language, as they do in
+    // Chrome, unless the request names its languages itself. With no override
+    // they send none, as before.
+    #[tokio::test(flavor = "current_thread")]
+    async fn script_fetches_carry_an_overridden_accept_language() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut chunk).unwrap();
+                    if read == 0 { break; }
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                let head = String::from_utf8_lossy(&request).into_owned();
+                let header = |wanted: &str| head.lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+                    .map(|(_, value)| value.trim().to_string());
+                let reply = serde_json::json!([header("accept-language"), header("user-agent")]).to_string();
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let client = std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+        ));
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<html><body></body></html>"));
+        rt.set_url(&format!("http://{address}/page.html"));
+        rt.set_http_client(client.clone());
+        rt.run_page_init();
+        let mut sent = async |init: &str| -> serde_json::Value {
+            let script = format!("(async () => JSON.stringify(await (await fetch('/echo', {init})).json()))()");
+            let result = rt.evaluate_for_cdp(&script, true, true).await.unwrap();
+            serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap()
+        };
+        assert_eq!(sent("{}").await[0], serde_json::Value::Null);
+        client.override_identity(Some("Test/2.0"), Some("de-DE,de"), None).await;
+        assert_eq!(sent("{}").await, serde_json::json!(["de-DE,de;q=0.9", "Test/2.0"]));
+        assert_eq!(sent("{ headers: { 'Accept-Language': 'it' } }").await[0], "it");
+        client.override_identity(Some("Test/2.0"), None, None).await;
+        assert_eq!(sent("{}").await[0], serde_json::Value::Null);
     }
 
     #[tokio::test(flavor = "current_thread")]

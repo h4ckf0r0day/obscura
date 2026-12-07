@@ -155,31 +155,7 @@ pub async fn handle(
             page.set_default_background_color_override(color);
             Ok(json!({}))
         }
-        "setUserAgentOverride" => {
-            let user_agent = params
-                .get("userAgent")
-                .and_then(Value::as_str)
-                .ok_or("Emulation.setUserAgentOverride requires userAgent")?;
-            let accept_language = params.get("acceptLanguage").and_then(Value::as_str);
-            let http_client = ctx
-                .get_session_page(session_id)
-                .ok_or("No page for session")?
-                .http_client
-                .clone();
-            if !user_agent.is_empty() {
-                http_client.set_user_agent(user_agent).await;
-                if let Some(js) = ctx
-                    .get_session_page_mut(session_id)
-                    .and_then(|page| page.js.as_mut())
-                {
-                    js.set_user_agent(user_agent);
-                }
-            }
-            if let Some(accept_language) = accept_language {
-                http_client.set_accept_language(accept_language).await;
-            }
-            Ok(json!({}))
-        }
+        "setUserAgentOverride" => set_user_agent_override(params, ctx, session_id).await,
         "setLocaleOverride" => {
             let locale = params
                 .get("locale")
@@ -196,6 +172,55 @@ pub async fn handle(
         "setTouchEmulationEnabled" => Ok(json!({})),
         _ => Ok(json!({})),
     }
+}
+
+/// `Emulation.setUserAgentOverride` and the deprecated
+/// `Network.setUserAgentOverride`, which Chrome treats as one command.
+///
+/// Each call replaces the previous override whole: an empty or missing
+/// `userAgent`, `acceptLanguage` or `platform` goes back to what the browser
+/// reported before any override. The user agent and the languages reach both
+/// the requests and `navigator`; the platform reaches `navigator.platform`.
+///
+/// The override belongs to the browser context, as the user agent always
+/// has: its pages share one HTTP client. The page that asked is updated at
+/// once, the others when they next build a document.
+pub(crate) async fn set_user_agent_override(
+    params: &Value,
+    ctx: &mut CdpContext,
+    session_id: &Option<String>,
+) -> Result<Value, String> {
+    let user_agent = params
+        .get("userAgent")
+        .and_then(Value::as_str)
+        .ok_or("setUserAgentOverride requires userAgent")?;
+    let field = |name: &str| params.get(name).and_then(Value::as_str).filter(|value| !value.is_empty());
+    let page = ctx.get_session_page(session_id).ok_or("No page for session")?;
+    let http_client = page.http_client.clone();
+    if page.uses_stealth_transport() {
+        // The stealth transport sends one fixed, coherent browser identity,
+        // and its page reports the same one. An override is not allowed to
+        // pull the two apart, so here it does what it always did: a user
+        // agent and an Accept-Language reach the plain client and the live
+        // document's user agent, and nothing else changes.
+        if !user_agent.is_empty() {
+            http_client.set_user_agent(user_agent).await;
+            if let Some(js) = ctx.get_session_page_mut(session_id).and_then(|page| page.js.as_mut()) {
+                js.set_user_agent(user_agent);
+            }
+        }
+        if let Some(accept_language) = params.get("acceptLanguage").and_then(Value::as_str) {
+            http_client.set_accept_language(accept_language).await;
+        }
+        return Ok(json!({}));
+    }
+    let user_agent = http_client
+        .override_identity((!user_agent.is_empty()).then_some(user_agent), field("acceptLanguage"), field("platform"))
+        .await;
+    ctx.get_session_page_mut(session_id)
+        .ok_or("No page for session")?
+        .apply_identity_override(&user_agent);
+    Ok(json!({}))
 }
 
 #[cfg(test)]
@@ -329,7 +354,7 @@ mod tests {
             ctx.get_session_page_mut(&session_id)
                 .unwrap()
                 .evaluate("[navigator.language, navigator.languages]"),
-            json!(["de-DE", ["de-DE", "de"]])
+            json!(["de-DE", ["de-DE"]])
         );
 
         crate::domains::page::handle(
@@ -344,8 +369,111 @@ mod tests {
             ctx.get_session_page_mut(&session_id)
                 .unwrap()
                 .evaluate("[navigator.language, navigator.languages]"),
-            json!(["de-DE", ["de-DE", "de"]])
+            json!(["de-DE", ["de-DE"]])
         );
+    }
+
+    async fn load_identity_page(ctx: &mut CdpContext, session_id: &Option<String>) {
+        crate::domains::page::handle("navigate",
+            &json!({"url": "data:text/html,<p>identity</p>", "waitUntil": "load"}), ctx, session_id)
+            .await.expect("navigate");
+    }
+
+    async fn override_on(domain: &str, params: Value, ctx: &mut CdpContext, session_id: &Option<String>) {
+        if domain == "Emulation" {
+            handle("setUserAgentOverride", &params, ctx, session_id).await
+        } else {
+            crate::domains::network::handle("setUserAgentOverride", &params, ctx, session_id).await
+        }.expect("override");
+    }
+
+    // What headless Chromium 159 reports for the same calls, on either
+    // domain: every call replaces the last one whole, the values reach
+    // navigator at once and survive navigation.
+    #[tokio::test]
+    async fn user_agent_override_matches_chromium_on_both_domains() {
+        const READ: &str = "[navigator.userAgent, navigator.appVersion, navigator.language, \
+            navigator.languages, navigator.platform]";
+        for domain in ["Emulation", "Network"] {
+            let mut ctx = CdpContext::new();
+            let page_id = ctx.create_page();
+            let session_id = Some(format!("{domain}-session"));
+            ctx.sessions.insert(session_id.clone().unwrap(), page_id);
+            load_identity_page(&mut ctx, &session_id).await;
+            let before = ctx.get_session_page_mut(&session_id).unwrap().evaluate(READ);
+            let (default_agent, default_platform) = (before[0].clone(), before[4].clone());
+
+            override_on(domain, json!({"userAgent": "TestUA/2.0 (X11)", "acceptLanguage": "de-DE, de_AT,fr",
+                "platform": "Linux armv8l"}), &mut ctx, &session_id).await;
+            let overridden = json!(["TestUA/2.0 (X11)", "2.0 (X11)", "de-DE", ["de-DE", "de-AT", "fr"], "Linux armv8l"]);
+            assert_eq!(ctx.get_session_page_mut(&session_id).unwrap().evaluate(READ), overridden,
+                "{domain}, same document");
+            load_identity_page(&mut ctx, &session_id).await;
+            assert_eq!(ctx.get_session_page_mut(&session_id).unwrap().evaluate(READ), overridden,
+                "{domain}, after navigation");
+            assert_eq!(ctx.get_session_page_mut(&session_id).unwrap()
+                .evaluate("[Object.isFrozen(navigator.languages), Array.isArray(navigator.languages)]"),
+                json!([true, true]));
+            let client = ctx.get_session_page(&session_id).unwrap().http_client.clone();
+            assert_eq!(client.user_agent.read().await.as_str(), "TestUA/2.0 (X11)");
+            assert_eq!(client.accept_language.read().await.as_str(), "de-DE,de_AT;q=0.9,fr;q=0.8");
+
+            // Only a user agent: languages and platform go back to the defaults.
+            override_on(domain, json!({"userAgent": "OnlyUA/3.0"}), &mut ctx, &session_id).await;
+            load_identity_page(&mut ctx, &session_id).await;
+            assert_eq!(ctx.get_session_page_mut(&session_id).unwrap().evaluate(READ),
+                json!(["OnlyUA/3.0", "3.0", before[2], before[3], default_platform]), "{domain}, user agent only");
+            assert_eq!(client.accept_language.read().await.as_str(), "en-US,en;q=0.9");
+
+            // An empty user agent restores the default one. It is not sent empty.
+            override_on(domain, json!({"userAgent": "", "acceptLanguage": "fr-FR"}), &mut ctx, &session_id).await;
+            load_identity_page(&mut ctx, &session_id).await;
+            assert_eq!(ctx.get_session_page_mut(&session_id).unwrap().evaluate(READ),
+                json!([default_agent, before[1], "fr-FR", ["fr-FR"], default_platform]), "{domain}, empty user agent");
+            assert_eq!(client.user_agent.read().await.as_str(), default_agent.as_str().unwrap());
+            assert_eq!(client.accept_language.read().await.as_str(), "fr-FR");
+        }
+    }
+
+    // The override belongs to the context: its pages share a client, so they
+    // must agree on what navigator says too. A frame reports what its page
+    // reports, with an array of its own realm.
+    #[tokio::test]
+    async fn user_agent_override_reaches_frames_and_the_other_pages_of_the_context() {
+        let mut ctx = CdpContext::new();
+        let first = Some("first-session".to_string());
+        let second = Some("second-session".to_string());
+        let first_page = ctx.create_page();
+        let second_page = ctx.create_page();
+        ctx.sessions.insert(first.clone().unwrap(), first_page);
+        ctx.sessions.insert(second.clone().unwrap(), second_page);
+        load_identity_page(&mut ctx, &second).await;
+        override_on("Emulation", json!({"userAgent": "TestUA/2.0", "acceptLanguage": "de-DE,de", "platform": "Linux armv8l"}),
+            &mut ctx, &first).await;
+
+        crate::domains::page::handle("navigate",
+            &json!({"url": "data:text/html,<iframe srcdoc='<p>child</p>'></iframe>", "waitUntil": "load"}),
+            &mut ctx, &first).await.expect("navigate");
+        assert_eq!(ctx.get_session_page_mut(&first).unwrap().evaluate(
+            "(() => { const child = frames[0]; return [child.navigator.userAgent, child.navigator.language, \
+                child.navigator.languages.join('|'), child.navigator.platform, \
+                child.navigator.languages instanceof child.Array, navigator.languages instanceof Array, \
+                child.navigator.languages !== navigator.languages]; })()"),
+            json!(["TestUA/2.0", "de-DE", "de-DE|de", "Linux armv8l", true, true, true]));
+
+        // The other page already sends the new headers; its next document
+        // reports the same identity.
+        load_identity_page(&mut ctx, &second).await;
+        assert_eq!(ctx.get_session_page_mut(&second).unwrap().evaluate(
+            "[navigator.userAgent, navigator.languages.join('|'), navigator.platform]"),
+            json!(["TestUA/2.0", "de-DE|de", "Linux armv8l"]));
+
+        // A list with no language in it is no override.
+        let before = ctx.get_session_page_mut(&second).unwrap().evaluate("navigator.language");
+        assert_eq!(before, json!("de-DE"));
+        override_on("Emulation", json!({"userAgent": "TestUA/2.0", "acceptLanguage": " , "}), &mut ctx, &first).await;
+        assert_eq!(ctx.get_session_page_mut(&first).unwrap().evaluate("[navigator.language, navigator.languages.length > 0]"),
+            json!(["en-US", true]));
     }
 
     #[tokio::test]
