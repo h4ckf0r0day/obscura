@@ -7689,6 +7689,107 @@ mod tests {
         assert!(exceptions[0].description.contains("uncanceled failure"));
     }
 
+    // Chrome reports a rejection that nothing handled as an exception whose
+    // text is "Uncaught (in promise)", unless an unhandledrejection listener
+    // cancelled the event. A handled rejection is not reported at all.
+    #[tokio::test]
+    async fn unhandled_rejections_are_reported_unless_a_listener_cancels_them() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.set_runtime_events_enabled(true);
+        rt.evaluate(r#"(() => {
+            globalThis.rejectionEvents = [];
+            addEventListener('unhandledrejection', event => {
+                rejectionEvents.push(event.reason.message);
+                if (event.reason.message === 'cancelled') event.preventDefault();
+            });
+            Promise.reject(new TypeError('plain rejection'));
+            (async () => { throw new RangeError('async function'); })();
+            Promise.reject(new Error('cancelled'));
+            Promise.reject(new Error('handled')).catch(() => {});
+            return true;
+        })()"#).unwrap();
+        rt.run_event_loop().await.unwrap();
+        assert_eq!(rt.evaluate("rejectionEvents").unwrap(),
+            serde_json::json!(["plain rejection", "async function", "cancelled"]));
+        let mut exceptions = Vec::new();
+        let mut console = Vec::new();
+        for event in rt.take_pending_runtime_events() {
+            match event {
+                RuntimeEvent::Exception(error) => exceptions.push(error),
+                RuntimeEvent::Console(message) => console.push(message),
+                _ => {}
+            }
+        }
+        let reported: Vec<_> = exceptions.iter().map(|error| (error.name.as_str(), error.in_promise)).collect();
+        assert_eq!(reported, [("TypeError", true), ("RangeError", true)]);
+        assert!(exceptions[0].description.contains("plain rejection"));
+        assert!(exceptions[1].description.contains("async function"));
+        assert!(exceptions.iter().all(|error| error.thrown_value.is_none()));
+        // Chrome sends no console message for them, only the exception.
+        assert!(console.is_empty());
+    }
+
+    // A promise can reject with anything. Chrome reports the value itself,
+    // not an Error made from it; these are its remote objects for the same
+    // rejections. A page that replaces window.dispatchEvent does not get to
+    // hide a rejection either.
+    #[tokio::test]
+    async fn rejections_with_values_that_are_not_errors_report_the_value() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.set_runtime_events_enabled(true);
+        rt.evaluate(r#"(() => {
+            window.dispatchEvent = () => {};
+            Promise.reject('foo');
+            Promise.reject();
+            Promise.reject(42);
+            Promise.reject({ a: 1 });
+            Promise.reject(null);
+            Promise.reject(false);
+            Promise.reject(new DOMException('gone', 'AbortError'));
+            return true;
+        })()"#).unwrap();
+        rt.run_event_loop().await.unwrap();
+        let reported: Vec<_> = rt.take_pending_runtime_events().into_iter()
+            .filter_map(|event| match event {
+                RuntimeEvent::Exception(error) => Some((error.in_promise, error.thrown_value)),
+                _ => None,
+            }).collect();
+        assert!(reported.iter().all(|(in_promise, _)| *in_promise));
+        let values: Vec<_> = reported.into_iter().map(|(_, value)| value).collect();
+        assert_eq!(values, [
+            Some(serde_json::json!({"type": "string", "value": "foo"})),
+            Some(serde_json::json!({"type": "undefined"})),
+            Some(serde_json::json!({"type": "number", "value": 42.0, "description": "42"})),
+            Some(serde_json::json!({"type": "object", "className": "Object", "description": "Object"})),
+            Some(serde_json::json!({"type": "object", "subtype": "null", "value": null})),
+            Some(serde_json::json!({"type": "boolean", "value": false})),
+            // A DOMException is described as the error it is.
+            None,
+        ]);
+    }
+
+    // With no listener at all the built-in handler must not swallow the report.
+    #[tokio::test]
+    async fn an_unhandled_rejection_is_reported_with_no_listener() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.set_runtime_events_enabled(true);
+        rt.evaluate("(() => { Promise.reject(new Error('nobody listens')); return true; })()").unwrap();
+        rt.run_event_loop().await.unwrap();
+        let exceptions: Vec<_> = rt.take_pending_runtime_events().into_iter()
+            .filter_map(|event| match event {
+                RuntimeEvent::Exception(error) => Some(error),
+                _ => None,
+            }).collect();
+        assert_eq!(exceptions.len(), 1);
+        assert!(exceptions[0].in_promise);
+        assert!(exceptions[0].description.contains("nobody listens"));
+        // The built-in handler still cancels an event a page dispatches itself.
+        assert_eq!(rt.evaluate(r#"(() => {
+            const event = new PromiseRejectionEvent('unhandledrejection', { promise: Promise.resolve(), reason: 1, cancelable: true });
+            return dispatchEvent(event);
+        })()"#).unwrap(), serde_json::json!(false));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn scheduler_post_task_observes_priority_fifo_and_task_boundaries() {
         let mut rt = setup_runtime("<html><body></body></html>");

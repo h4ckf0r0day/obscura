@@ -1070,19 +1070,19 @@ pub(crate) fn drain_runtime_events(ctx: &mut CdpContext) {
                             "timestamp": event.timestamp,
                             "exceptionDetails": {
                                 "exceptionId": event.exception_id,
-                                "text": "Uncaught",
+                                "text": if event.in_promise { "Uncaught (in promise)" } else { "Uncaught" },
                                 "lineNumber": event.line_number,
                                 "columnNumber": event.column_number,
                                 "scriptId": "",
                                 "url": event.url,
                                 "stackTrace": { "callFrames": event.stack_trace },
                                 "executionContextId": execution_context_id,
-                                "exception": {
+                                "exception": event.thrown_value.clone().unwrap_or_else(|| json!({
                                     "type": "object",
                                     "subtype": "error",
                                     "className": event.name,
                                     "description": event.description,
-                                },
+                                })),
                             },
                         }),
                     ),

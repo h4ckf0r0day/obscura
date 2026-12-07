@@ -134,7 +134,13 @@ Object.defineProperty(globalThis, "__obscura_binding_called", {
 globalThis.__obscura_errors = [];
 
 globalThis.addEventListener = globalThis.addEventListener || function(){};
-globalThis.onunhandledrejection = function(e) { if (e?.preventDefault) e.preventDefault(); };
+// The built-in handler cancels the event. While a rejection is being
+// delivered it stands aside, so that whether the event ends up cancelled says
+// what the page's own handlers decided, and an uncancelled one is reported.
+let _unhandledRejectionDelivery = false;
+globalThis.onunhandledrejection = function(e) {
+  if (!_unhandledRejectionDelivery && e?.preventDefault) e.preventDefault();
+};
 
 globalThis.onerror = function(msg, src, line, col, error) {
   globalThis.__obscura_errors.push({msg: String(msg), src: String(src||""), line, error: String(error||"")});
@@ -12559,7 +12565,17 @@ __obscuraCore.setUnhandledPromiseRejectionHandler((promise, reason) => {
     reason,
     cancelable: true,
   });
-  globalThis.dispatchEvent(event);
+  let uncancelled;
+  _unhandledRejectionDelivery = true;
+  // Dispatched internally, as an uncaught error is: a page that replaces
+  // window.dispatchEvent neither sees nor decides this.
+  try { uncancelled = _eventTargetDispatch(globalThis, event); }
+  finally { _unhandledRejectionDelivery = false; }
+  // A rejection no handler took and no listener cancelled is reported the way
+  // an uncaught exception is, as Chrome reports it: "Uncaught (in promise)".
+  if (uncancelled) {
+    __obscuraCore.ops.op_report_unhandled_rejection(reason, globalThis.__obscura_frameId || 0);
+  }
   // Browsers report an unhandled rejection without terminating the page's
   // event loop. Returning true tells deno_core that the host delivered it.
   return true;

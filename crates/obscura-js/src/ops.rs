@@ -1020,6 +1020,12 @@ pub struct RuntimeExceptionEvent {
     pub column_number: i64,
     pub stack_trace: Vec<serde_json::Value>,
     pub timestamp: f64,
+    /// The value a promise rejected with and nothing handled, as opposed to
+    /// an exception that escaped a task.
+    pub in_promise: bool,
+    /// The thrown value as a CDP remote object when it is not an Error: a
+    /// promise can reject with a string, a number, a plain object or nothing.
+    pub thrown_value: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -4185,6 +4191,16 @@ pub(crate) fn record_uncaught_exception(
     error: &deno_core::error::JsError,
     fallback_url: &str,
 ) {
+    record_exception(state, error, fallback_url, false, None);
+}
+
+fn record_exception(
+    state: &mut ObscuraState,
+    error: &deno_core::error::JsError,
+    fallback_url: &str,
+    in_promise: bool,
+    thrown_value: Option<serde_json::Value>,
+) {
     if !state.runtime_events_enabled {
         return;
     }
@@ -4221,7 +4237,61 @@ pub(crate) fn record_uncaught_exception(
         column_number,
         stack_trace,
         timestamp,
+        in_promise,
+        thrown_value,
     }));
+}
+
+/// The CDP remote object for a rejection reason that is not an Error, as
+/// Chrome describes it. `None` for an Error, which the caller describes from
+/// its name and stack.
+fn non_error_remote_object<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    value: v8::Local<'s, v8::Value>,
+) -> Option<serde_json::Value> {
+    use serde_json::json;
+    if value.is_native_error() {
+        return None;
+    }
+    Some(if value.is_undefined() {
+        json!({"type": "undefined"})
+    } else if value.is_null() {
+        json!({"type": "object", "subtype": "null", "value": null})
+    } else if value.is_string() {
+        json!({"type": "string", "value": value.to_rust_string_lossy(scope)})
+    } else if value.is_boolean() {
+        json!({"type": "boolean", "value": value.is_true()})
+    } else if value.is_number() {
+        let text = value.to_rust_string_lossy(scope);
+        match value.number_value(scope).filter(|number| number.is_finite() && !(*number == 0.0 && number.is_sign_negative())) {
+            Some(number) => json!({"type": "number", "value": number, "description": text}),
+            // NaN, the infinities and -0 have no JSON form.
+            None => json!({"type": "number", "unserializableValue": text, "description": text}),
+        }
+    } else if value.is_big_int() {
+        let text = format!("{}n", value.to_rust_string_lossy(scope));
+        json!({"type": "bigint", "unserializableValue": text, "description": text})
+    } else if value.is_symbol() {
+        let description = v8::Local::<v8::Symbol>::try_from(value).ok()
+            .map(|symbol| symbol.description(scope).to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        json!({"type": "symbol", "description": format!("Symbol({description})")})
+    } else if value.is_function() {
+        json!({"type": "function", "className": "Function", "description": value.to_rust_string_lossy(scope)})
+    } else {
+        // An object that is not an Error. An object with an Error-like shape
+        // (a DOMException, say) keeps the error description.
+        let object = value.to_object(scope)?;
+        let name_key = v8::String::new(scope, "name")?;
+        let stack_key = v8::String::new(scope, "stack")?;
+        let has_stack = object.get(scope, stack_key.into()).is_some_and(|stack| stack.is_string());
+        let has_name = object.get(scope, name_key.into()).is_some_and(|name| name.is_string());
+        if has_stack && has_name {
+            return None;
+        }
+        let class_name = object.get_constructor_name().to_rust_string_lossy(scope);
+        json!({"type": "object", "className": class_name, "description": class_name})
+    })
 }
 
 #[op2(nofast)]
@@ -4239,6 +4309,27 @@ fn op_report_browser_exception<'s, 'i>(
     let error = deno_core::error::JsError::from_v8_exception(scope, error);
     if let Ok(mut page) = owner.try_borrow_mut() {
         record_uncaught_exception(&mut page, &error, &url);
+    };
+}
+
+/// `op_report_browser_exception` for the reason of a promise rejection that no
+/// handler took and no `unhandledrejection` listener cancelled.
+#[op2(nofast)]
+fn op_report_unhandled_rejection<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &OpState,
+    reason: v8::Local<'s, v8::Value>,
+    frame_id: u32,
+) {
+    let Some(owner) = posted_task_owner(state, frame_id) else { return; };
+    let Ok(page) = owner.try_borrow() else { return; };
+    if !page.runtime_events_enabled { return; }
+    let url = page.url.clone();
+    drop(page);
+    let thrown_value = non_error_remote_object(scope, reason);
+    let error = deno_core::error::JsError::from_v8_exception(scope, reason);
+    if let Ok(mut page) = owner.try_borrow_mut() {
+        record_exception(&mut page, &error, &url, true, thrown_value);
     };
 }
 
@@ -9400,6 +9491,7 @@ pub fn build_extension() -> Extension {
         op_runtime_events_enabled(),
         op_console_msg(),
         op_report_browser_exception(),
+        op_report_unhandled_rejection(),
         op_fetch_url(),
         op_fetch_cancel_handle(),
         op_abort_signal_state(),
