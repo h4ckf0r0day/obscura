@@ -140,8 +140,14 @@ async fn dom_request_node_pushes_ancestors_once_to_the_requesting_session() {
     ok(&mut ctx, &session, "getDocument", json!({"depth":-1})).await;
     let inserted = object(&mut ctx, &session,
         "document.querySelector('main').appendChild(document.createElement('button'))");
-    assert!(call(&mut ctx, &session, "requestNode", json!({"objectId":inserted})).await.error.is_some(),
-        "without mutation events, do not return a frontend ID that was never published");
+    // There are no mutation events to have announced the new node, so its
+    // parent's children are sent again before its frontend ID is returned.
+    ctx.pending_events.clear();
+    let published = ok(&mut ctx, &session, "requestNode", json!({"objectId":inserted})).await["nodeId"].clone();
+    assert_ne!(published, 0);
+    assert!(ctx.pending_events.iter().any(|event| event.method == "DOM.setChildNodes"
+        && event.params["nodes"].as_array().unwrap().iter().any(|child| child["nodeId"] == published)),
+        "do not return a frontend ID that was never published");
 }
 
 #[tokio::test(flavor = "current_thread")]
