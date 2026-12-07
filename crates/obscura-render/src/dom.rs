@@ -4668,7 +4668,7 @@ impl NonGeometricStyleCache {
         cache: &crate::css::StylesheetCache,
     ) -> Option<Self> {
         let sources = document_stylesheet_sources(tree, viewport, media_type);
-        let sheet = cache.get(&sources, viewport, media_type)?;
+        let sheet = cache.get(tree, &sources, viewport, media_type)?;
         Some(Self::from_sheet(tree, viewport, sheet))
     }
 
@@ -4834,7 +4834,7 @@ pub fn accessibility_visibility_without_layout(
     cache: &crate::css::StylesheetCache,
 ) -> Option<bool> {
     let sources = document_stylesheet_sources(tree, viewport, media_type);
-    let sheet = cache.get(&sources, viewport, media_type).unwrap_or_else(|| std::sync::Arc::new(
+    let sheet = cache.get(tree, &sources, viewport, media_type).unwrap_or_else(|| std::sync::Arc::new(
         crate::css::Stylesheet::parse_for_viewport_and_media(tree, &sources, viewport, media_type),
     ));
     let mut cascade = NonGeometricStyleCache::from_sheet(tree, viewport, sheet);
@@ -4858,7 +4858,7 @@ pub fn accessibility_styles_without_layout(
     let sources = document_stylesheet_sources(tree, viewport, media_type);
     // This document-wide read checks every animation owner before returning.
     // Keep ordinary CSSOM cold-read behavior and retained-layout keys unchanged.
-    let sheet = cache.get(&sources, viewport, media_type).unwrap_or_else(|| std::sync::Arc::new(
+    let sheet = cache.get(tree, &sources, viewport, media_type).unwrap_or_else(|| std::sync::Arc::new(
         crate::css::Stylesheet::parse_for_viewport_and_media(tree, &sources, viewport, media_type),
     ));
     let mut cascade = NonGeometricStyleCache::from_sheet(tree, viewport, sheet);
@@ -18843,6 +18843,30 @@ mod tests {
                 new_value: Some("active".into()),
             })],
         ));
+    }
+
+    #[test]
+    fn quirks_stylesheet_class_and_id_selectors_match_ascii_case_insensitively() {
+        let cases = [
+            (".ACTIVE", "<div id=target class=active></div>", "target"),
+            ("#ACTIVE", "<div id=active></div>", "active"),
+            (".ACTIVE div", "<section class=active><div id=target></div></section>", "target"),
+            ("#ACTIVE div", "<section id=active><div id=target></div></section>", "target"),
+        ];
+        for doctype in ["", "<!doctype html>"] {
+            for (selector, html, target_id) in cases {
+                let tree = parse_html(&format!(
+                    "{doctype}<style>div {{ width: 80px }} {selector} {{ width: 160px }}</style>{html}"
+                ));
+                let target = tree.get_element_by_id(target_id).unwrap();
+                let layout = layout_dom(&tree, (500.0, 300.0));
+                assert_eq!(
+                    layout.rects[&target].width,
+                    if doctype.is_empty() { 160.0 } else { 80.0 },
+                    "selector={selector} quirks={}", doctype.is_empty()
+                );
+            }
+        }
     }
 
     #[test]
