@@ -6755,8 +6755,41 @@ fn layout_dom_once(
                 content_width += intrinsic_content
                     .map(|content| content.atomic_width)
                     .unwrap_or(0.0);
-                let pseudo_width = |pseudo: Option<&crate::LayoutStyle>| {
-                    let Some(pseudo) = pseudo else { return 0.0 };
+                // Generated text (an icon-font glyph such as a dropdown
+                // chevron) is in-flow content of the button like its label.
+                // Measure it in the pseudo-element's own font when it has a
+                // box style, and skip it when the pseudo is out of flow.
+                let generated_text_width =
+                    |text: Option<&str>, pseudo: Option<&crate::LayoutStyle>| {
+                        let Some(text) = text.filter(|text| !text.is_empty()) else {
+                            return 0.0;
+                        };
+                        let text_style = pseudo.unwrap_or(&*style);
+                        if matches!(
+                            text_style.position,
+                            Some(taffy::Position::Absolute)
+                        ) {
+                            return 0.0;
+                        }
+                        text_width(
+                            text,
+                            text_style.font_size.unwrap_or(font_size).max(1.0),
+                            crate::style::used_font_weight(text_style) >= 600,
+                            text_style.font_family.as_deref(),
+                            text_style.letter_spacing.unwrap_or(0.0),
+                            text_style.word_spacing.unwrap_or(0.0),
+                        )
+                    };
+                let before_text = generated_text_width(
+                    style.before_content.as_deref(),
+                    style.before_pseudo.as_deref(),
+                );
+                let after_text = generated_text_width(
+                    style.after_content.as_deref(),
+                    style.after_pseudo.as_deref(),
+                );
+                let pseudo_width = |pseudo: Option<&crate::LayoutStyle>, text: f32| {
+                    let Some(pseudo) = pseudo else { return text };
                     let content = match pseudo.width {
                         crate::Dimension::Px(px) => px.max(0.0),
                         crate::Dimension::Em(value) | crate::Dimension::Rem(value) => {
@@ -6766,7 +6799,7 @@ fn layout_dom_once(
                         _ if pseudo.mask_image.is_some() || pseudo.background_image.is_some() => {
                             font_size
                         }
-                        _ => 0.0,
+                        _ => text,
                     };
                     let horizontal_edges = pseudo.padding.left
                         + pseudo.padding.right
@@ -6779,8 +6812,8 @@ fn layout_dom_once(
                     };
                     border_box + pseudo.margin.left.max(0.0) + pseudo.margin.right.max(0.0)
                 };
-                let before = pseudo_width(style.before_pseudo.as_deref());
-                let after = pseudo_width(style.after_pseudo.as_deref());
+                let before = pseudo_width(style.before_pseudo.as_deref(), before_text);
+                let after = pseudo_width(style.after_pseudo.as_deref(), after_text);
                 let extra_parts = usize::from(before > 0.0) + usize::from(after > 0.0);
                 content_width += before + after;
                 if extra_parts > 0 && !label.is_empty() {
@@ -16781,6 +16814,41 @@ mod tests {
             rect("inline"),
             rect("inline-plain")
         );
+    }
+
+    #[test]
+    fn native_button_intrinsic_width_counts_generated_text() {
+        let tree = parse_html(
+            r#"<style>
+                html,body{margin:0}
+                button{font-size:15px;padding:0 5px;border:0}
+                .icon::after{content:"XXXX";display:inline-block;margin-left:5px}
+                .text::before{content:"XXXX"}
+                .abs{position:relative}
+                .abs::after{content:"XXXX";position:absolute}
+              </style>
+              <div><button id="icon" class="icon"></button></div>
+              <div><button id="text" class="text"></button></div>
+              <div><button id="text-ref">XXXX</button></div>
+              <div><button id="abs" class="abs"></button></div>
+              <div><button id="empty"></button></div>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        let width = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()].width;
+
+        assert!(width("text-ref") > width("empty") + 20.0, "{}", width("text-ref"));
+        // The inline-block icon adds its text and its 5px margin.
+        for (id, expected) in [
+            ("icon", width("text-ref") + 5.0),
+            ("text", width("text-ref")),
+            ("abs", width("empty")),
+        ] {
+            assert!(
+                (width(id) - expected).abs() < 0.1,
+                "{id} {} must be {expected}",
+                width(id)
+            );
+        }
     }
 
     #[test]
