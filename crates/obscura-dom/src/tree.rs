@@ -269,6 +269,7 @@ impl FormOwnershipKey {
 
 pub struct DomTree {
     inner: RefCell<DomTreeInner>,
+    mutation_generation: Cell<u64>,
     form_id_cache: RefCell<HashMap<NodeId, HashMap<String, NodeId>>>,
     form_controls_cache: RefCell<HashMap<NodeId, Vec<NodeId>>>,
     form_cache_generation: Arc<AtomicU64>,
@@ -352,6 +353,7 @@ impl DomTree {
         };
         DomTree {
             parser_depth_cache: Cell::new(None),
+            mutation_generation: Cell::new(0),
             form_id_cache: RefCell::new(HashMap::new()),
             form_controls_cache: RefCell::new(HashMap::new()),
             form_cache_generation: Arc::new(AtomicU64::new(0)),
@@ -381,13 +383,24 @@ impl DomTree {
         self.inner.borrow().document
     }
 
+    /// Includes native edits that do not pass through JavaScript DOM ops.
+    pub fn mutation_generation(&self) -> u64 {
+        self.mutation_generation.get()
+    }
+
+    fn borrow_inner_mut(&self) -> std::cell::RefMut<'_, DomTreeInner> {
+        let inner = self.inner.borrow_mut();
+        self.mutation_generation.set(self.mutation_generation.get().wrapping_add(1));
+        inner
+    }
+
     pub fn replace_external_stylesheet(
         &self,
         owner: NodeId,
         source: String,
         origin_clean: bool,
     ) -> bool {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         if inner
             .nodes
             .get(owner.index())
@@ -414,7 +427,7 @@ impl DomTree {
         source: String,
         origin_clean: bool,
     ) -> bool {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         if inner
             .nodes
             .get(owner.index())
@@ -438,7 +451,7 @@ impl DomTree {
     }
 
     pub fn remove_external_stylesheet(&self, owner: NodeId) -> bool {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         let removed = inner.external_stylesheets.remove(&owner).is_some();
         if removed {
             inner.external_stylesheet_generation = inner.external_stylesheet_generation.wrapping_add(1);
@@ -459,7 +472,7 @@ impl DomTree {
         &self, owner: NodeId, index: usize, delete_count: usize,
         rules: Vec<String>, reset: bool,
     ) -> bool {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         let Some(element) = inner.nodes.get(owner.index()).and_then(Option::as_ref)
             .and_then(Node::as_element) else { return false };
         if element.local.as_ref() != "style" { return false; }
@@ -479,7 +492,7 @@ impl DomTree {
     }
 
     pub fn clear_cssom_stylesheet(&self, owner: NodeId) -> bool {
-        Self::clear_cssom_stylesheet_inner(&mut self.inner.borrow_mut(), owner)
+        Self::clear_cssom_stylesheet_inner(&mut self.borrow_inner_mut(), owner)
     }
 
     fn clear_cssom_stylesheet_inner(inner: &mut DomTreeInner, owner: NodeId) -> bool {
@@ -546,7 +559,7 @@ impl DomTree {
     }
 
     pub fn set_hovered(&self, node: Option<NodeId>) -> bool {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         if inner.hovered == node {
             return false;
         }
@@ -569,7 +582,7 @@ impl DomTree {
     }
 
     pub fn set_focused(&self, node: Option<NodeId>) -> bool {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         let node = node.filter(|id| inner.nodes.get(id.index())
             .and_then(Option::as_ref).is_some_and(|node| node.connected));
         if inner.focused == node { return false; }
@@ -590,7 +603,7 @@ impl DomTree {
     }
 
     pub fn update_form_control_state(&self, node: NodeId, update: impl FnOnce(&mut FormControlState)) {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         if inner.nodes.get(node.index()).is_some_and(|entry| entry.as_ref().is_some_and(Node::is_element)) {
             update(inner.form_controls.entry(node).or_default());
         }
@@ -598,7 +611,7 @@ impl DomTree {
 
     /// Record whether the document was parsed in (full) quirks mode.
     pub fn set_quirks(&self, quirks: bool) {
-        self.inner.borrow_mut().quirks = quirks;
+        self.borrow_inner_mut().quirks = quirks;
     }
 
     /// Whether the document is in (full) quirks mode, in which CSS class and id
@@ -625,7 +638,7 @@ impl DomTree {
     }
 
     pub fn mark_document_incomplete(&self, incomplete: bool) {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         if incomplete {
             inner.node_generations.get_or_insert_with(|| Box::new(NodeAllocationGenerations::default()))
                 .incomplete_document = true;
@@ -635,13 +648,13 @@ impl DomTree {
     }
 
     pub(crate) fn mark_parser_script_started(&self, node: NodeId) {
-        self.inner.borrow_mut().node_generations
+        self.borrow_inner_mut().node_generations
             .get_or_insert_with(|| Box::new(NodeAllocationGenerations::default()))
             .parser_started_scripts.insert(node);
     }
 
     pub(crate) fn set_allow_declarative_shadow_roots(&self, allow: bool) {
-        self.inner.borrow_mut().allow_declarative_shadow_roots = allow;
+        self.borrow_inner_mut().allow_declarative_shadow_roots = allow;
     }
 
     pub(crate) fn allows_declarative_shadow_roots(&self) -> bool {
@@ -695,7 +708,7 @@ impl DomTree {
         root: NodeId,
         mode: ShadowRootMode,
     ) -> Result<(), AttachShadowError> {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         let host_is_element = inner
             .nodes
             .get(host.index())
@@ -951,7 +964,7 @@ impl DomTree {
     }
 
     pub fn new_node(&self, data: NodeData) -> NodeId {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         let id = if let Some(slot) = inner.free_list.pop() {
             let generations = inner.node_generations
                 .get_or_insert_with(|| Box::new(NodeAllocationGenerations::default()));
@@ -1028,7 +1041,7 @@ impl DomTree {
             || !self.form_cache_observers.borrow().is_empty()
             || !self.form_id_cache.borrow().is_empty()
             || !self.form_controls_cache.borrow().is_empty();
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         if inner.nodes.get(id.index()).and_then(Option::as_ref)
             .is_some_and(|node| matches!(node.data, NodeData::Text { .. })) {
             Self::invalidate_cssom_source(&mut inner, id);
@@ -1110,7 +1123,7 @@ impl DomTree {
         };
         self.detach_for_reparent(child_id, child_connected && !parent_connected);
 
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         Self::invalidate_cssom_source(&mut inner, parent_id);
 
         let old_last = inner.nodes.get(parent_id.index())
@@ -1200,7 +1213,7 @@ impl DomTree {
                 .and_then(|n| n.prev_sibling)
         };
 
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
 
         if let Some(Some(node)) = inner.nodes.get_mut(new_sibling_id.index()) {
             node.parent = Some(parent_id);
@@ -1232,7 +1245,7 @@ impl DomTree {
     fn detach_for_reparent(&self, node_id: NodeId, disconnect: bool) {
         self.parser_depth_cache.set(None);
         self.invalidate_form_caches();
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
 
         // The document and registered ShadowRoots have no ordinary parent and
         // cannot be detached through light-tree mutation APIs.
@@ -1321,7 +1334,7 @@ impl DomTree {
 
         self.detach(node_id);
 
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         for id_str in &ids_to_remove {
             inner.id_index.remove(id_str);
         }
@@ -1333,7 +1346,7 @@ impl DomTree {
             return;
         }
         self.detach(node_id);
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
 
         let mut ids_to_remove = Vec::new();
         for &id in &nodes_to_remove {
@@ -1645,7 +1658,7 @@ impl DomTree {
     pub fn set_parser_form_owner(&self, control: NodeId, form: NodeId, parent: NodeId) {
         if self.is_inclusive_ancestor(form, parent) { return; }
         self.invalidate_form_caches();
-        self.inner.borrow_mut().parser_form_owners.insert(control, form);
+        self.borrow_inner_mut().parser_form_owners.insert(control, form);
     }
 
     /// Resolve explicit, parser and ancestor ownership within one ordinary tree.
@@ -2065,7 +2078,7 @@ impl DomTree {
         // Borrow released above: `new_node` takes its own mutable borrow.
         // Matches what the tree sink allocates for a parsed template.
         let contents = self.new_node(NodeData::Document);
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         if let Some(Some(node)) = inner.nodes.get_mut(node_id.index()) {
             if let NodeData::Element { template_contents, .. } = &mut node.data {
                 *template_contents = Some(contents);
@@ -2157,7 +2170,7 @@ impl DomTree {
                     .and_then(|n| n.last_child)
             };
             if let Some(last_child_id) = last_child_id {
-                let mut inner = self.inner.borrow_mut();
+                let mut inner = self.borrow_inner_mut();
                 if let Some(Some(node)) = inner.nodes.get_mut(last_child_id.index()) {
                     if let NodeData::Text { contents } = &mut node.data {
                         contents.push_str(text);
@@ -2333,7 +2346,7 @@ impl DomTree {
             if let Some(src_contents) = src_contents {
                 let dest_contents = self.new_node(NodeData::Document);
                 {
-                    let mut inner = self.inner.borrow_mut();
+                    let mut inner = self.borrow_inner_mut();
                     if let Some(Some(node)) = inner.nodes.get_mut(new_id.index()) {
                         if let NodeData::Element { template_contents, .. } = &mut node.data {
                             *template_contents = Some(dest_contents);
@@ -2371,7 +2384,7 @@ impl DomTree {
     }
 
     pub fn update_id_index(&self, node_id: NodeId, old_id: Option<&str>, new_id: Option<&str>) {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         if let Some(old) = old_id {
             inner.id_index.remove(old);
         }

@@ -6364,6 +6364,21 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[test]
+    fn inner_text_cache_tracks_native_dom_mutations_across_tasks() {
+        let mut rt = setup_runtime("<!doctype html><style>.hide{display:none}</style><div id=host><span id=child>visible</span></div>");
+        assert_eq!(rt.evaluate("document.getElementById('host').innerText").unwrap(), serde_json::json!("visible"));
+        let generation = rt.state.borrow().activity_generation;
+        let child = rt.with_dom(|dom| dom.get_element_by_id("child").unwrap()).unwrap();
+        rt.with_dom(|dom| dom.with_node_mut(child, |node| node.set_attribute("class", "hide".into()))).unwrap();
+        assert_eq!(rt.state.borrow().activity_generation, generation,
+            "this edit bypasses the JavaScript activity counter");
+        assert_eq!(rt.evaluate("document.getElementById('host').innerText").unwrap(), serde_json::json!(""));
+        rt.with_dom(|dom| dom.with_node_mut(child, |node| node.set_attribute("class", "".into()))).unwrap();
+        assert_eq!(rt.evaluate("document.getElementById('host').innerText").unwrap(), serde_json::json!("visible"));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
     fn static_accessibility_visibility_does_not_allocate_geometry() {
         let rt = setup_runtime("<!doctype html><style>.gone{display:none}.hidden{visibility:hidden}.shown{visibility:visible}</style><div class=gone id=gone>hidden</div><div class=hidden id=hidden><span class=shown id=shown>visible</span></div>");
         let styles = rt.accessibility_styles();

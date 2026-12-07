@@ -9932,8 +9932,6 @@ pub(crate) fn sample_live_document_animations(state: &mut ObscuraState) {
 
 pub(crate) fn begin_animation_task(state: &mut ObscuraState) {
     state.animation_task_generation = state.animation_task_generation.wrapping_add(1);
-    #[cfg(feature = "render")]
-    { state.style_query_cache = None; }
 }
 
 #[op2(fast)]
@@ -10812,9 +10810,10 @@ fn op_intersection_observer_measurements(state: &OpState, #[string] nids_json: S
 /// the ancestor cascade while leaving layout damage pending for geometry/paint.
 #[cfg(feature = "render")]
 pub(crate) struct StyleQueryCache {
-    task_generation: u64,
     activity_generation: u64,
+    mutation_generation: u64,
     stylesheet_generation: u64,
+    base_url: Option<String>,
     viewport: (f32, f32),
     media: obscura_render::CssMediaType,
     cascade: obscura_render::dom::NonGeometricStyleCache,
@@ -10841,10 +10840,12 @@ fn take_cascade_style_cache(
     }
     let cached = gs.style_query_cache.take();
     let stylesheet_generation = gs.dom.as_ref().map_or(0, |dom| dom.external_stylesheet_generation());
+    let mutation_generation = gs.dom.as_ref().map_or(0, |dom| dom.mutation_generation());
     if cached.as_ref().is_some_and(|cache| {
-        cache.task_generation == gs.animation_task_generation
-            && cache.activity_generation == gs.activity_generation
+        cache.activity_generation == gs.activity_generation
+            && cache.mutation_generation == mutation_generation
             && cache.stylesheet_generation == stylesheet_generation
+            && cache.base_url.as_deref() == base_url
             && cache.viewport == gs.viewport && cache.media == gs.render_media
     }) {
         return cached;
@@ -10875,9 +10876,9 @@ fn take_cascade_style_cache(
         }
     };
     cascade.map(|cascade| StyleQueryCache {
-        task_generation: gs.animation_task_generation,
         activity_generation: gs.activity_generation,
-        stylesheet_generation, viewport: gs.viewport, media: gs.render_media, cascade,
+        mutation_generation, stylesheet_generation, base_url: base_url.map(str::to_owned),
+        viewport: gs.viewport, media: gs.render_media, cascade,
     })
 }
 
@@ -10920,6 +10921,12 @@ fn cascade_only_style(
 #[op2]
 #[string]
 fn op_inner_text(state: &OpState, nid: u32, frame_id: u32) -> Option<String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner_text_impl(state, nid, frame_id)))
+        .ok().flatten()
+}
+
+#[cfg(feature = "render")]
+fn inner_text_impl(state: &OpState, nid: u32, frame_id: u32) -> Option<String> {
     /// An element whose children are being visited.
     struct Open {
         visible: bool,
@@ -10940,7 +10947,6 @@ fn op_inner_text(state: &OpState, nid: u32, frame_id: u32) -> Option<String> {
         let _ = ensure_prepared_render_with_base_url(&mut gs, base_url);
     }
     let mut text = InnerText::default();
-    let cold = cascade.is_some() && gs.prepared_render.is_none();
     let mut complete = || {
         let dom = gs.dom.as_ref()?;
         let prepared = gs.prepared_render.as_ref();
@@ -11002,13 +11008,7 @@ fn op_inner_text(state: &OpState, nid: u32, frame_id: u32) -> Option<String> {
         }
         Some(())
     };
-    // As in `cascade_only_style`: a cold walk parses and resolves inside a V8
-    // op, and a cache that panicked part-way is dropped.
-    let complete = if cold {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(complete)).ok()?
-    } else {
-        complete()
-    };
+    let complete = complete();
     if let Some(cache) = cascade {
         gs.style_query_cache = Some(cache);
     }

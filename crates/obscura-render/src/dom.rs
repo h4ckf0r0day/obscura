@@ -4639,8 +4639,8 @@ pub fn computed_style_without_layout(
     NonGeometricStyleCache::new(tree, viewport, media_type, cache)?.resolve(tree, id, property)
 }
 
-/// Ancestor cascade shared by non-geometric reads in one unchanged JS task.
-/// The owner must discard it on document, style, viewport or media changes.
+/// Ancestor cascade shared by non-geometric reads while document, style,
+/// viewport and media state remain unchanged.
 #[cfg(feature = "paint")]
 pub struct NonGeometricStyleCache {
     sheet: std::sync::Arc<crate::css::Stylesheet>,
