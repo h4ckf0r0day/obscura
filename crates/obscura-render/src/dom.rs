@@ -6991,11 +6991,19 @@ fn layout_dom_once(
 
         // In an auto-height column flex container, a zero flex basis still
         // participates in intrinsic main-size calculation through the item's
-        // automatic minimum size. Taffy otherwise treats `flex: 1 1` plus
-        // overflow:auto as an unconditional zero contribution, collapsing the
-        // entire ancestor chain even when the item contains many lines. Use
-        // an auto basis for this indefinite-size phase; definite-height flex
-        // containers keep the authored zero basis and normal free-space math.
+        // content contribution (CSS Flexbox §9.9.3: the intrinsic main size of
+        // the container is the largest max-content contribution of its items,
+        // and `flex-basis: 0` does not reduce that contribution). Taffy
+        // otherwise treats `flex: 1 1` plus overflow:auto as an unconditional
+        // zero contribution, collapsing the entire ancestor chain even when
+        // the item contains many lines. Use an auto basis for this
+        // indefinite-size phase; definite-height flex containers keep the
+        // authored zero basis and normal free-space math.
+        //
+        // A definite `min-height` on the item must not disable this: it only
+        // floors the item's contribution, so the content still sizes the
+        // ancestor chain (scrolling table bodies rely on exactly this shape:
+        // `flex: 1; overflow: hidden; min-height: <rows>px`).
         let intrinsic_column_flex_parents: Vec<NodeId> = styles
             .iter()
             .filter(|(_, style)| {
@@ -7016,10 +7024,7 @@ fn layout_dom_once(
                         if value == 0.0
                 ) || style.flex_basis_calc.as_ref()
                     .is_some_and(|calc| calc.fixed_flex_basis() == Some(0.0));
-                if zero_basis
-                    && style.height == crate::Dimension::Auto
-                    && style.min_height == crate::Dimension::Auto
-                {
+                if zero_basis && style.height == crate::Dimension::Auto {
                     style.flex_basis = crate::Dimension::Auto;
                     style.flex_basis_calc = None;
                 }
