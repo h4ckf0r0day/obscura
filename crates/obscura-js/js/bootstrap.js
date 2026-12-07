@@ -9054,10 +9054,15 @@ function _formDataToMultipart(fd) {
 // Coerce a fetch()/XHR body into the bytes op_fetch_url expects, attaching a
 // Content-Type header for body types that need one (FormData, URLSearchParams).
 function _serializeBody(initBody, headers, synthesizeContentType = true) {
-  if (initBody == null || initBody === '') return new Uint8Array(0);
+  if (initBody == null) return new Uint8Array(0);
   if (initBody instanceof FormData) {
     const mp = _formDataToMultipart(initBody);
-    if (synthesizeContentType) headers['Content-Type'] = 'multipart/form-data; boundary=' + mp.boundary;
+    // A Content-Type the caller or the Request already carries wins, as it
+    // does for the other body types. Writing a second one under another
+    // spelling would put two headers on the wire.
+    if (synthesizeContentType && !Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) {
+      headers['Content-Type'] = 'multipart/form-data; boundary=' + mp.boundary;
+    }
     return mp.body;
   }
   if (initBody instanceof URLSearchParams) {
@@ -9078,7 +9083,97 @@ function _serializeBody(initBody, headers, synthesizeContentType = true) {
   if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(initBody) && initBody.buffer instanceof ArrayBuffer) {
     return new Uint8Array(initBody.buffer, initBody.byteOffset, initBody.byteLength);
   }
+  // Everything else is sent as a string, and a string body implies its type.
+  // A stream is not a string body, so it implies none.
+  const isStream = typeof ReadableStream === 'function' && initBody instanceof ReadableStream;
+  if (synthesizeContentType && !isStream && !Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) {
+    headers['Content-Type'] = 'text/plain;charset=UTF-8';
+  }
   return new TextEncoder().encode(typeof initBody === 'string' ? initBody : String(initBody));
+}
+
+// The bytes of a request's body, consumed: a second read is an error, as it
+// is for a stream. A request with no body reads as empty every time.
+function _readRequestBody(request, method) {
+  const state = _requestBodies.get(request);
+  if (!state) {
+    // A ReadableStream body is not extracted; keep the old string form.
+    return request.body == null ? new Uint8Array(0) : new TextEncoder().encode(String(request.body));
+  }
+  if (state.used) throw new TypeError("Failed to execute '" + method + "' on 'Request': body stream already read");
+  state.used = true;
+  return state.bytes;
+}
+
+// Passed by clone(), which copies a request's body without consuming it.
+const _cloningRequest = Symbol('clone');
+
+// What the Request constructor extracted from its body: the bytes, and
+// whether a reader has consumed them. Kept off the instance so that copying a
+// request's own properties never carries it along.
+const _requestBodies = new WeakMap();
+
+// The Fetch Standard's "extract a body" for the types a Request is built
+// from: the bytes to send and the Content-Type the body implies, if any.
+function _extractRequestBody(body) {
+  const implied = {};
+  let bytes = _serializeBody(body, implied, true);
+  // A buffer or a view is copied: the request holds the bytes as they were
+  // when it was constructed, whatever the caller does to the buffer later.
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) bytes = bytes.slice();
+  return { bytes, type: implied['Content-Type'] || null };
+}
+
+function _indexOfBytes(haystack, needle, from) {
+  outer: for (let i = from; i <= haystack.length - needle.length; i++) {
+    for (let j = 0; j < needle.length; j++) if (haystack[i + j] !== needle[j]) continue outer;
+    return i;
+  }
+  return -1;
+}
+
+// Parse a body as form data: the inverse of what a FormData or
+// URLSearchParams body serializes to. Rejects any other Content-Type.
+function _parseFormDataBody(bytes, contentType, owner) {
+  const fail = () => new TypeError("Failed to execute 'formData' on '" + owner + "': Invalid MIME type");
+  const type = String(contentType || '');
+  const essence = type.split(';')[0].trim().toLowerCase();
+  const form = new FormData();
+  if (essence === 'application/x-www-form-urlencoded') {
+    for (const [name, value] of new URLSearchParams(new TextDecoder().decode(bytes))) form.append(name, value);
+    return form;
+  }
+  const boundary = /;\s*boundary=(?:"([^"]*)"|([^;]*))/i.exec(type);
+  if (essence !== 'multipart/form-data' || !boundary) throw fail();
+  const encoder = new TextEncoder(), decoder = new TextDecoder();
+  const delimiter = encoder.encode('--' + (boundary[1] !== undefined ? boundary[1] : boundary[2].trim()));
+  const blankLine = encoder.encode('\r\n\r\n');
+  let at = _indexOfBytes(bytes, delimiter, 0);
+  if (at < 0) throw fail();
+  for (;;) {
+    at += delimiter.length;
+    // "--" after a delimiter closes the body.
+    if (bytes[at] === 45 && bytes[at + 1] === 45) break;
+    if (bytes[at] !== 13 || bytes[at + 1] !== 10) throw fail();
+    const headersEnd = _indexOfBytes(bytes, blankLine, at);
+    const next = _indexOfBytes(bytes, delimiter, headersEnd < 0 ? at : headersEnd);
+    if (headersEnd < 0 || next < 0) throw fail();
+    const headers = decoder.decode(bytes.subarray(at + 2, headersEnd));
+    // The value ends at the CRLF that precedes the next delimiter.
+    const value = bytes.subarray(headersEnd + 4, next - 2);
+    const disposition = /^content-disposition:\s*form-data;(.*)$/im.exec(headers);
+    const name = disposition && /[;\s]name="([^"]*)"/i.exec(' ' + disposition[1]);
+    if (!name) throw fail();
+    const filename = /[;\s]filename="([^"]*)"/i.exec(' ' + disposition[1]);
+    if (filename) {
+      const partType = /^content-type:\s*(.*)$/im.exec(headers);
+      form.append(name[1], new File([value.slice()], filename[1], { type: partType ? partType[1].trim() : '' }));
+    } else {
+      form.append(name[1], decoder.decode(value));
+    }
+    at = next;
+  }
+  return form;
 }
 
 const _requestHeaderGuards = new WeakSet();
@@ -9124,11 +9219,26 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
   const method = String(init.method || (request ? request.method : "GET")).toUpperCase();
   const headers = init.headers !== undefined ? init.headers : (request ? request.headers : undefined);
   const _h = _filterRequestHeaders(headers);
-  const inheritsRequestBody = init.body === undefined && request !== null;
-  const initBody = init.body !== undefined
+  // null and undefined both mean no body was given, so the Request's stays.
+  const inheritsRequestBody = init.body == null && request !== null;
+  const initBody = init.body != null
     ? init.body
     : (request ? request.body : undefined);
-  const body = _serializeBody(initBody, _h, !(inheritsRequestBody && init.headers !== undefined));
+  if (initBody != null && (method === 'GET' || method === 'HEAD')) {
+    throw new TypeError("Failed to execute 'fetch': Request with GET/HEAD method cannot have body.");
+  }
+  // A Request's body was extracted when it was constructed, and its headers
+  // already carry the Content-Type that goes with those bytes. Serializing
+  // it again would give a FormData body a second boundary.
+  const extractedBody = inheritsRequestBody ? _requestBodies.get(request) : undefined;
+  // Fetching a request consumes its body, like any other reader.
+  if (extractedBody) {
+    if (extractedBody.used) throw new TypeError("Failed to execute 'fetch': Cannot construct a Request with a Request object that has already been used.");
+    extractedBody.used = true;
+  }
+  const body = extractedBody
+    ? extractedBody.bytes
+    : _serializeBody(initBody, _h, !(inheritsRequestBody && init.headers !== undefined));
   const hdrs = JSON.stringify(_h);
   const fetchMode = init.mode || (request ? request.mode : "cors");
   const fetchRedirect = init.redirect || (request ? request.redirect : "follow");
@@ -9374,7 +9484,8 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
     _fetch(url, {
       method: this.#method,
       headers: this.#headers,
-      body: body || undefined,
+      // XHR drops the body of a GET or HEAD request; fetch rejects one.
+      body: /^(GET|HEAD)$/i.test(String(this.#method)) ? undefined : (body || undefined),
       mode: 'cors',
       credentials: this.#withCredentials ? 'include' : 'same-origin',
     }, 'XHR').then(async (resp) => {
@@ -9593,14 +9704,37 @@ if (typeof Request === 'undefined') {
   globalThis.Request = class Request {
     constructor(input, init = {}) {
       const inputRequest = input instanceof Request ? input : null;
+      // Only a body the caller passes replaces the input request's. null and
+      // undefined both mean "none given".
+      const givenBody = init == null ? null : init.body ?? null;
+      const cloning = init != null && init[_cloningRequest] === true;
       if (typeof input === 'string') { this.url = input; }
       else if (inputRequest) { this.url = inputRequest.url; init = { ...inputRequest, ...init }; }
       else if (typeof URL === 'function' && input instanceof URL) { this.url = input.href; }
       else { this.url = input?.url || input?.href || String(input); }
       this.method = (init.method || 'GET').toUpperCase();
       this.headers = new Headers(_filterRequestHeaders(init.headers));
+      this.body = givenBody !== null ? givenBody : (inputRequest ? inputRequest.body : null);
+      // Extract the body now, as the Fetch Standard has the constructor do:
+      // the bytes are what every reader below returns, and the Content-Type
+      // the body implies is set unless the caller gave one. A request built
+      // from another request takes that request's bytes as they are, so a
+      // multipart body keeps the boundary its Content-Type names.
+      const inherited = givenBody === null && inputRequest ? _requestBodies.get(inputRequest) : undefined;
+      if (this.body !== null && (this.method === 'GET' || this.method === 'HEAD')) {
+        throw new TypeError("Failed to construct 'Request': Request with GET/HEAD method cannot have body.");
+      }
+      if (inherited) {
+        if (inherited.used) throw new TypeError("Failed to construct 'Request': Cannot construct a Request with a Request object that has already been used.");
+        _requestBodies.set(this, { bytes: inherited.bytes, used: false });
+        // The body moves to the new request; only clone() leaves it behind.
+        if (!cloning) inherited.used = true;
+      } else if (givenBody !== null && !(typeof ReadableStream === 'function' && givenBody instanceof ReadableStream)) {
+        const extracted = _extractRequestBody(givenBody);
+        if (extracted.type !== null && !this.headers.has('content-type')) this.headers.set('content-type', extracted.type);
+        _requestBodies.set(this, { bytes: extracted.bytes, used: false });
+      }
       _requestHeaderGuards.add(this.headers);
-      this.body = init.body || null;
       this.mode = init.mode || 'cors';
       this.credentials = init.credentials !== undefined
         ? String(init.credentials)
@@ -9618,24 +9752,25 @@ if (typeof Request === 'undefined') {
       this.cache = init.cache || 'default';
     }
     clone() {
-      return new Request(this.url, {
-        method: this.method,
-        headers: this.headers,
-        body: this.body,
-        mode: this.mode,
-        credentials: this.credentials,
-        redirect: this.redirect,
-        referrer: this.referrer,
-        signal: this.signal,
-        cache: this.cache,
-      });
+      const state = _requestBodies.get(this);
+      if (state && state.used) throw new TypeError("Failed to execute 'clone' on 'Request': Request body is already used");
+      // Built from this request, so the copy shares the extracted bytes and
+      // the headers that describe them.
+      return new Request(this, { [_cloningRequest]: true });
     }
-    async text() { return this.body ? String(this.body) : ''; }
-    async json() { return JSON.parse(await this.text()); }
-    async arrayBuffer() { return new TextEncoder().encode(await this.text()).buffer; }
+    get bodyUsed() { const state = _requestBodies.get(this); return !!state && state.used; }
+    async text() { return new TextDecoder().decode(_readRequestBody(this, 'text')); }
+    async json() { return JSON.parse(new TextDecoder().decode(_readRequestBody(this, 'json'))); }
+    async arrayBuffer() { return _readRequestBody(this, 'arrayBuffer').slice().buffer; }
+    async bytes() { return _readRequestBody(this, 'bytes').slice(); }
     async blob() {
-      const ct = this.headers && this.headers.get ? (this.headers.get('content-type') || '') : '';
-      return new Blob(this.body != null ? [this.body] : [], { type: ct });
+      const bytes = _readRequestBody(this, 'blob');
+      return new Blob(bytes.length ? [bytes.slice()] : [], { type: this.headers.get('content-type') || '' });
+    }
+    async formData() {
+      // A request with no body has no Content-Type to parse it by.
+      const type = this.headers.get('content-type');
+      return _parseFormDataBody(_readRequestBody(this, 'formData'), type, 'Request');
     }
   };
 }

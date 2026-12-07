@@ -22579,6 +22579,213 @@ mod tests {
         assert!(result.object_id.is_some());
     }
 
+    // Every expected value is what headless Chromium 159 returns for the same
+    // script: the Content-Type a Request takes from its body, each body
+    // reader, form-data parsing, cloning, and reading a body twice.
+    #[tokio::test(flavor = "current_thread")]
+    async fn request_body_extraction_matches_chromium() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate_for_cdp(r#"(async () => {
+  const out = {}; const norm = (s) => String(s).replace(/----WebKitFormBoundary[A-Za-z0-9]{16}/g, '----WebKitFormBoundaryX');
+  const fd = () => { const f = new FormData(); f.append('k', 'v'); f.append('multi', 'line1\nline2'); f.append('file', new File(['é\x00\xff'], 'na"me.bin', { type: 'application/x-test' })); return f; };
+  const mk = (body, extra = {}) => new Request('http://example.test/echo', { method: 'POST', body, ...extra });
+  const bodies = { string: 'héllo', params: new URLSearchParams('a=1&b=2'), blobTyped: new Blob(['abc'], { type: 'application/x-b' }), blobUntyped: new Blob(['abc']), buffer: new Uint8Array([104, 105]).buffer, view: new Uint8Array([104, 105]), formData: fd() };
+  for (const [name, body] of Object.entries(bodies)) { const q = mk(body); out['ct.' + name] = norm(q.headers.get('content-type')); out['text.' + name] = norm(await q.text()).replace(/\r\n/g, '|'); }
+  out.explicitHeaderWins = norm(mk(new URLSearchParams('a=1'), { headers: { 'Content-Type': 'text/x-custom' } }).headers.get('content-type'));
+  out.explicitHeaderFormData = norm(mk(fd(), { headers: { 'content-type': 'text/x-custom' } }).headers.get('content-type'));
+  out.noBody = [new Request('http://example.test/').headers.get('content-type'), await new Request('http://example.test/').text(), new Request('http://example.test/').body].join('|');
+  out.arrayBuffer = Array.from(new Uint8Array(await mk(new Uint8Array([1, 2, 250])).arrayBuffer())).join();
+  out.bytes = typeof Request.prototype.bytes === 'function' ? Array.from(await mk('hi').bytes()).join() : 'no bytes()';
+  const blob = await mk(new Blob(['abc'], { type: 'application/x-b' })).blob(); out.blob = [blob.size, blob.type, await blob.text()].join();
+  out.json = JSON.stringify(await mk('{"a":[1,2]}').json());
+  const back = await mk(fd()).formData(); const file = back.get('file');
+  out.formData = JSON.stringify([...back.entries()].map(([k, v]) => [k, typeof v === 'string' ? v : 'File:' + v.name + ':' + v.type + ':' + v.size]));
+  out.formDataFileBytes = Array.from(new Uint8Array(await file.arrayBuffer())).join();
+  out.formDataUrlencoded = JSON.stringify([...(await mk(new URLSearchParams('a=1&b=x+y')).formData()).entries()]);
+  out.formDataWrongType = await mk('plain').formData().then(() => 'ok', e => e.name);
+  out.formDataNoBody = await new Request('http://example.test/').formData().then(() => 'ok', e => e.name);
+  const q = mk('once'); await q.text(); out.bodyUsed = [q.bodyUsed, await q.text().then(() => 'ok', e => e.name)].join();
+  out.getWithBody = (() => { try { new Request('http://example.test/', { body: 'x' }); return 'ok'; } catch (e) { return e.name; } })();
+  const c = mk(fd()); const cl = c.clone(); out.clone = [norm(cl.headers.get('content-type')) === norm(c.headers.get('content-type')), cl.headers.get('content-type') === c.headers.get('content-type'), (await cl.text()) === (await c.text())].join();
+  const viaRequest = new Request(mk(new URLSearchParams('a=1'))); out.fromRequest = [viaRequest.headers.get('content-type'), await viaRequest.text(), viaRequest.method].join('|');
+  return JSON.stringify(out);
+})()"#, true, true).await.unwrap();
+        let actual: serde_json::Value = serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+        assert_eq!(actual, serde_json::json!({
+            "ct.string": "text/plain;charset=UTF-8",
+            "text.string": "h\u{00e9}llo",
+            "ct.params": "application/x-www-form-urlencoded;charset=UTF-8",
+            "text.params": "a=1&b=2",
+            "ct.blobTyped": "application/x-b",
+            "text.blobTyped": "abc",
+            "ct.blobUntyped": "null",
+            "text.blobUntyped": "abc",
+            "ct.buffer": "null",
+            "text.buffer": "hi",
+            "ct.view": "null",
+            "text.view": "hi",
+            "ct.formData": "multipart/form-data; boundary=----WebKitFormBoundaryX",
+            "text.formData": "------WebKitFormBoundaryX|Content-Disposition: form-data; name=\"k\"||v|------WebKitFormBoundaryX|Content-Disposition: form-data; name=\"multi\"||line1|line2|------WebKitFormBoundaryX|Content-Disposition: form-data; name=\"file\"; filename=\"na%22me.bin\"|Content-Type: application/x-test||\u{00e9}\u{0000}\u{00ff}|------WebKitFormBoundaryX--|",
+            "explicitHeaderWins": "text/x-custom",
+            "explicitHeaderFormData": "text/x-custom",
+            "noBody": "||",
+            "arrayBuffer": "1,2,250",
+            "bytes": "104,105",
+            "blob": "3,application/x-b,abc",
+            "json": "{\"a\":[1,2]}",
+            "formData": "[[\"k\",\"v\"],[\"multi\",\"line1\\r\\nline2\"],[\"file\",\"File:na%22me.bin:application/x-test:5\"]]",
+            "formDataFileBytes": "195,169,0,195,191",
+            "formDataUrlencoded": "[[\"a\",\"1\"],[\"b\",\"x y\"]]",
+            "formDataWrongType": "TypeError",
+            "formDataNoBody": "TypeError",
+            "bodyUsed": "true,TypeError",
+            "getWithBody": "TypeError",
+            "clone": "true,true,true",
+            "fromRequest": "application/x-www-form-urlencoded;charset=UTF-8|a=1|POST"
+        }));
+    }
+
+    // A Request's body is extracted once. fetch() must send those bytes with
+    // the Content-Type the constructor derived from them: serializing a
+    // FormData body a second time gave it a boundary the header did not name.
+    // Who owns a request's body, as headless Chromium 159 answers the same
+    // script: a buffer is copied, a request built from another takes its body,
+    // clone() does not, and null or undefined in the init mean "none given".
+    #[tokio::test(flavor = "current_thread")]
+    async fn request_body_ownership_matches_chromium() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate_for_cdp(r#"(async () => {
+            const U = 'http://example.test/echo'; const out = {};
+            const t = async (name, f) => { try { out[name] = await f(); } catch (e) { out[name] = 'THROWS ' + e.name; } };
+            await t('alias', async () => { const u = new Uint8Array([1, 2, 3]); const r = new Request(U, { method: 'POST', body: u }); u[0] = 9; return Array.from(new Uint8Array(await r.arrayBuffer())); });
+            await t('aliasBuffer', async () => { const b = new Uint8Array([1, 2, 3]).buffer; const r = new Request(U, { method: 'POST', body: b }); new Uint8Array(b)[0] = 9; return Array.from(new Uint8Array(await r.arrayBuffer())); });
+            await t('transfer', async () => { const a = new Request(U, { method: 'POST', body: 'x' }); const b = new Request(a); let aText; try { aText = await a.text(); } catch (e) { aText = 'THROWS ' + e.name; } return [a.bodyUsed, b.bodyUsed, aText, await b.text()]; });
+            await t('cloneKeeps', async () => { const a = new Request(U, { method: 'POST', body: 'x' }); const b = a.clone(); return [a.bodyUsed, b.bodyUsed, await a.text(), await b.text()]; });
+            await t('newBodyLeavesSource', async () => { const a = new Request(U, { method: 'POST', body: 'x' }); const b = new Request(a, { body: 'y' }); return [a.bodyUsed, await b.text(), await a.text()]; });
+            await t('getInherited', async () => { const a = new Request(U, { method: 'POST', body: 'x' }); return new Request(a, { method: 'GET' }).method; });
+            await t('equalString', async () => { const a = new Request(U, { method: 'POST', body: 'a=1' }); await a.text(); return await new Request(a, { body: 'a=1' }).text(); });
+            await t('undefinedInit', async () => { const a = new Request(U, { method: 'POST', body: 'x' }); const b = new Request(a, { body: undefined }); return [await b.text(), b.headers.get('content-type'), a.bodyUsed]; });
+            await t('nullInit', async () => { const a = new Request(U, { method: 'POST', body: 'x' }); const b = new Request(a, { body: null }); return [await b.text(), b.headers.get('content-type'), a.bodyUsed]; });
+            await t('emptyPost', async () => { const r = new Request(U, { method: 'POST', body: '' }); return [r.headers.get('content-type'), await r.text(), r.body === null]; });
+            await t('emptyGet', async () => { new Request(U, { body: '' }); return 'constructed'; });
+            await t('nullGet', async () => { const r = new Request(U, { body: null }); return [r.body === null, r.bodyUsed]; });
+            return JSON.stringify(out);
+        })()"#, true, true).await.unwrap();
+        let actual: serde_json::Value = serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+        assert_eq!(actual, serde_json::json!({
+            "alias": [1, 2, 3],
+            "aliasBuffer": [1, 2, 3],
+            "transfer": [true, false, "THROWS TypeError", "x"],
+            "cloneKeeps": [false, false, "x", "x"],
+            "newBodyLeavesSource": [false, "y", "x"],
+            "getInherited": "THROWS TypeError",
+            "equalString": "a=1",
+            "undefinedInit": ["x", "text/plain;charset=UTF-8", true],
+            "nullInit": ["x", "text/plain;charset=UTF-8", true],
+            "emptyPost": ["text/plain;charset=UTF-8", "", false],
+            "emptyGet": "THROWS TypeError",
+            "nullGet": [true, false],
+        }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_sends_a_request_body_as_the_request_extracted_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            for _ in 0..8 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Read the head, then as many body bytes as Content-Length says.
+                let (head_end, length) = loop {
+                    let read = stream.read(&mut chunk).unwrap();
+                    request.extend_from_slice(&chunk[..read]);
+                    if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                        let length = head.lines().find_map(|line| line.strip_prefix("content-length:"))
+                            .map_or(0, |value| value.trim().parse::<usize>().unwrap());
+                        break (end + 4, length);
+                    }
+                };
+                while request.len() < head_end + length {
+                    let read = stream.read(&mut chunk).unwrap();
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                let head = String::from_utf8_lossy(&request[..head_end]).into_owned();
+                let types: Vec<&str> = head.lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, value)| value.trim()).collect();
+                let body = String::from_utf8_lossy(&request[head_end..]).into_owned();
+                let reply = serde_json::json!({ "types": types, "body": body }).to_string();
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let base = format!("http://{address}");
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<html><body></body></html>"));
+        rt.set_url(&format!("{base}/page.html"));
+        rt.set_http_client(std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+        )));
+        rt.run_page_init();
+        let result = rt.evaluate_for_cdp(r#"(async () => {
+            const form = () => { const f = new FormData(); f.append('k', 'v'); return f; };
+            const sent = async (input, init) => (await fetch(input, init)).json();
+            // The body the server received is delimited by the boundary its one
+            // Content-Type header names.
+            const consistent = (seen) => {
+                const boundary = /boundary=(.*)$/.exec(seen.types[0] || '');
+                return [seen.types.length, !!boundary && seen.body.startsWith('--' + boundary[1] + '\r\n') && seen.body.endsWith('--' + boundary[1] + '--\r\n')];
+            };
+            const request = new Request('/echo', { method: 'POST', body: form() });
+            const viaRequest = await sent(request.clone());
+            const direct = await sent('/echo', { method: 'POST', body: form() });
+            const text = await sent(new Request('/echo', { method: 'POST', body: 'hello' }));
+            const plain = await sent('/echo', { method: 'POST', body: 'hello' });
+            // Fetching a request consumes its body: it cannot be read or sent again.
+            const once = new Request('/echo', { method: 'POST', body: 'once' });
+            const pending = fetch(once);
+            const usedDuring = once.bodyUsed;
+            await pending;
+            const rejects = async (run) => { try { await run(); return 'sent'; } catch (error) { return error.name; } };
+            const read = new Request('/echo', { method: 'POST', body: 'read' });
+            await read.text();
+            // An init body replaces the request's body, not its Content-Type,
+            // and a buffer is sent as it was when the request was built.
+            const replaced = await sent(new Request('/echo', { method: 'POST', body: 'old' }), { body: form() });
+            const scratch = new Uint8Array([65, 66]);
+            const fromBuffer = new Request('/echo', { method: 'POST', body: scratch });
+            scratch[0] = 90;
+            return JSON.stringify({
+                requestHeaderMatchesWire: request.headers.get('content-type') === viaRequest.types[0],
+                viaRequest: consistent(viaRequest), direct: consistent(direct),
+                text: [text.types, text.body], plain: [plain.types, plain.body],
+                consumed: [usedDuring, once.bodyUsed, await rejects(() => fetch(once)), await rejects(() => fetch(read))],
+                getWithBody: [await rejects(() => fetch('/echo', { method: 'GET', body: 'x' })),
+                              await rejects(() => fetch('/echo', { method: 'HEAD', body: 'x' }))],
+                replaced: [replaced.types, replaced.body.includes('name="k"')],
+                fromBuffer: (await sent(fromBuffer)).body,
+                nullInitKeepsBody: (await sent(new Request('/echo', { method: 'POST', body: 'kept' }), { body: null })).body,
+            });
+        })()"#, true, true).await.unwrap();
+        let actual: serde_json::Value = serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+        assert_eq!(actual, serde_json::json!({
+            "requestHeaderMatchesWire": true,
+            "viaRequest": [1, true], "direct": [1, true],
+            "text": [["text/plain;charset=UTF-8"], "hello"],
+            "plain": [["text/plain;charset=UTF-8"], "hello"],
+            "consumed": [true, true, "TypeError", "TypeError"],
+            "getWithBody": ["TypeError", "TypeError"],
+            "replaced": [["text/plain;charset=UTF-8"], true],
+            "fromBuffer": "AB",
+            "nullInitKeepsBody": "kept",
+        }));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn test_evaluate_for_cdp_detects_document() {
         let mut rt = setup_runtime("<html><body></body></html>");
@@ -25539,7 +25746,9 @@ mod tests {
                             },
                             body: new Uint8Array(sentinel),
                         });
-                        await fetch(request);
+                        // Fetching a request consumes its body, so the
+                        // first send goes through a clone.
+                        await fetch(request.clone());
                         await fetch(request, {
                             headers: { "x-init-override": "yes" },
                         });
