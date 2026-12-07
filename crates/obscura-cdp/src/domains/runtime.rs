@@ -441,7 +441,17 @@ pub async fn handle(
                     "(function() {{\
                         var obj = {retrieval};\
                         if (!obj || typeof obj !== 'object') return [];\
+                        var domList = function(o) {{\
+                            try {{\
+                                var tag = Object.prototype.toString.call(o);\
+                                return tag === '[object NodeList]' || tag === '[object DOMTokenList]' || tag === '[object HTMLCollection]' ? tag.slice(8, -1) : '';\
+                            }} catch (e) {{ return ''; }}\
+                        }};\
                         var keys = Object.keys(obj);\
+                        if (domList(obj)) {{\
+                            keys = [];\
+                            for (var i = 0; i < obj.length; i++) keys.push(String(i));\
+                        }}\
                         return keys.map(function(k) {{\
                             var v = obj[k];\
                             var t = typeof v;\
@@ -457,8 +467,12 @@ pub async fn handle(
                                 item.description = v.tagName ? v.tagName.toLowerCase() : (v.nodeName || 'node');\
                             }} else if (Array.isArray(v)) {{\
                                 item.subtype = 'array';\
-                                item.className = 'Array';\
-                                item.description = 'Array(' + v.length + ')';\
+                                item.className = (v.constructor && typeof v.constructor.name === 'string' && v.constructor.name) || 'Array';\
+                                item.description = item.className + '(' + v.length + ')';\
+                            }} else if (domList(v)) {{\
+                                item.subtype = 'array';\
+                                item.className = domList(v);\
+                                item.description = item.className + '(' + v.length + ')';\
                             }} else {{\
                                 item.className = (v.constructor && v.constructor.name) || 'Object';\
                                 item.description = item.className;\
@@ -798,6 +812,48 @@ mod tests {
         let other_value = handle("evaluate", &json!({"expression":"globalThis"}), &mut ctx, &other).await.unwrap();
         assert_ne!(object_context(&main).0, object_context(&other_value).0);
         assert!(handle("callFunctionOn", &json!({"objectId":oid,"functionDeclaration":"function(){return 1}"}), &mut ctx, &other).await.is_err());
+    }
+
+    // go-rod reads a list's elements with getProperties after it sees the
+    // array subtype. Chrome lists the elements of a DOM list by index, and
+    // describes a list held in a property the way it describes one directly.
+    #[tokio::test(flavor = "current_thread")]
+    async fn get_properties_lists_the_elements_of_dom_lists() {
+        let mut ctx = CdpContext::new();
+        let (_, session) = object_page(&mut ctx);
+        crate::domains::page::handle("navigate",
+            &json!({"url":"data:text/html,<p class='a b'>x</p><a href='/1'>1</a><a href='/2'>2</a>"}), &mut ctx, &session).await.unwrap();
+        for (expression, names, element_type) in [
+            ("document.querySelectorAll('a')", vec!["0", "1"], "object"),
+            ("document.querySelector('p').classList", vec!["0", "1"], "string"),
+            ("document.body.children", vec!["0", "1", "2"], "object"),
+            ("document.querySelectorAll('zz')", vec![], "object"),
+        ] {
+            let list = handle("evaluate", &json!({"expression":expression}), &mut ctx, &session).await.unwrap();
+            assert_eq!(list["result"]["subtype"], "array", "{expression}");
+            let props = handle("getProperties", &json!({"objectId":list["result"]["objectId"],"ownProperties":true}),
+                &mut ctx, &session).await.unwrap();
+            let props = props["result"].as_array().unwrap();
+            let found: Vec<_> = props.iter().map(|p| p["name"].as_str().unwrap()).collect();
+            assert_eq!(found, names, "{expression}");
+            assert!(props.iter().all(|p| p["value"]["type"] == element_type), "{expression}: {props:?}");
+        }
+        let holder = handle("evaluate", &json!({"expression":
+            "({list: document.querySelectorAll('a'), tokens: document.querySelector('p').classList, kids: document.body.children})"}),
+            &mut ctx, &session).await.unwrap();
+        let props = handle("getProperties", &json!({"objectId":holder["result"]["objectId"],"ownProperties":true}),
+            &mut ctx, &session).await.unwrap();
+        let described: Vec<_> = props["result"].as_array().unwrap().iter().map(|p| (
+            p["name"].as_str().unwrap().to_string(), p["value"]["subtype"].as_str().unwrap_or("").to_string(),
+            p["value"]["className"].as_str().unwrap().to_string(), p["value"]["description"].as_str().unwrap().to_string(),
+        )).collect();
+        let row = |name: &str, class: &str, description: &str|
+            (name.to_string(), "array".to_string(), class.to_string(), description.to_string());
+        assert_eq!(described, [
+            row("list", "NodeList", "NodeList(2)"),
+            row("tokens", "DOMTokenList", "DOMTokenList(2)"),
+            row("kids", "HTMLCollection", "HTMLCollection(3)"),
+        ]);
     }
 
     #[tokio::test(flavor = "current_thread")]
