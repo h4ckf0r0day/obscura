@@ -12117,6 +12117,38 @@ mod tests {
     }
 
     #[test]
+    fn multiple_property_reflects_boolean_attribute_on_input_and_select() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(r#"
+            const results = ['input', 'select'].map(tag => {
+                const el = document.createElement(tag);
+                const values = [[el.multiple, el.getAttribute('multiple')]];
+                el.multiple = true;
+                values.push([el.multiple, el.getAttribute('multiple')]);
+                el.multiple = false;
+                values.push([el.multiple, el.getAttribute('multiple')]);
+                el.setAttribute('multiple', 'false');
+                values.push([el.multiple, el.getAttribute('multiple')]);
+                el.removeAttribute('multiple');
+                values.push([el.multiple, el.getAttribute('multiple')]);
+                return values;
+            });
+            const selectType = document.createElement('select');
+            selectType.multiple = true;
+            const multiType = selectType.type;
+            selectType.multiple = false;
+            const singleType = selectType.type;
+            return [results, multiType, singleType];
+        "#).unwrap();
+        assert_eq!(result, serde_json::json!([
+            [
+                [[false, null], [true, ""], [false, null], [true, "false"], [false, null]],
+                [[false, null], [true, ""], [false, null], [true, "false"], [false, null]]
+            ], "select-multiple", "select-one"
+        ]));
+    }
+
+    #[test]
     fn hyperlink_content_attributes_reflect_through_the_idl_surface() {
         let mut rt = setup_runtime(
             r#"<html><body>
