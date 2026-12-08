@@ -4492,6 +4492,24 @@ impl ObscuraJsRuntime {
         realms.child_frame_for_node(&parent, node)
     }
 
+    #[doc(hidden)]
+    pub fn frame_owner(&self, frame_id: u32) -> Option<(u32, NodeId)> {
+        self.realm_states().borrow().frame_owner(frame_id)
+    }
+
+    #[doc(hidden)]
+    pub fn cdp_nested_frame_owner_id(&self, frame_id: u32) -> Option<i32> {
+        self.realm_states().borrow_mut().cdp_nested_frame_owner_id(frame_id)
+    }
+
+    #[doc(hidden)]
+    pub fn with_cdp_nested_frame_owner<R>(&self, owner_id: i32,
+        inspect: impl FnOnce(&DomTree, u32, NodeId) -> R) -> Option<R> {
+        let (parent, node) = self.realm_states().borrow().cdp_nested_frame_owner(owner_id)?;
+        let state = parent.borrow();
+        Some(inspect(state.dom.as_ref()?, state.frame_id, node))
+    }
+
     /// Inspect a genuine remote node in its owning document, including foreign
     /// handles returned through the parent realm. Detached frame handles fail
     /// instead of resolving the same numeric node id in the main document.

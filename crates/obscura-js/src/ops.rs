@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use deno_core::Extension;
@@ -1405,6 +1405,7 @@ pub struct RealmStates {
     frame_contexts: HashMap<u32, FrameContext>,
     frame_context_owners: HashMap<(*const RefCell<ObscuraState>, NodeId, u64), u32>,
     frame_context_children: HashMap<u32, Vec<u32>>,
+    cdp_frame_owners: HashMap<i32, u32>,
     last_frame_context: u32,
     pub(crate) frame_preload_scripts: Vec<String>,
 }
@@ -1420,7 +1421,12 @@ struct FrameContext {
     parent: Option<u32>,
     frame_id: Option<u32>,
     name: String,
+    cdp_owner_id: Option<i32>,
 }
+
+// Document arenas use unsigned ids. Reserve negative protocol ids for nested
+// owners and never recycle one onto another document or target.
+static NEXT_CDP_FRAME_OWNER: AtomicI32 = AtomicI32::new(-1);
 
 impl RealmStates {
     #[cfg(all(feature = "native-webgl", target_os = "linux"))]
@@ -1468,7 +1474,7 @@ impl RealmStates {
             .or_else(|| {
                 let parent = self.context_for_frame(state.borrow().parent_frame_id);
                 self.allocate_frame_context(FrameContext {
-                    owner: None, parent, frame_id: Some(frame_id), name: String::new(),
+                    owner: None, parent, frame_id: Some(frame_id), name: String::new(), cdp_owner_id: None,
                 })
             });
         self.frame_timers.entry(frame_id).or_insert_with(|| FrameTimers {
@@ -1549,7 +1555,7 @@ impl RealmStates {
             node.get_attribute("name").unwrap_or("").to_owned()).unwrap_or_default();
         let id = self.allocate_frame_context(FrameContext {
             owner: Some((Rc::downgrade(parent), node, state.document_generation)),
-            parent: Some(parent_context), frame_id: None, name,
+            parent: Some(parent_context), frame_id: None, name, cdp_owner_id: None,
         })?;
         self.frame_context_owners.insert(key, id);
         Some(id)
@@ -1623,6 +1629,9 @@ impl RealmStates {
                 }
                 if let Some((owner, node, generation)) = context.owner {
                     self.frame_context_owners.remove(&(owner.as_ptr(), node, generation));
+                }
+                if let Some(id) = context.cdp_owner_id {
+                    self.cdp_frame_owners.remove(&id);
                 }
                 self.frame_context_children.remove(id);
             }
@@ -1735,6 +1744,30 @@ impl RealmStates {
                 && *owner_generation == generation && self.frame_timers_active(*id) == Some(true))
                 .then_some(*id)
         })
+    }
+
+    pub(crate) fn frame_owner(&self, frame_id: u32) -> Option<(u32, NodeId)> {
+        if self.frame_timers_active(frame_id) != Some(true) { return None; }
+        let (parent, node, _) = self.frame_timers.get(&frame_id)?.owner.as_ref()?;
+        Some((parent.upgrade()?.try_borrow().ok()?.frame_id, *node))
+    }
+
+    pub(crate) fn cdp_nested_frame_owner_id(&mut self, frame_id: u32) -> Option<i32> {
+        let context_id = self.context_for_frame(frame_id)?;
+        let context = self.frame_contexts.get_mut(&context_id)?;
+        if let Some(id) = context.cdp_owner_id { return Some(id); }
+        let id = NEXT_CDP_FRAME_OWNER.fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed,
+            |id| id.checked_sub(1)).ok()?;
+        context.cdp_owner_id = Some(id);
+        self.cdp_frame_owners.insert(id, context_id);
+        Some(id)
+    }
+
+    pub(crate) fn cdp_nested_frame_owner(&self, owner_id: i32) -> Option<(SharedState, NodeId)> {
+        let context_id = *self.cdp_frame_owners.get(&owner_id)?;
+        if self.frame_context_active(context_id) != Some(true) { return None; }
+        let (parent, node, _) = self.frame_contexts.get(&context_id)?.owner.as_ref()?;
+        Some((parent.upgrade()?, *node))
     }
 }
 

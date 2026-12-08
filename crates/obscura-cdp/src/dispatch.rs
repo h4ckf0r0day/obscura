@@ -550,8 +550,12 @@ impl CdpContext {
 
     pub(crate) fn default_context_id(&self, page_id: &str) -> Option<i64> {
         let frame_id = &self.get_page(page_id)?.frame_id;
+        self.default_context_id_for_frame(page_id, frame_id)
+    }
+
+    pub(crate) fn default_context_id_for_frame(&self, page_id: &str, frame_id: &str) -> Option<i64> {
         self.contexts_for_page(page_id)
-            .find(|context| context.is_default && &context.frame_id == frame_id)
+            .find(|context| context.is_default && context.frame_id == frame_id)
             .map(|context| context.id)
     }
 
@@ -767,6 +771,7 @@ fn is_v8_free_method(method: &str) -> bool {
             | "Page.enable"
             | "Page.disable"
             | "Page.getFrameTree"
+            | "DOM.getFrameOwner"
             | "Page.setDownloadBehavior"
             | "Page.setLifecycleEventsEnabled"
             | "Page.removeScriptToEvaluateOnNewDocument"

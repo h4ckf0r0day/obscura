@@ -19,6 +19,12 @@ pub(crate) fn child_frame_id(page_frame_id: &str, frame_id: u32) -> String {
     format!("{page_frame_id}-frame-{frame_id}")
 }
 
+pub(super) fn parse_child_frame_id(page_frame_id: &str, frame_id: &str) -> Option<u32> {
+    let child = frame_id.strip_prefix(page_frame_id)?.strip_prefix("-frame-")?;
+    if !matches!(child.as_bytes().first(), Some(b'1'..=b'9')) { return None; }
+    child.parse().ok()
+}
+
 fn is_localhost(url: &url::Url) -> bool {
     match url.host() {
         Some(url::Host::Domain(host)) => {
