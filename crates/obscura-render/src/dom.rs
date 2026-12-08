@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use obscura_dom::tree::{DomTree, NodeId};
+use obscura_dom::tree::{DomTree, Node, NodeId};
 use taffy::prelude::*;
 
 use crate::{Rect, to_taffy_style};
@@ -1990,6 +1990,16 @@ fn sync_resolved_percentage_padding(
     );
 }
 
+fn inline_percentage_height_to_repair(style: &crate::LayoutStyle) -> Option<f32> {
+    let crate::Dimension::Percent(percent) = style.height else {
+        return None;
+    };
+    (style.size_expressions[1].is_none()
+        && !style.ignores_used_box_sizes()
+        && !matches!(style.position, Some(taffy::Position::Absolute)))
+    .then_some(percent)
+}
+
 /// Taffy's flex stand-in for an inline formatting context can lose the
 /// block-axis percentage basis of its real containing block. Anonymous
 /// inline-run and float-placement wrappers have indefinite block sizes, so a
@@ -2009,6 +2019,14 @@ fn resolve_inline_percentage_heights(
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     definite_height_nodes: &HashSet<NodeId>,
 ) -> bool {
+    if definite_height_nodes.is_empty()
+        || !styles
+            .values()
+            .any(|style| inline_percentage_height_to_repair(style).is_some())
+    {
+        return false;
+    }
+
     fn visit(
         tree: &DomTree,
         taffy_tree: &mut TaffyTree<usize>,
@@ -2026,18 +2044,13 @@ fn resolve_inline_percentage_heights(
         let own_content_height = layout.content_box_height().max(0.0);
         let dom_id = id_map.get(&node).copied();
 
-        if let (Some(dom_id), Some(parent_id)) = (dom_id, nearest_dom_parent) {
+        let percent = dom_id
+            .and_then(|id| styles.get(&id))
+            .and_then(inline_percentage_height_to_repair);
+        if let (Some(dom_id), Some(parent_id), Some(percent)) =
+            (dom_id, nearest_dom_parent, percent)
+        {
             let is_direct_dom_child = rendered_parent(tree, dom_id) == Some(parent_id);
-            let child_percent = styles.get(&dom_id).and_then(|style| {
-                (style.size_expressions[1].is_none()
-                    && !style.ignores_used_box_sizes()
-                    && !matches!(style.position, Some(taffy::Position::Absolute)))
-                .then_some(style.height)
-                .and_then(|height| match height {
-                    crate::Dimension::Percent(percent) => Some(percent),
-                    _ => None,
-                })
-            });
             let parent_is_definite = styles.get(&parent_id).is_some_and(|style| {
                 (style.float.is_some() || style.is_inline_block
                     || (style.display == crate::Display::Block
@@ -2050,14 +2063,12 @@ fn resolve_inline_percentage_heights(
                 && parent_is_definite
                 && containing_block_height.is_finite()
             {
-                if let Some(percent) = child_percent {
-                    if let Ok(current) = taffy_tree.style(node) {
-                        let mut resolved = current.clone();
-                        resolved.size.height =
-                            taffy::Dimension::length((percent * containing_block_height).max(0.0));
-                        if taffy_tree.set_style(node, resolved).is_ok() {
-                            *changed = true;
-                        }
+                if let Ok(current) = taffy_tree.style(node) {
+                    let mut resolved = current.clone();
+                    resolved.size.height =
+                        taffy::Dimension::length((percent * containing_block_height).max(0.0));
+                    if taffy_tree.set_style(node, resolved).is_ok() {
+                        *changed = true;
                     }
                 }
             }
@@ -4824,11 +4835,7 @@ impl NonGeometricStyleCache {
 #[cfg(feature = "paint")]
 fn unrendered_child_of_closed_details(tree: &DomTree, node: NodeId) -> bool {
     let Some(parent) = tree.with_node(node, |node| node.parent).flatten() else { return false };
-    let closed_details = tree.with_node(parent, |parent| {
-        parent.as_element().is_some_and(|name| {
-            name.ns.as_ref() == "http://www.w3.org/1999/xhtml" && name.local.as_ref() == "details"
-        }) && parent.get_attribute("open").is_none()
-    }).unwrap_or(false);
+    let closed_details = tree.with_node(parent, is_closed_html_details).unwrap_or(false);
     closed_details && !rendered_children(tree, parent).contains(&node)
 }
 
@@ -8880,8 +8887,7 @@ fn apply_full_span_column_subgrids<F>(
 where
     F: FnMut(&mut TaffyTree<usize>, taffy::NodeId) -> Option<f32>,
 {
-    let taffy_by_dom: HashMap<NodeId, taffy::NodeId> =
-        id_map.iter().map(|(taffy, dom)| (*dom, *taffy)).collect();
+    let mut taffy_by_dom: Option<HashMap<NodeId, taffy::NodeId>> = None;
     let mut plans = Vec::new();
 
     for (&dom, style) in styles {
@@ -8926,6 +8932,9 @@ where
         {
             continue;
         }
+        let taffy_by_dom = taffy_by_dom.get_or_insert_with(|| {
+            id_map.iter().map(|(&taffy, &dom)| (dom, taffy)).collect()
+        });
         let Some(&parent) = taffy_by_dom.get(&dom) else {
             continue;
         };
@@ -8936,7 +8945,7 @@ where
                 tree,
                 child,
                 track_count,
-                &taffy_by_dom,
+                taffy_by_dom,
                 styles,
                 0.0,
                 0.0,
@@ -9493,6 +9502,9 @@ fn apply_float_continuations(
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     ifc_items: &IfcRegistry,
 ) -> bool {
+    if ifc_items.float_continuations.is_empty() {
+        return false;
+    }
     let reverse: HashMap<NodeId, taffy::NodeId> =
         id_map.iter().map(|(&taffy, &dom)| (dom, taffy)).collect();
     let Some(root) = id_map
@@ -10116,38 +10128,72 @@ pub(crate) fn rendered_children(tree: &DomTree, id: NodeId) -> Vec<NodeId> {
 
     // Box-tree traversal needs only this predicate, not an owned copy of the
     // node's text and attributes.
-    let Some(is_closed_html_details) = tree.with_node(id, |node| {
-        node.as_element().is_some_and(|name| {
-            name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
-                && name.local.as_ref() == "details"
-                && node.get_attribute("open").is_none()
-        })
-    }) else {
+    let Some(closed_details) = tree.with_node(id, is_closed_html_details) else {
         return Vec::new();
     };
-    if !is_closed_html_details {
+    if !closed_details {
         return tree.children(id);
     }
+    first_html_summary_child(tree, id).into_iter().collect()
+}
 
-    // HTML gives a closed <details> a rendered child list containing only its
-    // first direct <summary> element child. Source text before that summary,
-    // non-summary elements, later summaries, and all of their descendants
-    // remain in the DOM but generate no boxes until the `open` attribute is
-    // present. Filtering at the box-tree boundary keeps both layout
-    // classification and paint/text-run construction from observing the
-    // hidden subtree.
-    tree.children(id)
-        .into_iter()
-        .find(|child| {
-            tree.with_node(*child, |child| {
-                child.as_element().is_some_and(|name| {
-                    name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
-                        && name.local.as_ref() == "summary"
-                })
-            }).unwrap_or(false)
-        })
-        .into_iter()
-        .collect()
+fn is_closed_html_details(node: &Node) -> bool {
+    node.as_element().is_some_and(|name| {
+        name.local.as_ref() == "details"
+            && name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
+            && node.get_attribute("open").is_none()
+    })
+}
+
+fn first_html_summary_child(tree: &DomTree, id: NodeId) -> Option<NodeId> {
+    // A closed <details> renders only its first direct HTML <summary>.
+    tree.children(id).into_iter().find(|child| {
+        tree.with_node(*child, |node| {
+            node.as_element().is_some_and(|name| {
+                name.local.as_ref() == "summary"
+                    && name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
+            })
+        }).unwrap_or(false)
+    })
+}
+
+fn rendered_descendants_without_shadow(tree: &DomTree, root: NodeId, limit: usize) -> Vec<NodeId> {
+    // Ordinary children already have preorder links. Keep only deferred
+    // siblings, rather than building a child list for each visited node.
+    let links = |id| {
+        tree.with_node(id, |node| {
+            (node.first_child, node.next_sibling, is_closed_html_details(node))
+        }).unwrap_or_default()
+    };
+    let first_rendered_child = |id, child: Option<NodeId>, closed_details| {
+        if closed_details {
+            // Do not follow the summary's siblings, even after its subtree.
+            first_html_summary_child(tree, id).map(|summary| (summary, false))
+        } else {
+            child.map(|child| (child, true))
+        }
+    };
+    let (child, _, closed_details) = links(root);
+    let mut next = first_rendered_child(root, child, closed_details);
+    let mut result = Vec::new();
+    let mut deferred_siblings = Vec::new();
+    while let Some((id, follow_siblings)) = next {
+        result.push(id);
+        if result.len() >= limit {
+            break;
+        }
+        let (child, sibling, closed_details) = links(id);
+        let sibling = sibling.filter(|_| follow_siblings);
+        if let Some(child) = first_rendered_child(id, child, closed_details) {
+            if let Some(sibling) = sibling {
+                deferred_siblings.push(sibling);
+            }
+            next = Some(child);
+        } else {
+            next = sibling.or_else(|| deferred_siblings.pop()).map(|id| (id, true));
+        }
+    }
+    result
 }
 
 /// The parent of `id` in the flattened rendering tree.
@@ -10176,12 +10222,15 @@ pub fn rendered_parent(tree: &DomTree, id: NodeId) -> Option<NodeId> {
 /// Slot assignment can revisit nodes, so shadow documents also track visits.
 pub(crate) fn rendered_descendants(tree: &DomTree, root: NodeId) -> Vec<NodeId> {
     let limit = tree.len();
+    if !tree.has_shadow_roots() {
+        return rendered_descendants_without_shadow(tree, root, limit);
+    }
     let mut result = Vec::new();
-    let mut visited = tree.has_shadow_roots().then(HashSet::new);
+    let mut visited = HashSet::new();
     let mut stack = rendered_children(tree, root);
     stack.reverse();
     while let Some(id) = stack.pop() {
-        if visited.as_mut().is_some_and(|visited| !visited.insert(id)) {
+        if !visited.insert(id) {
             continue;
         }
         result.push(id);
@@ -16188,6 +16237,25 @@ mod tests {
         assert_eq!(rendered_children(&tree, details), vec![first]);
         tree.remove(first);
         assert!(rendered_children(&tree, details).is_empty());
+    }
+
+    #[test]
+    fn rendered_preorder_resumes_after_closed_details_subtree() {
+        let tree = parse_html(concat!(
+            "<main id=scope><div id=before></div><article id=branch><details id=details>",
+            "<p id=hidden></p><summary id=summary><b id=inside></b><i id=also-inside></i></summary>",
+            "<summary id=hidden-summary></summary></details><p id=next></p></article>",
+            "<slot id=ordinary-slot><span id=fallback></span></slot></main><x-shadow id=host></x-shadow>",
+        ));
+        let node = |id| tree.get_element_by_id(id).unwrap();
+        let expected = ["before", "branch", "details", "summary", "inside", "also-inside", "next",
+            "ordinary-slot", "fallback"].map(node);
+        assert_eq!(rendered_descendants(&tree, node("scope")), expected);
+        assert_eq!(rendered_descendants(&tree, node("details")),
+            ["summary", "inside", "also-inside"].map(node));
+
+        tree.attach_shadow_root(node("host"), ShadowRootMode::Open).unwrap();
+        assert_eq!(rendered_descendants(&tree, node("scope")), expected);
     }
 
     #[test]
