@@ -19539,6 +19539,93 @@ mod tests {
         );
     }
 
+    #[test]
+    fn canvas_2d_rect_is_a_path_and_rectangular_clips_restore() {
+        let mut rt = setup_runtime("<canvas width='8' height='8'></canvas>");
+        let result = rt.evaluate(r#"(() => {
+            const canvas = document.querySelector('canvas');
+            const ctx = canvas.getContext('2d');
+            const pixel = (x, y) => [...ctx.getImageData(x, y, 1, 1).data];
+            ctx.rect(7, 7, -6, -6);
+            const before = pixel(1, 1);
+            ctx.save();
+            ctx.clip();
+            ctx.fillStyle = 'red';
+            ctx.fillRect(0, 0, 8, 8);
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(4, 0, 4, 4);
+            ctx.clip();
+            ctx.clearRect(0, 0, 8, 8);
+            ctx.restore();
+            ctx.fillStyle = 'blue';
+            ctx.fillRect(6, 0, 2, 2);
+            ctx.restore();
+            ctx.fillStyle = 'white';
+            ctx.fillRect(7, 7, 1, 1);
+            const clipped = [pixel(1, 1), pixel(3, 3), pixel(4, 3), pixel(4, 4),
+                pixel(6, 1), pixel(7, 1), pixel(7, 7)];
+
+            canvas.width = 8;
+            ctx.rect(2, 2, 4, 4);
+            ctx.fillStyle = 'green';
+            ctx.fill();
+            const filled = [pixel(4, 4), pixel(7, 7)];
+            ctx.strokeStyle = 'blue';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+            return [before, clipped, filled, pixel(2, 4), pixel(4, 4)];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([
+            [0, 0, 0, 0],
+            [[255, 0, 0, 255], [255, 0, 0, 255], [0, 0, 0, 0], [255, 0, 0, 255],
+                [0, 0, 255, 255], [0, 0, 0, 0], [255, 255, 255, 255]],
+            [[0, 128, 0, 255], [0, 0, 0, 0]],
+            [0, 0, 255, 255], [0, 128, 0, 255]
+        ]));
+    }
+
+    #[test]
+    fn canvas_2d_clip_preserves_subpaths_and_does_not_clip_image_data() {
+        let mut rt = setup_runtime("<canvas width='12' height='8'></canvas>");
+        let result = rt.evaluate(r#"(() => {
+            const ctx = document.querySelector('canvas').getContext('2d');
+            const alpha = (x, y) => ctx.getImageData(x, y, 1, 1).data[3];
+            ctx.save();
+            ctx.rect(0, 0, 8, 8);
+            ctx.rect(2, 2, 4, 4);
+            ctx.rect(10, 0, 2, 8);
+            ctx.clip('evenodd');
+            ctx.beginPath();
+            ctx.moveTo(0, 0); ctx.lineTo(12, 0); ctx.lineTo(12, 8);
+            ctx.clip();
+            ctx.beginPath();
+            ctx.moveTo(0, 0); ctx.lineTo(12, 0); ctx.lineTo(12, 8); ctx.lineTo(0, 8);
+            ctx.fill();
+            ctx.beginPath();
+            ctx.moveTo(0, 3); ctx.lineTo(11, 3);
+            ctx.stroke();
+            const clipped = [[1,0], [3,3], [7,3], [9,1], [11,5], [1,7]].map(([x,y]) => alpha(x,y));
+            const data = ctx.createImageData(1, 1);
+            data.data.set([255, 0, 0, 255]);
+            ctx.putImageData(data, 1, 7);
+            const unclippedWrite = [...ctx.getImageData(1, 7, 1, 1).data];
+            ctx.restore();
+            ctx.clearRect(0, 0, 12, 8);
+            ctx.beginPath();
+            ctx.clip();
+            ctx.fillRect(0, 0, 12, 8);
+            const empty = alpha(5, 1);
+
+            ctx.canvas.width = 12;
+            ctx.rect(0, 0, 8, 8);
+            ctx.rect(6, 2, -4, 4);
+            ctx.fill();
+            return [clipped, unclippedWrite, empty, alpha(3, 3), alpha(7, 3)];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([[255, 0, 255, 0, 255, 0], [255, 0, 0, 255], 0, 0, 255]));
+    }
+
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
     async fn canvas_2d_live_backing_paints_immediately_with_scaling_clips_and_effects() {
