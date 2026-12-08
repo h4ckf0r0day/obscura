@@ -3,7 +3,14 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+static CROSS_MEDIA: Mutex<String> = Mutex::new(String::new());
+
+#[cfg(feature = "mp4")]
+#[path = "video_cross.rs"]
+mod video_cross;
 
 #[cfg(not(feature = "audio"))]
 const CLIP: &[u8] = include_bytes!("../../obscura-render/tests/clip.webm");
@@ -58,7 +65,11 @@ fn fixture_origin() -> std::net::SocketAddr {
                 ("audio/webm", include_bytes!("../../obscura-render/tests/opus.webm").to_vec())
             } else {
                 let pause_at = if path == "/first" { 0.0 } else { 0.8 };
-                let html = if path == "/mp4" {
+                let html = if path == "/cross" || path == "/cross-anon" {
+                    let src = CROSS_MEDIA.lock().unwrap().clone();
+                    let crossorigin = if path.ends_with("anon") { " crossorigin=\"anonymous\"" } else { "" };
+                    format!("<!doctype html><video src=\"{src}\"{crossorigin} muted></video><script>document.querySelector('video').play().catch(error => window.playbackError = String(error));</script>")
+                } else if path == "/mp4" {
                     page(pause_at).replace("/clip.webm", "/clip.mp4")
                 } else if path == "/mp4-seek-end" {
                     r#"<!doctype html><video src="/clip.mp4" muted></video>

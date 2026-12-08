@@ -91,16 +91,14 @@ VPX_LIB_DIR=/path/to/lib VPX_VERSION=1.17.0 VPX_STATIC=1 \
 ```
 
 The `audio` feature adds mono and stereo Opus decoding to direct WebM
-video. The bundled libopus build requires CMake. The `audio-output`
-feature adds CPAL, which requires the ALSA development files on Linux.
-Set `OBSCURA_AUDIO_OUTPUT=1` to use the default output device. The
-default is silent, including in builds with `audio-output`.
+video. The bundled libopus build requires CMake. Decoded audio stays in
+the playback pipeline and is not sent to a sound device.
 
 ```bash
 VPX_LIB_DIR=/path/to/lib VPX_VERSION=1.17.0 VPX_STATIC=1 \
   cargo nextest run --release -p obscura-render --features audio,paint --test video
 VPX_LIB_DIR=/path/to/lib VPX_VERSION=1.17.0 VPX_STATIC=1 \
-  cargo nextest run --release -p obscura-cli --features audio-output --test video
+  cargo nextest run --release -p obscura-cli --features audio --test video
 ```
 
 The experimental `media-source` feature accepts WebM VP9 and, in `audio`
@@ -128,7 +126,7 @@ and discontinuities.
 
 ```bash
 VPX_LIB_DIR=/path/to/lib VPX_VERSION=1.17.0 VPX_STATIC=1 \
-  cargo nextest run --release -p obscura-cli --features mp4,media-source,audio-output --test video
+  cargo nextest run --release -p obscura-cli --features mp4,media-source --test video
 ```
 
 If you changed shared DOM, JavaScript, CDP, CLI, or feature-gated code, also

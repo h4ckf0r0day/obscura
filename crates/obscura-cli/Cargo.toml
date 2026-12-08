@@ -16,7 +16,6 @@ path = "src/worker.rs"
 [features]
 mp4 = ["audio", "obscura-js/mp4"]
 media-source = ["video", "obscura-js/media-source"]
-audio-output = ["audio", "obscura-js/audio-output"]
 audio = ["video", "obscura-js/audio"]
 video = ["render", "obscura-js/video"]
 default = []

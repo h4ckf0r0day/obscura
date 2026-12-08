@@ -8,7 +8,6 @@ repository.workspace = true
 [features]
 mp4 = ["audio", "obscura-render/mp4"]
 media-source = ["video"]
-audio-output = ["audio", "dep:cpal"]
 audio = ["video", "obscura-render/audio"]
 video = ["render", "obscura-render/video"]
 default = []
@@ -27,7 +26,6 @@ native-webgl = ["render", "dep:obscura-webgl"]
 deno_core = "0.412"
 
 [dependencies]
-cpal = { version = "=0.18.2", default-features = false, optional = true }
 obscura-dom = { workspace = true }
 obscura-net = { workspace = true }
 deno_core = "0.412"

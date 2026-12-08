@@ -35,7 +35,12 @@ struct VideoTrack {
 struct AudioTrack {
     id: u32,
     base: TimeBase,
-    decoder: Box<dyn AudioDecoder>,
+    decoder: AacDecoder,
+}
+
+enum AacDecoder {
+    Lc(Box<dyn AudioDecoder>),
+    He(fdk_aac::dec::Decoder),
 }
 
 struct Input {
@@ -122,7 +127,9 @@ impl Mp4Video {
                     return copy_video(&frame, time).map(|frame| Some(MediaFrame::Video(frame)));
                 }
             } else if let Some(audio) = self.audio.as_mut().filter(|audio| audio.id == packet.track_id) {
-                return audio.decode(&packet).map(|frame| Some(MediaFrame::Audio(frame)));
+                if let Some(frame) = audio.decode(&packet)? {
+                    return Ok(Some(MediaFrame::Audio(frame)));
+                }
             }
         }
         self.ended = true;
@@ -141,25 +148,70 @@ impl AudioTrack {
             (params.codec == CODEC_ID_AAC).then_some((track, params))
         }).map(|(track, params)| {
             let base = track.time_base.ok_or(VideoError::InvalidPacket)?;
-            let decoder = symphonia::default::get_codecs()
-                .make_audio_decoder(params, &Default::default()).map_err(error)?;
-            Ok(AudioTrack { id: track.id, base, decoder })
-        }).transpose()
+            let codecs = symphonia::default::get_codecs();
+            let decoder = match codecs.make_audio_decoder(params, &Default::default()) {
+                Ok(decoder) => AacDecoder::Lc(decoder),
+                Err(symphonia::core::errors::Error::Unsupported(_)) => {
+                    let Some(extra) = params.extra_data.as_deref().filter(|extra| !extra.is_empty()) else {
+                        return Err(error("HE-AAC configuration is missing"));
+                    };
+                    AacDecoder::He(he_aac(extra)?)
+                }
+                Err(decode_error) => return Err(error(decode_error)),
+            };
+            Ok(Some(AudioTrack { id: track.id, base, decoder }))
+        }).transpose().map(Option::flatten)
     }
 
-    fn decode(&mut self, packet: &symphonia::core::packet::Packet) -> Result<AudioFrame, VideoError> {
+    fn decode(&mut self, packet: &symphonia::core::packet::Packet) -> Result<Option<AudioFrame>, VideoError> {
         let time = self.base.calc_time(packet.pts).ok_or(VideoError::InvalidPacket)?.as_secs_f64();
-        let decoded = self.decoder.decode(packet).map_err(error)?;
-        let channels = decoded.spec().channels().count();
-        if !(1..=2).contains(&channels) {
-            return Err(error("Only mono and stereo AAC are supported"));
+        match &mut self.decoder {
+            AacDecoder::Lc(decoder) => {
+                let decoded = decoder.decode(packet).map_err(error)?;
+                let channels = decoded.spec().channels().count();
+                if !(1..=2).contains(&channels) {
+                    return Err(error("Only mono and stereo AAC are supported"));
+                }
+                let mut samples = vec![0.0; decoded.samples_interleaved()];
+                decoded.copy_to_slice_interleaved(&mut samples);
+                Ok(Some(AudioFrame { time, channels, sample_rate: decoded.spec().rate(), samples }))
+            }
+            AacDecoder::He(decoder) => decode_he_aac(decoder, &packet.data, time),
         }
-        let mut samples = vec![0.0; decoded.samples_interleaved()];
-        decoded.copy_to_slice_interleaved(&mut samples);
-        Ok(AudioFrame {
-            time, channels, sample_rate: decoded.spec().rate(), samples,
-        })
     }
+}
+
+fn he_aac(extra: &[u8]) -> Result<fdk_aac::dec::Decoder, VideoError> {
+    let mut decoder = fdk_aac::dec::Decoder::new(fdk_aac::dec::Transport::Raw);
+    decoder.config_raw(extra).map_err(error)?;
+    let _ = decoder.set_max_output_channels(2);
+    Ok(decoder)
+}
+
+fn decode_he_aac(decoder: &mut fdk_aac::dec::Decoder, packet: &[u8], time: f64) -> Result<Option<AudioFrame>, VideoError> {
+    let mut rest = packet;
+    while !rest.is_empty() {
+        let used = decoder.fill(rest).map_err(error)?;
+        if used == 0 {
+            return Err(error("HE-AAC frame was not consumed"));
+        }
+        rest = &rest[used..];
+    }
+    let mut pcm = [0i16; 2048 * 8];
+    if let Err(failure) = decoder.decode_frame(&mut pcm) {
+        return if failure == fdk_aac::dec::DecoderError::NOT_ENOUGH_BITS { Ok(None) } else { Err(error(failure)) };
+    }
+    let info = decoder.stream_info();
+    let channels = info.numChannels as usize;
+    let frame = info.frameSize as usize;
+    if channels == 0 || frame == 0 {
+        return Ok(None);
+    }
+    if channels > 2 {
+        return Err(error("HE-AAC has more than two channels"));
+    }
+    let samples = pcm[..channels * frame].iter().map(|sample| f32::from(*sample) / 32768.0).collect();
+    Ok(Some(AudioFrame { time, channels, sample_rate: info.sampleRate as u32, samples }))
 }
 
 pub struct Mp4Audio {
@@ -178,7 +230,9 @@ impl Mp4Audio {
         while let Some(packet) = self.format.next_packet().map_err(error)? {
             if packet.track_id == self.track.id {
                 if packet.data.len() > MAX_PACKET_BYTES { return Err(VideoError::InvalidPacket); }
-                return self.track.decode(&packet).map(Some);
+                if let Some(frame) = self.track.decode(&packet)? {
+                    return Ok(Some(frame));
+                }
             }
         }
         Ok(None)
@@ -240,3 +294,4 @@ fn copy_video(frame: &impl YUVSource, time: f64) -> Result<VideoFrame, VideoErro
         plane(frame.y(), y, width, height)?, plane(frame.u(), u, cw, ch)?, plane(frame.v(), v, cw, ch)?,
     ] })
 }
+

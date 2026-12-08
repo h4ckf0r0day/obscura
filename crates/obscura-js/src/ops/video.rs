@@ -1,5 +1,3 @@
-#[cfg(feature = "audio-output")]
-mod output;
 #[cfg(feature = "media-source")]
 mod stream;
 
@@ -22,8 +20,6 @@ static NEXT_DECODER: AtomicU32 = AtomicU32::new(1);
 
 pub(super) struct VideoDecoder {
     id: u32,
-    #[cfg(feature = "audio-output")]
-    audio: Option<Arc<output::AudioOutput>>,
     frames: Rc<Mutex<mpsc::Receiver<FrameResult>>>,
     #[cfg(feature = "media-source")]
     stream: Option<stream::Input>,
@@ -120,10 +116,6 @@ fn start_decoder(
     let permit = WORKERS.clone().try_acquire_owned()
         .map_err(|_| JsErrorBox::generic("No video decoder slot available"))?;
     let (sender, receiver) = mpsc::channel(1);
-    #[cfg(feature = "audio-output")]
-    let audio = output::AudioOutput::requested();
-    #[cfg(feature = "audio-output")]
-    let worker_audio = audio.clone();
     #[cfg(feature = "media-source")]
     let streaming = stream.is_some();
     #[cfg(not(feature = "media-source"))]
@@ -133,8 +125,6 @@ fn start_decoder(
         if let Err(error) = decode(reader, &sender, target, streaming,
             #[cfg(feature = "audio")]
             audio_reader,
-            #[cfg(feature = "audio-output")]
-            worker_audio.as_deref(),
         ) {
             tokio::runtime::Handle::current().spawn(async move {
                 let _ = sender.send(Err(error)).await;
@@ -144,8 +134,6 @@ fn start_decoder(
     let id = NEXT_DECODER.fetch_add(1, Ordering::Relaxed);
     state.video_decoders.insert(node, VideoDecoder {
         id,
-        #[cfg(feature = "audio-output")]
-        audio,
         frames: Rc::new(Mutex::new(receiver)),
         #[cfg(feature = "media-source")]
         stream,
@@ -202,29 +190,6 @@ pub(super) fn op_video_clear(state: &OpState, nid: u32, frame_id: u32) {
 #[cfg(feature = "audio")]
 #[op2(fast)]
 pub(super) fn op_video_has_audio() -> bool { true }
-
-#[cfg(feature = "audio-output")]
-#[op2(fast)]
-pub(super) fn op_video_audio_control(
-    state: &OpState,
-    nid: u32,
-    frame_id: u32,
-    id: u32,
-    playing: bool,
-    time: f64,
-    gain: f32,
-) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let shared = frame_state(state, frame_id);
-        let state = shared.borrow();
-        if let Some(audio) = state.video_decoders.get(&NodeId::new(nid))
-            .filter(|decoder| decoder.id == id)
-            .and_then(|decoder| decoder.audio.as_ref())
-        {
-            audio.control(playing, time, gain);
-        }
-    }));
-}
 
 enum MediaDecoder {
     Webm(WebmVideo),
@@ -307,42 +272,17 @@ fn decode(
     target: f64,
     streaming: bool,
     #[cfg(feature = "audio")] audio_reader: Option<Box<dyn ReadSeek>>,
-    #[cfg(feature = "audio-output")] mut audio: Option<&output::AudioOutput>,
 ) -> Result<(), JsErrorBox> {
     let error = |error: obscura_render::video::VideoError| JsErrorBox::generic(error.to_string());
     let mut video = MediaDecoder::open(reader, streaming).map_err(error)?;
-    #[cfg(feature = "audio")]
-    let split_tracks = audio_reader.is_some();
     #[cfg(feature = "audio")]
     let mut separate_audio = audio_reader.map(|reader| SeparateAudio::open(reader, &video, streaming))
         .transpose().map_err(error)?;
     #[cfg(feature = "audio")]
     let mut audio_frame = None;
     let duration = video.duration().unwrap_or(f64::NAN);
-    #[cfg(feature = "audio-output")]
-    let mut audio_open = false;
-    #[cfg(feature = "audio-output")]
-    let mut push_audio = |frame: obscura_render::video::AudioFrame| {
-        if frame.time < target - 0.12 {
-            return;
-        }
-        if let Some(sink) = audio {
-            if !audio_open {
-                if let Err(error) = sink.open() {
-                    tracing::warn!(%error, "audio output unavailable");
-                    audio = None;
-                    return;
-                }
-                audio_open = true;
-            }
-            sink.push(frame);
-        }
-    };
-    #[cfg(all(feature = "audio", not(feature = "audio-output")))]
-    let mut push_audio = |_| {};
     #[cfg(feature = "audio")]
-    let mut advance_audio = |time: f64,
-        push_audio: &mut dyn FnMut(obscura_render::video::AudioFrame)| -> Result<(), JsErrorBox> {
+    let mut advance_audio = |time: f64| -> Result<(), JsErrorBox> {
         if let Some(track) = separate_audio.as_mut() {
             while !sender.is_closed() {
                 let Some(frame) = audio_frame.take().map_or_else(|| match track.next_frame() {
@@ -357,7 +297,6 @@ fn decode(
                     audio_frame = Some(frame);
                     break;
                 }
-                push_audio(frame);
             }
         }
         Ok(())
@@ -372,7 +311,7 @@ fn decode(
         match next {
             Some(MediaFrame::Video(frame)) => {
                 #[cfg(feature = "audio")]
-                advance_audio(frame.time, &mut push_audio)?;
+                advance_audio(frame.time)?;
                 if frame.time < target {
                     if !presented {
                         preceding_frame = Some(frame);
@@ -386,12 +325,7 @@ fn decode(
                 }
             }
             #[cfg(feature = "audio")]
-            Some(MediaFrame::Audio(_frame)) => {
-                #[cfg(feature = "audio-output")]
-                if !split_tracks {
-                    push_audio(_frame);
-                }
-            }
+            Some(MediaFrame::Audio(_)) => {}
             None => {
                 if let Some(mut frame) = preceding_frame.take() {
                     frame.time = target;
@@ -401,7 +335,7 @@ fn decode(
                 }
                 #[cfg(feature = "audio")]
                 if duration.is_finite() {
-                    advance_audio(duration, &mut push_audio)?;
+                    advance_audio(duration)?;
                 }
                 break;
             }
