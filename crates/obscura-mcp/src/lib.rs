@@ -1389,16 +1389,23 @@ fn tool_close(state: &mut BrowserState) -> Result<String, String> {
 
 // ===== Tier 1 agent-UX additions =====
 
-/// Convert the rendered page to Markdown by running the JS-side converter
-/// already used by `obscura fetch --dump markdown`. More token-dense than
+/// Convert the rendered page to Markdown directly from the Rust `DomTree`
+/// outside the untrusted page V8 realm. More token-dense than
 /// browser_snapshot for content-heavy pages (article bodies, docs sites).
 fn tool_markdown(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let max_chars = args.get("max_chars").and_then(Value::as_u64).map(|n| n as usize)
         .unwrap_or(DEFAULT_TEXT_LIMIT);
     let page = state.page_mut();
-    let result = evaluate_tool_script(page, obscura_browser::HTML_TO_MARKDOWN_JS)?;
-    let md = result.as_str().unwrap_or_default();
-    Ok(truncate(md, max_chars))
+    let md = page
+        .with_dom(|dom| {
+            obscura_dom::extract_document(
+                dom,
+                obscura_dom::OutputFormat::Markdown,
+                obscura_dom::ExtractionPolicy::FullDocument,
+            )
+        })
+        .unwrap_or_default();
+    Ok(truncate(&md, max_chars))
 }
 
 /// Enumerate every `<a href>` on the page. One JSON object per line so
