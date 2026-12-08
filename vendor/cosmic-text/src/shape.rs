@@ -189,7 +189,7 @@ fn shape_fallback(
 ) -> Vec<usize> {
     let run = &line[start_run..end_run];
 
-    let attrs = attrs_list.get_span(start_run);
+    let attrs = attrs_list.span_at(start_run);
     // A Font owns Rustybuzz's default face, which must remain immutable because
     // it is shared by every span using that font. Clone only when a span
     // requests non-default variation coordinates, then use the varied face for
@@ -271,7 +271,7 @@ fn shape_fallback(
     let mut rb_font_features = Vec::new();
 
     // Convert attrs::Feature to rustybuzz::Feature
-    for feature in attrs.font_features.features {
+    for feature in &attrs.font_features.features {
         rb_font_features.push(rustybuzz::Feature::new(
             rustybuzz::ttf_parser::Tag::from_bytes(feature.tag.as_bytes()),
             feature.value,
@@ -308,7 +308,7 @@ fn shape_fallback(
             missing.push(start_glyph);
         }
 
-        let attrs = attrs_list.get_span(start_glyph);
+        let attrs = attrs_list.span_at(start_glyph);
         // Rustybuzz can emit several glyphs for one character cluster (for
         // example a base plus combining marks). Apply tracking once, after the
         // final glyph in Rustybuzz's cluster order, instead of once per glyph.
@@ -562,7 +562,7 @@ fn shape_run_cached(
     end_run: usize,
     span_rtl: bool,
 ) {
-    use crate::{AttrsOwned, ShapeRunKey};
+    use crate::ShapeRunKey;
 
     // ShapeRunKey is public and has no direction field. Only memoize LTR
     // shaping so existing key construction stays source-compatible and RTL
@@ -574,7 +574,7 @@ fn shape_run_cached(
     let run_range = start_run..end_run;
     let mut key = ShapeRunKey {
         text: line[run_range.clone()].to_string(),
-        default_attrs: AttrsOwned::new(&attrs_list.defaults()),
+        default_attrs: attrs_list.defaults.clone(),
         attrs_spans: Vec::new(),
     };
     for (attrs_range, attrs) in attrs_list.spans.overlapping(&run_range) {
@@ -672,13 +672,12 @@ fn shape_skip(
             .char_indices()
             .map(|(chr_idx, codepoint)| {
                 let glyph_id = charmap.map(codepoint);
-                let word_attrs = attrs_list.get_span(start_run + chr_idx);
+                let glyph_attrs = attrs_list.span_at(start_run + chr_idx);
                 let word_spacing = if matches!(codepoint, ' ' | '\u{00a0}') {
-                    word_attrs.word_spacing_opt.map_or(0.0, |spacing| spacing.0)
+                    glyph_attrs.word_spacing_opt.map_or(0.0, |spacing| spacing.0)
                 } else { 0.0 };
                 let x_advance = word_spacing + glyph_metrics.advance_width(glyph_id)
                     + attrs.letter_spacing_opt.map_or(0.0, |spacing| spacing.0);
-                let attrs = attrs_list.get_span(start_run + chr_idx);
 
                 ShapeGlyph {
                     start: chr_idx + start_run,
@@ -693,13 +692,13 @@ fn shape_skip(
                     font_id,
                     glyph_id,
                     font_is_variable,
-                    font_weight_axis_opt: attrs.font_weight_axis_opt.map(|value| value.0),
-                    font_optical_size_opt: attrs.font_optical_size_opt.map(|value| value.0),
-                    font_italic_axis: attrs.font_italic_axis,
-                    color_opt: attrs.color_opt,
-                    metadata: attrs.metadata,
-                    cache_key_flags: attrs.cache_key_flags,
-                    metrics_opt: attrs.metrics_opt.map(|x| x.into()),
+                    font_weight_axis_opt: glyph_attrs.font_weight_axis_opt.map(|value| value.0),
+                    font_optical_size_opt: glyph_attrs.font_optical_size_opt.map(|value| value.0),
+                    font_italic_axis: glyph_attrs.font_italic_axis,
+                    color_opt: glyph_attrs.color_opt,
+                    metadata: glyph_attrs.metadata,
+                    cache_key_flags: glyph_attrs.cache_key_flags,
+                    metrics_opt: glyph_attrs.metrics_opt.map(|x| x.into()),
                 }
             }),
     );
@@ -932,23 +931,41 @@ impl ShapeWord {
         let span_rtl = level.is_rtl();
 
         let mut start_run = word_range.start;
-        let mut attrs = attrs_list.defaults();
-        for (egc_i, _egc) in word.grapheme_indices(true) {
-            let start_egc = word_range.start + egc_i;
-            let attrs_egc = attrs_list.get_span(start_egc);
-            if !attrs.compatible(&attrs_egc) {
+        if let Some(attrs) = attrs_list.uniform_attrs(&word_range) {
+            // Preserve the initial run boundary when the first span differs
+            // from the line defaults.
+            if !word.is_empty()
+                && !core::ptr::eq(attrs, &attrs_list.defaults)
+                && !attrs_list.defaults().compatible(&attrs.as_attrs())
+            {
                 shaping.run(
                     &mut glyphs,
                     font_system,
                     line,
                     attrs_list,
                     start_run,
-                    start_egc,
+                    start_run,
                     span_rtl,
                 );
-
-                start_run = start_egc;
-                attrs = attrs_egc;
+            }
+        } else {
+            let mut attrs = attrs_list.defaults();
+            for (egc_i, _egc) in word.grapheme_indices(true) {
+                let start_egc = word_range.start + egc_i;
+                let attrs_egc = attrs_list.get_span(start_egc);
+                if !attrs.compatible(&attrs_egc) {
+                    shaping.run(
+                        &mut glyphs,
+                        font_system,
+                        line,
+                        attrs_list,
+                        start_run,
+                        start_egc,
+                        span_rtl,
+                    );
+                    start_run = start_egc;
+                    attrs = attrs_egc;
+                }
             }
         }
         if start_run < word_range.end {
@@ -1030,12 +1047,12 @@ fn keep_all_word_class(class: BreakClass) -> bool {
 /// surrounding UAX#14 iterator continues to own punctuation, emoji, spaces,
 /// joiners, and mandatory breaks; this is the key distinction from terminal
 /// style "break character" wrapping.
-fn break_all_class(grapheme: &str) -> BreakClass {
+fn break_all_class(grapheme: &str, class: BreakClass) -> BreakClass {
     // Blink tailors PLUS SIGN to the alphabetic class for break-all.
     if grapheme == "+" {
         BreakClass::Alphabetic
     } else {
-        grapheme_break_class(grapheme)
+        class
     }
 }
 
@@ -1130,20 +1147,22 @@ struct CssBreakData {
 }
 
 fn css_break_data(span: &str, span_start: usize, attrs_list: &AttrsList) -> CssBreakData {
-    let normal_breaks: Vec<usize> = linebreaks(span).map(|(offset, _)| offset).collect();
-    let graphemes: Vec<GraphemeBreakData> = span
+    let mut normal_breaks = linebreaks(span).peekable();
+    let uniform = attrs_list.uniform_attrs(&(span_start..span_start + span.len()));
+    let mut graphemes = span
         .grapheme_indices(true)
         .map(|(start, grapheme)| {
             let class = grapheme_break_class(grapheme);
+            let attrs = uniform.unwrap_or_else(|| attrs_list.span_at(span_start + start));
             GraphemeBreakData {
                 end: start + grapheme.len(),
                 class,
-                break_all_class: break_all_class(grapheme),
+                break_all_class: break_all_class(grapheme, class),
                 vertical_line: grapheme == "|",
-                policy: attrs_list.get_span(span_start + start).css_line_break,
+                policy: attrs.css_line_break,
             }
         })
-        .collect();
+        .peekable();
     let mut data = CssBreakData {
         word_breaks: Vec::new(),
         soft_breaks: Vec::new(),
@@ -1151,12 +1170,15 @@ fn css_break_data(span: &str, span_start: usize, attrs_list: &AttrsList) -> CssB
         min_content_breaks: Vec::new(),
     };
 
-    for pair in graphemes.windows(2) {
-        let before = pair[0];
-        let after = pair[1];
+    while let Some(before) = graphemes.next() {
+        let Some(&after) = graphemes.peek() else {
+            break;
+        };
         let offset = before.end;
         let absolute = span_start + offset;
-        let normal_break = normal_breaks.binary_search(&offset).is_ok();
+        // Ignore UAX #14 opportunities inside an extended grapheme cluster.
+        while normal_breaks.next_if(|(end, _)| *end < offset).is_some() {}
+        let normal_break = normal_breaks.next_if(|(end, _)| *end == offset).is_some();
         let Some(policy) = before.policy else {
             if normal_break {
                 data.word_breaks.push(offset);
@@ -1189,8 +1211,6 @@ fn css_break_data(span: &str, span_start: usize, attrs_list: &AttrsList) -> CssB
     // ShapeLine represents one mandatory-line segment. Its end must terminate
     // the final word even when the preceding CSS span disables soft wrapping.
     data.word_breaks.push(span.len());
-    data.word_breaks.sort_unstable();
-    data.word_breaks.dedup();
     data
 }
 
@@ -1299,7 +1319,7 @@ impl ShapeSpan {
                     .char_indices()
                     .any(|(offset, _)| {
                         attrs_list
-                            .get_span(absolute.start + offset)
+                            .span_at(absolute.start + offset)
                             .css_line_break
                             .is_some()
                     });
@@ -1350,7 +1370,7 @@ impl ShapeSpan {
                     let absolute = (span_range.start + start_lb + i)
                         ..(span_range.start + start_lb + i + c.len_utf8());
                     let custom = attrs_list
-                        .get_span(absolute.start)
+                        .span_at(absolute.start)
                         .css_line_break
                         .is_some();
                     word.set_line_breaks(
@@ -1539,7 +1559,7 @@ impl ShapeLine {
 
         self.rtl = rtl;
         self.spans = spans;
-        self.metrics_opt = attrs_list.defaults().metrics_opt.map(|x| x.into());
+        self.metrics_opt = attrs_list.defaults.metrics_opt.map(|x| x.into());
 
         // Return the buffer for later reuse.
         font_system.shape_buffer.spans = cached_spans;
