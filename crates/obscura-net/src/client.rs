@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -892,7 +892,7 @@ pub struct ObscuraHttpClient {
     pub timeout: Duration,
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
     pub block_trackers: bool,
-    resource_loader: std::sync::Mutex<ResourceLoaderState>,
+    resource_loader: Mutex<ResourceLoaderState>,
     /// When true, `validate_url` lets localhost / RFC1918 / link-local addresses
     /// through in addition to the `OBSCURA_ALLOW_PRIVATE_NETWORK` env var.
     /// Set via `--allow-private-network` on the CLI (issue #33).
@@ -937,6 +937,26 @@ struct ResourceLoaderState {
     shared_fetches: HashMap<ResourceCacheKey, SharedFetchSender>,
 }
 
+fn lock_resource_loader(loader: &Mutex<ResourceLoaderState>) -> MutexGuard<'_, ResourceLoaderState> {
+    loop {
+        match loader.lock() {
+            Ok(state) => return state,
+            Err(poisoned) => {
+                let mut state = poisoned.into_inner();
+                // Cache entries, eviction order and byte accounting can be
+                // out of sync. Keep the independent, live fetch channels.
+                let cache = std::mem::take(&mut state.cache);
+                loader.clear_poison();
+                drop(state);
+                drop(cache);
+                if !std::thread::panicking() {
+                    tracing::warn!("discarded poisoned resource cache");
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 enum SharedFetchOutcome {
     Cacheable(Response),
@@ -946,7 +966,7 @@ enum SharedFetchOutcome {
 type SharedFetchSender = watch::Sender<Option<SharedFetchOutcome>>;
 
 struct SharedFetchLeader<'a> {
-    loader: &'a std::sync::Mutex<ResourceLoaderState>,
+    loader: &'a Mutex<ResourceLoaderState>,
     key: ResourceCacheKey,
     sender: SharedFetchSender,
     finished: bool,
@@ -954,7 +974,7 @@ struct SharedFetchLeader<'a> {
 
 impl SharedFetchLeader<'_> {
     fn finish(mut self, outcome: SharedFetchOutcome) {
-        self.loader.lock().unwrap().shared_fetches.remove(&self.key);
+        lock_resource_loader(self.loader).shared_fetches.remove(&self.key);
         let _ = self.sender.send(Some(outcome));
         self.finished = true;
     }
@@ -965,7 +985,7 @@ impl Drop for SharedFetchLeader<'_> {
         if self.finished {
             return;
         }
-        self.loader.lock().unwrap().shared_fetches.remove(&self.key);
+        lock_resource_loader(self.loader).shared_fetches.remove(&self.key);
         let _ = self.sender.send(Some(SharedFetchOutcome::RetryUncoalesced));
     }
 }
@@ -982,7 +1002,7 @@ impl ResourceCache {
         Some(entry.response.clone())
     }
 
-    fn insert(&mut self, key: ResourceCacheKey, response: Response, lifetime: Duration) {
+    fn insert(&mut self, key: ResourceCacheKey, response: Response, expires_at: Instant) {
         let response_bytes = response.body.len();
         if response_bytes > RESOURCE_CACHE_MAX_BYTES {
             return;
@@ -1007,7 +1027,7 @@ impl ResourceCache {
             key,
             ResourceCacheEntry {
                 response,
-                expires_at: Instant::now() + lifetime,
+                expires_at,
             },
         );
     }
@@ -1174,7 +1194,7 @@ impl ObscuraHttpClient {
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             timeout: Duration::from_secs(30),
             block_trackers: false,
-            resource_loader: std::sync::Mutex::new(ResourceLoaderState::default()),
+            resource_loader: Mutex::new(ResourceLoaderState::default()),
             allow_private_network,
             allow_file_access: AtomicBool::new(false),
         }
@@ -1388,7 +1408,7 @@ impl ObscuraHttpClient {
         // that atomicity a request can miss the cache, pause, and install a
         // second leader after the first request has already populated it.
         let acquisition = {
-            let mut loader = self.resource_loader.lock().unwrap();
+            let mut loader = lock_resource_loader(&self.resource_loader);
             if let Some(response) = loader.cache.get(&cache_key) {
                 Acquisition::Cached(response)
             } else if let Some(sender) = loader.shared_fetches.get(&cache_key) {
@@ -1464,17 +1484,18 @@ impl ObscuraHttpClient {
                     )
                     .await;
                 let shared_outcome = match &result {
-                    Ok(response) => match response_cache_lifetime(response, request_started.elapsed()) {
-                        Some(lifetime) => {
-                            self.resource_loader.lock().unwrap().cache.insert(
-                                cache_key,
-                                response.clone(),
-                                lifetime,
+                    Ok(response) => {
+                        let expiry = response_cache_lifetime(response, request_started.elapsed())
+                            .and_then(|lifetime| Instant::now().checked_add(lifetime));
+                        if let Some(expiry) = expiry {
+                            lock_resource_loader(&self.resource_loader).cache.insert(
+                                cache_key, response.clone(), expiry,
                             );
                             SharedFetchOutcome::Cacheable(response.clone())
+                        } else {
+                            SharedFetchOutcome::RetryUncoalesced
                         }
-                        None => SharedFetchOutcome::RetryUncoalesced,
-                    },
+                    }
                     Err(_) => SharedFetchOutcome::RetryUncoalesced,
                 };
                 leader.finish(shared_outcome);
@@ -1924,9 +1945,13 @@ mod document_progress_tests;
 mod resource_cache_tests {
     use super::{ResourceCache, ResourceCacheKey, ResourceType, RequestMode,
         RequestCredentials, Response, RESOURCE_CACHE_MAX_ENTRIES};
+    use super::{lock_resource_loader, ResourceLoaderState, SharedFetchLeader, SharedFetchOutcome};
     use super::{response_cache_lifetime, response_cache_lifetime_with_clock, HEURISTIC_FRESHNESS_CAP};
     use std::collections::HashMap;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
+    use tokio::sync::watch;
     use url::Url;
 
     fn cache_test_resource(name: &str) -> (ResourceCacheKey, Response) {
@@ -1956,15 +1981,16 @@ mod resource_cache_tests {
     fn expired_resource_cache_keys_do_not_accumulate() {
         let (key, response) = cache_test_resource("reused");
         let mut cache = ResourceCache::default();
+        let expiry = Instant::now() + Duration::from_secs(60);
         for _ in 0..10_000 {
-            cache.insert(key.clone(), response.clone(), Duration::from_secs(60));
+            cache.insert(key.clone(), response.clone(), expiry);
             cache.entries.get_mut(&key).unwrap().expires_at = Instant::now();
             assert!(cache.get(&key).is_none());
             assert!(cache.entries.is_empty());
             assert!(cache.insertion_order.is_empty());
             assert_eq!(cache.body_bytes, 0);
         }
-        cache.insert(key.clone(), response, Duration::from_secs(60));
+        cache.insert(key.clone(), response, expiry);
         assert!(cache.get(&key).is_some());
         assert_eq!(cache.insertion_order.len(), 1);
         assert_eq!(cache.body_bytes, 1);
@@ -1975,14 +2001,15 @@ mod resource_cache_tests {
         let (reused, response) = cache_test_resource("reused");
         let (oldest, oldest_response) = cache_test_resource("oldest");
         let mut cache = ResourceCache::default();
-        cache.insert(reused.clone(), response.clone(), Duration::from_secs(60));
+        let expiry = Instant::now() + Duration::from_secs(60);
+        cache.insert(reused.clone(), response.clone(), expiry);
         cache.entries.get_mut(&reused).unwrap().expires_at = Instant::now();
         assert!(cache.get(&reused).is_none());
-        cache.insert(oldest.clone(), oldest_response, Duration::from_secs(60));
-        cache.insert(reused.clone(), response, Duration::from_secs(60));
+        cache.insert(oldest.clone(), oldest_response, expiry);
+        cache.insert(reused.clone(), response, expiry);
         for index in 0..RESOURCE_CACHE_MAX_ENTRIES - 1 {
             let (key, response) = cache_test_resource(&format!("fill-{index}"));
-            cache.insert(key, response, Duration::from_secs(60));
+            cache.insert(key, response, expiry);
         }
         assert!(cache.get(&oldest).is_none(), "evict the oldest live entry");
         assert!(cache.get(&reused).is_some(), "keep the refreshed entry");
@@ -1991,6 +2018,49 @@ mod resource_cache_tests {
         assert_eq!(cache.body_bytes, RESOURCE_CACHE_MAX_ENTRIES);
     }
 
+    #[test]
+    fn cache_poison_during_unwind_releases_follower_and_preserves_other_fetches() {
+        let loader = Mutex::new(ResourceLoaderState::default());
+        let (cached, response) = cache_test_resource("cached");
+        let (aborted, _) = cache_test_resource("aborted");
+        let (survivor, survivor_response) = cache_test_resource("survivor");
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let (aborted_sender, aborted_receiver) = watch::channel(None);
+        let (survivor_sender, survivor_receiver) = watch::channel(None);
+        {
+            let mut state = loader.lock().unwrap();
+            state.cache.insert(cached.clone(), response, expiry);
+            state.shared_fetches.insert(aborted.clone(), aborted_sender.clone());
+            state.shared_fetches.insert(survivor.clone(), survivor_sender.clone());
+        }
+
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            let _leader = SharedFetchLeader {
+                loader: &loader, key: aborted.clone(), sender: aborted_sender, finished: false,
+            };
+            let mut state = loader.lock().unwrap();
+            state.cache.insertion_order.clear();
+            panic!("injected cache mutation failure");
+        }));
+        assert!(unwound.is_err());
+        assert!(matches!(&*aborted_receiver.borrow(), Some(SharedFetchOutcome::RetryUncoalesced)));
+        {
+            let mut state = loader.lock().unwrap();
+            assert!(state.cache.get(&cached).is_none());
+            assert!(!state.shared_fetches.contains_key(&aborted));
+            assert!(state.shared_fetches.contains_key(&survivor));
+            state.cache.insert(survivor.clone(), survivor_response.clone(), expiry);
+        }
+        let leader = SharedFetchLeader {
+            loader: &loader, key: survivor.clone(), sender: survivor_sender, finished: false,
+        };
+        leader.finish(SharedFetchOutcome::Cacheable(survivor_response));
+        assert!(matches!(&*survivor_receiver.borrow(), Some(SharedFetchOutcome::Cacheable(_))));
+        let mut state = lock_resource_loader(&loader);
+        assert!(state.shared_fetches.is_empty());
+        assert_eq!(state.cache.get(&survivor).unwrap().body, [1]);
+        assert_eq!(state.cache.body_bytes, 1);
+    }
 
     fn heuristic_test_response(status: u16, headers: &[(&str, &str)]) -> Response {
         Response {
