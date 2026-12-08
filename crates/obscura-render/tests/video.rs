@@ -121,3 +121,42 @@ fn decodes_h264_and_aac_from_mp4() {
     assert!(times.windows(2).all(|pair| pair[0] < pair[1]), "{times:?}");
     assert!(peak > 0.05);
 }
+
+#[cfg(feature = "mp4")]
+#[test]
+fn decodes_he_aac_with_the_sbr_high_band() {
+    use obscura_render::video::mp4::Mp4Audio;
+    use std::io::Cursor;
+
+    let mut audio = Mp4Audio::open(Box::new(Cursor::new(include_bytes!("he_aac.m4a"))), false).unwrap();
+    let mut left = Vec::new();
+    let mut frames = 0;
+    while let Some(frame) = audio.next_frame().unwrap() {
+        assert_eq!((frame.channels, frame.sample_rate), (2, 44_100));
+        assert!(frame.samples.iter().all(|sample| sample.is_finite()));
+        if frames >= 4 {
+            left.extend(frame.samples.iter().step_by(2).copied());
+        }
+        frames += 1;
+    }
+    assert!(frames > 8, "{frames}");
+    let high = [11_500.0, 12_000.0, 12_500.0].into_iter().map(|freq| tone(&left, freq)).sum::<f32>();
+    let low = [500.0, 1_000.0, 2_000.0].into_iter().map(|freq| tone(&left, freq)).sum::<f32>();
+    assert!(high > 0.002 && high > low * 10.0, "{high} {low}");
+}
+
+fn tone(samples: &[f32], freq: f32) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let k = (samples.len() as f32 * freq / 44_100.0).round();
+    let coeff = 2.0 * (std::f32::consts::TAU * k / samples.len() as f32).cos();
+    let mut s1 = 0.0;
+    let mut s2 = 0.0;
+    for sample in samples {
+        let s0 = sample + coeff * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    (s1 * s1 + s2 * s2 - coeff * s1 * s2).sqrt() / samples.len() as f32
+}

@@ -65,27 +65,6 @@ class HTMLVideoElement extends HTMLMediaElement {
 
   canPlayType(type) { return _videoTypeSupported(type) || _mp4VideoTypeSupported(type) || (_hlsSupported() && _hlsType(type)) ? 'maybe' : ''; }
 
-  get volume() { return super.volume; }
-  set volume(value) {
-    super.volume = value;
-    this.#audioControl();
-  }
-
-  get muted() { return super.muted; }
-  set muted(value) {
-    super.muted = value;
-    this.#audioControl();
-  }
-
-  #audioControl() {
-    const media = this.#media;
-    const control = __obscuraCore.ops.op_video_audio_control;
-    if (media?.rid != null && typeof control === 'function') {
-      control(this._nid, _realmFrameId, media.rid, media.started,
-        media.startTime ?? media.time, this.muted ? 0 : this.volume);
-    }
-  }
-
   #source() {
     if (this.src) return this.src;
     for (const source of this.children) {
@@ -172,7 +151,6 @@ class HTMLVideoElement extends HTMLMediaElement {
       media.started = true;
       media.startTime = media.resumeTime ?? media.time;
       media.anchor = performance.now() - media.startTime * 1000;
-      this.#audioControl();
       this.dispatchEvent(new Event('play'));
       this.dispatchEvent(new Event('playing'));
       this.#advance(media);
@@ -220,7 +198,12 @@ class HTMLVideoElement extends HTMLMediaElement {
   }
 
   async #fetchBytes(media) {
-    const response = await _fetch(media.src, { signal: media.controller.signal }, 'Media');
+    const crossOrigin = this.getAttribute('crossorigin');
+    const response = await _fetch(media.src, {
+      signal: media.controller.signal,
+      mode: crossOrigin === null ? 'no-cors' : 'cors',
+      credentials: crossOrigin !== null && crossOrigin.toLowerCase() === 'use-credentials' ? 'include' : 'same-origin',
+    }, 'Media');
     if (!response.ok) throw new Error('Video request failed');
     const bytes = new Uint8Array(await response.arrayBuffer());
     media.downloaded = true;
@@ -258,8 +241,6 @@ class HTMLVideoElement extends HTMLMediaElement {
           if (requestedAt <= media.anchor + time * 1000 && performance.now() > media.anchor + time * 1000 + 50) {
             media.startTime = time;
             media.anchor = performance.now() - time * 1000;
-            __obscuraCore.ops.op_video_audio_control?.(this._nid, _realmFrameId, media.rid, false, time, 0);
-            this.#audioControl();
           }
         }
         media.frame = frame;
@@ -317,7 +298,6 @@ class HTMLVideoElement extends HTMLMediaElement {
     media.paused = true;
     media.started = false;
     clearTimeout(media.timer);
-    this.#audioControl();
     this.dispatchEvent(new Event('pause'));
   }
 

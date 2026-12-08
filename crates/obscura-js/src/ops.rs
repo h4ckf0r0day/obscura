@@ -4793,7 +4793,7 @@ async fn fetch_url_inner(
         "XHR" => (ResourceType::Xhr, "XHR"),
         _ => (ResourceType::Fetch, "Fetch"),
     };
-    let internal_load = matches!(resource_type,
+    let internal_load = destination == "Media" || matches!(resource_type,
         ResourceType::Script | ResourceType::Stylesheet | ResourceType::Document);
     let body = body.to_vec();
     tracing::debug!(
@@ -9449,8 +9449,6 @@ pub fn build_extension() -> Extension {
         }
         #[cfg(feature = "audio")]
         ops.push(video::op_video_has_audio());
-        #[cfg(feature = "audio-output")]
-        ops.push(video::op_video_audio_control());
     }
     // Only registered when the render feature is compiled in. bootstrap.js
     // probes with typeof before calling, so the op's absence is a clean fallback.
