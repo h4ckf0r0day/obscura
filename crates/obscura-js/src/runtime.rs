@@ -1431,6 +1431,7 @@ impl ObscuraJsRuntime {
         let mut gs = self.state.borrow_mut();
         gs.replace_dom(dom);
         gs.document_generation = gs.document_generation.wrapping_add(1);
+        gs.dom_geometry_generation = gs.dom_geometry_generation.wrapping_add(1);
         gs.activity_generation = 0;
         gs.page_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         gs.already_started_scripts.borrow_mut().clear();

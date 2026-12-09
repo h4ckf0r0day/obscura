@@ -151,6 +151,7 @@ globalThis.dispatchEvent = function(event) {
 
 let _domMutationEpoch = 0;
 let _treeMutationEpoch = 0;
+let _lastDomGeometryGeneration = 0;
 const _DOM_MUTATION_COMMANDS = new Set([
   "append_child", "insert_before", "remove_child",
   "set_attribute", "remove_attribute", "set_attribute_ns", "remove_attribute_ns",
@@ -182,16 +183,25 @@ const _dom = (cmd, a1, a2) => {
   }
   if (_DOM_MUTATION_COMMANDS.has(cmd)) {
     _domMutationEpoch++;
-    // Resize observation is tied to rendering-invalidating DOM work. The
-    // hook is installed later in bootstrap, before page script can run.
-    if (typeof globalThis.__obscura_recompute_resizes === "function") {
-      globalThis.__obscura_recompute_resizes();
-    }
-    // Intersection geometry is invalidated synchronously as well. Deferring
-    // this solely through MutationObserver misses the IO phase of the current
-    // rendering opportunity when an rAF callback changes layout.
-    if (typeof globalThis.__obscura_recompute_intersections === "function") {
-      globalThis.__obscura_recompute_intersections();
+    const hasObservers =
+      (globalThis.__resizeObservers && globalThis.__resizeObservers.length > 0) ||
+      (globalThis.__intersectionObservers && globalThis.__intersectionObservers.length > 0);
+    if (hasObservers) {
+      const geomGen = __obscuraCore.ops.op_dom_geometry_generation(_realmFrameId);
+      if (geomGen !== _lastDomGeometryGeneration) {
+        _lastDomGeometryGeneration = geomGen;
+        // Resize observation is tied to rendering-invalidating DOM work. The
+        // hook is installed later in bootstrap, before page script can run.
+        if (typeof globalThis.__obscura_recompute_resizes === "function") {
+          globalThis.__obscura_recompute_resizes();
+        }
+        // Intersection geometry is invalidated synchronously as well. Deferring
+        // this solely through MutationObserver misses the IO phase of the current
+        // rendering opportunity when an rAF callback changes layout.
+        if (typeof globalThis.__obscura_recompute_intersections === "function") {
+          globalThis.__obscura_recompute_intersections();
+        }
+      }
     }
   }
   // Native mutation ops report their verified postcondition. Only a real tree
@@ -9895,6 +9905,7 @@ function _scheduleResizeRenderCheckpoint() {
 function _runResizeRenderCheckpoint() {
   _resizeRenderCheckpointPending = false;
   _resizeRenderCheckpointRunning = true;
+  _lastDomGeometryGeneration = __obscuraCore.ops.op_dom_geometry_generation(_realmFrameId);
   let depth = 0;
   let skipped = false;
   // Depth strictly increases after each broadcast, so this is naturally
@@ -11840,6 +11851,7 @@ function _scheduleIntersectionRenderCheckpoint() {
 }
 function _runIntersectionRenderCheckpoint() {
   _intersectionRenderCheckpointPending = false;
+  _lastDomGeometryGeneration = __obscuraCore.ops.op_dom_geometry_generation(_realmFrameId);
   const observers = globalThis.__intersectionObservers.filter(
     observer => observer._connected && observer._targets.size,
   );

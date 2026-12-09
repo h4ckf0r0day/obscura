@@ -621,6 +621,10 @@ pub struct ObscuraState {
     /// The browser settle policy samples this to distinguish useful deferred
     /// rendering work from unrelated long-lived timers.
     pub activity_generation: u64,
+    /// Monotonic counter of connected DOM mutations that can affect layout
+    /// geometry. Used by JS observer hooks to skip ResizeObserver and
+    /// IntersectionObserver checkpoints for detached or no-op writes.
+    pub dom_geometry_generation: u32,
     /// Monotonic identity of the currently installed document. Async resource
     /// completions use this to discard bytes and lifecycle results belonging
     /// to a navigation that has already been replaced.
@@ -923,6 +927,7 @@ impl ObscuraState {
             pending_port_transfers: None,
             next_port_transfer_id: 0,
             page_in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            dom_geometry_generation: 0,
             activity_generation: 0,
             document_generation: 0,
             base_url_cache: RefCell::new(None),
@@ -1981,7 +1986,7 @@ fn render_mutation_impact(
                     || dom.has_cssom_stylesheet(reference_parent) || dom.has_cssom_stylesheet(new_node)),
             }
         }
-        "set_inner_html" | "set_inner_html_context" => {
+        "set_inner_html" | "set_inner_html_context" | "set_fragment_html_executable" => {
             let Some(target) = node(arg1) else {
                 return RenderMutationImpact::default();
             };
@@ -1992,6 +1997,12 @@ fn render_mutation_impact(
                 actual_change: dom.with_node(target, |_| ()).is_some(),
             }
         }
+        "document_write" | "document_write_close" => RenderMutationImpact {
+            connected: true,
+            // DocumentWriteStream::mirror can mutate connected text nodes in
+            // place or flip quirks mode without returning new placements.
+            actual_change: cmd == "document_write_close" || !arg2.is_empty(),
+        },
         "set_text_content" => {
             let Some(target) = node(arg1) else {
                 return RenderMutationImpact::default();
@@ -2494,6 +2505,9 @@ fn is_render_mutation_command(cmd: &str) -> bool {
             | "insert_before"
             | "set_inner_html"
             | "set_inner_html_context"
+            | "set_fragment_html_executable"
+            | "document_write"
+            | "document_write_close"
             | "set_text_content"
     )
 }
@@ -2893,6 +2907,13 @@ fn op_dom_contains(state: &OpState, nid: u32, other: u32, frame_id: u32) -> bool
     gs.dom.as_ref().is_some_and(|dom| dom.is_descendant(NodeId::new(nid), NodeId::new(other)))
 }
 
+#[op2(fast)]
+fn op_dom_geometry_generation(state: &OpState, frame_id: u32) -> u32 {
+    frame_state(state, frame_id)
+        .try_borrow()
+        .map_or(0, |gs| gs.dom_geometry_generation)
+}
+
 #[op2]
 #[string]
 fn op_dom(
@@ -3046,13 +3067,15 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         if invalidate {
             state.activity_generation = state.activity_generation.wrapping_add(1);
         }
-        #[cfg(feature = "render")]
         // Native text values and indeterminate checkbox marks are consumed
         // directly by paint. They do not participate in the selector surface
         // or intrinsic control sizing, so keep the existing geometry. Checked
         // state is deliberately excluded because `:checked` can affect style.
         let invalidate_geometry =
             invalidate && !matches!(cmd.as_str(), "set_form_value" | "set_form_indeterminate");
+        if invalidate_geometry {
+            state.dom_geometry_generation = state.dom_geometry_generation.wrapping_add(1);
+        }
         #[cfg(feature = "render")]
         let retained_style_mutation = if invalidate_geometry && state.prepared_render.is_some() {
             state.dom.as_ref().and_then(|dom| {
@@ -3063,10 +3086,14 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         };
         #[cfg(feature = "render")]
         if !reset_nodes.is_empty() {
+            let scroll_offsets_before = state.element_scroll_offsets.len();
             state
                 .element_scroll_offsets
                 .retain(|node, _| !reset_nodes.contains(node));
             state.scroll_generation = state.scroll_generation.wrapping_add(1);
+            if !invalidate_geometry && state.element_scroll_offsets.len() != scroll_offsets_before {
+                state.dom_geometry_generation = state.dom_geometry_generation.wrapping_add(1);
+            }
             if invalidate {
                 state.animation_timeline.remove_subtree(reset_nodes.iter());
             }
@@ -9379,6 +9406,7 @@ fn op_frame_name(state: &OpState, context_id: u32, #[string] value: Option<Strin
 pub fn build_extension() -> Extension {
     let mut ops = vec![
         op_dom(),
+        op_dom_geometry_generation(),
         op_dom_link(),
         op_dom_text_content(),
         op_dom_contains(),
