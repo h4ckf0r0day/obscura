@@ -735,6 +735,7 @@ fn metadata_variation(metadata: usize) -> Option<usize> {
 /// One inline formatting context: a shaped cosmic-text buffer plus where to
 /// paint it (filled in after layout).
 pub struct InlineItem {
+    active: bool,
     buffer: Buffer,
     /// Wrapping used for definite-width layout and final paint.
     layout_wrap: Wrap,
@@ -941,6 +942,7 @@ struct MarkerPlacement {
 pub struct TextEngine {
     font_system: FontSystem,
     loaded_families: HashMap<String, LoadedFamily>,
+    has_emoji_font: bool,
     swash: SwashCache,
     variable_swash: VariableSwashCache,
     shape_templates: HashMap<String, Vec<ShapeTemplate>>,
@@ -948,6 +950,7 @@ pub struct TextEngine {
     #[cfg(test)]
     shape_template_hits: usize,
     items: Vec<InlineItem>,
+    free_items: Vec<usize>,
     replaced: Vec<ReplacedItem>,
 }
 
@@ -1397,6 +1400,7 @@ impl TextEngine {
         TextEngine {
             font_system,
             loaded_families,
+            has_emoji_font: load_emoji,
             swash: SwashCache::new(),
             variable_swash: VariableSwashCache::new(),
             shape_templates: HashMap::new(),
@@ -1404,12 +1408,53 @@ impl TextEngine {
             #[cfg(test)]
             shape_template_hits: 0,
             items: Vec::new(),
+            free_items: Vec::new(),
             replaced: Vec::new(),
         }
     }
 
-    /// Number of inline formatting contexts collected (for debug/stats).
+    pub(crate) fn has_emoji_font(&self) -> bool {
+        self.has_emoji_font
+    }
+
+    /// Recycle an `InlineItem` slot owned by a removed or replaced isolated
+    /// subtree so repeated offscreen measurements keep O(1) memory.
+    pub(crate) fn release_item(&mut self, idx: usize) {
+        if idx & REPLACED_CONTEXT_BIT != 0 {
+            return;
+        }
+        let Some(item) = self.items.get_mut(idx) else {
+            return;
+        };
+        if !item.active {
+            return;
+        }
+        item.active = false;
+        item.buffer.lines.clear();
+        item.source_buffer = None;
+        item.float_bands.clear();
+        item.clip_fills.clear();
+        item.variation_sets.clear();
+        item.marker_buffer = None;
+        item.marker = None;
+        item.owner_text = None;
+        item.owner_ranges.clear();
+        item.owner_boxes.clear();
+        item.boundary_events.clear();
+        item.relative_owner_ranges.clear();
+        item.caret_run = None;
+        item.measured.clear();
+        self.free_items.push(idx);
+    }
+
+    /// Number of active inline formatting contexts currently held (for debug/stats).
     pub fn len(&self) -> usize {
+        self.items.len() - self.free_items.len()
+    }
+
+    /// Total backing slot capacity allocated for inline formatting contexts,
+    /// including recycled slots awaiting reuse.
+    pub fn slot_capacity(&self) -> usize {
         self.items.len()
     }
 
@@ -1595,7 +1640,7 @@ impl TextEngine {
         }
     }
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.len() == 0
     }
 
     #[cfg(test)]
@@ -2008,12 +2053,12 @@ impl TextEngine {
             }
         }
 
-        let idx = self.items.len();
         let text_indent = base.text_indent.unwrap_or(Dimension::Px(0.0));
         let source_buffer = (!matches!(text_indent, Dimension::Px(value) if value == 0.0)
             || !boundary_events.is_empty())
         .then(|| buffer.clone());
-        self.items.push(InlineItem {
+        let item = InlineItem {
+            active: true,
             buffer,
             layout_wrap,
             min_content_wrap,
@@ -2039,7 +2084,15 @@ impl TextEngine {
             relative_owner_ranges: Vec::new(),
             caret_run: None,
             measured: Vec::new(),
-        });
+        };
+        let idx = if let Some(slot) = self.free_items.pop() {
+            self.items[slot] = item;
+            slot
+        } else {
+            let idx = self.items.len();
+            self.items.push(item);
+            idx
+        };
         Some(idx)
     }
 
@@ -2054,6 +2107,7 @@ impl TextEngine {
             });
             return (size.width, size.height);
         }
+        debug_assert!(self.items[idx].active, "measuring released inline item {idx}");
         let wrap = self.items[idx].layout_wrap;
         self.measure_text_with_wrap(idx, width, wrap)
     }
@@ -2220,6 +2274,7 @@ impl TextEngine {
             font_system, items, ..
         } = self;
         let item = &mut items[idx];
+        debug_assert!(item.active, "finalizing released inline item {idx}");
         let content_width = content_width.max(0.0);
         let wrap = item.layout_wrap;
         shape_with_text_indent(font_system, item, Some(content_width), wrap);
@@ -2308,7 +2363,17 @@ impl TextEngine {
     }
 
     pub(crate) fn has_inline_owners(&self) -> bool {
-        self.items.iter().any(|item| !item.owner_boxes.is_empty())
+        self.items
+            .iter()
+            .any(|item| item.active && !item.owner_boxes.is_empty())
+    }
+
+    pub(crate) fn has_inline_owners_in(&self, indices: &[usize]) -> bool {
+        indices.iter().any(|&idx| {
+            self.items
+                .get(idx)
+                .is_some_and(|item| item.active && !item.owner_boxes.is_empty())
+        })
     }
 
     /// Install cumulative used offsets for relative ordinary-inline owners.
@@ -2317,19 +2382,42 @@ impl TextEngine {
     /// for nested relative inlines: its offset already includes its ancestors.
     pub(crate) fn set_inline_owner_offsets(&mut self, offsets: &HashMap<NodeId, (f32, f32)>) {
         for item in &mut self.items {
-            item.relative_owner_ranges = item
-                .owner_ranges
-                .iter()
-                .filter_map(|range| {
-                    let offset = offsets.get(&range.owner).copied()?;
-                    (offset != (0.0, 0.0)).then_some(RelativeOwnerTextRange {
-                        start: range.start,
-                        end: range.end,
-                        offset,
-                    })
-                })
-                .collect();
+            if item.active {
+                Self::apply_inline_owner_offsets_to_item(item, offsets);
+            }
         }
+    }
+
+    pub(crate) fn set_inline_owner_offsets_for(
+        &mut self,
+        indices: &[usize],
+        offsets: &HashMap<NodeId, (f32, f32)>,
+    ) {
+        for &idx in indices {
+            if let Some(item) = self.items.get_mut(idx) {
+                if item.active {
+                    Self::apply_inline_owner_offsets_to_item(item, offsets);
+                }
+            }
+        }
+    }
+
+    fn apply_inline_owner_offsets_to_item(
+        item: &mut InlineItem,
+        offsets: &HashMap<NodeId, (f32, f32)>,
+    ) {
+        item.relative_owner_ranges = item
+            .owner_ranges
+            .iter()
+            .filter_map(|range| {
+                let offset = offsets.get(&range.owner).copied()?;
+                (offset != (0.0, 0.0)).then_some(RelativeOwnerTextRange {
+                    start: range.start,
+                    end: range.end,
+                    offset,
+                })
+            })
+            .collect();
     }
 
     /// Derive ordinary inline continuation extents from finalized shaping.
@@ -2338,80 +2426,105 @@ impl TextEngine {
     pub(crate) fn inline_owner_line_fragments(&self) -> Vec<InlineOwnerLineFragment> {
         let mut out: Vec<InlineOwnerLineFragment> = Vec::new();
         for (item_index, item) in self.items.iter().enumerate() {
-            let Some(source) = item.owner_text.as_deref() else {
-                continue;
-            };
-            let line_starts = source_line_starts(&item.buffer, source);
+            if item.active {
+                Self::push_inline_owner_line_fragments(item_index, item, &mut out);
+            }
+        }
+        out
+    }
 
-            for (line_index, run) in item.buffer.layout_runs().enumerate() {
-                let Some(&paragraph_start) = line_starts.get(run.line_i) else {
-                    continue;
-                };
-                let (line_start, line_end) = visual_line_source_bounds(item, &run, paragraph_start);
-                let first_line_offset = if line_index == 0 {
-                    item.first_line_offset
-                } else {
-                    0.0
-                };
-                let alignment_shift = line_edge_alignment_shift(item, line_start, line_end);
-                for owner in &item.owner_boxes {
-                    let empty = owner.start == owner.end;
-                    let intersects = if empty {
-                        (owner.start >= line_start && owner.start < line_end)
-                            || (line_end == source.len() && owner.start == line_end)
-                    } else {
-                        owner.start < line_end && owner.end > line_start
-                    };
-                    if !intersects {
-                        continue;
-                    }
-                    let first = owner.start >= line_start && owner.start < line_end || empty;
-                    let last = owner.end > line_start && owner.end <= line_end || empty;
-                    let raw_left = if first {
-                        run_cursor_x(&run, owner.start.saturating_sub(paragraph_start))
-                            + line_advance_before_event(
-                                item,
-                                owner.start_event,
-                                line_start,
-                                line_end,
-                            )
-                            + owner.start_edge.margin
-                    } else {
-                        run_cursor_x(&run, 0)
-                    };
-                    let raw_right = if last {
-                        run_cursor_x(&run, owner.end.saturating_sub(paragraph_start))
-                            + line_advance_before_event(item, owner.end_event, line_start, line_end)
-                            + owner.end_edge.border_padding()
-                    } else {
-                        run.line_w + line_edge_advance(item, line_start, line_end)
-                    };
-                    let x = item.origin.0 + first_line_offset + alignment_shift + raw_left;
-                    let width = (raw_right - raw_left).max(0.0);
-                    let baseline_y = item.origin.1 + run.line_y;
-                    if let Some(existing) = out.iter_mut().find(|fragment| {
-                        fragment.owner == owner.owner
-                            && fragment.item_index == item_index
-                            && fragment.line_index == line_index
-                    }) {
-                        let left = existing.x.min(x);
-                        let right = (existing.x + existing.width).max(x + width);
-                        existing.x = left;
-                        existing.width = (right - left).max(0.0);
-                    } else {
-                        out.push(InlineOwnerLineFragment {
-                            owner: owner.owner,
-                            item_index,
-                            line_index,
-                            x,
-                            baseline_y,
-                            width: width.max(0.0),
-                        });
-                    }
+    pub(crate) fn inline_owner_line_fragments_for(
+        &self,
+        indices: &[usize],
+    ) -> Vec<InlineOwnerLineFragment> {
+        let mut out: Vec<InlineOwnerLineFragment> = Vec::new();
+        for &item_index in indices {
+            if let Some(item) = self.items.get(item_index) {
+                if item.active {
+                    Self::push_inline_owner_line_fragments(item_index, item, &mut out);
                 }
             }
         }
         out
+    }
+
+    fn push_inline_owner_line_fragments(
+        item_index: usize,
+        item: &InlineItem,
+        out: &mut Vec<InlineOwnerLineFragment>,
+    ) {
+        let Some(source) = item.owner_text.as_deref() else {
+            return;
+        };
+        let line_starts = source_line_starts(&item.buffer, source);
+
+        for (line_index, run) in item.buffer.layout_runs().enumerate() {
+            let Some(&paragraph_start) = line_starts.get(run.line_i) else {
+                continue;
+            };
+            let (line_start, line_end) = visual_line_source_bounds(item, &run, paragraph_start);
+            let first_line_offset = if line_index == 0 {
+                item.first_line_offset
+            } else {
+                0.0
+            };
+            let alignment_shift = line_edge_alignment_shift(item, line_start, line_end);
+            for owner in &item.owner_boxes {
+                let empty = owner.start == owner.end;
+                let intersects = if empty {
+                    (owner.start >= line_start && owner.start < line_end)
+                        || (line_end == source.len() && owner.start == line_end)
+                } else {
+                    owner.start < line_end && owner.end > line_start
+                };
+                if !intersects {
+                    continue;
+                }
+                let first = owner.start >= line_start && owner.start < line_end || empty;
+                let last = owner.end > line_start && owner.end <= line_end || empty;
+                let raw_left = if first {
+                    run_cursor_x(&run, owner.start.saturating_sub(paragraph_start))
+                        + line_advance_before_event(
+                            item,
+                            owner.start_event,
+                            line_start,
+                            line_end,
+                        )
+                        + owner.start_edge.margin
+                } else {
+                    run_cursor_x(&run, 0)
+                };
+                let raw_right = if last {
+                    run_cursor_x(&run, owner.end.saturating_sub(paragraph_start))
+                        + line_advance_before_event(item, owner.end_event, line_start, line_end)
+                        + owner.end_edge.border_padding()
+                } else {
+                    run.line_w + line_edge_advance(item, line_start, line_end)
+                };
+                let x = item.origin.0 + first_line_offset + alignment_shift + raw_left;
+                let width = (raw_right - raw_left).max(0.0);
+                let baseline_y = item.origin.1 + run.line_y;
+                if let Some(existing) = out.iter_mut().find(|fragment| {
+                    fragment.owner == owner.owner
+                        && fragment.item_index == item_index
+                        && fragment.line_index == line_index
+                }) {
+                    let left = existing.x.min(x);
+                    let right = (existing.x + existing.width).max(x + width);
+                    existing.x = left;
+                    existing.width = (right - left).max(0.0);
+                } else {
+                    out.push(InlineOwnerLineFragment {
+                        owner: owner.owner,
+                        item_index,
+                        line_index,
+                        x,
+                        baseline_y,
+                        width: width.max(0.0),
+                    });
+                }
+            }
+        }
     }
 
     fn caret_source(
@@ -3603,7 +3716,7 @@ fn balance_wrap_width(
 /// plain inline formatting (no atomic inline boxes, no block children, no
 /// inline element carrying its own box)? Such a container collapses cleanly
 /// to one shaped buffer; anything else keeps the general build path.
-fn is_pure_text_ifc(
+pub(crate) fn is_pure_text_ifc(
     tree: &DomTree,
     id: NodeId,
     styles: &std::collections::HashMap<NodeId, LayoutStyle>,
@@ -4020,6 +4133,10 @@ impl TextEngine {
         let Some(item) = items.get_mut(idx) else {
             return;
         };
+        debug_assert!(item.active, "painting released inline item {idx}");
+        if !item.active {
+            return;
+        }
         let clip = clip_override.or(item.clip);
         if !inline_item_may_intersect_surface(
             item,

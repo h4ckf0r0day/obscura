@@ -2106,8 +2106,24 @@ fn retained_style_mutation(
             )
         }
         "remove_child" => {
-            let old_parent = dom.with_node(node, |node| node.parent)??;
-            Some(obscura_render::TreeStyleMutation::Remove { node, old_parent }.into())
+            let (old_parent, was_element) =
+                dom.with_node(node, |node| (node.parent, node.is_element()))?;
+            let old_parent = old_parent?;
+            let had_next_element_sibling = was_element
+                && dom
+                    .children(old_parent)
+                    .into_iter()
+                    .skip_while(|&child| child != node)
+                    .skip(1)
+                    .any(|child| dom.with_node(child, |n| n.is_element()).unwrap_or(false));
+            Some(
+                obscura_render::TreeStyleMutation::Remove {
+                    node,
+                    old_parent,
+                    had_next_element_sibling,
+                }
+                .into(),
+            )
         }
         "insert_before" => {
             let reference = NodeId::new(arg2.parse::<u32>().ok()?);
@@ -3131,10 +3147,27 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 let retained = state.prepared_render.is_some()
                     && queue_retained_style_mutation(&mut state.pending_style_mutations, mutation);
                 if !retained {
+                    if had_prepared_render && render_timing_enabled() {
+                        eprintln!(
+                            "[timing] render-cache drop reason=mutation-queue-overflow cmd={} node={}",
+                            cmd, arg1
+                        );
+                    }
                     state.prepared_render = None;
                     state.pending_style_mutations.clear();
                 }
             } else {
+                if had_prepared_render && render_timing_enabled() {
+                    let detail = match cmd.as_str() {
+                        "set_attribute" => arg2.split_once('\0').map(|(name, _)| name).unwrap_or(""),
+                        "remove_attribute" => arg2.as_str(),
+                        _ => "",
+                    };
+                    eprintln!(
+                        "[timing] render-cache drop reason=unretained-mutation cmd={} node={} detail={}",
+                        cmd, arg1, detail
+                    );
+                }
                 state.prepared_render = None;
                 state.pending_style_mutations.clear();
             }
@@ -9869,6 +9902,58 @@ fn document_base_url_for_javascript_task(state: &ObscuraState) -> Option<String>
 /// styles. `animation_sample` on PreparedRender remains behind intentionally,
 /// making a later paint or computed-style consumer take the exact path above.
 #[cfg(feature = "render")]
+fn try_patch_isolated_oof_for_geometry_consumer(
+    state: &mut ObscuraState,
+    base_url: Option<&str>,
+) -> bool {
+    if state.render_media != obscura_render::CssMediaType::Screen
+        || state.pending_style_mutations.is_empty()
+    {
+        return false;
+    }
+    let can_try = state.prepared_render.as_ref().is_some_and(|prepared| {
+        prepared.animation_sample() != state.animation_sample
+            && prepared.can_reuse_geometry_for_animation_sample(state.animation_sample)
+    });
+    if !can_try {
+        return false;
+    }
+    let patched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let dom = state.dom.as_ref()?;
+        let prepared = state.prepared_render.as_mut()?;
+        Some(prepared.try_patch_isolated_oof_for_geometry_read(
+            dom,
+            state.viewport,
+            base_url,
+            &state.dynamic_fonts,
+            &mut state.stylesheet_cache,
+            &state.pending_style_mutations,
+            state.animation_sample,
+            &state.animation_timeline,
+        ))
+    }));
+    let patched = match patched {
+        Ok(Some(patched)) => patched,
+        Ok(None) => false,
+        Err(_) => {
+            tracing::error!("isolated OOF layout panicked; dropping retained render");
+            state.prepared_render = None;
+            state.pending_style_mutations.clear();
+            state.resolved_scroll = None;
+            return false;
+        }
+    };
+    if patched {
+        state.pending_style_mutations.clear();
+        if state.animation_sample.mode == obscura_render::AnimationSampleMode::DocumentTime {
+            state.animation_timeline.clear_start_candidates();
+        }
+        state.resolved_scroll = None;
+    }
+    patched
+}
+
+#[cfg(feature = "render")]
 fn ensure_prepared_geometry(state: &mut ObscuraState) -> Option<&obscura_render::PreparedRender> {
     let base_url = document_base_url_for_javascript_task(state);
     let reusable = state.pending_style_mutations.is_empty()
@@ -9880,6 +9965,9 @@ fn ensure_prepared_geometry(state: &mut ObscuraState) -> Option<&obscura_render:
                     || prepared.can_reuse_geometry_for_animation_sample(state.animation_sample))
         });
     if reusable {
+        return state.prepared_render.as_ref();
+    }
+    if try_patch_isolated_oof_for_geometry_consumer(state, base_url.as_deref()) {
         return state.prepared_render.as_ref();
     }
     ensure_prepared_render_with_base_url(state, base_url)
@@ -9923,6 +10011,9 @@ fn ensure_prepared_box_metrics(
         })
         && (state.pending_style_mutations.is_empty() || paint_only_inline_styles);
     if reusable {
+        return state.prepared_render.as_ref();
+    }
+    if try_patch_isolated_oof_for_geometry_consumer(state, base_url.as_deref()) {
         return state.prepared_render.as_ref();
     }
     ensure_prepared_render_with_base_url(state, base_url)
