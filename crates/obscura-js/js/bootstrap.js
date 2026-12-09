@@ -4319,6 +4319,20 @@ function _collectInnerText(node, items, inheritedVisibility = 'visible', styleOf
 }
 
 function _renderedInnerText(element, inheritedVisibility = 'visible', styleOf = getComputedStyle) {
+  // A render build answers in one native call (op_inner_text, which mirrors
+  // the script below) when the caller wants the default: the element taken as
+  // visible and styles from this realm's getComputedStyle. CDATA sections
+  // exist only as wrappers over text nodes, and only in XML documents, so the
+  // native walk cannot tell them from text there.
+  if (arguments.length === 1 && typeof __obscuraCore.ops.op_inner_text === 'function'
+      && element.ownerDocument === globalThis.document && !_isXMLDocument(globalThis.document)) {
+    const text = __obscuraCore.ops.op_inner_text(element._nid | 0, _realmFrameId);
+    if (typeof text === 'string') return text;
+  }
+  return _renderedInnerTextFromScript(element, inheritedVisibility, styleOf);
+}
+
+function _renderedInnerTextFromScript(element, inheritedVisibility = 'visible', styleOf = getComputedStyle) {
   const items = [];
   for (const child of element.childNodes) {
     _collectInnerText(child, items, inheritedVisibility, styleOf);
@@ -12237,8 +12251,8 @@ globalThis.__obscura_setFieldValue = function(el, field, value) {
   el[field] = value;
 };
 globalThis.__obscura_setHovered = function(el) {
-  if (typeof __obscuraCore.ops.op_set_hovered === 'function') {
-    __obscuraCore.ops.op_set_hovered(el?._nid | 0, 0);
+  if (__obscuraCore.ops.op_set_hovered?.(el?._nid | 0, _realmFrameId)) {
+    _domMutationEpoch++;
   }
 };
 
@@ -17657,6 +17671,86 @@ const _canvasBlendPixel = (buf, idx, r, g, b, alpha, multiply) => {
   buf[idx+2] = Math.round((b * alpha + buf[idx+2] * dstWeight) / outAlpha);
   buf[idx+3] = Math.round(outAlpha * 255);
 };
+const _canvasPixelEdge = value => Math.ceil(value - 0.5);
+function _canvasPathGeometry(path) {
+  const edges = [], circles = [];
+  let top = Infinity, bottom = -Infinity;
+  let first = null, last = null;
+  const edge = (from, to) => {
+    if (from.y === to.y) return;
+    const down = from.y < to.y;
+    const a = down ? from : to, b = down ? to : from;
+    top = Math.min(top, a.y);
+    bottom = Math.max(bottom, b.y);
+    edges.push({a, b, winding: down ? 1 : -1});
+  };
+  const close = () => { if (last && first) edge(last, first); last = first; };
+  for (const seg of path) {
+    if (seg.t === 'M') {
+      close();
+      first = last = seg;
+    } else if (seg.t === 'L') {
+      if (last) edge(last, seg);
+      else first = seg;
+      last = seg;
+    } else if (seg.t === 'Z') {
+      close();
+    } else if (seg.t === 'R') {
+      close();
+      edge({x: seg.right, y: seg.y}, {x: seg.right, y: seg.bottom});
+      edge({x: seg.x, y: seg.bottom}, seg);
+      first = last = seg;
+    } else if (seg.t === 'A' && seg.r > 0) {
+      top = Math.min(top, seg.y - seg.r);
+      bottom = Math.max(bottom, seg.y + seg.r);
+      circles.push(seg);
+    }
+  }
+  close();
+  return {edges, circles, top: _canvasPixelEdge(top), bottom: _canvasPixelEdge(bottom)};
+}
+function _canvasPathSpans(shape, row, left, right) {
+  if (row < shape.top || row >= shape.bottom) return [];
+  const y = row + 0.5, crossings = [];
+  for (const {a, b, winding} of shape.edges) {
+    if (y >= a.y && y < b.y) {
+      const t = (y - a.y) / (b.y - a.y);
+      crossings.push([a.x * (1 - t) + b.x * t, winding]);
+    }
+  }
+  for (const {x, y: cy, r} of shape.circles) {
+    const dy = (y - cy) / r;
+    if (Math.abs(dy) < 1) {
+      const dx = r * Math.sqrt(1 - dy * dy);
+      crossings.push([x - dx, -1], [x + dx, 1]);
+    }
+  }
+  crossings.sort((a, b) => a[0] - b[0]);
+  const spans = [];
+  let winding = 0, start = 0;
+  for (const [x, direction] of crossings) {
+    const inside = shape.evenOdd ? (winding & 1) !== 0 : winding !== 0;
+    winding += direction;
+    const nextInside = shape.evenOdd ? (winding & 1) !== 0 : winding !== 0;
+    if (!inside && nextInside) {
+      start = Math.max(left, _canvasPixelEdge(x));
+    } else if (inside && !nextInside) {
+      const end = Math.min(right, _canvasPixelEdge(x));
+      if (start < end) spans.push(start, end);
+    }
+  }
+  return spans;
+}
+function _canvasIntersectSpans(a, b) {
+  const result = [];
+  for (let i = 0, j = 0; i < a.length && j < b.length;) {
+    const start = Math.max(a[i], b[j]), end = Math.min(a[i+1], b[j+1]);
+    if (start < end) result.push(start, end);
+    if (a[i+1] < b[j+1]) i += 2;
+    else j += 2;
+  }
+  return result;
+}
 class _Canvas2D {
   constructor(canvas) {
     this.canvas = canvas;
@@ -17676,6 +17770,8 @@ class _Canvas2D {
     this.globalAlpha = 1;
     this.globalCompositeOperation = 'source-over';
     this._stateStack = [];
+    this._path = [];
+    this._clip = null;
   }
   _resizeFromCanvas() {
     const requestedWidth = this._canvasDimension('width', 300);
@@ -17738,8 +17834,50 @@ class _Canvas2D {
   _setPixel(x, y, r, g, b, a) {
     x = Math.round(x); y = Math.round(y);
     if (x < 0 || x >= this._w || y < 0 || y >= this._h) return;
+    const clip = this._clip;
+    if (clip) {
+      if (x < clip.left || x >= clip.right || y < clip.top || y >= clip.bottom) return;
+      if (clip.shapes) {
+        const spans = this._clipSpans(clip, y);
+        let i = 0;
+        while (i < spans.length && x >= spans[i+1]) i += 2;
+        if (i === spans.length || x < spans[i]) return;
+      }
+    }
     _canvasBlendPixel(this._buf, (y * this._w + x) * 4, r, g, b, (a / 255) * this.globalAlpha,
       this.globalCompositeOperation === 'multiply');
+  }
+  _clipSpans(clip, y) {
+    if (clip.row === y) return clip.spans;
+    let spans = [clip.left, clip.right];
+    for (let shape = clip.shapes; shape && spans.length; shape = shape.previous) {
+      spans = _canvasIntersectSpans(spans, _canvasPathSpans(shape, y, clip.left, clip.right));
+    }
+    clip.row = y;
+    return (clip.spans = spans);
+  }
+  _paintRows(left, top, right, bottom, paint, shape = null) {
+    const clip = this._clip;
+    left = Math.max(left, clip ? clip.left : 0);
+    right = Math.min(right, clip ? clip.right : this._w);
+    if (!(left < right)) return;
+    top = Math.max(top, clip ? clip.top : 0);
+    bottom = Math.min(bottom, clip ? clip.bottom : this._h);
+    const shapedClip = clip && clip.shapes;
+    if (!shape && !shapedClip) {
+      for (let y = top; y < bottom; y++) paint(y, left, right);
+      return;
+    }
+    for (let y = top; y < bottom; y++) {
+      let spans = shape ? _canvasPathSpans(shape, y, left, right) : this._clipSpans(clip, y);
+      if (shape && shapedClip && spans.length) {
+        spans = _canvasIntersectSpans(spans, this._clipSpans(clip, y));
+      }
+      for (let i = 0; i < spans.length; i += 2) {
+        const start = Math.max(left, spans[i]), end = Math.min(right, spans[i+1]);
+        if (start < end) paint(y, start, end);
+      }
+    }
   }
   fillRect(x, y, w, h) {
     const paint = this.fillStyle;
@@ -17749,23 +17887,21 @@ class _Canvas2D {
     const globalAlpha = this.globalAlpha;
     const sourceAlpha = solid ? (solid[3] / 255) * globalAlpha : 0;
     const multiply = this.globalCompositeOperation === 'multiply';
-    for (let py = Math.max(0,y); py < Math.min(this._h, y+h); py++) {
-      let idx = (py * this._w + Math.max(0,x)) * 4;
-      for (let px = Math.max(0,x); px < Math.min(this._w, x+w); px++, idx+=4) {
+    this._paintRows(x, y, x+w, y+h, (py, start, end) => {
+      let idx = (py * this._w + start) * 4;
+      for (let px = start; px < end; px++, idx+=4) {
         const c = solid || style.at(px, py);
         _canvasBlendPixel(this._buf, idx, c[0], c[1], c[2], solid ? sourceAlpha : (c[3] / 255) * globalAlpha, multiply);
       }
-    }
+    });
     this._markPaintDamage();
   }
   clearRect(x, y, w, h) {
     x=Math.round(x); y=Math.round(y); w=Math.round(w); h=Math.round(h);
-    for (let py = Math.max(0,y); py < Math.min(this._h, y+h); py++) {
-      for (let px = Math.max(0,x); px < Math.min(this._w, x+w); px++) {
-        const idx = (py * this._w + px) * 4;
-        this._buf[idx] = this._buf[idx+1] = this._buf[idx+2] = this._buf[idx+3] = 0;
-      }
-    }
+    this._paintRows(x, y, x+w, y+h, (py, start, end) => {
+      const offset = py * this._w;
+      this._buf.fill(0, (offset + start) * 4, (offset + end) * 4);
+    });
     this._markPaintDamage();
   }
   strokeRect(x, y, w, h) {
@@ -17870,56 +18006,55 @@ class _Canvas2D {
     this._markPaintDamage();
   }
   beginPath() { this._path = []; }
-  closePath() { if (this._path && this._path.length) this._path.push({t:'Z'}); }
-  moveTo(x, y) { if (this._path) this._path.push({t:'M',x,y}); }
-  lineTo(x, y) { if (this._path) this._path.push({t:'L',x,y}); }
+  closePath() { if (this._path.length) this._path.push({t:'Z'}); }
+  moveTo(x, y) {
+    x = +x; y = +y;
+    if (Number.isFinite(x) && Number.isFinite(y)) this._path.push({t:'M',x,y});
+  }
+  lineTo(x, y) {
+    x = +x; y = +y;
+    if (Number.isFinite(x) && Number.isFinite(y)) this._path.push({t:'L',x,y});
+  }
   bezierCurveTo() {} quadraticCurveTo() {}
-  arc(x, y, r, s, e) { if (this._path) this._path.push({t:'A',x,y,r}); }
+  arc(x, y, r, s, e) {
+    x = +x; y = +y; r = +r;
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(r) && r >= 0) {
+      this._path.push({t:'A',x,y,r});
+    }
+  }
   arcTo() {}
-  rect(x, y, w, h) { this.fillRect(x, y, w, h); }
-  fill() {
-    if (!this._path) return;
+  rect(x, y, w, h) {
+    x = +x; y = +y;
+    const right = x + +w, bottom = y + +h;
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(right) && Number.isFinite(bottom)) {
+      this._path.push({t:'R',x,y,right,bottom});
+    }
+  }
+  fill(rule = 'nonzero') {
+    if (typeof rule !== 'string') return;
+    if (rule !== 'nonzero' && rule !== 'evenodd') throw new TypeError('Invalid CanvasFillRule');
+    if (!this._path.length) return;
+    const rect = this._path.length === 1 && this._path[0];
+    if (rect && rect.t === 'R') {
+      const x = _canvasPixelEdge(Math.min(rect.x, rect.right));
+      const y = _canvasPixelEdge(Math.min(rect.y, rect.bottom));
+      const right = _canvasPixelEdge(Math.max(rect.x, rect.right));
+      const bottom = _canvasPixelEdge(Math.max(rect.y, rect.bottom));
+      this.fillRect(x, y, right - x, bottom - y);
+      return;
+    }
+    const shape = _canvasPathGeometry(this._path);
+    shape.evenOdd = rule === 'evenodd';
     const style = this._resolvePaint(this.fillStyle);
-    const put = (px, py) => {
-      const c = style.at(px, py);
-      this._setPixel(px, py, c[0], c[1], c[2], c[3]);
-    };
-    // Polygon fill: the old code only handled arcs, so a path built from
-    // moveTo/lineTo (area charts, wedges, any closed shape) filled nothing.
-    // Even-odd scanline over the M/L vertices, arcs still handled below.
-    const poly = this._path.filter((s) => s.t === 'M' || s.t === 'L');
-    if (poly.length >= 3) {
-      let minY = Infinity, maxY = -Infinity;
-      for (const p of poly) { if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y; }
-      minY = Math.max(0, Math.round(minY)); maxY = Math.min(this._h - 1, Math.round(maxY));
-      for (let py = minY; py <= maxY; py++) {
-        const xs = [];
-        for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-          const a = poly[i], b = poly[j];
-          if ((a.y > py) !== (b.y > py)) {
-            xs.push(a.x + ((py - a.y) / (b.y - a.y)) * (b.x - a.x));
-          }
-        }
-        xs.sort((m, n) => m - n);
-        for (let k = 0; k + 1 < xs.length; k += 2) {
-          const from = Math.max(0, Math.round(xs[k]));
-          const to = Math.min(this._w - 1, Math.round(xs[k+1]));
-          for (let px = from; px <= to; px++) put(px, py);
-        }
+    const alpha = this.globalAlpha;
+    const multiply = this.globalCompositeOperation === 'multiply';
+    this._paintRows(0, shape.top, this._w, shape.bottom, (py, left, right) => {
+      let idx = (py * this._w + left) * 4;
+      for (let px = left; px < right; px++, idx += 4) {
+        const c = style.at(px, py);
+        _canvasBlendPixel(this._buf, idx, c[0], c[1], c[2], (c[3] / 255) * alpha, multiply);
       }
-    }
-    for (const seg of this._path) {
-      if (seg.t === 'A') {
-        const cx = Math.round(seg.x), cy = Math.round(seg.y), rad = seg.r;
-        const r2 = rad * rad;
-        for (let py = Math.max(0, cy - rad); py <= Math.min(this._h - 1, cy + rad); py++) {
-          for (let px = Math.max(0, cx - rad); px <= Math.min(this._w - 1, cx + rad); px++) {
-            if ((px-cx)*(px-cx) + (py-cy)*(py-cy) <= r2) put(px, py);
-          }
-        }
-      }
-    }
-    this._path = [];
+    }, shape);
     this._markPaintDamage();
   }
   // Draw the accumulated path. Was a no-op, so every line chart, sparkline and
@@ -17943,6 +18078,16 @@ class _Canvas2D {
     };
     const segment = (x0, y0, x1, y1) => {
       x0 = Math.round(x0); y0 = Math.round(y0); x1 = Math.round(x1); y1 = Math.round(y1);
+      if (y0 === y1) {
+        const end = Math.min(this._w - 1, Math.max(x0, x1));
+        for (let x = Math.max(0, Math.min(x0, x1)); x <= end; x++) thick(x, y0, false);
+        return;
+      }
+      if (x0 === x1) {
+        const end = Math.min(this._h - 1, Math.max(y0, y1));
+        for (let y = Math.max(0, Math.min(y0, y1)); y <= end; y++) thick(x0, y, true);
+        return;
+      }
       const dx = Math.abs(x1 - x0), dy = Math.abs(y1 - y0);
       const steep = dy > dx;
       const sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
@@ -17958,7 +18103,18 @@ class _Canvas2D {
     let cur = null, sub = null;
     for (const seg of this._path) {
       if (seg.t === 'M') { cur = seg; sub = seg; }
-      else if (seg.t === 'L') { if (cur) segment(cur.x, cur.y, seg.x, seg.y); cur = seg; }
+      else if (seg.t === 'L') {
+        if (cur) segment(cur.x, cur.y, seg.x, seg.y);
+        else sub = seg;
+        cur = seg;
+      }
+      else if (seg.t === 'R') {
+        segment(seg.x, seg.y, seg.right, seg.y);
+        segment(seg.right, seg.y, seg.right, seg.bottom);
+        segment(seg.right, seg.bottom, seg.x, seg.bottom);
+        segment(seg.x, seg.bottom, seg.x, seg.y);
+        cur = sub = seg;
+      }
       else if (seg.t === 'A') {
         const steps = Math.max(24, Math.round(seg.r * 8));
         let prev = null;
@@ -17973,8 +18129,31 @@ class _Canvas2D {
     }
     this._markPaintDamage();
   }
-  clip() {}
-  save() { this._stateStack.push({fillStyle: this.fillStyle, strokeStyle: this.strokeStyle, globalAlpha: this.globalAlpha, font: this.font, lineWidth: this.lineWidth}); }
+  clip(rule = 'nonzero') {
+    if (typeof rule !== 'string') return;
+    if (rule !== 'nonzero' && rule !== 'evenodd') throw new TypeError('Invalid CanvasFillRule');
+    const current = this._clip;
+    if (current && (current.left >= current.right || current.top >= current.bottom)) return;
+    let {left, top, right, bottom, shapes} = current
+      || {left: 0, top: 0, right: this._w, bottom: this._h, shapes: null};
+    const rect = this._path.length === 1 && this._path[0];
+    if (rect && rect.t === 'R') {
+      left = Math.max(left, _canvasPixelEdge(Math.min(rect.x, rect.right)));
+      right = Math.min(right, _canvasPixelEdge(Math.max(rect.x, rect.right)));
+      top = Math.max(top, _canvasPixelEdge(Math.min(rect.y, rect.bottom)));
+      bottom = Math.min(bottom, _canvasPixelEdge(Math.max(rect.y, rect.bottom)));
+    } else {
+      const shape = _canvasPathGeometry(this._path);
+      top = Math.max(top, shape.top);
+      bottom = Math.min(bottom, shape.bottom);
+      shape.evenOdd = rule === 'evenodd';
+      shape.previous = shapes;
+      shapes = shape;
+    }
+    if (left >= right || top >= bottom) shapes = null;
+    this._clip = {left, top, right, bottom, shapes, row: -1, spans: null};
+  }
+  save() { this._stateStack.push({fillStyle: this.fillStyle, strokeStyle: this.strokeStyle, globalAlpha: this.globalAlpha, font: this.font, lineWidth: this.lineWidth, _clip: this._clip}); }
   restore() { const s = this._stateStack.pop(); if (s) Object.assign(this, s); }
   translate() {} rotate() {} scale() {}
   setTransform() {} resetTransform() {} transform() {}
@@ -20377,10 +20556,15 @@ if (typeof ShadowRoot !== 'undefined' && !ShadowRoot.prototype.elementFromPoint)
 }
 const _nativeDocumentElementFromPoint = Document.prototype.elementFromPoint;
 Object.defineProperty(globalThis, '__obscura_inputElementFromPoint', {
-  value(x, y) {
+  value(x, y, nativeId) {
     const publicHit = document.elementFromPoint;
     if (publicHit !== _nativeDocumentElementFromPoint) {
       return typeof publicHit === 'function' ? publicHit.call(document, x, y) : null;
+    }
+    if (nativeId !== undefined) {
+      if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) return null;
+      const hit = nativeId === null ? null : _wrapEl(nativeId);
+      return !hit || hit === document.documentElement ? document.body || document.documentElement : hit;
     }
     const hit = globalThis.__obscura_deepElementFromPoint(x, y);
     return hit === document.documentElement && document.body ? document.body :

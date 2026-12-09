@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use deno_core::Extension;
@@ -1405,6 +1405,7 @@ pub struct RealmStates {
     frame_contexts: HashMap<u32, FrameContext>,
     frame_context_owners: HashMap<(*const RefCell<ObscuraState>, NodeId, u64), u32>,
     frame_context_children: HashMap<u32, Vec<u32>>,
+    cdp_frame_owners: HashMap<i32, u32>,
     last_frame_context: u32,
     pub(crate) frame_preload_scripts: Vec<String>,
 }
@@ -1420,7 +1421,12 @@ struct FrameContext {
     parent: Option<u32>,
     frame_id: Option<u32>,
     name: String,
+    cdp_owner_id: Option<i32>,
 }
+
+// Document arenas use unsigned ids. Reserve negative protocol ids for nested
+// owners and never recycle one onto another document or target.
+static NEXT_CDP_FRAME_OWNER: AtomicI32 = AtomicI32::new(-1);
 
 impl RealmStates {
     #[cfg(all(feature = "native-webgl", target_os = "linux"))]
@@ -1468,7 +1474,7 @@ impl RealmStates {
             .or_else(|| {
                 let parent = self.context_for_frame(state.borrow().parent_frame_id);
                 self.allocate_frame_context(FrameContext {
-                    owner: None, parent, frame_id: Some(frame_id), name: String::new(),
+                    owner: None, parent, frame_id: Some(frame_id), name: String::new(), cdp_owner_id: None,
                 })
             });
         self.frame_timers.entry(frame_id).or_insert_with(|| FrameTimers {
@@ -1549,7 +1555,7 @@ impl RealmStates {
             node.get_attribute("name").unwrap_or("").to_owned()).unwrap_or_default();
         let id = self.allocate_frame_context(FrameContext {
             owner: Some((Rc::downgrade(parent), node, state.document_generation)),
-            parent: Some(parent_context), frame_id: None, name,
+            parent: Some(parent_context), frame_id: None, name, cdp_owner_id: None,
         })?;
         self.frame_context_owners.insert(key, id);
         Some(id)
@@ -1623,6 +1629,9 @@ impl RealmStates {
                 }
                 if let Some((owner, node, generation)) = context.owner {
                     self.frame_context_owners.remove(&(owner.as_ptr(), node, generation));
+                }
+                if let Some(id) = context.cdp_owner_id {
+                    self.cdp_frame_owners.remove(&id);
                 }
                 self.frame_context_children.remove(id);
             }
@@ -1735,6 +1744,30 @@ impl RealmStates {
                 && *owner_generation == generation && self.frame_timers_active(*id) == Some(true))
                 .then_some(*id)
         })
+    }
+
+    pub(crate) fn frame_owner(&self, frame_id: u32) -> Option<(u32, NodeId)> {
+        if self.frame_timers_active(frame_id) != Some(true) { return None; }
+        let (parent, node, _) = self.frame_timers.get(&frame_id)?.owner.as_ref()?;
+        Some((parent.upgrade()?.try_borrow().ok()?.frame_id, *node))
+    }
+
+    pub(crate) fn cdp_nested_frame_owner_id(&mut self, frame_id: u32) -> Option<i32> {
+        let context_id = self.context_for_frame(frame_id)?;
+        let context = self.frame_contexts.get_mut(&context_id)?;
+        if let Some(id) = context.cdp_owner_id { return Some(id); }
+        let id = NEXT_CDP_FRAME_OWNER.fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed,
+            |id| id.checked_sub(1)).ok()?;
+        context.cdp_owner_id = Some(id);
+        self.cdp_frame_owners.insert(id, context_id);
+        Some(id)
+    }
+
+    pub(crate) fn cdp_nested_frame_owner(&self, owner_id: i32) -> Option<(SharedState, NodeId)> {
+        let context_id = *self.cdp_frame_owners.get(&owner_id)?;
+        if self.frame_context_active(context_id) != Some(true) { return None; }
+        let (parent, node, _) = self.frame_contexts.get(&context_id)?.owner.as_ref()?;
+        Some((parent.upgrade()?, *node))
     }
 }
 
@@ -3488,21 +3521,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 .with_node(NodeId::new(nid), |n| {
                     n.as_element().map(|name| {
                         let html = name.ns == html5ever::ns!(html);
-                        let tag = if html {
-                            match &name.prefix {
-                                Some(prefix) => {
-                                    let mut qualified = format!("{}:{}", prefix, name.local);
-                                    qualified.make_ascii_uppercase();
-                                    qualified
-                                }
-                                None => name.local.as_ref().to_ascii_uppercase(),
-                            }
-                        } else {
-                            match &name.prefix {
-                                Some(prefix) => format!("{}:{}", prefix, name.local),
-                                None => name.local.to_string(),
-                            }
-                        };
+                        let tag = element_tag_name(name);
                         if arg2 == "interface" && (!html || name.prefix.is_some()
                             || name.local.as_ref().bytes().any(|byte| byte.is_ascii_uppercase())) {
                             serde_json::json!([tag, name.ns.as_ref(), name.local.as_ref()]).to_string()
@@ -4322,13 +4341,7 @@ fn build_request_client(proxy_url: Option<&str>) -> Result<reqwest::Client, Stri
         .pool_idle_timeout(std::time::Duration::from_secs(300))
         .tcp_keepalive(std::time::Duration::from_secs(60));
     if let Some(proxy) = proxy_url {
-        obscura_net::validate_proxy_url(proxy).map_err(|e| e.to_string())?;
-        let p = reqwest::Proxy::all(proxy).map_err(|_| {
-            format!(
-                "Invalid op_fetch_url proxy '{}'",
-                obscura_net::redact_proxy_url(proxy)
-            )
-        })?;
+        let p = obscura_net::reqwest_proxy(proxy).map_err(|e| e.to_string())?;
         builder = builder.proxy(p);
     }
     builder
@@ -9464,6 +9477,7 @@ pub fn build_extension() -> Extension {
         ops.push(op_intersection_observer_measurements());
         ops.push(op_computed_style());
         ops.push(op_check_visibility());
+        ops.push(op_inner_text());
         ops.push(op_set_hovered());
         ops.push(op_css_supports());
         ops.push(op_layout_metrics());
@@ -9953,8 +9967,6 @@ pub(crate) fn sample_live_document_animations(state: &mut ObscuraState) {
 
 pub(crate) fn begin_animation_task(state: &mut ObscuraState) {
     state.animation_task_generation = state.animation_task_generation.wrapping_add(1);
-    #[cfg(feature = "render")]
-    { state.style_query_cache = None; }
 }
 
 #[op2(fast)]
@@ -10833,12 +10845,312 @@ fn op_intersection_observer_measurements(state: &OpState, #[string] nids_json: S
 /// the ancestor cascade while leaving layout damage pending for geometry/paint.
 #[cfg(feature = "render")]
 pub(crate) struct StyleQueryCache {
-    task_generation: u64,
     activity_generation: u64,
+    mutation_generation: u64,
     stylesheet_generation: u64,
+    base_url: Option<String>,
     viewport: (f32, f32),
     media: obscura_render::CssMediaType,
     cascade: obscura_render::dom::NonGeometricStyleCache,
+}
+
+/// The ancestor-cascade cache, taken out of `gs`, when it can answer a read of
+/// `property`: the retained render is stale and the property needs no layout.
+/// The caller puts it back. `None` leaves `gs` to the prepared-render path.
+#[cfg(feature = "render")]
+fn take_cascade_style_cache(
+    gs: &mut ObscuraState,
+    property: &str,
+    base_url: Option<&str>,
+) -> Option<StyleQueryCache> {
+    let needs_style_resolution = gs.prepared_render.as_ref().is_none_or(|prepared| {
+        prepared.viewport() != gs.viewport || prepared.base_url() != base_url
+    }) || !gs.pending_style_mutations.is_empty();
+    // An animation-only time change can resample the existing frame without
+    // duplicating its style graph in the ancestor-cascade cache.
+    if !(needs_style_resolution && gs.animation_timeline.waapi_nodes().is_empty()
+        && obscura_render::dom::NonGeometricStyleCache::supports(property))
+    {
+        return None;
+    }
+    let cached = gs.style_query_cache.take();
+    let stylesheet_generation = gs.dom.as_ref().map_or(0, |dom| dom.external_stylesheet_generation());
+    let mutation_generation = gs.dom.as_ref().map_or(0, |dom| dom.mutation_generation());
+    if cached.as_ref().is_some_and(|cache| {
+        cache.activity_generation == gs.activity_generation
+            && cache.mutation_generation == mutation_generation
+            && cache.stylesheet_generation == stylesheet_generation
+            && cache.base_url.as_deref() == base_url
+            && cache.viewport == gs.viewport && cache.media == gs.render_media
+    }) {
+        return cached;
+    }
+    // With no render prepared yet the stylesheets have not been parsed either:
+    // parse them here instead of laying the document out for a style read.
+    let cold = gs.prepared_render.is_none();
+    let cascade = {
+        let state = &mut *gs;
+        let mut build = || {
+            state.dom.as_ref().and_then(|dom| {
+                if cold {
+                    Some(obscura_render::dom::NonGeometricStyleCache::new_cold(
+                        dom, state.viewport, state.render_media, &mut state.stylesheet_cache,
+                    ))
+                } else {
+                    obscura_render::dom::NonGeometricStyleCache::new(
+                        dom, state.viewport, state.render_media, &state.stylesheet_cache,
+                    )
+                }
+            })
+        };
+        // Cold stylesheet parsing runs inside a V8 op.
+        if cold {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)).ok().flatten()
+        } else {
+            build()
+        }
+    };
+    cascade.map(|cascade| StyleQueryCache {
+        activity_generation: gs.activity_generation,
+        mutation_generation, stylesheet_generation, base_url: base_url.map(str::to_owned),
+        viewport: gs.viewport, media: gs.render_media, cascade,
+    })
+}
+
+/// Resolves `property` for one element from the ancestor cascade alone.
+#[cfg(feature = "render")]
+fn cascade_only_style(
+    gs: &mut ObscuraState,
+    nid: NodeId,
+    property: &str,
+    base_url: Option<&str>,
+) -> Option<HashMap<&'static str, String>> {
+    let cold = gs.prepared_render.is_none();
+    let mut cache = take_cascade_style_cache(gs, property, base_url)?;
+    let dom = gs.dom.as_ref();
+    let mut resolve = || dom.and_then(|dom| cache.cascade.resolve(dom, nid, property));
+    // Cold cascade resolution runs inside a V8 op as well. A cache that
+    // panicked part-way is dropped, not put back.
+    let snapshot = if cold {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut resolve)).ok()?
+    } else {
+        resolve()
+    };
+    gs.style_query_cache = Some(cache);
+    snapshot
+}
+
+/// `innerText` for a rendered element, in one call.
+///
+/// This is `_renderedInnerText` from `bootstrap.js`, which remains the
+/// implementation for builds without a renderer. There, every node cost a
+/// wrapper, a child list, a tag name and a style snapshot, each a separate trip
+/// across this boundary, and the text was then assembled with a regular
+/// expression pass per text node. The two must produce identical strings:
+/// `inner_text_matches_the_script_implementation` holds them to that.
+///
+/// Returns `None` when the renderer has no style for some element in the
+/// subtree, so the caller can fall back to the script path and its inline and
+/// default style lookups.
+#[cfg(feature = "render")]
+#[op2]
+#[string]
+fn op_inner_text(state: &OpState, nid: u32, frame_id: u32) -> Option<String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner_text_impl(state, nid, frame_id)))
+        .ok().flatten()
+}
+
+#[cfg(feature = "render")]
+fn inner_text_impl(state: &OpState, nid: u32, frame_id: u32) -> Option<String> {
+    /// An element whose children are being visited.
+    struct Open {
+        visible: bool,
+        display: &'static str,
+        breaks: u8,
+    }
+    enum Step {
+        Visit(NodeId),
+        Close(Open),
+    }
+    let shared = frame_state(state, frame_id);
+    let mut gs = shared.borrow_mut();
+    sample_live_document_animations(&mut gs);
+    let base_url = document_base_url_for_javascript_task(&gs);
+    let mut cascade = take_cascade_style_cache(&mut gs, "display", base_url.as_deref());
+    if cascade.is_none() {
+        gs.style_query_cache = None;
+        let _ = ensure_prepared_render_with_base_url(&mut gs, base_url);
+    }
+    let mut text = InnerText::default();
+    let mut complete = || {
+        let dom = gs.dom.as_ref()?;
+        let prepared = gs.prepared_render.as_ref();
+        // Text takes the visibility of the element that contains it. The
+        // element `innerText` was read on counts as visible.
+        let mut parents_visible = vec![true];
+        let mut pending: Vec<Step> =
+            dom.children(NodeId::new(nid)).into_iter().rev().map(Step::Visit).collect();
+        while let Some(step) = pending.pop() {
+            let id = match step {
+                Step::Visit(id) => id,
+                Step::Close(open) => {
+                    parents_visible.pop();
+                    if open.visible {
+                        match open.display {
+                            "table-cell" => text.push("\t"),
+                            "table-row" => text.push("\n"),
+                            _ => {}
+                        }
+                        text.require_breaks(open.breaks);
+                    }
+                    continue;
+                }
+            };
+            let tag = dom.with_node(id, |node| match &node.data {
+                NodeData::Text { contents } => {
+                    if parents_visible.last().copied().unwrap_or(true) {
+                        text.push(contents);
+                    }
+                    None
+                }
+                // `tagName === 'BR'` / `'P'`, without building the name.
+                NodeData::Element { name, .. } => Some((tag_name_is(name, "BR"), tag_name_is(name, "P"))),
+                _ => None,
+            })?;
+            let Some((is_br, is_p)) = tag else { continue };
+            let (display, visibility) = match cascade.as_mut() {
+                Some(cache) => cache.cascade.resolve_display_and_visibility(dom, id),
+                None => prepared.and_then(|prepared| prepared.computed_display_and_visibility(id)),
+            }?;
+            if display == "none" {
+                continue;
+            }
+            let visible = visibility == "visible";
+            if visible && is_br {
+                text.push("\n");
+                continue;
+            }
+            let breaks = match (visible, is_p, display) {
+                (false, ..) => 0,
+                (true, true, _) => 2,
+                (true, false, "block" | "flow-root" | "flex" | "grid" | "list-item" | "table" | "table-caption") => 1,
+                (true, false, _) => 0,
+            };
+            text.require_breaks(breaks);
+            parents_visible.push(visible);
+            pending.push(Step::Close(Open { visible, display, breaks }));
+            pending.extend(dom.children(id).into_iter().rev().map(Step::Visit));
+        }
+        Some(())
+    };
+    let complete = complete();
+    if let Some(cache) = cascade {
+        gs.style_query_cache = Some(cache);
+    }
+    complete.map(|()| text.finish())
+}
+
+/// Assembles `innerText` from the text runs and required line breaks of a tree
+/// walk: `_renderedInnerText`'s second half.
+#[cfg(feature = "render")]
+#[derive(Default)]
+struct InnerText {
+    result: String,
+    /// Line breaks owed before the next text, the largest requested so far.
+    pending_breaks: u8,
+}
+
+#[cfg(feature = "render")]
+impl InnerText {
+    fn require_breaks(&mut self, breaks: u8) {
+        self.pending_breaks = self.pending_breaks.max(breaks);
+    }
+
+    /// One text node, or the line break or tab an element contributes.
+    fn push(&mut self, item: &str) {
+        const SPACE: [char; 5] = ['\t', '\n', '\x0C', '\r', ' '];
+        // A run that is exactly one newline or tab is kept as it is. Any other
+        // run has its whitespace collapsed to single spaces.
+        let verbatim = item == "\n" || item == "\t";
+        if item.is_empty() || (self.pending_breaks > 0 && !verbatim && item.chars().all(|c| SPACE.contains(&c))) {
+            return;
+        }
+        if self.pending_breaks > 0 && !self.result.is_empty() {
+            for _ in 0..self.pending_breaks {
+                self.result.push('\n');
+            }
+        }
+        self.pending_breaks = 0;
+        if verbatim {
+            self.result.push_str(item);
+            return;
+        }
+        let mut in_space = false;
+        for c in item.chars() {
+            if SPACE.contains(&c) {
+                if !in_space {
+                    self.result.push(' ');
+                }
+                in_space = true;
+            } else {
+                self.result.push(c);
+                in_space = false;
+            }
+        }
+    }
+
+    /// Collapse runs of spaces, drop spaces around newlines, and trim.
+    fn finish(self) -> String {
+        let mut out = String::with_capacity(self.result.len());
+        let mut chars = self.result.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                ' ' => {
+                    while chars.peek() == Some(&' ') {
+                        chars.next();
+                    }
+                    // A space run directly before a newline belongs to it.
+                    if chars.peek() != Some(&'\n') {
+                        out.push(' ');
+                    }
+                }
+                '\n' => {
+                    out.push('\n');
+                    while chars.peek() == Some(&' ') {
+                        chars.next();
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        out.trim_matches([' ', '\n', '\t']).to_owned()
+    }
+}
+
+/// Whether `element_tag_name(name)` equals `upper`, an uppercase ASCII name.
+#[cfg(feature = "render")]
+fn tag_name_is(name: &html5ever::QualName, upper: &str) -> bool {
+    name.prefix.is_none()
+        && if name.ns == html5ever::ns!(html) {
+            name.local.as_ref().eq_ignore_ascii_case(upper)
+        } else {
+            name.local.as_ref() == upper
+        }
+}
+
+/// `Element.tagName`: uppercase for an element in the HTML namespace.
+fn element_tag_name(name: &html5ever::QualName) -> String {
+    let html = name.ns == html5ever::ns!(html);
+    match (&name.prefix, html) {
+        (Some(prefix), true) => {
+            let mut qualified = format!("{}:{}", prefix, name.local);
+            qualified.make_ascii_uppercase();
+            qualified
+        }
+        (None, true) => name.local.as_ref().to_ascii_uppercase(),
+        (Some(prefix), false) => format!("{}:{}", prefix, name.local),
+        (None, false) => name.local.to_string(),
+    }
 }
 
 #[cfg(feature = "render")]
@@ -10857,57 +11169,8 @@ fn op_computed_style(
     let mut gs = shared.borrow_mut();
     sample_live_document_animations(&mut gs);
     let base_url = document_base_url_for_javascript_task(&gs);
-    let needs_style_resolution = gs.prepared_render.as_ref().is_none_or(|prepared| {
-        prepared.viewport() != gs.viewport || prepared.base_url() != base_url.as_deref()
-    }) || !gs.pending_style_mutations.is_empty();
-    // An animation-only time change can resample the existing frame without
-    // duplicating its style graph in the ancestor-cascade cache.
-    if pseudo.is_empty() && needs_style_resolution && gs.animation_timeline.waapi_nodes().is_empty()
-        && obscura_render::dom::NonGeometricStyleCache::supports(&property)
-    {
-        let cold = gs.prepared_render.is_none();
-        let mut resolve = || {
-            let mut cached = gs.style_query_cache.take();
-            let stylesheet_generation = gs.dom.as_ref().map_or(0, |dom| dom.external_stylesheet_generation());
-            if !cached.as_ref().is_some_and(|cache| {
-                cache.task_generation == gs.animation_task_generation
-                    && cache.activity_generation == gs.activity_generation
-                    && cache.stylesheet_generation == stylesheet_generation
-                    && cache.viewport == gs.viewport && cache.media == gs.render_media
-            }) {
-                let cascade = {
-                    let state = &mut *gs;
-                    state.dom.as_ref().and_then(|dom| {
-                        if state.prepared_render.is_none() {
-                            Some(obscura_render::dom::NonGeometricStyleCache::new_cold(
-                                dom, state.viewport, state.render_media, &mut state.stylesheet_cache,
-                            ))
-                        } else {
-                            obscura_render::dom::NonGeometricStyleCache::new(
-                                dom, state.viewport, state.render_media, &state.stylesheet_cache,
-                            )
-                        }
-                    })
-                };
-                cached = cascade.map(|cascade| StyleQueryCache {
-                    task_generation: gs.animation_task_generation,
-                    activity_generation: gs.activity_generation,
-                    stylesheet_generation, viewport: gs.viewport, media: gs.render_media, cascade,
-                });
-            }
-            let snapshot = cached.as_mut().and_then(|cache| {
-                cache.cascade.resolve(gs.dom.as_ref()?, nid, &property)
-            });
-            gs.style_query_cache = cached;
-            snapshot
-        };
-        // Cold stylesheet parsing and cascade resolution run inside a V8 op.
-        let snapshot = if cold {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(resolve)).ok().flatten()
-        } else {
-            resolve()
-        };
-        if let Some(snapshot) = snapshot {
+    if pseudo.is_empty() {
+        if let Some(snapshot) = cascade_only_style(&mut gs, nid, &property, base_url.as_deref()) {
             return serde_json::json!([false, snapshot]).to_string();
         }
     }
@@ -10977,7 +11240,7 @@ fn op_set_focused(state: &OpState, nid: u32, frame_id: u32) {
 
 #[cfg(feature = "render")]
 #[op2(fast)]
-fn op_set_hovered(state: &OpState, nid: u32, frame_id: u32) {
+fn op_set_hovered(state: &OpState, nid: u32, frame_id: u32) -> bool {
     let shared = frame_state(state, frame_id);
     let mut state = shared.borrow_mut();
     let changed = state.dom.as_ref().is_some_and(|dom| {
@@ -10989,6 +11252,7 @@ fn op_set_hovered(state: &OpState, nid: u32, frame_id: u32) {
         state.pending_style_mutations.clear();
         state.resolved_scroll = None;
     }
+    changed
 }
 
 /// `Element.checkVisibility()` in one native call. Walking ancestors through

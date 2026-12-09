@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use obscura_dom::tree::{DomTree, NodeId};
+use obscura_dom::tree::{DomTree, Node, NodeId};
 use taffy::prelude::*;
 
 use crate::{Rect, to_taffy_style};
@@ -1990,6 +1990,16 @@ fn sync_resolved_percentage_padding(
     );
 }
 
+fn inline_percentage_height_to_repair(style: &crate::LayoutStyle) -> Option<f32> {
+    let crate::Dimension::Percent(percent) = style.height else {
+        return None;
+    };
+    (style.size_expressions[1].is_none()
+        && !style.ignores_used_box_sizes()
+        && !matches!(style.position, Some(taffy::Position::Absolute)))
+    .then_some(percent)
+}
+
 /// Taffy's flex stand-in for an inline formatting context can lose the
 /// block-axis percentage basis of its real containing block. Anonymous
 /// inline-run and float-placement wrappers have indefinite block sizes, so a
@@ -2009,6 +2019,14 @@ fn resolve_inline_percentage_heights(
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     definite_height_nodes: &HashSet<NodeId>,
 ) -> bool {
+    if definite_height_nodes.is_empty()
+        || !styles
+            .values()
+            .any(|style| inline_percentage_height_to_repair(style).is_some())
+    {
+        return false;
+    }
+
     fn visit(
         tree: &DomTree,
         taffy_tree: &mut TaffyTree<usize>,
@@ -2026,18 +2044,13 @@ fn resolve_inline_percentage_heights(
         let own_content_height = layout.content_box_height().max(0.0);
         let dom_id = id_map.get(&node).copied();
 
-        if let (Some(dom_id), Some(parent_id)) = (dom_id, nearest_dom_parent) {
+        let percent = dom_id
+            .and_then(|id| styles.get(&id))
+            .and_then(inline_percentage_height_to_repair);
+        if let (Some(dom_id), Some(parent_id), Some(percent)) =
+            (dom_id, nearest_dom_parent, percent)
+        {
             let is_direct_dom_child = rendered_parent(tree, dom_id) == Some(parent_id);
-            let child_percent = styles.get(&dom_id).and_then(|style| {
-                (style.size_expressions[1].is_none()
-                    && !style.ignores_used_box_sizes()
-                    && !matches!(style.position, Some(taffy::Position::Absolute)))
-                .then_some(style.height)
-                .and_then(|height| match height {
-                    crate::Dimension::Percent(percent) => Some(percent),
-                    _ => None,
-                })
-            });
             let parent_is_definite = styles.get(&parent_id).is_some_and(|style| {
                 (style.float.is_some() || style.is_inline_block
                     || (style.display == crate::Display::Block
@@ -2050,14 +2063,12 @@ fn resolve_inline_percentage_heights(
                 && parent_is_definite
                 && containing_block_height.is_finite()
             {
-                if let Some(percent) = child_percent {
-                    if let Ok(current) = taffy_tree.style(node) {
-                        let mut resolved = current.clone();
-                        resolved.size.height =
-                            taffy::Dimension::length((percent * containing_block_height).max(0.0));
-                        if taffy_tree.set_style(node, resolved).is_ok() {
-                            *changed = true;
-                        }
+                if let Ok(current) = taffy_tree.style(node) {
+                    let mut resolved = current.clone();
+                    resolved.size.height =
+                        taffy::Dimension::length((percent * containing_block_height).max(0.0));
+                    if taffy_tree.set_style(node, resolved).is_ok() {
+                        *changed = true;
                     }
                 }
             }
@@ -4219,11 +4230,14 @@ pub(crate) fn can_retain_layout_for_metadata(
         || !mutations.iter().all(|mutation| {
             matches!(mutation, RetainedStyleMutation::Attribute(attribute)
                 if (attribute.name.eq_ignore_ascii_case("tabindex")
+                    || attribute.name.eq_ignore_ascii_case("class")
                     || attribute
                         .name
                         .get(..5)
                         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data-")
                             || prefix.eq_ignore_ascii_case("aria-")))
+                    && (!attribute.name.eq_ignore_ascii_case("class")
+                        || (!tree.has_shadow_roots() && !tree.is_quirks()))
                     && retained_attribute_mutation_kind(tree, attribute.node, &attribute.name)
                         == RetainedAttributeMutationKind::Selector)
         })
@@ -4636,8 +4650,8 @@ pub fn computed_style_without_layout(
     NonGeometricStyleCache::new(tree, viewport, media_type, cache)?.resolve(tree, id, property)
 }
 
-/// Ancestor cascade shared by non-geometric reads in one unchanged JS task.
-/// The owner must discard it on document, style, viewport or media changes.
+/// Ancestor cascade shared by non-geometric reads while document, style,
+/// viewport and media state remain unchanged.
 #[cfg(feature = "paint")]
 pub struct NonGeometricStyleCache {
     sheet: std::sync::Arc<crate::css::Stylesheet>,
@@ -4665,7 +4679,7 @@ impl NonGeometricStyleCache {
         cache: &crate::css::StylesheetCache,
     ) -> Option<Self> {
         let sources = document_stylesheet_sources(tree, viewport, media_type);
-        let sheet = cache.get(&sources, viewport, media_type)?;
+        let sheet = cache.get(tree, &sources, viewport, media_type)?;
         Some(Self::from_sheet(tree, viewport, sheet))
     }
 
@@ -4693,6 +4707,15 @@ impl NonGeometricStyleCache {
         &mut self, tree: &DomTree, id: NodeId, property: &str,
     ) -> Option<HashMap<&'static str, String>> {
         self.resolve_style(tree, id, property).map(crate::paint::non_geometric_computed_style)
+    }
+
+    /// The `display` and `visibility` entries `resolve` would report, without
+    /// building the rest of the snapshot.
+    pub fn resolve_display_and_visibility(
+        &mut self, tree: &DomTree, id: NodeId,
+    ) -> Option<(&'static str, &'static str)> {
+        self.resolve_style(tree, id, "display")
+            .map(|style| (crate::paint::computed_display(style), crate::paint::computed_visibility(style)))
     }
 
     fn resolve_style(
@@ -4812,11 +4835,7 @@ impl NonGeometricStyleCache {
 #[cfg(feature = "paint")]
 fn unrendered_child_of_closed_details(tree: &DomTree, node: NodeId) -> bool {
     let Some(parent) = tree.with_node(node, |node| node.parent).flatten() else { return false };
-    let closed_details = tree.with_node(parent, |parent| {
-        parent.as_element().is_some_and(|name| {
-            name.ns.as_ref() == "http://www.w3.org/1999/xhtml" && name.local.as_ref() == "details"
-        }) && parent.get_attribute("open").is_none()
-    }).unwrap_or(false);
+    let closed_details = tree.with_node(parent, is_closed_html_details).unwrap_or(false);
     closed_details && !rendered_children(tree, parent).contains(&node)
 }
 
@@ -4831,7 +4850,7 @@ pub fn accessibility_visibility_without_layout(
     cache: &crate::css::StylesheetCache,
 ) -> Option<bool> {
     let sources = document_stylesheet_sources(tree, viewport, media_type);
-    let sheet = cache.get(&sources, viewport, media_type).unwrap_or_else(|| std::sync::Arc::new(
+    let sheet = cache.get(tree, &sources, viewport, media_type).unwrap_or_else(|| std::sync::Arc::new(
         crate::css::Stylesheet::parse_for_viewport_and_media(tree, &sources, viewport, media_type),
     ));
     let mut cascade = NonGeometricStyleCache::from_sheet(tree, viewport, sheet);
@@ -4855,7 +4874,7 @@ pub fn accessibility_styles_without_layout(
     let sources = document_stylesheet_sources(tree, viewport, media_type);
     // This document-wide read checks every animation owner before returning.
     // Keep ordinary CSSOM cold-read behavior and retained-layout keys unchanged.
-    let sheet = cache.get(&sources, viewport, media_type).unwrap_or_else(|| std::sync::Arc::new(
+    let sheet = cache.get(tree, &sources, viewport, media_type).unwrap_or_else(|| std::sync::Arc::new(
         crate::css::Stylesheet::parse_for_viewport_and_media(tree, &sources, viewport, media_type),
     ));
     let mut cascade = NonGeometricStyleCache::from_sheet(tree, viewport, sheet);
@@ -8868,8 +8887,7 @@ fn apply_full_span_column_subgrids<F>(
 where
     F: FnMut(&mut TaffyTree<usize>, taffy::NodeId) -> Option<f32>,
 {
-    let taffy_by_dom: HashMap<NodeId, taffy::NodeId> =
-        id_map.iter().map(|(taffy, dom)| (*dom, *taffy)).collect();
+    let mut taffy_by_dom: Option<HashMap<NodeId, taffy::NodeId>> = None;
     let mut plans = Vec::new();
 
     for (&dom, style) in styles {
@@ -8914,6 +8932,9 @@ where
         {
             continue;
         }
+        let taffy_by_dom = taffy_by_dom.get_or_insert_with(|| {
+            id_map.iter().map(|(&taffy, &dom)| (dom, taffy)).collect()
+        });
         let Some(&parent) = taffy_by_dom.get(&dom) else {
             continue;
         };
@@ -8924,7 +8945,7 @@ where
                 tree,
                 child,
                 track_count,
-                &taffy_by_dom,
+                taffy_by_dom,
                 styles,
                 0.0,
                 0.0,
@@ -9481,6 +9502,9 @@ fn apply_float_continuations(
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     ifc_items: &IfcRegistry,
 ) -> bool {
+    if ifc_items.float_continuations.is_empty() {
+        return false;
+    }
     let reverse: HashMap<NodeId, taffy::NodeId> =
         id_map.iter().map(|(&taffy, &dom)| (dom, taffy)).collect();
     let Some(root) = id_map
@@ -10104,38 +10128,72 @@ pub(crate) fn rendered_children(tree: &DomTree, id: NodeId) -> Vec<NodeId> {
 
     // Box-tree traversal needs only this predicate, not an owned copy of the
     // node's text and attributes.
-    let Some(is_closed_html_details) = tree.with_node(id, |node| {
-        node.as_element().is_some_and(|name| {
-            name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
-                && name.local.as_ref() == "details"
-                && node.get_attribute("open").is_none()
-        })
-    }) else {
+    let Some(closed_details) = tree.with_node(id, is_closed_html_details) else {
         return Vec::new();
     };
-    if !is_closed_html_details {
+    if !closed_details {
         return tree.children(id);
     }
+    first_html_summary_child(tree, id).into_iter().collect()
+}
 
-    // HTML gives a closed <details> a rendered child list containing only its
-    // first direct <summary> element child. Source text before that summary,
-    // non-summary elements, later summaries, and all of their descendants
-    // remain in the DOM but generate no boxes until the `open` attribute is
-    // present. Filtering at the box-tree boundary keeps both layout
-    // classification and paint/text-run construction from observing the
-    // hidden subtree.
-    tree.children(id)
-        .into_iter()
-        .find(|child| {
-            tree.with_node(*child, |child| {
-                child.as_element().is_some_and(|name| {
-                    name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
-                        && name.local.as_ref() == "summary"
-                })
-            }).unwrap_or(false)
-        })
-        .into_iter()
-        .collect()
+fn is_closed_html_details(node: &Node) -> bool {
+    node.as_element().is_some_and(|name| {
+        name.local.as_ref() == "details"
+            && name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
+            && node.get_attribute("open").is_none()
+    })
+}
+
+fn first_html_summary_child(tree: &DomTree, id: NodeId) -> Option<NodeId> {
+    // A closed <details> renders only its first direct HTML <summary>.
+    tree.children(id).into_iter().find(|child| {
+        tree.with_node(*child, |node| {
+            node.as_element().is_some_and(|name| {
+                name.local.as_ref() == "summary"
+                    && name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
+            })
+        }).unwrap_or(false)
+    })
+}
+
+fn rendered_descendants_without_shadow(tree: &DomTree, root: NodeId, limit: usize) -> Vec<NodeId> {
+    // Ordinary children already have preorder links. Keep only deferred
+    // siblings, rather than building a child list for each visited node.
+    let links = |id| {
+        tree.with_node(id, |node| {
+            (node.first_child, node.next_sibling, is_closed_html_details(node))
+        }).unwrap_or_default()
+    };
+    let first_rendered_child = |id, child: Option<NodeId>, closed_details| {
+        if closed_details {
+            // Do not follow the summary's siblings, even after its subtree.
+            first_html_summary_child(tree, id).map(|summary| (summary, false))
+        } else {
+            child.map(|child| (child, true))
+        }
+    };
+    let (child, _, closed_details) = links(root);
+    let mut next = first_rendered_child(root, child, closed_details);
+    let mut result = Vec::new();
+    let mut deferred_siblings = Vec::new();
+    while let Some((id, follow_siblings)) = next {
+        result.push(id);
+        if result.len() >= limit {
+            break;
+        }
+        let (child, sibling, closed_details) = links(id);
+        let sibling = sibling.filter(|_| follow_siblings);
+        if let Some(child) = first_rendered_child(id, child, closed_details) {
+            if let Some(sibling) = sibling {
+                deferred_siblings.push(sibling);
+            }
+            next = Some(child);
+        } else {
+            next = sibling.or_else(|| deferred_siblings.pop()).map(|id| (id, true));
+        }
+    }
+    result
 }
 
 /// The parent of `id` in the flattened rendering tree.
@@ -10164,12 +10222,15 @@ pub fn rendered_parent(tree: &DomTree, id: NodeId) -> Option<NodeId> {
 /// Slot assignment can revisit nodes, so shadow documents also track visits.
 pub(crate) fn rendered_descendants(tree: &DomTree, root: NodeId) -> Vec<NodeId> {
     let limit = tree.len();
+    if !tree.has_shadow_roots() {
+        return rendered_descendants_without_shadow(tree, root, limit);
+    }
     let mut result = Vec::new();
-    let mut visited = tree.has_shadow_roots().then(HashSet::new);
+    let mut visited = HashSet::new();
     let mut stack = rendered_children(tree, root);
     stack.reverse();
     while let Some(id) = stack.pop() {
-        if visited.as_mut().is_some_and(|visited| !visited.insert(id)) {
+        if !visited.insert(id) {
             continue;
         }
         result.push(id);
@@ -16179,6 +16240,25 @@ mod tests {
     }
 
     #[test]
+    fn rendered_preorder_resumes_after_closed_details_subtree() {
+        let tree = parse_html(concat!(
+            "<main id=scope><div id=before></div><article id=branch><details id=details>",
+            "<p id=hidden></p><summary id=summary><b id=inside></b><i id=also-inside></i></summary>",
+            "<summary id=hidden-summary></summary></details><p id=next></p></article>",
+            "<slot id=ordinary-slot><span id=fallback></span></slot></main><x-shadow id=host></x-shadow>",
+        ));
+        let node = |id| tree.get_element_by_id(id).unwrap();
+        let expected = ["before", "branch", "details", "summary", "inside", "also-inside", "next",
+            "ordinary-slot", "fallback"].map(node);
+        assert_eq!(rendered_descendants(&tree, node("scope")), expected);
+        assert_eq!(rendered_descendants(&tree, node("details")),
+            ["summary", "inside", "also-inside"].map(node));
+
+        tree.attach_shadow_root(node("host"), ShadowRootMode::Open).unwrap();
+        assert_eq!(rendered_descendants(&tree, node("scope")), expected);
+    }
+
+    #[test]
     fn native_shadow_tree_and_slotted_light_child_generate_layout_boxes() {
         let tree = parse_html(
             r#"<html style="width:100px"><body style="margin:0"><x-card id="host" style="display:block;width:30px"><span id="light" style="display:block;height:10px"></span><span id="unslotted" slot="missing" style="display:block;height:80px"></span></x-card><div id="source"><div id="before" style="height:10px"></div><slot id="slot"></slot><div id="after" style="height:10px"></div></div></body></html>"#,
@@ -18779,6 +18859,90 @@ mod tests {
                 &mut cache,
                 &[mutation(name)],
             ));
+        }
+    }
+
+    #[test]
+    fn unreferenced_class_can_retain_layout_but_stylesheet_and_shadow_dependencies_cannot() {
+        let viewport = (500.0, 300.0);
+        for (css, reusable) in [
+            ("#target { width: 80px }", true),
+            (".active { width: 160px }", false),
+            ("section:has(.active) { height: 50px }", false),
+            ("p::before { content: attr(class) }", false),
+        ] {
+            let tree = parse_html(&format!(
+                "<!doctype html><style>{css}</style><section><p id=target>text</p></section>"
+            ));
+            let target = tree.get_element_by_id("target").unwrap();
+            let mut cache = crate::css::StylesheetCache::default();
+            let _ = layout_dom_with_web_fonts_and_stylesheet_cache(
+                &tree, viewport, &HashMap::new(), &[], &mut cache,
+            );
+            tree.with_node_mut(target, |node| node.set_attribute("class", "active".into()));
+            let mutation = RetainedStyleMutation::Attribute(AttributeStyleMutation {
+                node: target, name: "class".into(), old_value: None, new_value: Some("active".into()),
+            });
+            assert_eq!(
+                can_retain_layout_for_metadata(&tree, viewport, &mut cache, &[mutation]),
+                reusable, "{css}"
+            );
+        }
+
+        let tree = parse_html("<!doctype html><x-host id=host><template shadowrootmode=open><style>:host(.active) { width: 160px }</style><slot></slot></template></x-host>");
+        let host = tree.get_element_by_id("host").unwrap();
+        let mut cache = crate::css::StylesheetCache::default();
+        let _ = layout_dom_with_web_fonts_and_stylesheet_cache(
+            &tree, viewport, &HashMap::new(), &[], &mut cache,
+        );
+        tree.with_node_mut(host, |node| node.set_attribute("class", "active".into()));
+        assert!(!can_retain_layout_for_metadata(&tree, viewport, &mut cache,
+            &[RetainedStyleMutation::Attribute(AttributeStyleMutation {
+                node: host, name: "class".into(), old_value: None, new_value: Some("active".into()),
+            })]));
+    }
+
+    #[test]
+    fn quirks_class_change_does_not_reuse_prepared_layout() {
+        let viewport = (500.0, 300.0);
+        let tree = parse_html("<style>.ACTIVE { width: 160px }</style><div id=target></div>");
+        assert!(tree.is_quirks());
+        let target = tree.get_element_by_id("target").unwrap();
+        let mut cache = crate::css::StylesheetCache::default();
+        let _ = layout_dom_with_web_fonts_and_stylesheet_cache(
+            &tree, viewport, &HashMap::new(), &[], &mut cache,
+        );
+        tree.with_node_mut(target, |node| node.set_attribute("class", "active".into()));
+        assert!(!can_retain_layout_for_metadata(
+            &tree, viewport, &mut cache,
+            &[RetainedStyleMutation::Attribute(AttributeStyleMutation {
+                node: target, name: "class".into(), old_value: None,
+                new_value: Some("active".into()),
+            })],
+        ));
+    }
+
+    #[test]
+    fn quirks_stylesheet_class_and_id_selectors_match_ascii_case_insensitively() {
+        let cases = [
+            (".ACTIVE", "<div id=target class=active></div>", "target"),
+            ("#ACTIVE", "<div id=active></div>", "active"),
+            (".ACTIVE div", "<section class=active><div id=target></div></section>", "target"),
+            ("#ACTIVE div", "<section id=active><div id=target></div></section>", "target"),
+        ];
+        for doctype in ["", "<!doctype html>"] {
+            for (selector, html, target_id) in cases {
+                let tree = parse_html(&format!(
+                    "{doctype}<style>div {{ width: 80px }} {selector} {{ width: 160px }}</style>{html}"
+                ));
+                let target = tree.get_element_by_id(target_id).unwrap();
+                let layout = layout_dom(&tree, (500.0, 300.0));
+                assert_eq!(
+                    layout.rects[&target].width,
+                    if doctype.is_empty() { 160.0 } else { 80.0 },
+                    "selector={selector} quirks={}", doctype.is_empty()
+                );
+            }
         }
     }
 

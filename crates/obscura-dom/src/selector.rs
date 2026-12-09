@@ -848,7 +848,7 @@ impl DomTree {
             MatchingMode::Normal,
             None,
             &mut caches,
-            QuirksMode::NoQuirks,
+            self.selector_quirks_mode(),
             NeedsSelectorFlags::No,
             MatchingForInvalidation::No,
         );
@@ -873,7 +873,7 @@ impl DomTree {
         let sel = list.slice().first()?.clone();
         let specificity = sel.specificity();
         let keys = SubjectKeys::from_vec(subject_keys(&sel));
-        let hashes = parser::AncestorHashes::new(&sel, QuirksMode::NoQuirks);
+        let hashes = parser::AncestorHashes::new(&sel, self.selector_quirks_mode());
         Some(CompiledSelector {
             sel,
             specificity,
@@ -955,7 +955,7 @@ impl Matcher {
             MatchingMode::Normal,
             Some(self.ancestors.filter()),
             &mut self.caches,
-            QuirksMode::NoQuirks,
+            tree.selector_quirks_mode(),
             NeedsSelectorFlags::No,
             MatchingForInvalidation::No,
         );
@@ -1008,7 +1008,7 @@ impl Matcher {
             // without an incompatible ancestor filter.
             None,
             &mut self.caches,
-            QuirksMode::NoQuirks,
+            tree.selector_quirks_mode(),
             NeedsSelectorFlags::No,
             MatchingForInvalidation::No,
         );

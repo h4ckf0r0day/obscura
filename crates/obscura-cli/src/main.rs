@@ -344,13 +344,23 @@ fn merge_proxy(global_proxy: Option<String>, command_proxy: Option<String>) -> O
 // Proxy URLs often carry USER:PASS; keep them out of logs. Uses the last '@' so
 // an unencoded '@' or '/' in the password still cannot leak.
 fn redact_proxy_url(proxy: &str) -> String {
-    obscura_net::redact_proxy_url(proxy)
+    let (scheme, rest) = match proxy.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, proxy),
+    };
+    let tail = match rest.rfind('@') {
+        Some(at) => &rest[at + 1..],
+        None => rest,
+    };
+    match scheme {
+        Some(scheme) => format!("{scheme}://{tail}"),
+        None => tail.to_string(),
+    }
 }
 
 fn validate_optional_proxy(proxy: Option<&str>) -> anyhow::Result<()> {
     if let Some(proxy) = proxy {
-        obscura_net::validate_proxy_url(proxy)
-            .map_err(|err| anyhow::anyhow!("Invalid --proxy: {err}"))?;
+        obscura_net::validate_proxy_url(proxy)?;
     }
     Ok(())
 }
@@ -531,7 +541,6 @@ async fn run_cli() -> anyhow::Result<()> {
         }) => {
             let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
             let storage_dir = merge_storage_dir(global_storage_dir.clone(), storage_dir);
-            validate_optional_proxy(global_proxy.as_deref())?;
             let policy = pool::RecyclePolicy {
                 max_connections: worker_max_connections,
                 max_rss_mb: worker_max_rss,
@@ -546,11 +555,16 @@ async fn run_cli() -> anyhow::Result<()> {
             // Fall back to OBSCURA_PROXY so a proxy can be supplied without
             // putting credentials on the command line. The multi-worker load
             // balancer passes the proxy to each worker this way (issue #366).
-            let proxy = merge_proxy(global_proxy.clone(), proxy).or_else(|| {
-                std::env::var("OBSCURA_PROXY")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            });
+            let proxy = match merge_proxy(global_proxy.clone(), proxy) {
+                Some(proxy) => Some(proxy),
+                None => match std::env::var("OBSCURA_PROXY") {
+                    Ok(proxy) => Some(proxy).filter(|s| !s.is_empty()),
+                    Err(std::env::VarError::NotPresent) => None,
+                    Err(std::env::VarError::NotUnicode(_)) => {
+                        anyhow::bail!("Invalid OBSCURA_PROXY: expected UTF-8");
+                    }
+                },
+            };
             validate_optional_proxy(proxy.as_deref())?;
             configure_font_directories(&font_dirs)?;
             if ready_file.is_some() && workers != 1 {
@@ -1669,12 +1683,11 @@ async fn fetch_original_response(
             // CLI mirrors --allow-private-network into
             // OBSCURA_ALLOW_PRIVATE_NETWORK at startup, which this client
             // honours.
-            let client = obscura_net::StealthHttpClient::try_with_proxy(
+            let client = obscura_net::StealthHttpClient::with_proxy(
                 Arc::new(obscura_net::CookieJar::new()),
                 proxy.as_deref(),
                 false,
             )
-            .map_err(|err| anyhow::anyhow!("Invalid --proxy: {err}"))?
             .with_user_agent(user_agent);
             return match timeout(Duration::from_secs(timeout_secs), client.fetch(&url)).await {
                 Ok(Ok(resp)) => Ok(resp),
@@ -2042,7 +2055,7 @@ fn extract_readable_text(dom: &obscura_dom::DomTree, node_id: obscura_dom::NodeI
                 // instead of menus, footers, and cookie banners.
                 if matches!(
                     tag,
-                    "script" | "style" | "nav" | "header" | "footer" | "aside"
+                    "script" | "style" | "noscript" | "nav" | "header" | "footer" | "aside"
                 ) {
                     continue;
                 }
@@ -2511,8 +2524,8 @@ mod tests {
         configure_fetch_navigation_timeout, effective_v8_flags, extract_assets,
         extract_readable_text, fetch_original_bytes, is_quiet_command, link_kind_from_rel,
         merge_proxy, merge_storage_dir, merge_user_agent, normalize_v8_flags, read_urls_from_file,
-        redact_proxy_url, resolve_asset_url, select_log_filter, validate_optional_proxy,
-        write_or_print, write_or_print_bytes, Args, Command, DumpFormat, DEFAULT_V8_FLAGS,
+        redact_proxy_url, resolve_asset_url, select_log_filter, write_or_print,
+        write_or_print_bytes, Args, Command, DumpFormat, DEFAULT_V8_FLAGS,
     };
     use clap::Parser;
     use obscura_dom::parse_html;
@@ -3210,6 +3223,21 @@ mod tests {
     }
 
     #[test]
+    fn skips_noscript_fallback_content() {
+        let text = body_text(
+            r#"<html><body>
+                <p>Visible text.</p>
+                <noscript><p>Enable JavaScript.</p></noscript>
+            </body></html>"#,
+        );
+        assert!(text.contains("Visible text."), "main content kept: {text}");
+        assert!(
+            !text.contains("Enable JavaScript."),
+            "noscript fallback leaked through: {text}"
+        );
+    }
+
+    #[test]
     fn still_skips_script_and_style() {
         // Regression guard for the original skip list.
         let text = body_text(
@@ -3255,18 +3283,6 @@ mod tests {
         assert_eq!(
             redact_proxy_url("http://gate.example:8080"),
             "http://gate.example:8080"
-        );
-    }
-
-    #[test]
-    fn validate_optional_proxy_rejects_invalid_and_redacts_credentials() {
-        assert!(validate_optional_proxy(None).is_ok());
-        assert!(validate_optional_proxy(Some("http://gate.example:8080")).is_ok());
-        let err = validate_optional_proxy(Some("http://user:s3cr3t@:bad"))
-            .expect_err("malformed proxy must be rejected");
-        assert!(
-            !err.to_string().contains("s3cr3t"),
-            "error must not leak credentials: {err}"
         );
     }
 

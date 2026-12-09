@@ -72,6 +72,8 @@ pub struct CdpContext {
     pub announced_frames: HashMap<String, Vec<String>>,
     pub pending_events: Vec<CdpEvent>,
     pub(crate) dom_documents: HashMap<Option<String>, domains::dom::DomDocument>,
+    pub(crate) pressed_mouse_frames: HashMap<String, u32>,
+    pub(crate) hovered_mouse_frames: HashMap<String, Vec<u32>>,
     pub(crate) pending_beforeunload_close: HashMap<String, Option<String>>,
     #[cfg(feature = "render")]
     pub(crate) screencasts: HashMap<String, ScreencastState>,
@@ -194,6 +196,8 @@ impl CdpContext {
             announced_frames: HashMap::new(),
             pending_events: Vec::new(),
             dom_documents: HashMap::new(),
+            pressed_mouse_frames: HashMap::new(),
+            hovered_mouse_frames: HashMap::new(),
             pending_beforeunload_close: HashMap::new(),
             #[cfg(feature = "render")]
             screencasts: HashMap::new(),
@@ -380,6 +384,8 @@ impl CdpContext {
             self.preload_script_pages.get(script_id).is_none_or(|owner| owner != id));
         self.preload_script_pages.retain(|_, owner| owner != id);
         self.dom_documents.retain(|_, document| document.page_id != id);
+        self.pressed_mouse_frames.remove(id);
+        self.hovered_mouse_frames.remove(id);
         self.pending_beforeunload_close.remove(id);
         let removed_sessions: Vec<String> = self
             .sessions
@@ -477,6 +483,8 @@ impl CdpContext {
         origin: &str,
     ) -> Vec<ExecutionContextRecord> {
         self.announced_frames.remove(page_id);
+        self.pressed_mouse_frames.remove(page_id);
+        self.hovered_mouse_frames.remove(page_id);
         self.dom_documents.retain(|session, document| {
             if document.page_id != page_id { return true; }
             self.pending_events.push(CdpEvent {
@@ -550,8 +558,12 @@ impl CdpContext {
 
     pub(crate) fn default_context_id(&self, page_id: &str) -> Option<i64> {
         let frame_id = &self.get_page(page_id)?.frame_id;
+        self.default_context_id_for_frame(page_id, frame_id)
+    }
+
+    pub(crate) fn default_context_id_for_frame(&self, page_id: &str, frame_id: &str) -> Option<i64> {
         self.contexts_for_page(page_id)
-            .find(|context| context.is_default && &context.frame_id == frame_id)
+            .find(|context| context.is_default && context.frame_id == frame_id)
             .map(|context| context.id)
     }
 
@@ -767,6 +779,7 @@ fn is_v8_free_method(method: &str) -> bool {
             | "Page.enable"
             | "Page.disable"
             | "Page.getFrameTree"
+            | "DOM.getFrameOwner"
             | "Page.setDownloadBehavior"
             | "Page.setLifecycleEventsEnabled"
             | "Page.removeScriptToEvaluateOnNewDocument"

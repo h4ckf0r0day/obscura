@@ -1981,14 +1981,14 @@ impl ObscuraJsRuntime {
     /// runtime already holds for this document keeps the fallback correct while
     /// fetching each resource once.
     #[cfg(feature = "render")]
-    pub fn screenshot_unprepared_with_retained_resources(
+    fn paint_unprepared_with_retained_resources(
         &self,
         viewport: (f32, f32),
         base_url: Option<&str>,
         scroll: (f32, f32),
         animation_sample_time: obscura_render::AnimationSampleTime,
         surface_color: [u8; 4],
-    ) -> Option<Vec<u8>> {
+    ) -> Option<obscura_render::Pixmap> {
         let mut state = self.state.borrow_mut();
         let ObscuraState {
             dom,
@@ -2010,11 +2010,11 @@ impl ObscuraJsRuntime {
                 &mut timeline,
             )?;
             let resolved = prepared.resolve_scroll_state(tree, scroll, &Default::default());
-            return obscura_render::screenshot_prepared_with_scroll_and_surface_color(
+            return obscura_render::paint_prepared_with_scroll_and_surface_color(
                 tree, &mut prepared, render_resources, &resolved, surface_color,
             );
         }
-        obscura_render::screenshot_png_scrolled_at_animation_time_with_surface_color_and_resources(
+        obscura_render::paint_dom_scrolled_at_animation_time_with_surface_color_and_resources(
             dom.as_ref()?,
             viewport,
             base_url,
@@ -2025,13 +2025,56 @@ impl ObscuraJsRuntime {
         )
     }
 
+    /// Encode an ad-hoc viewport capture as PNG bytes while reusing the
+    /// runtime's retained resource cache.
     #[cfg(feature = "render")]
-    pub fn screenshot_prepared_with_surface_color(
+    pub fn screenshot_unprepared_with_retained_resources(
+        &self,
+        viewport: (f32, f32),
+        base_url: Option<&str>,
+        scroll: (f32, f32),
+        animation_sample_time: obscura_render::AnimationSampleTime,
+        surface_color: [u8; 4],
+    ) -> Option<Vec<u8>> {
+        self.paint_unprepared_with_retained_resources(
+            viewport,
+            base_url,
+            scroll,
+            animation_sample_time,
+            surface_color,
+        )?
+        .encode_png()
+        .ok()
+    }
+
+    /// Capture an ad-hoc viewport directly as straight 8-bit RGBA pixels while
+    /// reusing the runtime's retained resource cache.
+    #[cfg(feature = "render")]
+    pub fn screenshot_unprepared_raster_with_retained_resources(
+        &self,
+        viewport: (f32, f32),
+        base_url: Option<&str>,
+        scroll: (f32, f32),
+        animation_sample_time: obscura_render::AnimationSampleTime,
+        surface_color: [u8; 4],
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let pixmap = self.paint_unprepared_with_retained_resources(
+            viewport,
+            base_url,
+            scroll,
+            animation_sample_time,
+            surface_color,
+        )?;
+        Some(obscura_render::pixmap_into_rgba(pixmap))
+    }
+
+    #[cfg(feature = "render")]
+    fn paint_prepared_with_surface_color(
         &self,
         viewport: (f32, f32),
         base_url: Option<&str>,
         surface_color: [u8; 4],
-    ) -> Option<Vec<u8>> {
+    ) -> Option<obscura_render::Pixmap> {
         #[cfg(all(feature = "native-webgl", target_os = "linux"))]
         native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
@@ -2051,7 +2094,7 @@ impl ObscuraJsRuntime {
             } = state;
             let (_, scroll) = resolved_scroll.as_ref()?;
             let canvas_surfaces = RuntimeCanvasSurfaceSource(canvas_surfaces);
-            obscura_render::screenshot_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
+            obscura_render::paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
                 dom.as_ref()?,
                 prepared_render.as_mut()?,
                 render_resources,
@@ -2060,6 +2103,29 @@ impl ObscuraJsRuntime {
                 &canvas_surfaces,
             )
         })
+    }
+
+    #[cfg(feature = "render")]
+    pub fn screenshot_prepared_with_surface_color(
+        &self,
+        viewport: (f32, f32),
+        base_url: Option<&str>,
+        surface_color: [u8; 4],
+    ) -> Option<Vec<u8>> {
+        self.paint_prepared_with_surface_color(viewport, base_url, surface_color)?
+            .encode_png()
+            .ok()
+    }
+
+    #[cfg(feature = "render")]
+    pub fn screenshot_prepared_raster_with_surface_color(
+        &self,
+        viewport: (f32, f32),
+        base_url: Option<&str>,
+        surface_color: [u8; 4],
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let pixmap = self.paint_prepared_with_surface_color(viewport, base_url, surface_color)?;
+        Some(obscura_render::pixmap_into_rgba(pixmap))
     }
 
     /// Capture a document-space rectangle without changing the live viewport,
@@ -2091,16 +2157,7 @@ impl ObscuraJsRuntime {
         surface_color: [u8; 4],
     ) -> Result<(u32, u32, Vec<u8>), obscura_render::CaptureError> {
         let raster = self.paint_prepared_region_with_surface_color(region, surface_color)?;
-        let (width, height) = (raster.width(), raster.height());
-        // Opaque frames already contain straight RGBA. Avoid rewriting every
-        // pixel, but inspect the final surface so transparent captures retain
-        // the renderer's exact demultiplication and rounding behavior.
-        let pixels = if raster.pixels().iter().all(|pixel| pixel.is_opaque()) {
-            raster.take()
-        } else {
-            raster.take_demultiplied()
-        };
-        Ok((width, height, pixels))
+        Ok(obscura_render::pixmap_into_rgba(raster))
     }
 
     #[cfg(feature = "render")]
@@ -4492,6 +4549,88 @@ impl ObscuraJsRuntime {
         realms.child_frame_for_node(&parent, node)
     }
 
+    /// Native mouse routing may cross an origin boundary, but only through a
+    /// hit, live frame owner. CSSOM hit testing still stops at that owner.
+    #[cfg(feature = "render")]
+    pub fn frame_mouse_target(
+        &mut self,
+        mut x: f64,
+        mut y: f64,
+        mut ancestors: Option<&mut Vec<(u32, f64, f64, NodeId)>>,
+    ) -> (u32, f64, f64, Option<NodeId>) {
+        self.service_render_resources();
+        self.begin_javascript_task();
+        let realms = self.realm_states();
+        let realms = realms.borrow();
+        let mut frame = 0;
+        let mut state = self.state.clone();
+        for _ in 0..=realms.live_count() {
+            let (hit, embedded_point) = (|| {
+                let mut state = state.borrow_mut();
+                crate::ops::sample_live_document_animations(&mut state);
+                crate::ops::ensure_resolved_scroll_for_geometry(&mut state)?;
+                let (_, scroll) = state.resolved_scroll.as_ref()?;
+                let prepared = state.prepared_render.as_ref()?;
+                let dom = state.dom.as_ref()?;
+                let hit = prepared.hit_test(dom, scroll, x as f32, y as f32)?;
+                let is_frame = dom.with_node(hit, |node| node.as_element().is_some_and(|tag|
+                    matches!(tag.local.as_ref(), "iframe" | "frame"))) == Some(true);
+                let point = if is_frame {
+                    prepared.viewport_to_content_point(hit, scroll, x as f32, y as f32)
+                } else { None };
+                Some((Some(hit), point))
+            })().unwrap_or((None, None));
+            if let Some((owner, (local_x, local_y))) = hit.zip(embedded_point) {
+                if let Some((child, child_state)) = realms.child_frame_for_node(&state, owner)
+                    .and_then(|id| realms.by_frame_id(id).map(|state| (id, state)))
+                {
+                    if let Some(ancestors) = ancestors.as_deref_mut() {
+                        ancestors.push((frame, x, y, owner));
+                    }
+                    (x, y) = (f64::from(local_x), f64::from(local_y));
+                    frame = child;
+                    state = child_state;
+                    continue;
+                }
+            }
+            return (frame, x, y, hit);
+        }
+        (frame, x, y, None)
+    }
+
+    #[doc(hidden)]
+    pub fn dispatch_mouse_script(&mut self, frame: u32, script: &str) -> Result<(), String> {
+        if frame == 0 { return self.evaluate_script(script).map(|_| ()); }
+        let context = {
+            let realms = self.realm_states();
+            let realms = realms.borrow();
+            if realms.frame_timers_active(frame) != Some(true) {
+                return Err("Mouse event target frame was detached".into());
+            }
+            realms.context(frame).ok_or("Mouse event target frame is unavailable")?
+        };
+        self.begin_javascript_task();
+        self.eval_in_realm(&context, script, false).map(|_| ())
+    }
+
+    #[doc(hidden)]
+    pub fn frame_owner(&self, frame_id: u32) -> Option<(u32, NodeId)> {
+        self.realm_states().borrow().frame_owner(frame_id)
+    }
+
+    #[doc(hidden)]
+    pub fn cdp_nested_frame_owner_id(&self, frame_id: u32) -> Option<i32> {
+        self.realm_states().borrow_mut().cdp_nested_frame_owner_id(frame_id)
+    }
+
+    #[doc(hidden)]
+    pub fn with_cdp_nested_frame_owner<R>(&self, owner_id: i32,
+        inspect: impl FnOnce(&DomTree, u32, NodeId) -> R) -> Option<R> {
+        let (parent, node) = self.realm_states().borrow().cdp_nested_frame_owner(owner_id)?;
+        let state = parent.borrow();
+        Some(inspect(state.dom.as_ref()?, state.frame_id, node))
+    }
+
     /// Inspect a genuine remote node in its owning document, including foreign
     /// handles returned through the parent realm. Detached frame handles fail
     /// instead of resolving the same numeric node id in the main document.
@@ -6360,6 +6499,21 @@ mod tests {
         rt.set_title("Test Page");
         rt.run_page_init();
         rt
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn inner_text_cache_tracks_native_dom_mutations_across_tasks() {
+        let mut rt = setup_runtime("<!doctype html><style>.hide{display:none}</style><div id=host><span id=child>visible</span></div>");
+        assert_eq!(rt.evaluate("document.getElementById('host').innerText").unwrap(), serde_json::json!("visible"));
+        let generation = rt.state.borrow().activity_generation;
+        let child = rt.with_dom(|dom| dom.get_element_by_id("child").unwrap()).unwrap();
+        rt.with_dom(|dom| dom.with_node_mut(child, |node| node.set_attribute("class", "hide".into()))).unwrap();
+        assert_eq!(rt.state.borrow().activity_generation, generation,
+            "this edit bypasses the JavaScript activity counter");
+        assert_eq!(rt.evaluate("document.getElementById('host').innerText").unwrap(), serde_json::json!(""));
+        rt.with_dom(|dom| dom.with_node_mut(child, |node| node.set_attribute("class", "".into()))).unwrap();
+        assert_eq!(rt.evaluate("document.getElementById('host').innerText").unwrap(), serde_json::json!("visible"));
     }
 
     #[cfg(feature = "render")]
@@ -19522,6 +19676,93 @@ mod tests {
             result,
             serde_json::json!([null, null, null, true, "static fallback"])
         );
+    }
+
+    #[test]
+    fn canvas_2d_rect_is_a_path_and_rectangular_clips_restore() {
+        let mut rt = setup_runtime("<canvas width='8' height='8'></canvas>");
+        let result = rt.evaluate(r#"(() => {
+            const canvas = document.querySelector('canvas');
+            const ctx = canvas.getContext('2d');
+            const pixel = (x, y) => [...ctx.getImageData(x, y, 1, 1).data];
+            ctx.rect(7, 7, -6, -6);
+            const before = pixel(1, 1);
+            ctx.save();
+            ctx.clip();
+            ctx.fillStyle = 'red';
+            ctx.fillRect(0, 0, 8, 8);
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(4, 0, 4, 4);
+            ctx.clip();
+            ctx.clearRect(0, 0, 8, 8);
+            ctx.restore();
+            ctx.fillStyle = 'blue';
+            ctx.fillRect(6, 0, 2, 2);
+            ctx.restore();
+            ctx.fillStyle = 'white';
+            ctx.fillRect(7, 7, 1, 1);
+            const clipped = [pixel(1, 1), pixel(3, 3), pixel(4, 3), pixel(4, 4),
+                pixel(6, 1), pixel(7, 1), pixel(7, 7)];
+
+            canvas.width = 8;
+            ctx.rect(2, 2, 4, 4);
+            ctx.fillStyle = 'green';
+            ctx.fill();
+            const filled = [pixel(4, 4), pixel(7, 7)];
+            ctx.strokeStyle = 'blue';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+            return [before, clipped, filled, pixel(2, 4), pixel(4, 4)];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([
+            [0, 0, 0, 0],
+            [[255, 0, 0, 255], [255, 0, 0, 255], [0, 0, 0, 0], [255, 0, 0, 255],
+                [0, 0, 255, 255], [0, 0, 0, 0], [255, 255, 255, 255]],
+            [[0, 128, 0, 255], [0, 0, 0, 0]],
+            [0, 0, 255, 255], [0, 128, 0, 255]
+        ]));
+    }
+
+    #[test]
+    fn canvas_2d_clip_preserves_subpaths_and_does_not_clip_image_data() {
+        let mut rt = setup_runtime("<canvas width='12' height='8'></canvas>");
+        let result = rt.evaluate(r#"(() => {
+            const ctx = document.querySelector('canvas').getContext('2d');
+            const alpha = (x, y) => ctx.getImageData(x, y, 1, 1).data[3];
+            ctx.save();
+            ctx.rect(0, 0, 8, 8);
+            ctx.rect(2, 2, 4, 4);
+            ctx.rect(10, 0, 2, 8);
+            ctx.clip('evenodd');
+            ctx.beginPath();
+            ctx.moveTo(0, 0); ctx.lineTo(12, 0); ctx.lineTo(12, 8);
+            ctx.clip();
+            ctx.beginPath();
+            ctx.moveTo(0, 0); ctx.lineTo(12, 0); ctx.lineTo(12, 8); ctx.lineTo(0, 8);
+            ctx.fill();
+            ctx.beginPath();
+            ctx.moveTo(0, 3); ctx.lineTo(11, 3);
+            ctx.stroke();
+            const clipped = [[1,0], [3,3], [7,3], [9,1], [11,5], [1,7]].map(([x,y]) => alpha(x,y));
+            const data = ctx.createImageData(1, 1);
+            data.data.set([255, 0, 0, 255]);
+            ctx.putImageData(data, 1, 7);
+            const unclippedWrite = [...ctx.getImageData(1, 7, 1, 1).data];
+            ctx.restore();
+            ctx.clearRect(0, 0, 12, 8);
+            ctx.beginPath();
+            ctx.clip();
+            ctx.fillRect(0, 0, 12, 8);
+            const empty = alpha(5, 1);
+
+            ctx.canvas.width = 12;
+            ctx.rect(0, 0, 8, 8);
+            ctx.rect(6, 2, -4, 4);
+            ctx.fill();
+            return [clipped, unclippedWrite, empty, alpha(3, 3), alpha(7, 3)];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([[255, 0, 255, 0, 255, 0], [255, 0, 0, 255], 0, 0, 255]));
     }
 
     #[cfg(feature = "render")]

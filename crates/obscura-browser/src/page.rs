@@ -4685,6 +4685,65 @@ impl Page {
             .flatten()
     }
 
+    /// Rasterize the current DOM directly to straight 8-bit RGBA pixels at
+    /// `viewport` (CSS pixels), avoiding an intermediate PNG encode/decode when
+    /// callers re-encode to JPEG, WebP, or custom PNG settings.
+    #[cfg(feature = "render")]
+    pub fn screenshot_raster_with_animation_sample(
+        &self,
+        viewport: (f32, f32),
+        animation_sample: obscura_js::AnimationSample,
+    ) -> Option<image::RgbaImage> {
+        let base_url = self.resolve_base_url();
+        let base_url = base_url.as_ref().map(|u| u.as_str());
+        let surface_color = self.capture_surface_color();
+        if let Some(js) = &self.js {
+            if !js.set_animation_sample(animation_sample) {
+                return None;
+            }
+            if let Some((width, height, pixels)) =
+                js.screenshot_prepared_raster_with_surface_color(viewport, base_url, surface_color)
+            {
+                return image::RgbaImage::from_raw(width, height, pixels);
+            }
+        }
+        let scroll = self
+            .js
+            .as_ref()
+            .map(|js| js.scroll_offset())
+            .unwrap_or((0.0, 0.0));
+        if let Some(js) = &self.js {
+            if let Some((width, height, pixels)) = js
+                .screenshot_unprepared_raster_with_retained_resources(
+                    viewport,
+                    base_url,
+                    scroll,
+                    animation_sample.time,
+                    surface_color,
+                )
+            {
+                return image::RgbaImage::from_raw(width, height, pixels);
+            }
+        }
+        self.with_dom(|dom| {
+            let mut resources = obscura_js::RenderResourceCache::default();
+            resources.set_sync_loading_enabled(false);
+            let pixmap =
+                obscura_js::paint_dom_scrolled_at_animation_time_with_surface_color_and_resources(
+                    dom,
+                    viewport,
+                    base_url,
+                    scroll,
+                    animation_sample.time,
+                    surface_color,
+                    &mut resources,
+                )?;
+            let (width, height, pixels) = obscura_js::pixmap_into_rgba(pixmap);
+            image::RgbaImage::from_raw(width, height, pixels)
+        })
+        .flatten()
+    }
+
     /// Rasterize an immutable document-space rectangle from the page's retained
     /// layout. Unlike [`Self::screenshot`], this may address content outside the
     /// live viewport and scale the output without relayout or scripted scroll.
@@ -4805,6 +4864,22 @@ impl Page {
     pub fn screenshot_scroll_offset(&self) -> (f32, f32) {
         self.js
             .as_ref()
+            .map(|js| js.scroll_offset())
+            .unwrap_or((0.0, 0.0))
+    }
+
+    /// Renderer-owned root scroll offset clamped at `animation_sample` so a
+    /// screenshot or screencast capture at the same sample reuses the prepared
+    /// render instead of rebuilding once at the prior sample and again at the
+    /// capture sample.
+    #[cfg(feature = "render")]
+    pub fn screenshot_scroll_offset_with_animation_sample(
+        &self,
+        animation_sample: obscura_js::AnimationSample,
+    ) -> (f32, f32) {
+        self.js
+            .as_ref()
+            .filter(|js| js.set_animation_sample(animation_sample))
             .map(|js| js.scroll_offset())
             .unwrap_or((0.0, 0.0))
     }

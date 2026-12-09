@@ -2170,6 +2170,7 @@ dependencies = [
  "compression-codecs",
  "encoding_rs",
  "futures-util",
+ "hyper-util",
  "obscura-ssrf",
  "psl",
  "rcgen",

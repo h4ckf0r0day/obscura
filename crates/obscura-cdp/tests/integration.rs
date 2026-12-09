@@ -27,6 +27,7 @@ integration_tests!(
     binding_called_session,
     browser_close_reply,
     call_function_on_object_id_arg,
+    capture_screenshot_direct_raster,
     cdp_click_submit_parity,
     cdp_ws_origin_policy,
     child_frame_tree,

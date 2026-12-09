@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -78,24 +78,6 @@ pub(crate) fn custom_cert_store_requested(
     cert_file.is_some_and(|v| !v.is_empty()) || cert_dir.is_some_and(|v| !v.is_empty())
 }
 
-/// Strip embedded `user:pass@` credentials from a proxy URL before placing it
-/// in logs or error messages. Splits on the last `@` so an unencoded `@` or
-/// `/` in the password still cannot leak.
-pub fn redact_proxy_url(proxy: &str) -> String {
-    let (scheme, rest) = match proxy.split_once("://") {
-        Some((scheme, rest)) => (Some(scheme), rest),
-        None => (None, proxy),
-    };
-    let tail = match rest.rfind('@') {
-        Some(at) => &rest[at + 1..],
-        None => rest,
-    };
-    match scheme {
-        Some(scheme) => format!("{scheme}://{tail}"),
-        None => tail.to_string(),
-    }
-}
-
 fn is_supported_proxy_scheme(scheme: &str) -> bool {
     matches!(
         scheme,
@@ -103,45 +85,64 @@ fn is_supported_proxy_scheme(scheme: &str) -> bool {
     )
 }
 
-pub(crate) fn invalid_proxy_error(proxy: &str) -> ObscuraNetError {
-    let redacted = redact_proxy_url(proxy);
-    match Url::parse(proxy) {
-        Err(parse_err) => ObscuraNetError::InvalidProxy(format!("'{}' ({})", redacted, parse_err)),
-        Ok(parsed) => {
-            if !is_supported_proxy_scheme(parsed.scheme()) {
-                ObscuraNetError::InvalidProxy(format!(
-                    "'{}' (unsupported proxy scheme '{}')",
-                    redacted,
-                    parsed.scheme()
-                ))
-            } else if parsed.host_str().is_none() {
-                ObscuraNetError::InvalidProxy(format!("'{}' (missing host)", redacted))
-            } else {
-                ObscuraNetError::InvalidProxy(format!(
-                    "'{}' (rejected by HTTP proxy transport)",
-                    redacted
-                ))
-            }
-        }
+fn parse_proxy_url(proxy: &str) -> Result<Url, ObscuraNetError> {
+    let proxy = proxy.trim();
+    let mut url = match Url::parse(proxy) {
+        Ok(url) if is_supported_proxy_scheme(url.scheme()) => Ok(url),
+        _ if !proxy.contains("://") => Url::parse(&format!("http://{proxy}")),
+        result => result,
     }
+    .map_err(|_| ObscuraNetError::InvalidProxy("expected a proxy host and optional port"))?;
+    if !is_supported_proxy_scheme(url.scheme()) {
+        return Err(ObscuraNetError::InvalidProxy("expected an HTTP, HTTPS, or SOCKS proxy"));
+    }
+    if url.host().is_none() {
+        return Err(ObscuraNetError::InvalidProxy("missing proxy host"));
+    }
+    if url.scheme().starts_with("socks") && url.port().is_none() {
+        url.set_port(Some(1080))
+            .map_err(|_| ObscuraNetError::InvalidProxy("invalid SOCKS proxy port"))?;
+    }
+    // Proxy::all only parses a URL. Its matcher can still discard it later.
+    let matcher = hyper_util::client::proxy::matcher::Matcher::builder()
+        .all(url.as_str())
+        .build();
+    let destination = "http://example.invalid/".parse().expect("valid HTTP URI");
+    if matcher.intercept(&destination).is_none() {
+        return Err(ObscuraNetError::InvalidProxy("rejected by the HTTP proxy matcher"));
+    }
+    Ok(url)
 }
 
-/// Validate a proxy URL against the compiled HTTP transport(s) so malformed
-/// `--proxy` / `OBSCURA_PROXY` values fail closed instead of silently falling
-/// back to direct connections.
+fn reqwest_proxy_from_url(url: &Url) -> Result<reqwest::Proxy, ObscuraNetError> {
+    reqwest::Proxy::all(url.as_str())
+        .map_err(|_| ObscuraNetError::InvalidProxy("rejected by the HTTP transport"))
+}
+
+/// Install an explicit proxy without allowing a malformed rule to become a direct connection.
+pub fn reqwest_proxy(proxy: &str) -> Result<reqwest::Proxy, ObscuraNetError> {
+    reqwest_proxy_from_url(&parse_proxy_url(proxy)?)
+}
+
+#[cfg(feature = "stealth")]
+pub(crate) fn stealth_proxy(proxy: &str) -> Result<wreq::Proxy, ObscuraNetError> {
+    stealth_proxy_from_url(&parse_proxy_url(proxy)?)
+}
+
+#[cfg(feature = "stealth")]
+fn stealth_proxy_from_url(url: &Url) -> Result<wreq::Proxy, ObscuraNetError> {
+    wreq::Proxy::all(url.as_str())
+        .map_err(|_| ObscuraNetError::InvalidProxy("rejected by the stealth transport"))
+}
+
+/// Reject invalid explicit proxy configuration before starting a client or server.
 pub fn validate_proxy_url(proxy: &str) -> Result<(), ObscuraNetError> {
-    if proxy.trim().is_empty() {
-        return Err(ObscuraNetError::InvalidProxy(
-            "proxy URL must not be empty".to_string(),
-        ));
-    }
-    let parsed = Url::parse(proxy).map_err(|_| invalid_proxy_error(proxy))?;
-    if !is_supported_proxy_scheme(parsed.scheme()) || parsed.host_str().is_none() {
-        return Err(invalid_proxy_error(proxy));
-    }
-    reqwest::Proxy::all(proxy).map_err(|_| invalid_proxy_error(proxy))?;
+    let url = parse_proxy_url(proxy)?;
+    reqwest_proxy_from_url(&url)?;
     #[cfg(feature = "stealth")]
-    wreq::Proxy::all(proxy).map_err(|_| invalid_proxy_error(proxy))?;
+    {
+        stealth_proxy_from_url(&url)?;
+    }
     Ok(())
 }
 
@@ -959,7 +960,7 @@ pub struct ObscuraHttpClient {
     pub timeout: Duration,
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
     pub block_trackers: bool,
-    resource_loader: std::sync::Mutex<ResourceLoaderState>,
+    resource_loader: Mutex<ResourceLoaderState>,
     /// When true, `validate_url` lets localhost / RFC1918 / link-local addresses
     /// through in addition to the `OBSCURA_ALLOW_PRIVATE_NETWORK` env var.
     /// Set via `--allow-private-network` on the CLI (issue #33).
@@ -1004,6 +1005,26 @@ struct ResourceLoaderState {
     shared_fetches: HashMap<ResourceCacheKey, SharedFetchSender>,
 }
 
+fn lock_resource_loader(loader: &Mutex<ResourceLoaderState>) -> MutexGuard<'_, ResourceLoaderState> {
+    loop {
+        match loader.lock() {
+            Ok(state) => return state,
+            Err(poisoned) => {
+                let mut state = poisoned.into_inner();
+                // Cache entries, eviction order and byte accounting can be
+                // out of sync. Keep the independent, live fetch channels.
+                let cache = std::mem::take(&mut state.cache);
+                loader.clear_poison();
+                drop(state);
+                drop(cache);
+                if !std::thread::panicking() {
+                    tracing::warn!("discarded poisoned resource cache");
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 enum SharedFetchOutcome {
     Cacheable(Response),
@@ -1013,7 +1034,7 @@ enum SharedFetchOutcome {
 type SharedFetchSender = watch::Sender<Option<SharedFetchOutcome>>;
 
 struct SharedFetchLeader<'a> {
-    loader: &'a std::sync::Mutex<ResourceLoaderState>,
+    loader: &'a Mutex<ResourceLoaderState>,
     key: ResourceCacheKey,
     sender: SharedFetchSender,
     finished: bool,
@@ -1021,7 +1042,7 @@ struct SharedFetchLeader<'a> {
 
 impl SharedFetchLeader<'_> {
     fn finish(mut self, outcome: SharedFetchOutcome) {
-        self.loader.lock().unwrap().shared_fetches.remove(&self.key);
+        lock_resource_loader(self.loader).shared_fetches.remove(&self.key);
         let _ = self.sender.send(Some(outcome));
         self.finished = true;
     }
@@ -1032,7 +1053,7 @@ impl Drop for SharedFetchLeader<'_> {
         if self.finished {
             return;
         }
-        self.loader.lock().unwrap().shared_fetches.remove(&self.key);
+        lock_resource_loader(self.loader).shared_fetches.remove(&self.key);
         let _ = self.sender.send(Some(SharedFetchOutcome::RetryUncoalesced));
     }
 }
@@ -1049,7 +1070,7 @@ impl ResourceCache {
         Some(entry.response.clone())
     }
 
-    fn insert(&mut self, key: ResourceCacheKey, response: Response, lifetime: Duration) {
+    fn insert(&mut self, key: ResourceCacheKey, response: Response, expires_at: Instant) {
         let response_bytes = response.body.len();
         if response_bytes > RESOURCE_CACHE_MAX_BYTES {
             return;
@@ -1074,7 +1095,7 @@ impl ResourceCache {
             key,
             ResourceCacheEntry {
                 response,
-                expires_at: Instant::now() + lifetime,
+                expires_at,
             },
         );
     }
@@ -1241,7 +1262,7 @@ impl ObscuraHttpClient {
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             timeout: Duration::from_secs(30),
             block_trackers: false,
-            resource_loader: std::sync::Mutex::new(ResourceLoaderState::default()),
+            resource_loader: Mutex::new(ResourceLoaderState::default()),
             allow_private_network,
             allow_file_access: AtomicBool::new(false),
         }
@@ -1257,6 +1278,7 @@ impl ObscuraHttpClient {
 
     async fn get_client(&self) -> Result<&Client, ObscuraNetError> {
         self.client.get_or_try_init(|| async {
+            let proxy = self.proxy_url.as_deref().map(reqwest_proxy).transpose()?;
             let mut builder = Client::builder()
                 .redirect(Policy::none())
                 .timeout(self.timeout)
@@ -1275,11 +1297,8 @@ impl ObscuraHttpClient {
                 }
             }
 
-            if let Some(ref proxy) = self.proxy_url {
-                validate_proxy_url(proxy.as_str())?;
-                let p = reqwest::Proxy::all(proxy.as_str())
-                    .map_err(|_| invalid_proxy_error(proxy.as_str()))?;
-                builder = builder.proxy(p);
+            if let Some(proxy) = proxy {
+                builder = builder.proxy(proxy);
             }
 
             builder
@@ -1292,7 +1311,8 @@ impl ObscuraHttpClient {
     ///
     /// Scripted fetch/XHR uses the same pool as navigation instead of a
     /// process-global client. This keeps its async network state inside the
-    /// same ownership boundary as the V8 runtime (issue #453).
+    /// same ownership boundary as the V8 runtime (issue #453). Returns an
+    /// error if the configured proxy or the transport cannot be initialized.
     pub async fn request_client(&self) -> Result<Client, ObscuraNetError> {
         Ok(self.get_client().await?.clone())
     }
@@ -1457,7 +1477,7 @@ impl ObscuraHttpClient {
         // that atomicity a request can miss the cache, pause, and install a
         // second leader after the first request has already populated it.
         let acquisition = {
-            let mut loader = self.resource_loader.lock().unwrap();
+            let mut loader = lock_resource_loader(&self.resource_loader);
             if let Some(response) = loader.cache.get(&cache_key) {
                 Acquisition::Cached(response)
             } else if let Some(sender) = loader.shared_fetches.get(&cache_key) {
@@ -1533,17 +1553,18 @@ impl ObscuraHttpClient {
                     )
                     .await;
                 let shared_outcome = match &result {
-                    Ok(response) => match response_cache_lifetime(response, request_started.elapsed()) {
-                        Some(lifetime) => {
-                            self.resource_loader.lock().unwrap().cache.insert(
-                                cache_key,
-                                response.clone(),
-                                lifetime,
+                    Ok(response) => {
+                        let expiry = response_cache_lifetime(response, request_started.elapsed())
+                            .and_then(|lifetime| Instant::now().checked_add(lifetime));
+                        if let Some(expiry) = expiry {
+                            lock_resource_loader(&self.resource_loader).cache.insert(
+                                cache_key, response.clone(), expiry,
                             );
                             SharedFetchOutcome::Cacheable(response.clone())
+                        } else {
+                            SharedFetchOutcome::RetryUncoalesced
                         }
-                        None => SharedFetchOutcome::RetryUncoalesced,
-                    },
+                    }
                     Err(_) => SharedFetchOutcome::RetryUncoalesced,
                 };
                 leader.finish(shared_outcome);
@@ -1967,7 +1988,7 @@ pub(crate) fn request_error(url: &Url, error: &(dyn std::error::Error + 'static)
     ObscuraNetError::Network(text)
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum ObscuraNetError {
     #[error("Network error: {0}")]
     Network(String),
@@ -1985,7 +2006,7 @@ pub enum ObscuraNetError {
     ResponseTooLarge { url: String, limit: usize },
 
     #[error("Invalid proxy URL: {0}")]
-    InvalidProxy(String),
+    InvalidProxy(&'static str),
 }
 
 #[cfg(test)]
@@ -1996,9 +2017,13 @@ mod document_progress_tests;
 mod resource_cache_tests {
     use super::{ResourceCache, ResourceCacheKey, ResourceType, RequestMode,
         RequestCredentials, Response, RESOURCE_CACHE_MAX_ENTRIES};
+    use super::{lock_resource_loader, ResourceLoaderState, SharedFetchLeader, SharedFetchOutcome};
     use super::{response_cache_lifetime, response_cache_lifetime_with_clock, HEURISTIC_FRESHNESS_CAP};
     use std::collections::HashMap;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
+    use tokio::sync::watch;
     use url::Url;
 
     fn cache_test_resource(name: &str) -> (ResourceCacheKey, Response) {
@@ -2028,15 +2053,16 @@ mod resource_cache_tests {
     fn expired_resource_cache_keys_do_not_accumulate() {
         let (key, response) = cache_test_resource("reused");
         let mut cache = ResourceCache::default();
+        let expiry = Instant::now() + Duration::from_secs(60);
         for _ in 0..10_000 {
-            cache.insert(key.clone(), response.clone(), Duration::from_secs(60));
+            cache.insert(key.clone(), response.clone(), expiry);
             cache.entries.get_mut(&key).unwrap().expires_at = Instant::now();
             assert!(cache.get(&key).is_none());
             assert!(cache.entries.is_empty());
             assert!(cache.insertion_order.is_empty());
             assert_eq!(cache.body_bytes, 0);
         }
-        cache.insert(key.clone(), response, Duration::from_secs(60));
+        cache.insert(key.clone(), response, expiry);
         assert!(cache.get(&key).is_some());
         assert_eq!(cache.insertion_order.len(), 1);
         assert_eq!(cache.body_bytes, 1);
@@ -2047,14 +2073,15 @@ mod resource_cache_tests {
         let (reused, response) = cache_test_resource("reused");
         let (oldest, oldest_response) = cache_test_resource("oldest");
         let mut cache = ResourceCache::default();
-        cache.insert(reused.clone(), response.clone(), Duration::from_secs(60));
+        let expiry = Instant::now() + Duration::from_secs(60);
+        cache.insert(reused.clone(), response.clone(), expiry);
         cache.entries.get_mut(&reused).unwrap().expires_at = Instant::now();
         assert!(cache.get(&reused).is_none());
-        cache.insert(oldest.clone(), oldest_response, Duration::from_secs(60));
-        cache.insert(reused.clone(), response, Duration::from_secs(60));
+        cache.insert(oldest.clone(), oldest_response, expiry);
+        cache.insert(reused.clone(), response, expiry);
         for index in 0..RESOURCE_CACHE_MAX_ENTRIES - 1 {
             let (key, response) = cache_test_resource(&format!("fill-{index}"));
-            cache.insert(key, response, Duration::from_secs(60));
+            cache.insert(key, response, expiry);
         }
         assert!(cache.get(&oldest).is_none(), "evict the oldest live entry");
         assert!(cache.get(&reused).is_some(), "keep the refreshed entry");
@@ -2063,6 +2090,49 @@ mod resource_cache_tests {
         assert_eq!(cache.body_bytes, RESOURCE_CACHE_MAX_ENTRIES);
     }
 
+    #[test]
+    fn cache_poison_during_unwind_releases_follower_and_preserves_other_fetches() {
+        let loader = Mutex::new(ResourceLoaderState::default());
+        let (cached, response) = cache_test_resource("cached");
+        let (aborted, _) = cache_test_resource("aborted");
+        let (survivor, survivor_response) = cache_test_resource("survivor");
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let (aborted_sender, aborted_receiver) = watch::channel(None);
+        let (survivor_sender, survivor_receiver) = watch::channel(None);
+        {
+            let mut state = loader.lock().unwrap();
+            state.cache.insert(cached.clone(), response, expiry);
+            state.shared_fetches.insert(aborted.clone(), aborted_sender.clone());
+            state.shared_fetches.insert(survivor.clone(), survivor_sender.clone());
+        }
+
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            let _leader = SharedFetchLeader {
+                loader: &loader, key: aborted.clone(), sender: aborted_sender, finished: false,
+            };
+            let mut state = loader.lock().unwrap();
+            state.cache.insertion_order.clear();
+            panic!("injected cache mutation failure");
+        }));
+        assert!(unwound.is_err());
+        assert!(matches!(&*aborted_receiver.borrow(), Some(SharedFetchOutcome::RetryUncoalesced)));
+        {
+            let mut state = loader.lock().unwrap();
+            assert!(state.cache.get(&cached).is_none());
+            assert!(!state.shared_fetches.contains_key(&aborted));
+            assert!(state.shared_fetches.contains_key(&survivor));
+            state.cache.insert(survivor.clone(), survivor_response.clone(), expiry);
+        }
+        let leader = SharedFetchLeader {
+            loader: &loader, key: survivor.clone(), sender: survivor_sender, finished: false,
+        };
+        leader.finish(SharedFetchOutcome::Cacheable(survivor_response));
+        assert!(matches!(&*survivor_receiver.borrow(), Some(SharedFetchOutcome::Cacheable(_))));
+        let mut state = lock_resource_loader(&loader);
+        assert!(state.shared_fetches.is_empty());
+        assert_eq!(state.cache.get(&survivor).unwrap().body, [1]);
+        assert_eq!(state.cache.body_bytes, 1);
+    }
 
     fn heuristic_test_response(status: u16, headers: &[(&str, &str)]) -> Response {
         Response {
@@ -3709,67 +3779,59 @@ mod proxy_validation_tests {
     use super::*;
 
     #[test]
-    fn validate_proxy_url_accepts_supported_schemes() {
+    fn proxy_validation_accepts_explicit_and_schemeless_addresses() {
         for proxy in [
             "http://proxy.example:8080",
-            "https://user:pass@proxy.example:8443",
+            "https://user:pass@[::1]:8443",
             "socks5://127.0.0.1:1080",
-            "socks5h://user:p@ss@127.0.0.1:1080",
+            "socks5h://user:p@ss@127.0.0.1",
+            "proxy.example:8080",
+            "user:pass@proxy.example:8080",
         ] {
-            assert!(validate_proxy_url(proxy).is_ok(), "should accept {proxy}");
+            validate_proxy_url(proxy).unwrap_or_else(|err| panic!("{proxy}: {err}"));
         }
     }
 
     #[test]
-    fn validate_proxy_url_rejects_malformed_and_unsupported_without_leaking_credentials() {
+    fn proxy_validation_never_echoes_malformed_input() {
         for bad in [
             "",
             "   ",
-            "not-a-url",
             "http://",
             "http://user:topsecret@:badport",
-            "file:///etc/passwd",
+            "http://topsecret:badport",
             "ftp://user:topsecret@proxy.example:21",
+            &format!("http://topsecret:{}@proxy.example:8080", "a".repeat(70_000)),
         ] {
-            let err = validate_proxy_url(bad).expect_err(&format!("must reject {bad}"));
+            let err = validate_proxy_url(bad).expect_err("must reject invalid proxy");
             assert!(matches!(err, ObscuraNetError::InvalidProxy(_)), "got {err:?}");
-            assert!(
-                !err.to_string().contains("topsecret"),
-                "proxy credentials leaked into error: {err}"
-            );
+            assert!(!err.to_string().contains("topsecret"), "{err}");
         }
     }
 
     #[tokio::test]
-    async fn http_client_fails_closed_on_invalid_proxy_without_panicking() {
-        let client = ObscuraHttpClient::with_full_options(
-            Arc::new(CookieJar::new()),
-            Some("http://user:topsecret@:badport"),
-            true,
-        );
-        let url = Url::parse("http://127.0.0.1:1/").unwrap();
-        let err = client.fetch(&url).await.expect_err("invalid proxy must fail closed");
-        assert!(matches!(err, ObscuraNetError::InvalidProxy(_)), "got {err:?}");
-        assert!(!err.to_string().contains("topsecret"), "credentials leaked: {err}");
-    }
+    async fn invalid_proxy_never_connects_to_origin() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        for proxy in ["http://[broken", "ftp://proxy.example:21"] {
+            let jar = Arc::new(CookieJar::new());
+            let client = ObscuraHttpClient::with_full_options(jar.clone(), Some(proxy), true);
+            let requests = async {
+                assert!(matches!(client.request_client().await, Err(ObscuraNetError::InvalidProxy(_))));
+                assert!(matches!(client.fetch(&url).await, Err(ObscuraNetError::InvalidProxy(_))));
 
-    #[test]
-    fn invalid_proxy_error_distinguishes_transport_rejection_from_unsupported_scheme() {
-        let transport_err = invalid_proxy_error("http://user:topsecret@proxy.example:8080");
-        assert!(
-            transport_err.to_string().contains("rejected by HTTP proxy transport"),
-            "unexpected message: {transport_err}"
-        );
-        assert!(
-            !transport_err.to_string().contains("topsecret"),
-            "credentials leaked: {transport_err}"
-        );
-
-        let scheme_err = invalid_proxy_error("ftp://user:topsecret@proxy.example:21");
-        assert!(
-            scheme_err.to_string().contains("unsupported proxy scheme 'ftp'"),
-            "unexpected message: {scheme_err}"
-        );
-        assert!(!scheme_err.to_string().contains("topsecret"));
+                #[cfg(feature = "stealth")]
+                {
+                    let client = crate::StealthHttpClient::with_proxy(jar, Some(proxy), true);
+                    assert!(matches!(client.fetch(&url).await, Err(ObscuraNetError::InvalidProxy(_))));
+                    let result = client.send_single("GET", &url, &HashMap::new(), &[], false, false).await;
+                    assert!(matches!(result, Err(ObscuraNetError::InvalidProxy(_))));
+                }
+            };
+            tokio::select! {
+                _ = listener.accept() => panic!("origin was contacted despite invalid proxy"),
+                result = tokio::time::timeout(Duration::from_secs(2), requests) => result.unwrap(),
+            }
+        }
     }
 }

@@ -15,6 +15,14 @@ use std::sync::Arc;
 
 use crate::LayoutStyle;
 
+fn selector_bucket_key(value: &str, quirks: bool) -> Cow<'_, str> {
+    if quirks && value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(value.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
 /// CSS media type used while selecting conditional author rules.
 ///
 /// Screen is the normal live-page mode. PDF export temporarily selects Print
@@ -231,6 +239,7 @@ impl RelationalInvalidation {
 /// computed styles, with a full-cascade fallback for unrepresentable paths.
 #[derive(Clone, Debug, Default)]
 pub struct InvalidationMap {
+    quirks: bool,
     ids: HashMap<String, Vec<InvalidationDependency>>,
     classes: HashMap<String, Vec<InvalidationDependency>>,
     attributes: HashMap<String, Vec<InvalidationDependency>>,
@@ -253,11 +262,17 @@ impl InvalidationMap {
     }
 
     pub fn id_dependencies(&self, id: &str) -> &[InvalidationDependency] {
-        self.ids.get(id).map(Vec::as_slice).unwrap_or(&[])
+        self.ids
+            .get(selector_bucket_key(id, self.quirks).as_ref())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     pub fn class_dependencies(&self, class: &str) -> &[InvalidationDependency] {
-        self.classes.get(class).map(Vec::as_slice).unwrap_or(&[])
+        self.classes
+            .get(selector_bucket_key(class, self.quirks).as_ref())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     pub fn attribute_dependencies(&self, attribute: &str) -> &[InvalidationDependency] {
@@ -394,11 +409,17 @@ impl InvalidationMap {
         }
     }
 
-    fn push_id(&mut self, key: String, rule_order: usize, reaches: InvalidationReaches) {
+    fn push_id(&mut self, mut key: String, rule_order: usize, reaches: InvalidationReaches) {
+        if self.quirks {
+            key.make_ascii_lowercase();
+        }
         Self::push(&mut self.ids, key, rule_order, reaches);
     }
 
-    fn push_class(&mut self, key: String, rule_order: usize, reaches: InvalidationReaches) {
+    fn push_class(&mut self, mut key: String, rule_order: usize, reaches: InvalidationReaches) {
+        if self.quirks {
+            key.make_ascii_lowercase();
+        }
         Self::push(&mut self.classes, key, rule_order, reaches);
     }
 
@@ -1730,6 +1751,7 @@ struct PseudoRule {
 
 #[derive(Default)]
 struct PseudoRuleMap {
+    quirks: bool,
     rules: Vec<PseudoRule>,
     by_root: Vec<usize>,
     by_id: HashMap<String, Vec<usize>>,
@@ -1751,9 +1773,15 @@ impl PseudoRuleMap {
         for key in rule.sel.candidate_keys() {
             match key {
                 SelectorKey::Root => self.by_root.push(index),
-                SelectorKey::Id(value) => self.by_id.entry(value.clone()).or_default().push(index),
+                SelectorKey::Id(value) => self.by_id
+                    .entry(selector_bucket_key(value, self.quirks).into_owned())
+                    .or_default()
+                    .push(index),
                 SelectorKey::Class(value) => {
-                    self.by_class.entry(value.clone()).or_default().push(index)
+                    self.by_class
+                        .entry(selector_bucket_key(value, self.quirks).into_owned())
+                        .or_default()
+                        .push(index)
                 }
                 SelectorKey::Attribute(value) => self
                     .by_attribute
@@ -1814,7 +1842,7 @@ impl PseudoRuleMap {
                 ))
                 || node.get_attribute("id").is_some_and(|id| {
                     self.bucket_matches_container_query_rule(
-                        self.by_id.get(id),
+                        self.by_id.get(selector_bucket_key(id, self.quirks).as_ref()),
                         tree,
                         matcher,
                         nid,
@@ -1823,7 +1851,7 @@ impl PseudoRuleMap {
                 || node.get_attribute("class").is_some_and(|classes| {
                     classes.split_whitespace().any(|class| {
                         self.bucket_matches_container_query_rule(
-                            self.by_class.get(class),
+                            self.by_class.get(selector_bucket_key(class, self.quirks).as_ref()),
                             tree,
                             matcher,
                             nid,
@@ -2614,8 +2642,8 @@ const MAX_STYLESHEET_CACHE_RULES: usize = 100_000;
 ///
 /// DOM mutations still run the complete cascade and layout against the live
 /// tree. This cache retains only source parsing, selector compilation, and
-/// candidate indexing, whose inputs are the ordered CSS text, viewport, and
-/// selected CSS media type.
+/// candidate indexing, whose inputs are the ordered CSS text, viewport,
+/// quirks mode, and selected CSS media type.
 /// Keeping a single exact-key entry prevents cross-document growth and avoids
 /// hash-collision correctness risks. Pathological source sets above the byte
 /// bound are parsed normally but never retained.
@@ -2630,6 +2658,7 @@ struct CachedStylesheet {
     sources: Vec<String>,
     viewport_bits: (u32, u32),
     media_type: CssMediaType,
+    quirks: bool,
     tree_identity: Arc<std::sync::atomic::AtomicU64>,
     external_generation: u64,
     source_bytes: usize,
@@ -2641,13 +2670,16 @@ impl StylesheetCache {
     // styles. A miss goes through normal preparation before taking this path.
     pub(crate) fn get(
         &self,
+        tree: &DomTree,
         sources: &[String],
         viewport: (f32, f32),
         media_type: CssMediaType,
     ) -> Option<Arc<Stylesheet>> {
         let entry = self.entry.as_ref()?;
         (entry.viewport_bits == (viewport.0.to_bits(), viewport.1.to_bits())
-            && entry.media_type == media_type && entry.sources == sources)
+            && entry.media_type == media_type
+            && entry.quirks == tree.is_quirks()
+            && entry.sources == sources)
             .then(|| Arc::clone(&entry.sheet))
     }
 
@@ -2660,6 +2692,7 @@ impl StylesheetCache {
         let entry = self.entry.as_ref()?;
         if entry.viewport_bits != (viewport.0.to_bits(), viewport.1.to_bits())
             || entry.media_type != media_type
+            || entry.quirks != tree.is_quirks()
             || !Arc::ptr_eq(&entry.tree_identity, &tree.form_cache_generation_handle())
             || entry.external_generation != tree.external_stylesheet_generation()
         {
@@ -2677,7 +2710,7 @@ impl StylesheetCache {
         media_type: CssMediaType,
     ) -> (Arc<Stylesheet>, bool) {
         let viewport_bits = (viewport.0.to_bits(), viewport.1.to_bits());
-        if let Some(sheet) = self.get(sources, viewport, media_type) {
+        if let Some(sheet) = self.get(tree, sources, viewport, media_type) {
             self.hits = self.hits.saturating_add(1);
             if let Some(entry) = self.entry.as_mut() {
                 entry.tree_identity = tree.form_cache_generation_handle();
@@ -2708,6 +2741,7 @@ impl StylesheetCache {
                 sources: sources.to_vec(),
                 viewport_bits,
                 media_type,
+                quirks: tree.is_quirks(),
                 tree_identity: tree.form_cache_generation_handle(),
                 external_generation: tree.external_stylesheet_generation(),
                 source_bytes,
@@ -2843,7 +2877,7 @@ impl Stylesheet {
                 ))
                 || node.get_attribute("id").is_some_and(|id| {
                     self.bucket_matches_container_query_rule(
-                        self.by_id.get(id),
+                        self.by_id.get(selector_bucket_key(id, tree.is_quirks()).as_ref()),
                         tree,
                         matcher,
                         nid,
@@ -2852,7 +2886,7 @@ impl Stylesheet {
                 || node.get_attribute("class").is_some_and(|classes| {
                     classes.split_whitespace().any(|class| {
                         self.bucket_matches_container_query_rule(
-                            self.by_class.get(class),
+                            self.by_class.get(selector_bucket_key(class, tree.is_quirks()).as_ref()),
                             tree,
                             matcher,
                             nid,
@@ -2965,11 +2999,12 @@ impl Stylesheet {
         media_type: CssMediaType,
         animation_sample_time: crate::AnimationSampleTime,
     ) -> Self {
+        let quirks = tree.is_quirks();
         let mut sheet = Stylesheet {
             rules: Vec::new(),
             host_rules: Vec::new(),
             slotted_rules: Vec::new(),
-            invalidation_map: InvalidationMap::default(),
+            invalidation_map: InvalidationMap { quirks, ..Default::default() },
             registered_custom_properties: HashMap::new(),
             container_conditions: vec![ContainerConditionNode {
                 parent: ContainerConditionId::NONE,
@@ -2984,9 +3019,9 @@ impl Stylesheet {
             by_local: HashMap::new(),
             universal: Vec::new(),
             candidate_slot_count: 0,
-            before_rules: PseudoRuleMap::default(),
-            after_rules: PseudoRuleMap::default(),
-            placeholder_rules: PseudoRuleMap::default(),
+            before_rules: PseudoRuleMap { quirks, ..Default::default() },
+            after_rules: PseudoRuleMap { quirks, ..Default::default() },
+            placeholder_rules: PseudoRuleMap { quirks, ..Default::default() },
         };
         let mut order = 0usize;
         let mut layers = LayerRegistry::default();
@@ -3209,9 +3244,15 @@ impl Stylesheet {
                 for key in sel.candidate_keys() {
                     match key {
                         SelectorKey::Root => sheet.by_root.push(idx),
-                        SelectorKey::Id(v) => sheet.by_id.entry(v.clone()).or_default().push(idx),
+                        SelectorKey::Id(v) => sheet.by_id
+                            .entry(selector_bucket_key(v, quirks).into_owned())
+                            .or_default()
+                            .push(idx),
                         SelectorKey::Class(v) => {
-                            sheet.by_class.entry(v.clone()).or_default().push(idx)
+                            sheet.by_class
+                                .entry(selector_bucket_key(v, quirks).into_owned())
+                                .or_default()
+                                .push(idx)
                         }
                         SelectorKey::Attribute(v) => {
                             sheet.by_attribute.entry(v.clone()).or_default().push(idx)
@@ -3333,7 +3374,7 @@ impl Stylesheet {
                 }
                 if let Some(id) = node.get_attribute("id") {
                     consider(
-                        rules.by_id.get(id),
+                        rules.by_id.get(selector_bucket_key(id, rules.quirks).as_ref()),
                         &mut normal_matched,
                         &mut important_matched,
                     );
@@ -3341,7 +3382,7 @@ impl Stylesheet {
                 if let Some(classes) = node.get_attribute("class") {
                     for class in classes.split_whitespace() {
                         consider(
-                            rules.by_class.get(class),
+                            rules.by_class.get(selector_bucket_key(class, rules.quirks).as_ref()),
                             &mut normal_matched,
                             &mut important_matched,
                         );
@@ -3941,14 +3982,14 @@ impl Stylesheet {
         }
         if let Some(id) = id {
             consider(
-                self.by_id.get(id),
+                self.by_id.get(selector_bucket_key(id, tree.is_quirks()).as_ref()),
                 &mut normal_matched,
                 &mut important_matched,
             );
         }
         for c in classes {
             consider(
-                self.by_class.get(c),
+                self.by_class.get(selector_bucket_key(c, tree.is_quirks()).as_ref()),
                 &mut normal_matched,
                 &mut important_matched,
             );
@@ -8344,6 +8385,42 @@ mod tests {
             .0
             .expect("the base pseudo selector should match");
         assert_eq!(before.before_content.as_deref(), Some("base"));
+    }
+
+    #[test]
+    fn quirks_pseudo_and_invalidation_keys_match_class_and_id_case() {
+        let tree = obscura_dom::parse_html(r#"<div id="active" class="ready"></div>"#);
+        assert!(tree.is_quirks());
+        let target = tree.get_element_by_id("active").unwrap();
+        let sheet = Stylesheet::parse(
+            &tree,
+            &[r#"
+                .READY::before { content:"class" }
+                #ACTIVE::after { content:"id" }
+                .READY { width:160px }
+                #ACTIVE { height:20px }
+            "#.to_string()],
+        );
+        let (before, after) = sheet.pseudo_styles(
+            &tree, &mut tree.matcher(), target, &HashMap::new(), &LayoutStyle::default(),
+        );
+        assert_eq!(before.unwrap().before_content.as_deref(), Some("class"));
+        assert_eq!(after.unwrap().before_content.as_deref(), Some("id"));
+        assert!(!sheet.invalidation_map().class_dependencies("ready").is_empty());
+        assert!(!sheet.invalidation_map().id_dependencies("active").is_empty());
+    }
+
+    #[test]
+    fn stylesheet_cache_reparses_after_quirks_mode_changes() {
+        let tree = obscura_dom::parse_html("<!doctype html><style>.READY { width:160px }</style><div class=ready></div>");
+        let sources = vec![".READY { width:160px }".to_string()];
+        let viewport = (500.0, 300.0);
+        let mut cache = StylesheetCache::default();
+        assert!(!cache.get_or_parse(&tree, &sources, viewport, CssMediaType::Screen).1);
+        assert!(cache.get_or_parse(&tree, &sources, viewport, CssMediaType::Screen).1);
+        tree.set_quirks(true);
+        assert!(cache.get_for_unchanged_sources(&tree, viewport, CssMediaType::Screen).is_none());
+        assert!(!cache.get_or_parse(&tree, &sources, viewport, CssMediaType::Screen).1);
     }
 
     #[test]
