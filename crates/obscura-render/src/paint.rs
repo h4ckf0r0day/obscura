@@ -2264,16 +2264,6 @@ impl PreparedRender {
         let rect = self.layout.rects.get(&id);
         let mut out = non_geometric_computed_style(style);
         out.insert(
-            "vertical-align",
-            match style.vertical_align {
-                Some(crate::VerticalAlign::Top) => "top",
-                Some(crate::VerticalAlign::Middle) => "middle",
-                Some(crate::VerticalAlign::Bottom) => "bottom",
-                None => "baseline",
-            }
-            .to_string(),
-        );
-        out.insert(
             "text-transform",
             match style.text_transform {
                 Some(crate::TextTransform::Uppercase) => "uppercase",
@@ -2303,15 +2293,6 @@ impl PreparedRender {
                 "collapse"
             } else {
                 "separate"
-            }
-            .to_string(),
-        );
-        out.insert(
-            "table-layout",
-            if style.table_layout_fixed {
-                "fixed"
-            } else {
-                "auto"
             }
             .to_string(),
         );
@@ -2349,29 +2330,6 @@ impl PreparedRender {
                 crate::WhiteSpace::PreWrap => "pre-wrap",
                 crate::WhiteSpace::PreLine => "pre-line",
                 crate::WhiteSpace::BreakSpaces => "break-spaces",
-            }
-            .to_string(),
-        );
-        out.insert(
-            "text-overflow",
-            match style.text_overflow {
-                crate::TextOverflow::Clip => "clip",
-                crate::TextOverflow::Ellipsis => "ellipsis",
-            }
-            .to_string(),
-        );
-        out.insert(
-            "-webkit-line-clamp",
-            style
-                .webkit_line_clamp
-                .map_or_else(|| "none".to_string(), |lines| lines.to_string()),
-        );
-        out.insert(
-            "-webkit-box-orient",
-            if style.webkit_box_orient_vertical {
-                "vertical"
-            } else {
-                "horizontal"
             }
             .to_string(),
         );
@@ -2429,26 +2387,6 @@ impl PreparedRender {
         out.insert("min-height", dimension_css(style.min_height, "auto"));
         out.insert("max-width", dimension_css(style.max_width, "none"));
         out.insert("max-height", dimension_css(style.max_height, "none"));
-        out.insert(
-            "box-sizing",
-            if style.box_sizing == crate::BoxSizing::BorderBox {
-                "border-box"
-            } else {
-                "content-box"
-            }
-            .to_string(),
-        );
-
-        let overflow_axis = |computed: u8| match computed {
-            1 => "clip",
-            2 => "hidden",
-            3 => "scroll",
-            4 => "auto",
-            _ => "visible",
-        };
-        let (overflow_x, overflow_y) = crate::style::computed_overflow_axes(style);
-        out.insert("overflow-x", overflow_axis(overflow_x).to_string());
-        out.insert("overflow-y", overflow_axis(overflow_y).to_string());
 
         for (name, value, auto) in [
             ("margin-top", style.margin.top, style.margin_auto[0]),
@@ -2477,27 +2415,6 @@ impl PreparedRender {
         ] {
             out.insert(name, css_px(value));
         }
-        let current_color = style.color.unwrap_or([0, 0, 0, 255]);
-        for (name, color) in [
-            ("border-top-color", style.border_model.colors.top),
-            ("border-right-color", style.border_model.colors.right),
-            ("border-bottom-color", style.border_model.colors.bottom),
-            ("border-left-color", style.border_model.colors.left),
-        ] {
-            out.insert(
-                name,
-                css_color(color.or(style.border_color).unwrap_or(current_color)),
-            );
-        }
-        let effective_border_styles = effective_border_styles(style);
-        for (name, line_style) in [
-            ("border-top-style", effective_border_styles.top),
-            ("border-right-style", effective_border_styles.right),
-            ("border-bottom-style", effective_border_styles.bottom),
-            ("border-left-style", effective_border_styles.left),
-        ] {
-            out.insert(name, line_style.css_name().to_string());
-        }
         for (name, radius) in [
             ("border-top-left-radius", style.border_model.radii.top_left),
             (
@@ -2516,56 +2433,8 @@ impl PreparedRender {
             out.insert(name, corner_radius_css(radius));
         }
         out.insert("outline-width", css_px(style.outline.used_width()));
-        out.insert("outline-style", style.outline.style.css_name().to_string());
-        out.insert(
-            "outline-color",
-            css_color(style.outline.color.unwrap_or(current_color)),
-        );
         out.insert("outline-offset", css_px(style.outline.offset));
 
-        out.insert(
-            "flex-direction",
-            match style.flex_direction.unwrap_or(taffy::FlexDirection::Row) {
-                taffy::FlexDirection::Row => "row",
-                taffy::FlexDirection::RowReverse => "row-reverse",
-                taffy::FlexDirection::Column => "column",
-                taffy::FlexDirection::ColumnReverse => "column-reverse",
-            }
-            .to_string(),
-        );
-        out.insert(
-            "flex-wrap",
-            match style.flex_wrap.unwrap_or(taffy::FlexWrap::NoWrap) {
-                taffy::FlexWrap::NoWrap => "nowrap",
-                taffy::FlexWrap::Wrap => "wrap",
-                taffy::FlexWrap::WrapReverse => "wrap-reverse",
-            }
-            .to_string(),
-        );
-        out.insert(
-            "align-items",
-            style
-                .align_items
-                .map_or_else(|| "normal".to_string(), align_items_css),
-        );
-        out.insert(
-            "justify-items",
-            style
-                .justify_items
-                .map_or_else(|| "normal".to_string(), align_items_css),
-        );
-        out.insert(
-            "justify-content",
-            style
-                .justify_content
-                .map_or_else(|| "normal".to_string(), align_content_css),
-        );
-        out.insert(
-            "align-content",
-            style
-                .align_content
-                .map_or_else(|| "normal".to_string(), align_content_css),
-        );
         out.insert(
             "column-gap",
             style
@@ -2575,16 +2444,6 @@ impl PreparedRender {
         out.insert(
             "row-gap",
             style.row_gap.map_or_else(|| "normal".to_string(), css_px),
-        );
-        out.insert(
-            "grid-auto-flow",
-            match style.grid_auto_flow.unwrap_or(taffy::GridAutoFlow::Row) {
-                taffy::GridAutoFlow::Row => "row",
-                taffy::GridAutoFlow::Column => "column",
-                taffy::GridAutoFlow::RowDense => "row dense",
-                taffy::GridAutoFlow::ColumnDense => "column dense",
-            }
-            .to_string(),
         );
 
         out.insert(
@@ -2643,6 +2502,15 @@ impl PreparedRender {
     ) -> Option<HashMap<String, String>> {
         let properties = self.layout.custom_properties.get(&id)?;
         Some(properties.as_ref().clone())
+    }
+
+    pub fn computed_custom_property(
+        &self,
+        id: obscura_dom::tree::NodeId,
+        name: &str,
+    ) -> Option<String> {
+        let properties = self.layout.custom_properties.get(&id)?;
+        Some(properties.get(name).cloned().unwrap_or_default())
     }
 
     /// Border box in the current root viewport. This is the read-only geometry
@@ -2863,7 +2731,7 @@ impl PreparedRender {
 }
 
 pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMap<&'static str, String> {
-    let mut out = HashMap::new();
+    let mut out = HashMap::with_capacity(35);
 
     out.insert("display", computed_display(style).to_string());
     out.insert(
@@ -2940,7 +2808,157 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
         }
         .to_string(),
     );
-    out.insert("color", css_color(style.color.unwrap_or([0, 0, 0, 255])));
+    let current_color = style.color.unwrap_or([0, 0, 0, 255]);
+    out.insert("color", css_color(current_color));
+    out.insert(
+        "vertical-align",
+        match style.vertical_align {
+            Some(crate::VerticalAlign::Top) => "top",
+            Some(crate::VerticalAlign::Middle) => "middle",
+            Some(crate::VerticalAlign::Bottom) => "bottom",
+            None => "baseline",
+        }
+        .to_string(),
+    );
+    out.insert(
+        "table-layout",
+        if style.table_layout_fixed {
+            "fixed"
+        } else {
+            "auto"
+        }
+        .to_string(),
+    );
+    out.insert(
+        "text-overflow",
+        match style.text_overflow {
+            crate::TextOverflow::Clip => "clip",
+            crate::TextOverflow::Ellipsis => "ellipsis",
+        }
+        .to_string(),
+    );
+    out.insert(
+        "-webkit-line-clamp",
+        style
+            .webkit_line_clamp
+            .map_or_else(|| "none".to_string(), |lines| lines.to_string()),
+    );
+    out.insert(
+        "-webkit-box-orient",
+        if style.webkit_box_orient_vertical {
+            "vertical"
+        } else {
+            "horizontal"
+        }
+        .to_string(),
+    );
+    out.insert(
+        "box-sizing",
+        if style.box_sizing == crate::BoxSizing::BorderBox {
+            "border-box"
+        } else {
+            "content-box"
+        }
+        .to_string(),
+    );
+    let overflow_axis = |computed: u8| match computed {
+        1 => "clip",
+        2 => "hidden",
+        3 => "scroll",
+        4 => "auto",
+        _ => "visible",
+    };
+    let (overflow_x, overflow_y) = crate::style::computed_overflow_axes(style);
+    let overflow_x_str = overflow_axis(overflow_x);
+    let overflow_y_str = overflow_axis(overflow_y);
+    out.insert(
+        "overflow",
+        if overflow_x_str == overflow_y_str {
+            overflow_x_str.to_string()
+        } else {
+            format!("{overflow_x_str} {overflow_y_str}")
+        },
+    );
+    out.insert("overflow-x", overflow_x_str.to_string());
+    out.insert("overflow-y", overflow_y_str.to_string());
+    for (name, color) in [
+        ("border-top-color", style.border_model.colors.top),
+        ("border-right-color", style.border_model.colors.right),
+        ("border-bottom-color", style.border_model.colors.bottom),
+        ("border-left-color", style.border_model.colors.left),
+    ] {
+        out.insert(
+            name,
+            css_color(color.or(style.border_color).unwrap_or(current_color)),
+        );
+    }
+    let effective_border_styles = effective_border_styles(style);
+    for (name, line_style) in [
+        ("border-top-style", effective_border_styles.top),
+        ("border-right-style", effective_border_styles.right),
+        ("border-bottom-style", effective_border_styles.bottom),
+        ("border-left-style", effective_border_styles.left),
+    ] {
+        out.insert(name, line_style.css_name().to_string());
+    }
+    out.insert("outline-style", style.outline.style.css_name().to_string());
+    out.insert(
+        "outline-color",
+        css_color(style.outline.color.unwrap_or(current_color)),
+    );
+    out.insert(
+        "flex-direction",
+        match style.flex_direction.unwrap_or(taffy::FlexDirection::Row) {
+            taffy::FlexDirection::Row => "row",
+            taffy::FlexDirection::RowReverse => "row-reverse",
+            taffy::FlexDirection::Column => "column",
+            taffy::FlexDirection::ColumnReverse => "column-reverse",
+        }
+        .to_string(),
+    );
+    out.insert(
+        "flex-wrap",
+        match style.flex_wrap.unwrap_or(taffy::FlexWrap::NoWrap) {
+            taffy::FlexWrap::NoWrap => "nowrap",
+            taffy::FlexWrap::Wrap => "wrap",
+            taffy::FlexWrap::WrapReverse => "wrap-reverse",
+        }
+        .to_string(),
+    );
+    out.insert(
+        "align-items",
+        style
+            .align_items
+            .map_or_else(|| "normal".to_string(), align_items_css),
+    );
+    out.insert(
+        "justify-items",
+        style
+            .justify_items
+            .map_or_else(|| "normal".to_string(), align_items_css),
+    );
+    out.insert(
+        "justify-content",
+        style
+            .justify_content
+            .map_or_else(|| "normal".to_string(), align_content_css),
+    );
+    out.insert(
+        "align-content",
+        style
+            .align_content
+            .map_or_else(|| "normal".to_string(), align_content_css),
+    );
+    out.insert(
+        "grid-auto-flow",
+        match style.grid_auto_flow.unwrap_or(taffy::GridAutoFlow::Row) {
+            taffy::GridAutoFlow::Row => "row",
+            taffy::GridAutoFlow::Column => "column",
+            taffy::GridAutoFlow::RowDense => "row dense",
+            taffy::GridAutoFlow::ColumnDense => "column dense",
+        }
+        .to_string(),
+    );
     out
 }
 

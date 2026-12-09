@@ -12581,6 +12581,55 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
+    async fn expanded_non_geometric_reads_and_check_visibility_skip_full_layout() {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html(r#"<!doctype html><style>
+            :root { --brandColor: #165dff; }
+            #box {
+                width: 80px; height: 20px; overflow-x: auto; overflow-y: hidden;
+                box-sizing: border-box; flex-direction: column;
+            }
+        </style><body><div id=box style="--localVar: 12px">text</div></body>"#));
+        rt.set_viewport(400.0, 200.0);
+        rt.run_page_init();
+
+        // Cold reads of expanded properties, custom properties, and checkVisibility must not lay out.
+        assert!(rt.state.borrow().prepared_render.is_none());
+        let cold = rt.evaluate(r#"(() => {
+            const el = document.getElementById('box');
+            const cs = getComputedStyle(el);
+            return [
+                cs.overflow, cs.overflowX, cs.boxSizing, cs.flexDirection,
+                cs.getPropertyValue('--brandColor'), cs.getPropertyValue('--localVar'),
+                el.checkVisibility(),
+            ];
+        })()"#).unwrap();
+        assert_eq!(
+            cold,
+            serde_json::json!(["auto hidden", "auto", "border-box", "column", "#165dff", "12px", true])
+        );
+        assert!(
+            rt.state.borrow().prepared_render.is_none(),
+            "cold expanded non-geometric style reads and checkVisibility must not run full layout"
+        );
+
+        // Prepare layout once, mutate style, and verify dirty reads keep pending damage without rebuilding layout.
+        assert_eq!(rt.evaluate("document.getElementById('box').getBoundingClientRect().width").unwrap(), serde_json::json!(80.0));
+        let dirty = rt.evaluate(r#"(() => {
+            const el = document.getElementById('box');
+            el.style.backgroundColor = 'rgb(1, 2, 3)';
+            const cs = getComputedStyle(el);
+            return [cs.overflow, cs.boxSizing, cs.getPropertyValue('--brandColor'), el.checkVisibility()];
+        })()"#).unwrap();
+        assert_eq!(dirty, serde_json::json!(["auto hidden", "border-box", "#165dff", true]));
+        assert!(
+            !rt.state.borrow().pending_style_mutations.is_empty(),
+            "dirty expanded non-geometric reads and checkVisibility must defer full layout"
+        );
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
     async fn computed_style_uses_renderer_stylesheet_cascade_and_invalidates() {
         let dom = parse_html(
             r#"<html><head><style>

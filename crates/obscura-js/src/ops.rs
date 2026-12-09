@@ -10922,11 +10922,22 @@ fn cascade_only_style(
     nid: NodeId,
     property: &str,
     base_url: Option<&str>,
-) -> Option<HashMap<&'static str, String>> {
+) -> Option<serde_json::Value> {
     let cold = gs.prepared_render.is_none();
     let mut cache = take_cascade_style_cache(gs, property, base_url)?;
     let dom = gs.dom.as_ref();
-    let mut resolve = || dom.and_then(|dom| cache.cascade.resolve(dom, nid, property));
+    let mut resolve = || {
+        let dom = dom?;
+        if property.starts_with("--") {
+            let value = cache.cascade.resolve_custom_property(dom, nid, property)?;
+            let mut map = serde_json::Map::with_capacity(1);
+            map.insert(property.to_string(), serde_json::Value::String(value));
+            Some(serde_json::Value::Object(map))
+        } else {
+            let snapshot = cache.cascade.resolve(dom, nid, property)?;
+            serde_json::to_value(snapshot).ok()
+        }
+    };
     // Cold cascade resolution runs inside a V8 op as well. A cache that
     // panicked part-way is dropped, not put back.
     let snapshot = if cold {
@@ -10936,6 +10947,33 @@ fn cascade_only_style(
     };
     gs.style_query_cache = Some(cache);
     snapshot
+}
+
+#[cfg(feature = "render")]
+fn cascade_only_check_visibility(
+    gs: &mut ObscuraState,
+    nid: NodeId,
+    check_opacity: bool,
+    check_visibility_css: bool,
+    base_url: Option<&str>,
+) -> Option<bool> {
+    let cold = gs.prepared_render.is_none();
+    let mut cache = take_cascade_style_cache(gs, "visibility", base_url)?;
+    let dom = gs.dom.as_ref();
+    let mut resolve = || {
+        dom.and_then(|dom| {
+            cache
+                .cascade
+                .check_visibility(dom, nid, check_opacity, check_visibility_css)
+        })
+    };
+    let visible = if cold {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut resolve)).ok()?
+    } else {
+        resolve()
+    };
+    gs.style_query_cache = Some(cache);
+    visible
 }
 
 /// `innerText` for a rendered element, in one call.
@@ -11189,7 +11227,13 @@ fn op_computed_style(
         return serde_json::json!([true, { "content": content, "display": display }]).to_string();
     }
     if pseudo.is_empty() && obscura_render::dom::NonGeometricStyleCache::supports(&property) {
-        if let Some(snapshot) = prepared.computed_non_geometric_style(nid) {
+        if property.starts_with("--") {
+            if let Some(value) = prepared.computed_custom_property(nid, &property) {
+                let mut object = serde_json::Map::with_capacity(1);
+                object.insert(property, serde_json::Value::String(value));
+                return serde_json::json!([false, object]).to_string();
+            }
+        } else if let Some(snapshot) = prepared.computed_non_geometric_style(nid) {
             return serde_json::json!([false, snapshot]).to_string();
         }
     }
@@ -11268,18 +11312,25 @@ fn op_check_visibility(
     let shared = frame_state(state, frame_id);
     let mut gs = shared.borrow_mut();
     sample_live_document_animations(&mut gs);
-    if ensure_prepared_render(&mut gs).is_none() {
+    let node_id = obscura_dom::tree::NodeId::new(nid);
+    let base_url = document_base_url_for_javascript_task(&gs);
+    if let Some(visible) = cascade_only_check_visibility(
+        &mut gs,
+        node_id,
+        check_opacity,
+        check_visibility_css,
+        base_url.as_deref(),
+    ) {
+        return visible;
+    }
+    gs.style_query_cache = None;
+    if ensure_prepared_render_with_base_url(&mut gs, base_url).is_none() {
         return false;
     }
     let (Some(prepared), Some(dom)) = (gs.prepared_render.as_ref(), gs.dom.as_ref()) else {
         return false;
     };
-    prepared.check_visibility(
-        dom,
-        obscura_dom::tree::NodeId::new(nid),
-        check_opacity,
-        check_visibility_css,
-    )
+    prepared.check_visibility(dom, node_id, check_opacity, check_visibility_css)
 }
 
 /// Use the renderer's declaration parser as the single feature-query source
