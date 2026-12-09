@@ -1733,6 +1733,31 @@ impl Page {
         }
     }
 
+    /// Brings the live document's `navigator` in line with the identity
+    /// override its client holds: the user agent, the languages and the
+    /// platform. A field that is not overridden goes back to what the page
+    /// reported before. Later documents pick the override up when they are
+    /// built.
+    pub fn apply_identity_override(&mut self, user_agent: &str) {
+        let identity = self.http_client.identity_override();
+        let platform = identity.platform.unwrap_or_else(|| self.context.platform.clone());
+        if let Some(js) = &mut self.js {
+            js.set_user_agent(user_agent);
+            js.set_languages(&identity.languages);
+            js.set_navigator_platform(&platform);
+        }
+    }
+
+    /// Whether this page's requests go out through the stealth transport,
+    /// which carries a fixed browser identity of its own.
+    pub fn uses_stealth_transport(&self) -> bool {
+        #[cfg(feature = "stealth")]
+        if self.stealth_client.is_some() {
+            return true;
+        }
+        false
+    }
+
     pub fn set_locale_override(&mut self, locale: Option<String>) {
         self.locale_override = locale.filter(|locale| !locale.is_empty());
         if let Some(js) = &mut self.js {
@@ -2071,6 +2096,17 @@ impl Page {
         }
         if let Some(locale) = &self.locale_override {
             rt.set_locale(locale);
+        }
+        // A CDP identity override, which the plain transport carries too.
+        // The stealth transport keeps its own identity, and so does its page.
+        if !self.uses_stealth_transport() {
+            let identity = self.http_client.identity_override();
+            if !identity.languages.is_empty() {
+                rt.set_languages(&identity.languages);
+            }
+            if let Some(platform) = &identity.platform {
+                rt.set_navigator_platform(platform);
+            }
         }
         if let Some((lat, lon)) = env_geolocation() {
             rt.set_geolocation(lat, lon);

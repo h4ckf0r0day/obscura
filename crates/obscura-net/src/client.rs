@@ -887,6 +887,10 @@ pub struct ObscuraHttpClient {
     pub cookie_jar: Arc<CookieJar>,
     pub user_agent: RwLock<String>,
     pub accept_language: RwLock<String>,
+    /// The user agent and Accept-Language in force before the first identity
+    /// override, so that clearing an override restores them.
+    identity_baseline: RwLock<Option<(String, String)>>,
+    identity_override: RwLock<IdentityOverride>,
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub interceptor: RwLock<Option<Box<dyn RequestInterceptor + Send + Sync>>>,
     pub timeout: Duration,
@@ -1163,6 +1167,38 @@ pub(crate) fn chrome_client_hints(ua: &str) -> (String, String) {
     (sec_ch_ua, platform.to_string())
 }
 
+/// What a CDP `setUserAgentOverride` asked for beyond the user agent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IdentityOverride {
+    /// `navigator.languages`; empty when the languages are not overridden.
+    pub languages: Vec<String>,
+    /// `navigator.platform`, when overridden.
+    pub platform: Option<String>,
+    /// The Accept-Language header, when overridden.
+    pub accept_language: Option<String>,
+}
+
+/// The Accept-Language header for a list of languages given as CDP
+/// `acceptLanguage`. Chrome sends the first as it is and gives each later one
+/// a quality value that falls by 0.1 down to 0.1. A language that already
+/// carries a quality value keeps it.
+fn accept_language_header(languages: &str) -> String {
+    languages
+        .split(',')
+        .map(str::trim)
+        .filter(|language| !language.is_empty())
+        .enumerate()
+        .map(|(index, language)| {
+            if index == 0 || language.contains(';') {
+                language.to_string()
+            } else {
+                format!("{language};q=0.{}", 10usize.saturating_sub(index).max(1))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 impl ObscuraHttpClient {
     pub fn new() -> Self {
         Self::with_cookie_jar(Arc::new(CookieJar::new()))
@@ -1189,6 +1225,8 @@ impl ObscuraHttpClient {
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36".to_string(),
             ),
             accept_language: RwLock::new("en-US,en;q=0.9".to_string()),
+            identity_baseline: RwLock::new(None),
+            identity_override: RwLock::new(IdentityOverride::default()),
             extra_headers: RwLock::new(HashMap::new()),
             interceptor: RwLock::new(None),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -1866,6 +1904,59 @@ impl ObscuraHttpClient {
 
     pub async fn set_accept_language(&self, accept_language: &str) {
         *self.accept_language.write().await = accept_language.to_string();
+    }
+
+    /// The Accept-Language a CDP override asked for, if one is in force.
+    /// Script requests send no Accept-Language of their own, so this is what
+    /// tells them to carry the overridden one.
+    pub async fn overridden_accept_language(&self) -> Option<String> {
+        self.identity_override.read().await.accept_language.clone()
+    }
+
+    /// What a CDP override asked `navigator` to report. Every page of the
+    /// context reads it when it builds a document, as each reads the user
+    /// agent, so the pages of a context agree with each other and with the
+    /// requests they share a client for.
+    pub fn identity_override(&self) -> IdentityOverride {
+        self.identity_override.try_read().map(|current| current.clone()).unwrap_or_default()
+    }
+
+    /// Applies a CDP identity override. A field that is `None` goes back to
+    /// what it was before the first override, as it does in Chrome, where
+    /// each `setUserAgentOverride` call replaces the previous one whole.
+    pub async fn override_identity(
+        &self,
+        user_agent: Option<&str>,
+        accept_language: Option<&str>,
+        platform: Option<&str>,
+    ) -> String {
+        let mut baseline = self.identity_baseline.write().await;
+        if baseline.is_none() {
+            *baseline = Some((
+                self.user_agent.read().await.clone(),
+                self.accept_language.read().await.clone(),
+            ));
+        }
+        let (base_agent, base_language) = baseline.as_ref().expect("baseline was just recorded");
+        let agent = user_agent.unwrap_or(base_agent).to_string();
+        *self.user_agent.write().await = agent.clone();
+        // The languages as navigator lists them: trimmed, with the region
+        // separator normalised the way Chrome normalises it. A list with no
+        // language in it is no override.
+        let languages: Vec<String> = accept_language
+            .map(|languages| languages.split(',')
+                .map(|language| language.trim().replace('_', "-"))
+                .filter(|language| !language.is_empty())
+                .collect())
+            .unwrap_or_default();
+        let header = accept_language.filter(|_| !languages.is_empty()).map(accept_language_header);
+        *self.accept_language.write().await = header.clone().unwrap_or_else(|| base_language.clone());
+        *self.identity_override.write().await = IdentityOverride {
+            languages,
+            platform: platform.filter(|platform| !platform.is_empty()).map(str::to_string),
+            accept_language: header,
+        };
+        agent
     }
 
     pub async fn set_extra_headers(&self, headers: HashMap<String, String>) {
@@ -2948,6 +3039,64 @@ mod ssrf_tests {
         let request = received.recv().await.unwrap().to_ascii_lowercase();
         assert!(!request.contains("origin:"));
         assert!(request.contains("cookie: same=1\r\n"));
+    }
+
+    #[tokio::test]
+    async fn an_identity_override_is_replaced_whole_and_restores_the_baseline() {
+        let client = ObscuraHttpClient::new();
+        client.set_user_agent("Configured/1.0").await;
+        let read = |client: &ObscuraHttpClient| {
+            let agent = client.user_agent.try_read().unwrap().clone();
+            let language = client.accept_language.try_read().unwrap().clone();
+            (agent, language)
+        };
+        assert_eq!(client.overridden_accept_language().await, None);
+
+        assert_eq!(client.override_identity(Some("Test/2.0"), Some("de-DE, de_AT"), Some("Linux armv8l")).await, "Test/2.0");
+        assert_eq!(read(&client), ("Test/2.0".into(), "de-DE,de_AT;q=0.9".into()));
+        assert_eq!(client.identity_override(), super::IdentityOverride {
+            languages: vec!["de-DE".into(), "de-AT".into()],
+            platform: Some("Linux armv8l".into()),
+            accept_language: Some("de-DE,de_AT;q=0.9".into()),
+        });
+        assert_eq!(client.overridden_accept_language().await.as_deref(), Some("de-DE,de_AT;q=0.9"));
+
+        // The next call names only a user agent: the languages go back.
+        client.override_identity(Some("Only/3.0"), None, None).await;
+        assert_eq!(read(&client), ("Only/3.0".into(), "en-US,en;q=0.9".into()));
+        assert_eq!(client.overridden_accept_language().await, None);
+        assert_eq!(client.identity_override(), super::IdentityOverride::default());
+
+        // An override that happens to equal the default header is still one.
+        client.override_identity(None, Some("en-US,en"), None).await;
+        assert_eq!(client.overridden_accept_language().await.as_deref(), Some("en-US,en;q=0.9"));
+        // A list with no language in it is none.
+        client.override_identity(None, Some(" , "), Some("")).await;
+        assert_eq!(client.identity_override(), super::IdentityOverride::default());
+        assert_eq!(read(&client).1, "en-US,en;q=0.9");
+
+        // And one that names only languages restores the configured agent,
+        // not the previous override and not an empty string.
+        assert_eq!(client.override_identity(None, Some("fr-FR"), None).await, "Configured/1.0");
+        assert_eq!(read(&client), ("Configured/1.0".into(), "fr-FR".into()));
+    }
+
+    // Chrome 159's Accept-Language for the same acceptLanguage values.
+    #[test]
+    fn accept_language_header_weights_languages_as_chrome_does() {
+        for (given, sent) in [
+            ("ja", "ja"),
+            ("de-DE,de,en", "de-DE,de;q=0.9,en;q=0.8"),
+            ("a,b,c,d,e,f,g,h,i,j,k,l",
+                "a,b;q=0.9,c;q=0.8,d;q=0.7,e;q=0.6,f;q=0.5,g;q=0.4,h;q=0.3,i;q=0.2,j;q=0.1,k;q=0.1,l;q=0.1"),
+            ("*", "*"),
+        ] {
+            assert_eq!(super::accept_language_header(given), sent, "{given}");
+        }
+        // Where Chrome differs: it weights an entry that already has a
+        // weight a second time ("en;q=0.5;q=0.9") and keeps stray spaces.
+        assert_eq!(super::accept_language_header("en-US,en;q=0.5"), "en-US,en;q=0.5");
+        assert_eq!(super::accept_language_header("de-DE, de ,  fr"), "de-DE,de;q=0.9,fr;q=0.8");
     }
 
     #[tokio::test]

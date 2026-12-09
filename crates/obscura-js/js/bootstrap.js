@@ -21,6 +21,7 @@ const __obscuraCore = globalThis.Deno.core;
     '__obscura_errors', '__obscura_init', '__obscura_hide_list',
     '__obscura_objects', '__obscura_oid', '__obscura_ua',
     '__obscura_platform', '__obscura_ua_platform', '__obscura_ua_platform_version',
+    '__obscura_languages',
     '__obscura_stealth', '__obscura_markTrusted', '__obscura_dispatchDomEvent', '__obscura_fireBeforeUnload', '__obscura_core_handoff',
     // Created by later evaluation, input and emulation paths. Register them
     // before the snapshot hide list is captured, just like the other internals.
@@ -8780,15 +8781,22 @@ globalThis.navigator = {
       "(KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36";
   });
   defGetter('appVersion', function() {
-    return (globalThis.__obscura_ua ||
+    // Everything after the first slash, whatever the product token is.
+    const ua = globalThis.__obscura_ua ||
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-      "(KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36").replace('Mozilla/', '');
+      "(KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36";
+    return ua.substring(ua.indexOf('/') + 1);
   });
   defGetter('platform', function() {
     return globalThis.__obscura_platform || "Win32";
   });
-  defGetter('language', function() { return globalThis.__obscura_language || "en-US"; });
+  defGetter('language', function() {
+    const overridden = globalThis.__obscura_languages;
+    return overridden ? overridden.split(',')[0] : globalThis.__obscura_language || "en-US";
+  });
   defGetter('languages', function() {
+    // An acceptLanguage override lists the languages itself.
+    if (globalThis.__obscura_languages) return Object.freeze(globalThis.__obscura_languages.split(','));
     const language = globalThis.__obscura_language || "en-US";
     const base = language.split('-')[0];
     return base !== language ? [language, base] : [language];
@@ -17185,7 +17193,7 @@ function _ensureInitialFrameRealm(element, srcdoc) {
     delete child.Deno;
     delete child.__bootstrap;
     for (const name of ['__obscura_ua', '__obscura_platform', '__obscura_ua_platform',
-                       '__obscura_ua_platform_version', '__obscura_stealth',
+                       '__obscura_ua_platform_version', '__obscura_languages', '__obscura_stealth',
                        '__obscura_geo_lat', '__obscura_geo_lon']) {
       if (globalThis[name] !== undefined) child[name] = globalThis[name];
     }

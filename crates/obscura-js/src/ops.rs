@@ -5067,6 +5067,10 @@ async fn fetch_url_inner(
         Some(client) => client.user_agent.read().await.clone(),
         None => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36".to_string(),
     };
+    let overridden_accept_language = match &http_client {
+        Some(client) => client.overridden_accept_language().await,
+        None => None,
+    };
 
     let initial_request_origin = request_origin(&url).unwrap_or_default();
     let page_origin = if origin.is_empty() {
@@ -5283,6 +5287,13 @@ async fn fetch_url_inner(
             .any(|k| k.eq_ignore_ascii_case("user-agent"))
         {
             req = req.header("User-Agent", &user_agent);
+        }
+        // A CDP acceptLanguage override applies to the page's own requests
+        // too, unless the request names its languages itself.
+        if let Some(accept_language) = &overridden_accept_language {
+            if !current_headers.keys().any(|k| k.eq_ignore_ascii_case("accept-language")) {
+                req = req.header("Accept-Language", accept_language);
+            }
         }
 
         for (k, v) in &current_headers {
