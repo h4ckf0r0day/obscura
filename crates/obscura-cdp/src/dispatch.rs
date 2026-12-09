@@ -72,6 +72,8 @@ pub struct CdpContext {
     pub announced_frames: HashMap<String, Vec<String>>,
     pub pending_events: Vec<CdpEvent>,
     pub(crate) dom_documents: HashMap<Option<String>, domains::dom::DomDocument>,
+    pub(crate) pressed_mouse_frames: HashMap<String, u32>,
+    pub(crate) hovered_mouse_frames: HashMap<String, Vec<u32>>,
     pub(crate) pending_beforeunload_close: HashMap<String, Option<String>>,
     #[cfg(feature = "render")]
     pub(crate) screencasts: HashMap<String, ScreencastState>,
@@ -194,6 +196,8 @@ impl CdpContext {
             announced_frames: HashMap::new(),
             pending_events: Vec::new(),
             dom_documents: HashMap::new(),
+            pressed_mouse_frames: HashMap::new(),
+            hovered_mouse_frames: HashMap::new(),
             pending_beforeunload_close: HashMap::new(),
             #[cfg(feature = "render")]
             screencasts: HashMap::new(),
@@ -380,6 +384,8 @@ impl CdpContext {
             self.preload_script_pages.get(script_id).is_none_or(|owner| owner != id));
         self.preload_script_pages.retain(|_, owner| owner != id);
         self.dom_documents.retain(|_, document| document.page_id != id);
+        self.pressed_mouse_frames.remove(id);
+        self.hovered_mouse_frames.remove(id);
         self.pending_beforeunload_close.remove(id);
         let removed_sessions: Vec<String> = self
             .sessions
@@ -477,6 +483,8 @@ impl CdpContext {
         origin: &str,
     ) -> Vec<ExecutionContextRecord> {
         self.announced_frames.remove(page_id);
+        self.pressed_mouse_frames.remove(page_id);
+        self.hovered_mouse_frames.remove(page_id);
         self.dom_documents.retain(|session, document| {
             if document.page_id != page_id { return true; }
             self.pending_events.push(CdpEvent {
