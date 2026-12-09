@@ -79,7 +79,7 @@ pub struct BrowserState {
     user_agent: Option<String>,
     slim_tools: bool,
     operator_network_hints: bool,
-    console_messages: Vec<String>,
+    console_messages: HashMap<String, Vec<String>>,
     /// Element-ref table from the last `browser_snapshot` on the ACTIVE
     /// tab. Agents click / fill / type by `ref` (e.g. `"e3"`) instead of
     /// guessing a CSS selector. Refs are stable within a snapshot; the
@@ -111,7 +111,7 @@ impl BrowserState {
             user_agent,
             slim_tools: false,
             operator_network_hints: false,
-            console_messages: Vec::new(),
+            console_messages: HashMap::new(),
             interactive_refs: HashMap::new(),
             ref_generation: 0,
         }
@@ -153,11 +153,26 @@ impl BrowserState {
         }
     }
 
+    /// Clear cached and unread console messages for the active tab before an
+    /// explicit navigation so stale messages from the previous document do not
+    /// leak into the next page.
+    fn clear_active_console_messages_before_navigation(&mut self) {
+        if let Some(id) = self.active_tab.clone() {
+            if let Some(buf) = self.console_messages.get_mut(&id) {
+                buf.clear();
+            }
+            if let Some(page) = self.tabs.get_mut(&id) {
+                let _ = page.take_pending_console_messages();
+            }
+        }
+    }
+
     /// Retire frame handles before disposing their owning runtime.
     fn close_tab(&mut self, tab_id: &str) -> bool {
         if let Some(page) = self.tabs.get_mut(tab_id) {
             page.suspend_js();
         }
+        self.console_messages.remove(tab_id);
         self.tabs.remove(tab_id).is_some()
     }
 
@@ -186,6 +201,11 @@ impl BrowserState {
             .map_err(|error| error.to_string())?;
         if navigation == PendingNavigationOutcome::Document {
             self.interactive_refs.clear();
+            if let Some(id) = self.active_tab.as_ref() {
+                if let Some(buf) = self.console_messages.get_mut(id) {
+                    buf.clear();
+                }
+            }
         }
         Ok(reached_idle && navigation == PendingNavigationOutcome::None)
     }
@@ -1039,6 +1059,7 @@ async fn tool_navigate(args: &Value, state: &mut BrowserState) -> Result<String,
     let condition = obscura_browser::lifecycle::WaitUntil::from_str(wait_until);
     // A timed-out load can already have replaced the document's arena.
     state.interactive_refs.clear();
+    state.clear_active_console_messages_before_navigation();
     let ua = state.user_agent.clone();
     let operator_hints = state.operator_network_hints;
     let page = state.page_mut();
@@ -1363,15 +1384,17 @@ fn tool_network_requests(state: &mut BrowserState) -> Result<String, String> {
 
 fn tool_console_messages(state: &mut BrowserState) -> Result<String, String> {
     let messages = state.page_mut().take_pending_console_messages();
-    state.console_messages.extend(messages);
-    if state.console_messages.len() > 1_024 {
-        let overflow = state.console_messages.len() - 1_024;
-        state.console_messages.drain(..overflow);
+    let tab_id = state.active_tab.clone().expect("active tab must exist");
+    let buf = state.console_messages.entry(tab_id).or_default();
+    buf.extend(messages);
+    if buf.len() > 1_024 {
+        let overflow = buf.len() - 1_024;
+        buf.drain(..overflow);
     }
-    if state.console_messages.is_empty() {
+    if buf.is_empty() {
         Ok("No console messages.".to_string())
     } else {
-        Ok(state.console_messages.join("\n"))
+        Ok(buf.join("\n"))
     }
 }
 
@@ -1556,6 +1579,7 @@ async fn tool_back(state: &mut BrowserState) -> Result<String, String> {
     let condition = obscura_browser::lifecycle::WaitUntil::DomContentLoaded;
     let stash = (page.history.clone(), page.history_index);
     state.interactive_refs.clear();
+    state.clear_active_console_messages_before_navigation();
     state.page_mut().navigate_with_wait(&url, condition).await.map_err(|e| e.to_string())?;
     let page = state.page_mut();
     page.history = stash.0;
@@ -1574,6 +1598,7 @@ async fn tool_forward(state: &mut BrowserState) -> Result<String, String> {
     let condition = obscura_browser::lifecycle::WaitUntil::DomContentLoaded;
     let stash = (page.history.clone(), page.history_index);
     state.interactive_refs.clear();
+    state.clear_active_console_messages_before_navigation();
     state.page_mut().navigate_with_wait(&url, condition).await.map_err(|e| e.to_string())?;
     let page = state.page_mut();
     page.history = stash.0;
@@ -1588,6 +1613,7 @@ async fn tool_reload(state: &mut BrowserState) -> Result<String, String> {
     }
     let condition = obscura_browser::lifecycle::WaitUntil::DomContentLoaded;
     state.interactive_refs.clear();
+    state.clear_active_console_messages_before_navigation();
     state.page_mut().navigate_with_wait(&url, condition).await.map_err(|e| e.to_string())?;
     Ok(format!("Reloaded {url}"))
 }
@@ -3426,6 +3452,66 @@ mod tests {
         let later = tool_console_messages(&mut state).expect("console tool should succeed");
         assert!(later.contains("mcp-console-click"), "{later}");
         assert!(later.contains("mcp-console-async"), "{later}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn console_tool_clears_messages_on_navigation() {
+        const PAGE_A: &str = "data:text/html,<script>console.error('stale-page-a')</script>";
+        const PAGE_B: &str = "data:text/html,<p>clean page b</p>";
+        const PAGE_C: &str = "data:text/html,<script>console.warn('fresh-page-c')</script>";
+
+        let mut state = BrowserState::new(None, None, false);
+        tool_navigate(&json!({ "url": PAGE_A }), &mut state)
+            .await
+            .expect("navigate to page A");
+        let a_logs = tool_console_messages(&mut state).expect("console A");
+        assert!(a_logs.contains("stale-page-a"), "{a_logs}");
+
+        tool_navigate(&json!({ "url": PAGE_B }), &mut state)
+            .await
+            .expect("navigate to page B");
+        let b_logs = tool_console_messages(&mut state).expect("console B");
+        assert_eq!(b_logs, "No console messages.");
+
+        tool_navigate(&json!({ "url": PAGE_C }), &mut state)
+            .await
+            .expect("navigate to page C");
+        let c_logs = tool_console_messages(&mut state).expect("console C");
+        assert!(c_logs.contains("fresh-page-c"), "{c_logs}");
+        assert!(!c_logs.contains("stale-page-a"), "{c_logs}");
+
+        // Reloading should clear previous messages rather than accumulating duplicates.
+        tool_reload(&mut state).await.expect("reload page C");
+        let reloaded = tool_console_messages(&mut state).expect("console C after reload");
+        assert_eq!(reloaded.matches("fresh-page-c").count(), 1, "{reloaded}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn console_tool_isolates_messages_per_tab() {
+        const TAB_1_PAGE: &str = "data:text/html,<script>console.error('only-in-tab-1')</script>";
+        const TAB_2_PAGE: &str = "data:text/html,<script>console.error('only-in-tab-2')</script>";
+
+        let mut state = BrowserState::new(None, None, false);
+        tool_navigate(&json!({ "url": TAB_1_PAGE }), &mut state)
+            .await
+            .expect("navigate tab-1");
+        let t1 = tool_console_messages(&mut state).expect("console tab-1");
+        assert!(t1.contains("only-in-tab-1"), "{t1}");
+
+        tool_tab_new(&json!({ "url": TAB_2_PAGE }), &mut state)
+            .await
+            .expect("open tab-2");
+        let t2 = tool_console_messages(&mut state).expect("console tab-2");
+        assert!(t2.contains("only-in-tab-2"), "{t2}");
+        assert!(!t2.contains("only-in-tab-1"), "{t2}");
+
+        tool_tab_switch(&json!({ "tab_id": "tab-1" }), &mut state).expect("switch back to tab-1");
+        let t1_again = tool_console_messages(&mut state).expect("console tab-1 again");
+        assert!(t1_again.contains("only-in-tab-1"), "{t1_again}");
+        assert!(!t1_again.contains("only-in-tab-2"), "{t1_again}");
+
+        tool_tab_close(&json!({ "tab_id": "tab-2" }), &mut state).expect("close tab-2");
+        assert!(!state.console_messages.contains_key("tab-2"));
     }
 
     /// Records the method, path and body of every request it serves, so a test
