@@ -1385,6 +1385,8 @@ pub struct PreparedRender {
     animation_sample: crate::AnimationSample,
     has_active_waapi_animations: bool,
     active_animation_impact: crate::AnimationEffectImpact,
+    css_animation_nodes: Vec<obscura_dom::tree::NodeId>,
+    waapi_animation_nodes: Vec<obscura_dom::tree::NodeId>,
     root_font_size: f32,
     base_url: Option<String>,
     has_dynamic_fonts: bool,
@@ -1417,42 +1419,90 @@ impl PreparedRender {
     /// animation. Finite animations stop producing compositor damage after
     /// their active interval; paused and zero-duration animations never do.
     pub fn has_active_css_animations(&self) -> bool {
-        self.has_active_waapi_animations || self.layout.styles.values().any(css_animation_is_active)
+        self.has_active_waapi_animations || self.has_active_declarative_css_animations()
     }
 
     fn has_active_declarative_css_animations(&self) -> bool {
-        self.layout.styles.values().any(css_animation_is_active)
+        self.css_animation_nodes.iter().any(|node| {
+            self.layout
+                .styles
+                .get(node)
+                .is_some_and(css_animation_is_active)
+        })
     }
 
-    /// Advance opacity/transform Web Animations without rebuilding normal-flow
-    /// layout. Eligibility is intentionally strict: every target is sampled
-    /// from retained pre-WAAPI cascade provenance, and every update passes
-    /// preflight before the prepared render is mutated.
-    fn try_advance_visual_waapi_sample(
+    /// Advance opacity/transform declarative CSS `@keyframes` and Web
+    /// Animations without rebuilding normal-flow layout. Eligibility is
+    /// intentionally strict: every target is sampled from retained
+    /// pre-animation cascade provenance, and every update passes preflight
+    /// before the prepared render is mutated.
+    pub(crate) fn try_advance_visual_animation_sample(
         &mut self,
         tree: &DomTree,
         sample: crate::AnimationSample,
         timeline: &crate::AnimationTimelineState,
     ) -> bool {
-        if self.has_active_declarative_css_animations() {
+        if sample.mode != crate::AnimationSampleMode::DocumentTime
+            || self.animation_sample.mode != crate::AnimationSampleMode::DocumentTime
+            || !(sample.time.milliseconds >= self.animation_sample.time.milliseconds)
+            || timeline.has_pending_start_candidates()
+        {
             return false;
         }
         let connected = |node: obscura_dom::tree::NodeId| {
-            tree.get_node(node).is_some()
-                && (node == tree.document() || tree.ancestors(node).contains(&tree.document()))
+            let mut cur = node;
+            let mut steps = 0usize;
+            while steps < 4096 {
+                if cur == tree.document() {
+                    return true;
+                }
+                let Some(n) = tree.get_node(cur) else {
+                    return false;
+                };
+                if let Some(parent) = n.parent {
+                    cur = parent;
+                } else if let Some(sr) = tree.shadow_root_info(cur) {
+                    cur = sr.host;
+                } else {
+                    return false;
+                }
+                steps += 1;
+            }
+            false
         };
-        let mut updates = Vec::new();
-        let mut has_transform_effect = false;
-        let mut has_opacity_effect = false;
+        let capacity = self.css_animation_nodes.len() + self.waapi_animation_nodes.len();
+        let mut target_nodes = Vec::with_capacity(capacity);
+        let mut seen = std::collections::HashSet::with_capacity(capacity);
+        for &node in self
+            .css_animation_nodes
+            .iter()
+            .chain(self.waapi_animation_nodes.iter())
+        {
+            if seen.insert(node) {
+                target_nodes.push(node);
+            }
+        }
         for node in timeline
             .waapi_nodes()
             .into_iter()
             .filter(|node| connected(*node))
         {
+            if seen.insert(node) {
+                target_nodes.push(node);
+            }
+        }
+        if target_nodes.is_empty() {
+            return false;
+        }
+        let mut updates = Vec::with_capacity(target_nodes.len());
+        let mut has_transform_effect = false;
+        let mut has_opacity_effect = false;
+        for node in target_nodes {
             let Some(style) = self.layout.styles.get(&node) else {
                 return false;
             };
-            let Some(sampled) = crate::css::resample_visual_waapi(timeline, node, style, sample)
+            let Some(sampled) =
+                crate::css::resample_visual_animations(timeline, node, style, sample)
             else {
                 return false;
             };
@@ -1465,17 +1515,27 @@ impl PreparedRender {
             has_opacity_effect |= sampled.has_opacity_effect;
             updates.push((node, sampled));
         }
-        if updates.is_empty() {
-            return false;
-        }
         for (node, sampled) in updates {
             let style = self
                 .layout
                 .styles
                 .get_mut(&node)
-                .expect("WAAPI target passed preflight");
-            style.transform_ops = sampled.transform_ops;
-            style.opacity = sampled.opacity;
+                .expect("animation target passed preflight");
+            if sampled.has_transform_effect {
+                style.transform_ops = sampled.transform_ops;
+            }
+            if sampled.has_opacity_effect {
+                style.opacity = sampled.opacity;
+            }
+            if let Some(local_ms) = sampled.animation_local_time_ms {
+                style.animation_local_time_ms = local_ms;
+            }
+            if let Some((ops, opacity)) = sampled.updated_waapi_underlying {
+                if let Some(waapi) = style.waapi_sample_state.as_deref_mut() {
+                    waapi.underlying_transform_ops = ops;
+                    waapi.underlying_opacity = opacity;
+                }
+            }
         }
         if has_opacity_effect {
             self.layout.refresh_effective_visibility(tree);
@@ -1496,7 +1556,17 @@ impl PreparedRender {
         }
         self.animation_sample = sample;
         self.has_active_waapi_animations = timeline.has_active_waapi(sample.time);
-        self.active_animation_impact = timeline.active_waapi_effect_impact(sample.time);
+        self.active_animation_impact = self
+            .css_animation_nodes
+            .iter()
+            .filter_map(|node| self.layout.styles.get(node))
+            .filter(|style| css_animation_is_active(style))
+            .map(|style| style.animation_effect_impact)
+            .chain(std::iter::once(
+                timeline.active_waapi_effect_impact(sample.time),
+            ))
+            .max()
+            .unwrap_or_default();
         true
     }
 
@@ -3516,7 +3586,7 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
         && !previous.has_dynamic_fonts
         && dynamic_fonts.is_empty()
         && mutations.is_empty()
-        && previous.try_advance_visual_waapi_sample(tree, animation_sample, animation_timeline)
+        && previous.try_advance_visual_animation_sample(tree, animation_sample, animation_timeline)
     {
         return Some(previous);
     }
@@ -3783,13 +3853,23 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         .and_then(|root| laid.styles.get(&root))
         .and_then(|style| style.font_size)
         .unwrap_or(16.0);
+    let css_animation_nodes = laid
+        .styles
+        .iter()
+        .filter_map(|(&node, style)| style.css_animation_sample_state.is_some().then_some(node))
+        .collect::<Vec<_>>();
+    let waapi_animation_nodes = laid
+        .styles
+        .iter()
+        .filter_map(|(&node, style)| style.waapi_sample_state.is_some().then_some(node))
+        .collect::<Vec<_>>();
     Some(PreparedRender {
         viewport,
         animation_sample,
         has_active_waapi_animations: animation_timeline.has_active_waapi(animation_sample.time),
-        active_animation_impact: laid
-            .styles
-            .values()
+        active_animation_impact: css_animation_nodes
+            .iter()
+            .filter_map(|node| laid.styles.get(node))
             .filter(|style| css_animation_is_active(style))
             .map(|style| style.animation_effect_impact)
             .chain(std::iter::once(
@@ -3797,6 +3877,8 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
             ))
             .max()
             .unwrap_or_default(),
+        css_animation_nodes,
+        waapi_animation_nodes,
         root_font_size,
         base_url: base_url.map(str::to_string),
         has_dynamic_fonts: !dynamic_fonts.is_empty(),
@@ -20583,7 +20665,7 @@ mod tests {
             )
             .expect("initial candidate");
         let initial_transforms = candidate.layout.transforms.clone();
-        assert!(candidate.try_advance_visual_waapi_sample(
+        assert!(candidate.try_advance_visual_animation_sample(
             &tree,
             crate::AnimationSample::document(500.0),
             &candidate_timeline,
@@ -20735,7 +20817,7 @@ mod tests {
             .expect("initial render");
         let sample_before = prepared.animation_sample;
         let pure_before = prepared.layout.styles[&pure].transform_ops.clone();
-        assert!(!prepared.try_advance_visual_waapi_sample(
+        assert!(!prepared.try_advance_visual_animation_sample(
             &tree,
             crate::AnimationSample::document(500.0),
             &timeline,
@@ -20791,7 +20873,7 @@ mod tests {
             prepared.layout.styles[&target].containing_block_triggers & crate::CB_TRIGGER_TRANSFORM,
             0,
         );
-        assert!(!prepared.try_advance_visual_waapi_sample(
+        assert!(!prepared.try_advance_visual_animation_sample(
             &tree,
             crate::AnimationSample::document(500.0),
             &timeline,
@@ -20800,6 +20882,169 @@ mod tests {
             prepared.animation_sample,
             crate::AnimationSample::document(0.0)
         );
+    }
+
+    #[test]
+    fn visual_declarative_css_fast_path_advances_in_place_and_rejects_ineligible_atomically() {
+        // Eligible: pure transform (including spinner without a base transform
+        // declaration) + opacity + !important on non-animated property.
+        let eligible_tree = parse_html(
+            r#"<style>
+                @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+                @keyframes fade { from { opacity: 0.2; } to { opacity: 1; } }
+                #a { width: 20px; height: 20px; opacity: 0.5 !important; animation: spin 1000ms linear infinite; }
+                #b { width: 20px; height: 20px; transform: rotate(15deg) !important; animation: fade 1000ms linear infinite; }
+            </style><div id="a"></div><div id="b"></div>"#,
+        );
+        let mut resources = RenderResourceCache::with_loader(|_url: &str| None);
+        let mut cache = crate::css::StylesheetCache::default();
+        let mut timeline = crate::AnimationTimelineState::default();
+        let mut prepared =
+            prepare_dom_with_dynamic_fonts_and_stylesheet_cache_with_animation_state(
+                &eligible_tree,
+                (120.0, 120.0),
+                None,
+                &mut resources,
+                &[],
+                &mut cache,
+                crate::AnimationSample::document(0.0),
+                &mut timeline,
+            )
+            .expect("eligible initial prepare");
+        let before_transforms = prepared.layout.transforms.clone();
+        assert!(prepared.try_advance_visual_animation_sample(
+            &eligible_tree,
+            crate::AnimationSample::document(250.0),
+            &timeline,
+        ));
+        assert_ne!(prepared.layout.transforms, before_transforms);
+        assert_eq!(
+            prepared.animation_sample,
+            crate::AnimationSample::document(250.0)
+        );
+
+        // Backward seek and LocalOverride must reject atomically.
+        assert!(!prepared.try_advance_visual_animation_sample(
+            &eligible_tree,
+            crate::AnimationSample::document(100.0),
+            &timeline,
+        ));
+        assert!(!prepared.try_advance_visual_animation_sample(
+            &eligible_tree,
+            crate::AnimationSample::local_override(300.0),
+            &timeline,
+        ));
+        assert_eq!(
+            prepared.animation_sample,
+            crate::AnimationSample::document(250.0)
+        );
+
+        // Pending start candidates must reject atomically.
+        timeline.note_start_candidate(eligible_tree.get_element_by_id("a").unwrap(), 300.0);
+        assert!(!prepared.try_advance_visual_animation_sample(
+            &eligible_tree,
+            crate::AnimationSample::document(500.0),
+            &timeline,
+        ));
+        assert_eq!(
+            prepared.animation_sample,
+            crate::AnimationSample::document(250.0)
+        );
+
+        // Cancelled WAAPI node on a page that also has an active CSS animation
+        // must trigger atomic bail-out so the cancelled node is never left stale.
+        let cancel_tree = parse_html(
+            r#"<style>
+                @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+                #a { width: 20px; height: 20px; animation: spin 1000ms linear infinite; }
+                #b { width: 20px; height: 20px; opacity: 1; }
+            </style><div id="a"></div><div id="b"></div>"#,
+        );
+        let b_node = cancel_tree.get_element_by_id("b").unwrap();
+        let mut cancel_res = RenderResourceCache::with_loader(|_url: &str| None);
+        let mut cancel_cache = crate::css::StylesheetCache::default();
+        let mut cancel_tl = crate::AnimationTimelineState::default();
+        cancel_tl.register_waapi(crate::WaapiAnimation {
+            id: 99,
+            node: b_node,
+            keyframes: vec![crate::WaapiKeyframe {
+                offset: 1.0,
+                opacity: Some(0.1),
+                transform: None,
+            }],
+            timing: crate::AnimationTiming {
+                duration_ms: 1000.0,
+                fill_mode: crate::AnimationFillMode::Both,
+                ..Default::default()
+            },
+            easing: None,
+            linear_easing: None,
+            start_time_ms: 0.0,
+            hold_time_ms: None,
+            play_state: crate::WaapiPlayState::Running,
+        });
+        let mut cancel_prepared =
+            prepare_dom_with_dynamic_fonts_and_stylesheet_cache_with_animation_state(
+                &cancel_tree,
+                (120.0, 120.0),
+                None,
+                &mut cancel_res,
+                &[],
+                &mut cancel_cache,
+                crate::AnimationSample::document(500.0),
+                &mut cancel_tl,
+            )
+            .expect("cancel initial prepare");
+        cancel_tl.cancel_waapi(99);
+        assert!(!cancel_prepared.try_advance_visual_animation_sample(
+            &cancel_tree,
+            crate::AnimationSample::document(700.0),
+            &cancel_tl,
+        ));
+        assert_eq!(
+            cancel_prepared.animation_sample,
+            crate::AnimationSample::document(500.0)
+        );
+
+        // Ineligible cases must reject atomically without mutating state:
+        // (1) non-visual property (`width`),
+        // (2) `!important` overriding the animated property,
+        // (3) containing-block trigger flip after animation-delay,
+        // (4) delayed zero-duration non-visual animation.
+        for html in [
+            r#"<style>@keyframes w{from{width:10px}to{width:80px}}#x{animation:w 1s linear infinite}</style><div id=x></div>"#,
+            r#"<style>@keyframes spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}#x{transform:rotate(10deg)!important;animation:spin 1s linear infinite}</style><div id=x></div>"#,
+            r#"<style>@keyframes pop{from{transform:translateX(0px)}to{transform:translateX(40px)}}#x{animation:pop 1s linear 100ms none}</style><div id=x></div>"#,
+            r#"<style>@keyframes w{from{width:10px}to{width:80px}}#x{animation:w 0ms linear 200ms forwards}</style><div id=x></div>"#,
+        ] {
+            let tree = parse_html(html);
+            let mut res = RenderResourceCache::with_loader(|_url: &str| None);
+            let mut sc = crate::css::StylesheetCache::default();
+            let mut tl = crate::AnimationTimelineState::default();
+            let mut p = prepare_dom_with_dynamic_fonts_and_stylesheet_cache_with_animation_state(
+                &tree,
+                (120.0, 120.0),
+                None,
+                &mut res,
+                &[],
+                &mut sc,
+                crate::AnimationSample::document(0.0),
+                &mut tl,
+            )
+            .expect("ineligible prepare");
+            let x = tree.get_element_by_id("x").unwrap();
+            let style_before = format!("{:?}", p.layout.styles[&x]);
+            assert!(
+                !p.try_advance_visual_animation_sample(
+                    &tree,
+                    crate::AnimationSample::document(500.0),
+                    &tl,
+                ),
+                "expected atomic bail-out for {html}"
+            );
+            assert_eq!(p.animation_sample, crate::AnimationSample::document(0.0));
+            assert_eq!(format!("{:?}", p.layout.styles[&x]), style_before);
+        }
     }
 
     #[test]
