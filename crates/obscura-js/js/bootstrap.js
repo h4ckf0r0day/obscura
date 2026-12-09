@@ -20010,8 +20010,52 @@ if (typeof Path2D === 'undefined') {
 }
 
 if (typeof ImageBitmap === 'undefined') {
-  globalThis.ImageBitmap = class ImageBitmap { constructor(){this.width=0;this.height=0;} close(){} };
-  globalThis.createImageBitmap = function() { return Promise.resolve(new ImageBitmap()); };
+  globalThis.ImageBitmap = class ImageBitmap {
+    constructor(w, h) { this.width = w || 0; this.height = h || 0; }
+    close() { this.width = 0; this.height = 0; }
+  };
+  globalThis.createImageBitmap = function(source) {
+    var hasCrop = arguments.length >= 5 && typeof arguments[1] === 'number';
+    var cw = hasCrop ? arguments[3] : undefined;
+    var ch = hasCrop ? arguments[4] : undefined;
+    function bmp(w, h) { return new ImageBitmap(cw !== undefined ? cw : w, ch !== undefined ? ch : h); }
+    if (source instanceof ImageData) return Promise.resolve(bmp(source.width, source.height));
+    if (source instanceof ImageBitmap) return Promise.resolve(bmp(source.width, source.height));
+    if (typeof HTMLCanvasElement !== 'undefined' && source instanceof HTMLCanvasElement) return Promise.resolve(bmp(source.width, source.height));
+    if (typeof OffscreenCanvas !== 'undefined' && source instanceof OffscreenCanvas) return Promise.resolve(bmp(source.width, source.height));
+    if (typeof HTMLImageElement !== 'undefined' && source instanceof HTMLImageElement) return Promise.resolve(bmp(source.naturalWidth || source.width || 0, source.naturalHeight || source.height || 0));
+    if (source && source._bytes && source._bytes.length > 0) {
+      var b = source._bytes, w = 0, h = 0;
+      if (b.length > 24 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47) {
+        w = (b[16] << 24 | b[17] << 16 | b[18] << 8 | b[19]) >>> 0;
+        h = (b[20] << 24 | b[21] << 16 | b[22] << 8 | b[23]) >>> 0;
+      } else if (b.length > 2 && b[0] === 0xFF && b[1] === 0xD8) {
+        for (var i = 2; i < b.length - 9;) {
+          if (b[i] !== 0xFF) { i++; continue; }
+          var m = b[i + 1];
+          if (m >= 0xC0 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC) {
+            h = (b[i + 5] << 8) | b[i + 6]; w = (b[i + 7] << 8) | b[i + 8]; break;
+          }
+          i += 2 + ((b[i + 2] << 8) | b[i + 3]);
+        }
+      } else if (b.length > 10 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) {
+        w = b[6] | (b[7] << 8); h = b[8] | (b[9] << 8);
+      } else if (b.length > 26 && b[0] === 0x42 && b[1] === 0x4D) {
+        w = (b[18] | (b[19] << 8) | (b[20] << 16) | (b[21] << 24)) >>> 0;
+        var hr = b[22] | (b[23] << 8) | (b[24] << 16) | (b[25] << 24);
+        h = hr < 0 ? -hr : hr;
+      } else if (b.length > 30 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) {
+        if (b[12] === 0x56 && b[13] === 0x50 && b[14] === 0x38 && b[15] === 0x20) {
+          w = (b[26] | (b[27] << 8)) & 0x3FFF; h = (b[28] | (b[29] << 8)) & 0x3FFF;
+        } else if (b[12] === 0x56 && b[13] === 0x50 && b[14] === 0x38 && b[15] === 0x4C && b.length > 24) {
+          var bits = b[21] | (b[22] << 8) | (b[23] << 16) | (b[24] << 24);
+          w = (bits & 0x3FFF) + 1; h = ((bits >> 14) & 0x3FFF) + 1;
+        }
+      }
+      return Promise.resolve(bmp(w, h));
+    }
+    return Promise.resolve(new ImageBitmap(0, 0));
+  };
 }
 
 if (typeof Selection === 'undefined') {
