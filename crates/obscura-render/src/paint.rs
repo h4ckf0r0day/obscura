@@ -7535,6 +7535,20 @@ fn selected_option_label(tree: &DomTree, select: obscura_dom::tree::NodeId) -> O
     first
 }
 
+/// Convert a premultiplied [`tiny_skia::Pixmap`] into straight 8-bit RGBA
+/// pixels. Opaque frames already hold straight RGBA, so skip per-pixel
+/// demultiplication while preserving exact demultiplication for transparent
+/// captures.
+pub fn pixmap_into_rgba(pixmap: tiny_skia::Pixmap) -> (u32, u32, Vec<u8>) {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let pixels = if pixmap.pixels().iter().all(|pixel| pixel.is_opaque()) {
+        pixmap.take()
+    } else {
+        pixmap.take_demultiplied()
+    };
+    (width, height, pixels)
+}
+
 /// Render `tree` at `viewport` to PNG bytes (RGBA 8-bit). Returns None if the
 /// viewport is zero-sized. Convenience over `paint_dom` + `encode_png`.
 pub fn screenshot_png(

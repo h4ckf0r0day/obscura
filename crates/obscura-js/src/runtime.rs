@@ -1981,14 +1981,14 @@ impl ObscuraJsRuntime {
     /// runtime already holds for this document keeps the fallback correct while
     /// fetching each resource once.
     #[cfg(feature = "render")]
-    pub fn screenshot_unprepared_with_retained_resources(
+    fn paint_unprepared_with_retained_resources(
         &self,
         viewport: (f32, f32),
         base_url: Option<&str>,
         scroll: (f32, f32),
         animation_sample_time: obscura_render::AnimationSampleTime,
         surface_color: [u8; 4],
-    ) -> Option<Vec<u8>> {
+    ) -> Option<obscura_render::Pixmap> {
         let mut state = self.state.borrow_mut();
         let ObscuraState {
             dom,
@@ -2010,11 +2010,11 @@ impl ObscuraJsRuntime {
                 &mut timeline,
             )?;
             let resolved = prepared.resolve_scroll_state(tree, scroll, &Default::default());
-            return obscura_render::screenshot_prepared_with_scroll_and_surface_color(
+            return obscura_render::paint_prepared_with_scroll_and_surface_color(
                 tree, &mut prepared, render_resources, &resolved, surface_color,
             );
         }
-        obscura_render::screenshot_png_scrolled_at_animation_time_with_surface_color_and_resources(
+        obscura_render::paint_dom_scrolled_at_animation_time_with_surface_color_and_resources(
             dom.as_ref()?,
             viewport,
             base_url,
@@ -2025,13 +2025,56 @@ impl ObscuraJsRuntime {
         )
     }
 
+    /// Encode an ad-hoc viewport capture as PNG bytes while reusing the
+    /// runtime's retained resource cache.
     #[cfg(feature = "render")]
-    pub fn screenshot_prepared_with_surface_color(
+    pub fn screenshot_unprepared_with_retained_resources(
+        &self,
+        viewport: (f32, f32),
+        base_url: Option<&str>,
+        scroll: (f32, f32),
+        animation_sample_time: obscura_render::AnimationSampleTime,
+        surface_color: [u8; 4],
+    ) -> Option<Vec<u8>> {
+        self.paint_unprepared_with_retained_resources(
+            viewport,
+            base_url,
+            scroll,
+            animation_sample_time,
+            surface_color,
+        )?
+        .encode_png()
+        .ok()
+    }
+
+    /// Capture an ad-hoc viewport directly as straight 8-bit RGBA pixels while
+    /// reusing the runtime's retained resource cache.
+    #[cfg(feature = "render")]
+    pub fn screenshot_unprepared_raster_with_retained_resources(
+        &self,
+        viewport: (f32, f32),
+        base_url: Option<&str>,
+        scroll: (f32, f32),
+        animation_sample_time: obscura_render::AnimationSampleTime,
+        surface_color: [u8; 4],
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let pixmap = self.paint_unprepared_with_retained_resources(
+            viewport,
+            base_url,
+            scroll,
+            animation_sample_time,
+            surface_color,
+        )?;
+        Some(obscura_render::pixmap_into_rgba(pixmap))
+    }
+
+    #[cfg(feature = "render")]
+    fn paint_prepared_with_surface_color(
         &self,
         viewport: (f32, f32),
         base_url: Option<&str>,
         surface_color: [u8; 4],
-    ) -> Option<Vec<u8>> {
+    ) -> Option<obscura_render::Pixmap> {
         #[cfg(all(feature = "native-webgl", target_os = "linux"))]
         native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
@@ -2051,7 +2094,7 @@ impl ObscuraJsRuntime {
             } = state;
             let (_, scroll) = resolved_scroll.as_ref()?;
             let canvas_surfaces = RuntimeCanvasSurfaceSource(canvas_surfaces);
-            obscura_render::screenshot_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
+            obscura_render::paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
                 dom.as_ref()?,
                 prepared_render.as_mut()?,
                 render_resources,
@@ -2060,6 +2103,29 @@ impl ObscuraJsRuntime {
                 &canvas_surfaces,
             )
         })
+    }
+
+    #[cfg(feature = "render")]
+    pub fn screenshot_prepared_with_surface_color(
+        &self,
+        viewport: (f32, f32),
+        base_url: Option<&str>,
+        surface_color: [u8; 4],
+    ) -> Option<Vec<u8>> {
+        self.paint_prepared_with_surface_color(viewport, base_url, surface_color)?
+            .encode_png()
+            .ok()
+    }
+
+    #[cfg(feature = "render")]
+    pub fn screenshot_prepared_raster_with_surface_color(
+        &self,
+        viewport: (f32, f32),
+        base_url: Option<&str>,
+        surface_color: [u8; 4],
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let pixmap = self.paint_prepared_with_surface_color(viewport, base_url, surface_color)?;
+        Some(obscura_render::pixmap_into_rgba(pixmap))
     }
 
     /// Capture a document-space rectangle without changing the live viewport,
@@ -2091,16 +2157,7 @@ impl ObscuraJsRuntime {
         surface_color: [u8; 4],
     ) -> Result<(u32, u32, Vec<u8>), obscura_render::CaptureError> {
         let raster = self.paint_prepared_region_with_surface_color(region, surface_color)?;
-        let (width, height) = (raster.width(), raster.height());
-        // Opaque frames already contain straight RGBA. Avoid rewriting every
-        // pixel, but inspect the final surface so transparent captures retain
-        // the renderer's exact demultiplication and rounding behavior.
-        let pixels = if raster.pixels().iter().all(|pixel| pixel.is_opaque()) {
-            raster.take()
-        } else {
-            raster.take_demultiplied()
-        };
-        Ok((width, height, pixels))
+        Ok(obscura_render::pixmap_into_rgba(raster))
     }
 
     #[cfg(feature = "render")]
