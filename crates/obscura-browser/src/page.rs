@@ -4809,6 +4809,22 @@ impl Page {
             .unwrap_or((0.0, 0.0))
     }
 
+    /// Renderer-owned root scroll offset clamped at `animation_sample` so a
+    /// screenshot or screencast capture at the same sample reuses the prepared
+    /// render instead of rebuilding once at the prior sample and again at the
+    /// capture sample.
+    #[cfg(feature = "render")]
+    pub fn screenshot_scroll_offset_with_animation_sample(
+        &self,
+        animation_sample: obscura_js::AnimationSample,
+    ) -> (f32, f32) {
+        self.js
+            .as_ref()
+            .filter(|js| js.set_animation_sample(animation_sample))
+            .map(|js| js.scroll_offset())
+            .unwrap_or((0.0, 0.0))
+    }
+
     /// Absolute URLs the page pulled in via fetch()/XHR (issue #301). Empty
     /// when the page has no live JS runtime.
     pub fn fetched_urls(&self) -> Vec<String> {

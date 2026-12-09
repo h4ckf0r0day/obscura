@@ -743,7 +743,7 @@ pub(crate) fn queue_screencast_frame(
             .ok_or("No page for session")?;
         let animation_sample = page.live_animation_sample();
         let viewport = page.viewport;
-        let scroll = page.screenshot_scroll_offset();
+        let scroll = page.screenshot_scroll_offset_with_animation_sample(animation_sample);
         let (region, output) = screencast_capture_region(viewport, scroll, &state);
         let raster = if page.js.is_none() {
             // Recovered HTML can be painted without activating its scripts.
@@ -1989,13 +1989,15 @@ pub async fn handle(
                 let page = ctx
                     .get_session_page_mut(session_id)
                     .ok_or("No page for session")?;
-                prepare_capture_resources_if_requested(page).await;
-                let animation_sample = page.live_animation_sample();
                 let viewport = page.viewport;
                 let device_scale_factor = f64::from(page.device_scale_factor);
-                let trusted_scroll = page.screenshot_scroll_offset();
-                let scroll = (f64::from(trusted_scroll.0), f64::from(trusted_scroll.1));
-                let full_page_size = if options.capture_beyond_viewport && options.clip.is_none() {
+                let clip_region = options
+                    .clip
+                    .map(|clip| chromium_clip_region(clip, device_scale_factor))
+                    .transpose()?;
+                prepare_capture_resources_if_requested(page).await;
+                let animation_sample = page.live_animation_sample();
+                let full_page_size = if options.capture_beyond_viewport && clip_region.is_none() {
                     let content_size = page
                         .prepared_content_size_with_animation_sample(animation_sample)
                         .ok_or_else(|| {
@@ -2008,9 +2010,16 @@ pub async fn handle(
                 } else {
                     None
                 };
+                let scroll = if clip_region.is_none() && full_page_size.is_none() {
+                    let trusted_scroll =
+                        page.screenshot_scroll_offset_with_animation_sample(animation_sample);
+                    (f64::from(trusted_scroll.0), f64::from(trusted_scroll.1))
+                } else {
+                    (0.0, 0.0)
+                };
 
-                let region = if let Some(clip) = options.clip {
-                    Some(chromium_clip_region(clip, device_scale_factor)?)
+                let region = if let Some(region) = clip_region {
+                    Some(region)
                 } else if let Some(content_size) = full_page_size {
                     Some(obscura_browser::CaptureRegion::new(
                         0.0,
