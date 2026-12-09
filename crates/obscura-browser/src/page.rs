@@ -2141,7 +2141,10 @@ impl Page {
             .flatten()
         });
         match base_href {
-            Some(href) => doc_url.join(&href).ok(),
+            Some(href) => match doc_url.join(&href) {
+                Ok(base) if base.scheme() != "data" && base.scheme() != "javascript" => Some(base),
+                _ => Some(doc_url.clone()),
+            },
             None => Some(doc_url.clone()),
         }
     }
@@ -3645,24 +3648,30 @@ impl Page {
         self.push_history_entry(url, false);
     }
 
-    pub(crate) fn apply_history_update(&mut self, update: HistoryUpdate) {
-        let HistoryUpdate::Entries { start, index, old_length, truncate_forward, first, urls, .. } = update else { return; };
-        let Some(end) = first.checked_add(urls.len()) else { return; };
+    pub(crate) fn apply_history_update(&mut self, update: HistoryUpdate) -> bool {
+        let HistoryUpdate::Entries { start, index, old_length, truncate_forward, first, urls, .. } = update else { return false; };
+        let Some(end) = first.checked_add(urls.len()) else { return false; };
         let length = if truncate_forward { end } else { old_length };
-        if first > old_length || index >= length || (!truncate_forward && end > old_length) { return; }
-        let current_url = self.url_string();
-        if urls.iter().any(|url| cross_scheme_to_file(&current_url, url)) { return; }
-        if self.history.is_empty() && start == 0 {
-            self.history.push(current_url);
+        if first > old_length || index >= length || (!truncate_forward && end > old_length) { return false; }
+        let Some(current) = self.url.as_ref() else { return false; };
+        if !urls.iter().all(|url| {
+            Url::parse(url).is_ok_and(|target| crate::fork_virtual_url::can_rewrite_document_url(current, &target))
+        }) {
+            return false;
         }
-        let Some(document_end) = start.checked_add(old_length).filter(|&end| end <= self.history.len()) else { return; };
-        let Some(changed_end) = start.checked_add(end) else { return; };
+        let effective_len = if self.history.is_empty() && start == 0 { 1 } else { self.history.len() };
+        let Some(document_end) = start.checked_add(old_length).filter(|&end| end <= effective_len) else { return false; };
+        let Some(changed_end) = start.checked_add(end) else { return false; };
+        if self.history.is_empty() && start == 0 {
+            self.history.push(current.to_string());
+        }
         self.history.splice(start + first..changed_end.min(document_end), urls);
         self.document_history_start = start;
         self.history_index = start + index;
         if truncate_forward {
             self.history.truncate(start + length);
         }
+        true
     }
 
     /// Traverse an entry belonging to the live document without replacing its runtime.
