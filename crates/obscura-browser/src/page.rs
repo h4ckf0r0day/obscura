@@ -1118,10 +1118,11 @@ impl Page {
             // http://, which only works when the upstream happens to be a
             // Clash-style mixed-mode proxy and breaks plain SOCKS5 servers
             // like `ssh -ND` (#160).
-            let mut client = StealthHttpClient::with_proxy(
+            let mut client = StealthHttpClient::with_proxy_and_platform(
                 context.cookie_jar.clone(),
                 context.proxy_url.as_deref(),
                 context.allow_private_network,
+                context.stealth_platform,
             ).with_user_agent(context.user_agent_override.clone());
             client.allow_file_access = context.allow_file_access;
             Some(Arc::new(client))
@@ -2041,12 +2042,18 @@ impl Page {
 
         #[cfg(feature = "stealth")]
         if self.stealth_client.is_some() {
+            // A --user-agent override names its own OS; the wire hints are
+            // derived from it, so navigator must follow it too.
+            let override_ua = self.context.user_agent_override.as_deref();
+            let p = override_ua
+                .map(obscura_net::StealthPlatform::from_user_agent)
+                .unwrap_or(self.context.stealth_platform);
             rt.set_stealth(true);
-            rt.set_user_agent(self.context.user_agent_override.as_deref().unwrap_or(obscura_net::STEALTH_USER_AGENT));
+            rt.set_user_agent(override_ua.unwrap_or(p.user_agent()));
             rt.set_platform(
-                obscura_net::STEALTH_NAVIGATOR_PLATFORM,
-                obscura_net::STEALTH_UA_PLATFORM,
-                obscura_net::STEALTH_UA_PLATFORM_VERSION,
+                p.navigator_platform(),
+                p.ua_platform(),
+                p.ua_platform_version(),
             );
         } else {
             if let Ok(ua) = self.http_client.user_agent.try_read() {

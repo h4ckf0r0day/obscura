@@ -689,6 +689,7 @@ struct Server {
     user_agent: Option<String>,
     storage_dir: Option<PathBuf>,
     allow_private_network: bool,
+    platform: obscura_net::StealthPlatform,
     session: Option<Session>,
 }
 
@@ -752,10 +753,12 @@ impl Server {
             }
             match_capabilities(&req.body)?;
             let id = Uuid::new_v4().to_string();
-            let context = Arc::new(BrowserContext::with_storage_and_network(
+            let mut context = BrowserContext::with_storage_and_network(
                 id.clone(), self.proxy.clone(), self.stealth, self.user_agent.clone(),
                 self.storage_dir.clone(), self.allow_private_network,
-            ));
+            );
+            context.stealth_platform = self.platform;
+            let context = Arc::new(context);
             self.session = Some(Session::new(id.clone(), context));
             return Ok(json!({"sessionId": id, "capabilities": {
                 "browserName": "obscura", "browserVersion": env!("CARGO_PKG_VERSION"),
@@ -865,11 +868,12 @@ async fn respond(stream: &mut TcpStream, status: u16, value: Value) -> std::io::
 pub async fn run(
     port: u16, proxy: Option<String>, stealth: bool, user_agent: Option<String>,
     storage_dir: Option<PathBuf>, allow_private_network: bool,
+    platform: obscura_net::StealthPlatform,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     tracing::info!("WebDriver listening on {}", listener.local_addr()?);
     let port = listener.local_addr()?.port();
-    let mut server = Server { proxy, stealth, user_agent, storage_dir, allow_private_network, session: None };
+    let mut server = Server { proxy, stealth, user_agent, storage_dir, allow_private_network, platform, session: None };
     let mut pump_armed = false;
     loop {
         if server.session.as_ref().is_some_and(|session| session.last_used.elapsed() >= SESSION_IDLE) {
