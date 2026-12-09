@@ -14009,7 +14009,8 @@ globalThis.atob = globalThis.atob || ((s) => {
         ? true
         : target.protocol === "file:"
           ? baseUrl.pathname === target.pathname
-          : baseUrl.pathname === target.pathname && baseUrl.search === target.search
+          // URL.search hides the difference between an empty and an absent query.
+          : baseUrl.href.split("#", 1)[0] === target.href.split("#", 1)[0]
     );
     if (!canRewrite) {
       throw new DOMException(

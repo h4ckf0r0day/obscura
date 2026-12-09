@@ -176,6 +176,27 @@ async fn opaque_origin_cannot_escalate_to_tuple_origin_cookies_or_storage() {
     server.abort();
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn opaque_history_rejects_empty_query_but_accepts_fragment() {
+    for start in ["about:blank", "data:text/html,<title>test</title>"] {
+        let mut page = test_page("opaque-history-query");
+        page.navigate(start).await.unwrap();
+
+        for method in ["pushState", "replaceState"] {
+            let result = page.evaluate(&format!(
+                "(() => {{ try {{ history.{method}({{}}, '', location.href + '?'); return 'allowed'; }} catch (e) {{ return e.name; }} }})()",
+            ));
+            assert_eq!(result, serde_json::json!("SecurityError"), "{start}");
+            assert!(!page.sync_virtual_url());
+            assert_eq!(page.evaluate("location.href"), serde_json::json!(start));
+        }
+
+        page.evaluate("history.pushState({}, '', location.href + '#ok')");
+        assert!(page.sync_virtual_url(), "{start}");
+        assert_eq!(page.url_string(), format!("{start}#ok"));
+    }
+}
+
 #[cfg(feature = "render")]
 #[tokio::test(flavor = "current_thread")]
 async fn screenshot_uses_prepared_render_after_push_state_and_invalid_base_href() {
