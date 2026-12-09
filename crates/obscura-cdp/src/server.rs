@@ -1659,11 +1659,42 @@ fn emit_intercepted_request(
     reply_tx: &mpsc::UnboundedSender<String>,
     intercepted_paused: &mut HashMap<String, PausedIntercept>,
 ) {
+    emit_intercepted_request_with_document(
+        intercepted,
+        ctx,
+        navigating_page,
+        None,
+        reply_tx,
+        intercepted_paused,
+    );
+}
+
+fn emit_intercepted_request_with_document(
+    intercepted: obscura_js::ops::InterceptedRequest,
+    ctx: &CdpContext,
+    navigating_page: Option<(&str, &str, Option<String>)>,
+    committed_document: Option<(&str, &str)>,
+    reply_tx: &mpsc::UnboundedSender<String>,
+    intercepted_paused: &mut HashMap<String, PausedIntercept>,
+) {
     // Navigation temporarily removes its Page from ctx. Other pages can still
     // have requests queued on the same channel, so never infer their owner.
-    let loader = navigating_page.as_ref()
-        .filter(|(page_id, _, _)| is_main_document_intercept(&intercepted, page_id))
-        .map(|_| intercepted.request_id.clone());
+    let is_main_document = navigating_page
+        .as_ref()
+        .is_some_and(|(page_id, _, _)| is_main_document_intercept(&intercepted, page_id));
+    let (loader, document_url): (Option<String>, String) = if is_main_document {
+        (Some(intercepted.request_id.clone()), intercepted.url.clone())
+    } else if navigating_page
+        .as_ref()
+        .is_some_and(|(page_id, _, _)| *page_id == intercepted.page_id)
+        && intercepted.resource_type != "Document"
+    {
+        committed_document
+            .map(|(loader_id, url)| (Some(loader_id.to_string()), url.to_string()))
+            .unwrap_or_else(|| (None, String::new()))
+    } else {
+        (None, String::new())
+    };
     let route = navigating_page
         .filter(|(page_id, _, _)| *page_id == intercepted.page_id)
         .map(|(_, frame_id, session_id)| (frame_id, session_id))
@@ -1676,13 +1707,26 @@ fn emit_intercepted_request(
         crate::domains::page::network_observer_sessions(ctx, &intercepted.page_id, session_id)
     });
     let subscribers = ctx.fetch_intercept.subscribers(&intercepted.page_id, &intercepted.url, &intercepted.resource_type);
-    emit_routed_intercepted_request(intercepted, route, loader.as_deref(), &observers, subscribers, reply_tx, intercepted_paused);
+    emit_routed_intercepted_request(
+        intercepted,
+        route,
+        loader.as_deref(),
+        &document_url,
+        is_main_document,
+        &observers,
+        subscribers,
+        reply_tx,
+        intercepted_paused,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_routed_intercepted_request(
     intercepted: obscura_js::ops::InterceptedRequest,
     route: Option<(&str, Option<String>)>,
     loader: Option<&str>,
+    document_url: &str,
+    is_main_document: bool,
     observers: &[String],
     subscribers: Option<Vec<Option<String>>>,
     reply_tx: &mpsc::UnboundedSender<String>,
@@ -1715,7 +1759,7 @@ fn emit_routed_intercepted_request(
         "params": {
             "requestId": intercepted.request_id,
             "loaderId": loader.unwrap_or(""),
-            "documentURL": if loader.is_some() { intercepted.url.as_str() } else { "" },
+            "documentURL": document_url,
             "request": request,
             "timestamp": now,
             "wallTime": now,
@@ -1734,7 +1778,7 @@ fn emit_routed_intercepted_request(
 
     if let Some(subscribers) = subscribers {
         let paused = PausedIntercept {
-            resolver: intercepted.resolver, main_document: loader.is_some(),
+            resolver: intercepted.resolver, main_document: is_main_document,
             route: Some(FetchRoute {
                 page_id: intercepted.page_id, network_id: intercepted.request_id,
                 frame_id: frame_id.to_string(), resource_type: intercepted.resource_type, request,
@@ -1761,7 +1805,7 @@ fn emit_routed_intercepted_request(
         "sessionId": session_id,
     });
     let _ = reply_tx.send(request_paused.to_string());
-    intercepted_paused.insert(intercepted.request_id, PausedIntercept {resolver: intercepted.resolver, main_document: loader.is_some(), route: None});
+    intercepted_paused.insert(intercepted.request_id, PausedIntercept {resolver: intercepted.resolver, main_document: is_main_document, route: None});
 }
 
 async fn pump_live_page_event_loop(
@@ -2108,6 +2152,130 @@ fn handle_fetch_resolution(
     false
 }
 
+struct LiveCommitState {
+    initial_loader_id: String,
+    page_id: String,
+    frame_id: String,
+    session_id: Option<String>,
+    pending_commit: Option<obscura_browser::DocumentCommit>,
+    superseded_commits: Vec<obscura_browser::NetworkEvent>,
+    committed_document: Option<(String, String)>,
+    committed_document_ids: HashSet<String>,
+    body_aliases: Vec<(String, String)>,
+    commit_timestamp: Option<f64>,
+    used_initial_loader_id: bool,
+}
+
+impl LiveCommitState {
+    fn new(
+        initial_loader_id: String,
+        page_id: String,
+        frame_id: String,
+        session_id: Option<String>,
+    ) -> Self {
+        Self {
+            initial_loader_id,
+            page_id,
+            frame_id,
+            session_id,
+            pending_commit: None,
+            superseded_commits: Vec::new(),
+            committed_document: None,
+            committed_document_ids: HashSet::new(),
+            body_aliases: Vec::new(),
+            commit_timestamp: None,
+            used_initial_loader_id: false,
+        }
+    }
+
+    fn has_committed(&self) -> bool {
+        self.committed_document.is_some()
+    }
+
+    fn committed_doc(&self) -> Option<(&str, &str)> {
+        self.committed_document
+            .as_ref()
+            .map(|(loader_id, url)| (loader_id.as_str(), url.as_str()))
+    }
+
+    fn record_pending(&mut self, commit: obscura_browser::DocumentCommit) {
+        if let Some(previous) = self.pending_commit.replace(commit) {
+            if let Some(event) = previous.event {
+                self.superseded_commits.push(event);
+            }
+        }
+    }
+
+    fn drain_pending(
+        &mut self,
+        commit_rx: &mut mpsc::UnboundedReceiver<obscura_browser::DocumentCommit>,
+    ) {
+        while let Ok(commit) = commit_rx.try_recv() {
+            self.record_pending(commit);
+        }
+    }
+
+    fn flush_pending(
+        &mut self,
+        ctx: &mut CdpContext,
+        reply_tx: &mpsc::UnboundedSender<String>,
+    ) {
+        let Some(commit) = self.pending_commit.take() else {
+            return;
+        };
+        for prior in self.superseded_commits.drain(..) {
+            if prior.intercepted && self.committed_document_ids.insert(prior.request_id.clone()) {
+                crate::domains::page::emit_completed_document_network_event(
+                    ctx,
+                    &self.session_id,
+                    &self.frame_id,
+                    &self.page_id,
+                    &prior,
+                );
+                for event in ctx.pending_events.drain(..) {
+                    if let Ok(json) = serde_json::to_string(&event) {
+                        let _ = reply_tx.send(json);
+                    }
+                }
+            }
+        }
+        let doc_loader_id = match &commit.event {
+            Some(event) if event.intercepted => event.request_id.clone(),
+            _ if !self.used_initial_loader_id => {
+                self.used_initial_loader_id = true;
+                self.initial_loader_id.clone()
+            }
+            _ => format!("loader-{}", uuid::Uuid::new_v4()),
+        };
+        if let Some(event) = &commit.event {
+            if event.request_id != doc_loader_id {
+                self.body_aliases
+                    .push((event.request_id.clone(), doc_loader_id.clone()));
+            }
+        }
+        let ts = crate::domains::page::emit_committed_document_events(
+            ctx,
+            &self.session_id,
+            &self.frame_id,
+            &doc_loader_id,
+            &self.page_id,
+            &commit.url,
+            commit.event.as_ref(),
+            &commit.mime_type,
+        );
+        for event in ctx.pending_events.drain(..) {
+            if let Ok(json) = serde_json::to_string(&event) {
+                let _ = reply_tx.send(json);
+            }
+        }
+        self.committed_document = Some((doc_loader_id, commit.url));
+        self.commit_timestamp = Some(ts);
+        if let Some(event) = commit.event {
+            self.committed_document_ids.insert(event.request_id);
+        }
+    }
+}
+
 async fn process_with_interception(
     text: &str,
     ctx: &mut CdpContext,
@@ -2201,12 +2369,21 @@ async fn process_with_interception(
     if let Some(tx) = &ctx.intercept_tx {
         page.set_intercept_tx(tx.clone());
     }
+    let (commit_tx, mut commit_rx) = mpsc::unbounded_channel::<obscura_browser::DocumentCommit>();
+    page.set_commit_tx(commit_tx);
 
     let session_for_events = req.session_id.clone();
     let frame_id = page.frame_id.clone();
     let initial_loader_id = format!("loader-{}", uuid::Uuid::new_v4());
     let mut loader_id = initial_loader_id.clone();
+    let mut last_started_document_id: Option<String> = None;
     let mut document_request_started = false;
+    let mut commit_state = LiveCommitState::new(
+        initial_loader_id.clone(),
+        page_id.clone(),
+        frame_id.clone(),
+        session_for_events.clone(),
+    );
 
     let previous_url = page.url.clone();
     let previous_document = page.with_dom(|dom| dom.form_cache_generation_handle());
@@ -2275,7 +2452,19 @@ async fn process_with_interception(
         let has_irx = intercept_rx.is_some();
 
         tokio::select! {
+            biased;
+            Some(commit) = commit_rx.recv() => {
+                // Hold the commit until a subresource for this document is
+                // about to be intercepted. Navigations with no intercepted
+                // subresources (including inline-script redirect chains) then
+                // keep the single final commit boundary at navigation end.
+                commit_state.record_pending(commit);
+            }
             Some((returned_page, result, was_cancelled)) = nav_done_rx.recv() => {
+                commit_state.drain_pending(&mut commit_rx);
+                if commit_state.has_committed() {
+                    commit_state.flush_pending(ctx, reply_tx);
+                }
                 page_back = Some(returned_page);
                 navigate_result = result;
                 cancelled = was_cancelled;
@@ -2288,14 +2477,19 @@ async fn process_with_interception(
                     std::future::pending().await
                 }
             }, if has_irx => {
+                commit_state.drain_pending(&mut commit_rx);
                 if is_main_document_intercept(&intercepted, &page_id) {
                     loader_id = intercepted.request_id.clone();
+                    last_started_document_id = Some(intercepted.request_id.clone());
                     document_request_started = true;
+                } else if intercepted.page_id == page_id && !intercepted.resolver.is_closed() {
+                    commit_state.flush_pending(ctx, reply_tx);
                 }
-                emit_intercepted_request(
+                emit_intercepted_request_with_document(
                     intercepted,
                     ctx,
                     Some((&page_id, &frame_id, session_for_events.clone())),
+                    commit_state.committed_doc(),
                     reply_tx,
                     intercepted_paused,
                 );
@@ -2391,6 +2585,10 @@ async fn process_with_interception(
     // (it drains `deferred` before pulling the next message off `rx`).
 
     let mut page = page_back.expect("navigation task should return the page");
+    page.clear_commit_tx();
+    for (internal_id, alias_id) in &commit_state.body_aliases {
+        page.alias_response_body(internal_id, alias_id);
+    }
     if fetch_changed_pages.remove(&page.id) { ctx.fetch_intercept.sync_page(&mut page); }
     for page_id in fetch_changed_pages {
         if let Some(idle_page) = ctx.pages.iter_mut().find(|page| page.id == page_id) {
@@ -2416,12 +2614,20 @@ async fn process_with_interception(
     // alongside the static navigation subresources (#406).
     page.sync_js_network_events();
     let network_events: Vec<_> = page.network_events.drain(..).collect();
-    let failed_document = (committed && document_request_started && (cancelled || navigate_result.is_err())
-        && !network_events.iter().any(|event| event.request_id == loader_id && event.resource_type == "Document"))
-        .then(|| loader_id.clone());
+    let failed_document = (committed && document_request_started && (cancelled || navigate_result.is_err()))
+        .then(|| last_started_document_id.as_ref().unwrap_or(&loader_id))
+        .filter(|id| {
+            !commit_state.committed_document_ids.contains(*id)
+                && !network_events
+                    .iter()
+                    .any(|event| &event.request_id == *id && event.resource_type == "Document")
+        })
+        .cloned();
     let navigation_error = navigate_result.as_ref().err().cloned();
     let page_url = page.url_string();
-    if committed {
+    if let Some((doc_loader_id, _)) = commit_state.committed_doc() {
+        loader_id = doc_loader_id.to_string();
+    } else if committed {
         loader_id = network_events.iter().rev().find(|event| event.resource_type == "Document" && event.url == page_url
             && event.request_id.strip_prefix(&page_id).is_some_and(|suffix| suffix.starts_with('.')))
             .map(|event| if event.intercepted { event.request_id.clone() } else { initial_loader_id.clone() })
@@ -2472,17 +2678,33 @@ async fn process_with_interception(
             crate::domains::page::emit_navigation_failure(ctx, &session_for_events, request_id,
                 &page_id_for_events, error_text);
         }
-        crate::domains::page::emit_navigation_events(
-            ctx,
-            &session_for_events,
-            &frame_id,
-            &loader_id,
-            &page_url,
-            &page_id_for_events,
-            &network_events,
-            wait_until,
-            reached_network_idle,
-        );
+        if let Some(commit_timestamp) = commit_state.commit_timestamp {
+            crate::domains::page::emit_post_commit_navigation_events(
+                ctx,
+                &session_for_events,
+                &frame_id,
+                &loader_id,
+                &page_url,
+                &page_id_for_events,
+                &network_events,
+                &commit_state.committed_document_ids,
+                wait_until,
+                reached_network_idle,
+                commit_timestamp,
+            );
+        } else {
+            crate::domains::page::emit_navigation_events(
+                ctx,
+                &session_for_events,
+                &frame_id,
+                &loader_id,
+                &page_url,
+                &page_id_for_events,
+                &network_events,
+                wait_until,
+                reached_network_idle,
+            );
+        }
     }
     for event in ctx.pending_events.drain(..) {
         if let Ok(json) = serde_json::to_string(&event) {
@@ -2542,9 +2764,17 @@ async fn process_capture_with_interception(
                 }, if has_intercept_rx => {
                     let subscribers = subscriptions.subscribers(&intercepted.page_id, &intercepted.url, &intercepted.resource_type);
                     let route = routes.get(&intercepted.page_id);
-                    emit_routed_intercepted_request(intercepted,
-                        route.map(|(frame, session, _)| (frame.as_str(), session.clone())), None,
-                        route.map_or(&[][..], |(_, _, observers)| observers.as_slice()), subscribers, reply_tx, intercepted_paused);
+                    emit_routed_intercepted_request(
+                        intercepted,
+                        route.map(|(frame, session, _)| (frame.as_str(), session.clone())),
+                        None,
+                        "",
+                        false,
+                        route.map_or(&[][..], |(_, _, observers)| observers.as_slice()),
+                        subscribers,
+                        reply_tx,
+                        intercepted_paused,
+                    );
                 }
                 Some(message) = rx.recv() => {
                     if let ServerMessage::Cdp(message) = &message {

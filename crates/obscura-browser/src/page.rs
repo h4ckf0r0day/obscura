@@ -190,6 +190,13 @@ pub struct NetworkEvent {
 }
 
 #[derive(Debug, Clone)]
+pub struct DocumentCommit {
+    pub url: String,
+    pub mime_type: String,
+    pub event: Option<NetworkEvent>,
+}
+
+#[derive(Debug, Clone)]
 pub struct StoredResponseBody {
     /// Raw response bytes. MIME/charset-decoded CDP presentation is available
     /// through `Page::get_response_body_for_cdp` without changing these bytes.
@@ -337,6 +344,7 @@ pub struct Page {
     pub intercept_block_patterns: Vec<String>,
     pub blocked_url_patterns: Vec<String>,
     intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<obscura_js::ops::InterceptedRequest>>,
+    commit_tx: Option<tokio::sync::mpsc::UnboundedSender<DocumentCommit>>,
     // Scripts to execute in the page's JS context BEFORE any of the page's
     // own scripts run — the CDP `Page.addScriptToEvaluateOnNewDocument`
     // contract. Includes `Runtime.addBinding` shims so puppeteer's
@@ -1171,6 +1179,7 @@ impl Page {
             intercept_block_patterns: Vec::new(),
             blocked_url_patterns: Vec::new(),
             intercept_tx: None,
+            commit_tx: None,
             preload_scripts: Vec::new(),
             runtime_events_enabled: std::cell::Cell::new(false),
             console_messages_enabled: std::cell::Cell::new(false),
@@ -3911,6 +3920,13 @@ impl Page {
         if url.scheme() == "about" {
             self.navigate_blank();
             self.referrer = referrer.to_string();
+            if let Some(tx) = &self.commit_tx {
+                let _ = tx.send(DocumentCommit {
+                    url: self.url_string(),
+                    mime_type: "text/html".to_string(),
+                    event: None,
+                });
+            }
             self.init_js();
             // Preloads (Page.addScriptToEvaluateOnNewDocument, the
             // Runtime.addBinding shim) must run on about:blank too —
@@ -3991,7 +4007,7 @@ impl Page {
             &response.headers,
             response.body.len(),
         );
-        self.store_response_body_with(request_id, response.body.len(), || {
+        self.store_response_body_with(request_id.clone(), response.body.len(), || {
             CachedNetworkResponseBody::raw(&response.body, response.content_type())
         });
 
@@ -4044,6 +4060,27 @@ impl Page {
         self.url = Some(if response.redirected_from.is_empty() { url.clone() } else { response.url.clone() });
         self.referrer = referrer.to_string();
         self.dom = Some(dom);
+        if let Some(tx) = &self.commit_tx {
+            if let Some(event) = self
+                .network_events
+                .iter()
+                .rev()
+                .find(|event| event.request_id == request_id)
+            {
+                let mime_type = event
+                    .response_headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, value)| value.split(';').next().unwrap_or(value).trim().to_string())
+                    .filter(|ct| !ct.is_empty())
+                    .unwrap_or_else(|| "text/html".to_string());
+                let _ = tx.send(DocumentCommit {
+                    url: event.url.clone(),
+                    mime_type,
+                    event: Some(event.clone()),
+                });
+            }
+        }
         self.init_js();
         let author_stylesheets = self.fetch_stylesheets().await;
 
@@ -5575,6 +5612,14 @@ impl Page {
         if let Some(js) = &self.js {
             js.set_intercept_tx(tx);
         }
+    }
+
+    pub fn set_commit_tx(&mut self, tx: tokio::sync::mpsc::UnboundedSender<DocumentCommit>) {
+        self.commit_tx = Some(tx);
+    }
+
+    pub fn clear_commit_tx(&mut self) {
+        self.commit_tx = None;
     }
 
     pub fn enable_intercept(&mut self, enabled: bool) {
