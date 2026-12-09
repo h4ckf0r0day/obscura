@@ -4341,8 +4341,7 @@ fn build_request_client(proxy_url: Option<&str>) -> Result<reqwest::Client, Stri
         .pool_idle_timeout(std::time::Duration::from_secs(300))
         .tcp_keepalive(std::time::Duration::from_secs(60));
     if let Some(proxy) = proxy_url {
-        let p = reqwest::Proxy::all(proxy)
-            .map_err(|e| format!("Invalid op_fetch_url proxy '{}': {}", proxy, e))?;
+        let p = obscura_net::reqwest_proxy(proxy).map_err(|e| e.to_string())?;
         builder = builder.proxy(p);
     }
     builder
@@ -5057,7 +5056,10 @@ async fn fetch_url_inner(
     let body = override_body.unwrap_or(body);
 
     let client = match &http_client {
-        Some(client) => client.request_client().await,
+        Some(client) => client
+            .request_client()
+            .await
+            .map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))?,
         None => {
             cached_request_client(proxy_url.as_deref()).map_err(deno_error::JsErrorBox::generic)?
         }

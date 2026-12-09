@@ -117,6 +117,7 @@ OBSCURA_FETCH_TIMEOUT_MS=15000 obscura serve
 ### `OBSCURA_PROXY`
 
 Default proxy URL for `serve` and direct `obscura-worker` invocations.
+An invalid explicit proxy configuration is rejected rather than ignored.
 The `scrape` command passes its `--proxy` value to workers through this variable;
 an unset `--proxy` clears the inherited worker value. Use `--proxy` for `fetch`,
 `scrape`, and `mcp`.

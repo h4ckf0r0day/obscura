@@ -76,10 +76,20 @@ async fn main() {
         .with_writer(std::io::stderr)
         .init();
 
-    let proxy = std::env::var("OBSCURA_PROXY")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+    let proxy = match std::env::var("OBSCURA_PROXY") {
+        Ok(proxy) => Some(proxy).filter(|s| !s.is_empty()),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("Invalid OBSCURA_PROXY: expected UTF-8");
+            std::process::exit(1);
+        }
+    };
+    if let Some(ref proxy_url) = proxy {
+        if let Err(err) = obscura_net::validate_proxy_url(proxy_url) {
+            eprintln!("Invalid OBSCURA_PROXY: {err}");
+            std::process::exit(1);
+        }
+    }
     let stealth = std::env::var("OBSCURA_STEALTH")
         .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false);

@@ -2294,7 +2294,12 @@ async fn fetch_web_search(
     keyless: bool,
 ) -> Result<Value, String> {
     // The context's client carries the configured proxy, CA roots and SSRF guard.
-    let client = state.context.http_client.request_client().await;
+    let client = state
+        .context
+        .http_client
+        .request_client()
+        .await
+        .map_err(|error| format!("web search client error: {error}"))?;
     let mut builder = client.post(request.url).body(request.body);
     for (name, value) in request.headers {
         builder = builder.header(name, value);

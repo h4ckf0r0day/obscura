@@ -358,6 +358,13 @@ fn redact_proxy_url(proxy: &str) -> String {
     }
 }
 
+fn validate_optional_proxy(proxy: Option<&str>) -> anyhow::Result<()> {
+    if let Some(proxy) = proxy {
+        obscura_net::validate_proxy_url(proxy)?;
+    }
+    Ok(())
+}
+
 fn merge_user_agent(
     global_user_agent: Option<String>,
     command_user_agent: Option<String>,
@@ -505,6 +512,7 @@ async fn run_cli() -> anyhow::Result<()> {
     match args.command {
         #[cfg(feature = "webdriver")]
         Some(Command::Webdriver { port }) => {
+            validate_optional_proxy(global_proxy.as_deref())?;
             webdriver::run(
                 port,
                 global_proxy,
@@ -547,11 +555,17 @@ async fn run_cli() -> anyhow::Result<()> {
             // Fall back to OBSCURA_PROXY so a proxy can be supplied without
             // putting credentials on the command line. The multi-worker load
             // balancer passes the proxy to each worker this way (issue #366).
-            let proxy = merge_proxy(global_proxy.clone(), proxy).or_else(|| {
-                std::env::var("OBSCURA_PROXY")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            });
+            let proxy = match merge_proxy(global_proxy.clone(), proxy) {
+                Some(proxy) => Some(proxy),
+                None => match std::env::var("OBSCURA_PROXY") {
+                    Ok(proxy) => Some(proxy).filter(|s| !s.is_empty()),
+                    Err(std::env::VarError::NotPresent) => None,
+                    Err(std::env::VarError::NotUnicode(_)) => {
+                        anyhow::bail!("Invalid OBSCURA_PROXY: expected UTF-8");
+                    }
+                },
+            };
+            validate_optional_proxy(proxy.as_deref())?;
             configure_font_directories(&font_dirs)?;
             if ready_file.is_some() && workers != 1 {
                 anyhow::bail!("--ready-file requires --workers 1");
@@ -629,6 +643,7 @@ async fn run_cli() -> anyhow::Result<()> {
         }) => {
             let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
             let storage_dir = merge_storage_dir(global_storage_dir.clone(), storage_dir);
+            validate_optional_proxy(global_proxy.as_deref())?;
             if let Some(file) = file {
                 if url.is_some() {
                     anyhow::bail!("Pass URLs via a positional argument or --file, not both.");
@@ -693,6 +708,7 @@ async fn run_cli() -> anyhow::Result<()> {
             timeout,
             quiet,
         }) => {
+            validate_optional_proxy(global_proxy.as_deref())?;
             run_parallel_scrape(
                 urls,
                 eval,
@@ -719,6 +735,7 @@ async fn run_cli() -> anyhow::Result<()> {
             let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
             configure_font_directories(&font_dirs)?;
             let mcp_proxy = merge_proxy(global_proxy.clone(), proxy);
+            validate_optional_proxy(mcp_proxy.as_deref())?;
             // `obscura mcp` builds its BrowserContext from the environment, so
             // the global profile flag has to be handed over explicitly.
             if let Some(ref dir) = global_storage_dir {
@@ -734,6 +751,7 @@ async fn run_cli() -> anyhow::Result<()> {
             }
         }
         None => {
+            validate_optional_proxy(args.proxy.as_deref())?;
             print_banner(args.port);
             if let Some(ref proxy) = args.proxy {
                 tracing::info!("Using proxy: {}", redact_proxy_url(proxy));
