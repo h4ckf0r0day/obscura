@@ -9293,6 +9293,7 @@ _markNative(XMLHttpRequestEventTarget.prototype.addEventListener);
 _markNative(XMLHttpRequestEventTarget.prototype.removeEventListener);
 _markNative(XMLHttpRequestEventTarget.prototype.dispatchEvent);
 
+const _xhrDateNow = Date.now;
 globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarget {
   #readyState = 0;
   #status = 0;
@@ -9309,8 +9310,62 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
   #url = "";
   #headers = {};
   #responseHeaders = {};
-  #aborted = false;
   #overrideMime = null;
+  #sendId = 0;
+  #inFlight = false;
+  #timeoutArmedPhase = false;
+  #abortController = null;
+  #timeoutTimer = null;
+  #sendStartedAt = 0;
+
+  #clearTimeout() {
+    if (this.#timeoutTimer !== null) {
+      const timer = this.#timeoutTimer;
+      this.#timeoutTimer = null;
+      _cancelScheduled(timer);
+    }
+  }
+
+  #cancelActive() {
+    this.#sendId++;
+    this.#clearTimeout();
+    this.#inFlight = false;
+    this.#timeoutArmedPhase = false;
+    const controller = this.#abortController;
+    this.#abortController = null;
+    if (controller) {
+      try { controller.abort(null); } catch (_) {}
+    }
+  }
+
+  #resetResponse() {
+    this.#status = 0;
+    this.#statusText = "";
+    this.#responseText = "";
+    this.#responseXML = null;
+    this.#responseURL = "";
+    this.#responseHeaders = {};
+    this.#response = null;
+  }
+
+  #armTimeout(sendId) {
+    this.#clearTimeout();
+    if (!this.#timeoutArmedPhase || this.#sendId !== sendId || this.#timeout === 0) return;
+    const rawElapsed = _xhrDateNow() - this.#sendStartedAt;
+    const elapsed = rawElapsed > 0 ? rawElapsed : 0;
+    const rawRemaining = this.#timeout - elapsed;
+    const remaining = rawRemaining > 0 ? rawRemaining : 0;
+    const timer = _scheduleAfter(remaining, () => {
+      if (this.#sendId !== sendId || !this.#timeoutArmedPhase) return;
+      this.#timeoutTimer = null;
+      this.#cancelActive();
+      this.#resetResponse();
+      this._setReadyState(4);
+      this._fireEvent('timeout');
+      this._fireEvent('loadend');
+    });
+    if (timer !== undefined) this.#timeoutTimer = timer;
+  }
 
   get readyState() { return this.#readyState; }
   get status() { return this.#status; }
@@ -9318,25 +9373,31 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
   get responseText() { return this.#responseText; }
   get responseXML() { return this.#responseXML; }
   get responseURL() { return this.#responseURL; }
-  get response() { return this.#response; }
+  get response() {
+    if (this.#responseType === '' || this.#responseType === 'text') {
+      return this.#responseText;
+    }
+    return this.#readyState === 4 ? this.#response : null;
+  }
   get responseType() { return this.#responseType; }
   set responseType(value) { this.#responseType = value; }
   get timeout() { return this.#timeout; }
-  set timeout(value) { this.#timeout = value; }
+  set timeout(value) {
+    this.#timeout = value >>> 0;
+    if (this.#timeoutArmedPhase) {
+      this.#armTimeout(this.#sendId);
+    }
+  }
   get withCredentials() { return this.#withCredentials; }
   set withCredentials(value) { this.#withCredentials = value; }
   get upload() { return this.#upload; }
 
   open(method, url, async_) {
+    this.#cancelActive();
     this.#method = method;
     this.#url = url;
     this.#headers = {};
-    this.#responseHeaders = {};
-    this.#aborted = false;
-    this.#status = 0;
-    this.#statusText = "";
-    this.#responseText = "";
-    this.#response = null;
+    this.#resetResponse();
     this._setReadyState(1);
   }
 
@@ -9362,33 +9423,51 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
   overrideMimeType(mime) { this.#overrideMime = mime; }
 
   send(body) {
-    if (this.#readyState !== 1) return;
-    if (this.#aborted) return;
+    if (this.#readyState !== 1 || this.#inFlight) return;
 
     const xhr = this;
+    const sendId = ++this.#sendId;
+    this.#inFlight = true;
+    this.#timeoutArmedPhase = false;
+    this.#sendStartedAt = _xhrDateNow();
+    const controller = _createInternalAbortController();
+    this.#abortController = controller;
+
     this._fireEvent('loadstart');
+    if (this.#sendId !== sendId || !this.#inFlight) return;
 
     // Same rule as fetch: always resolve through the URL parser.
-    let url = _resolveUrl(this.#url);
+    let requestPromise;
+    try {
+      const url = _resolveUrl(this.#url);
+      requestPromise = _fetch(url, {
+        method: this.#method,
+        headers: this.#headers,
+        body: body || undefined,
+        mode: 'cors',
+        credentials: this.#withCredentials ? 'include' : 'same-origin',
+        signal: controller.signal,
+      }, 'XHR');
+    } catch (err) {
+      this.#cancelActive();
+      throw err;
+    }
+    this.#timeoutArmedPhase = true;
+    this.#armTimeout(sendId);
 
-    _fetch(url, {
-      method: this.#method,
-      headers: this.#headers,
-      body: body || undefined,
-      mode: 'cors',
-      credentials: this.#withCredentials ? 'include' : 'same-origin',
-    }, 'XHR').then(async (resp) => {
-      if (xhr.#aborted) return;
+    requestPromise.then(async (resp) => {
+      if (xhr.#sendId !== sendId) return;
 
       xhr.#status = resp.status;
       xhr.#statusText = resp.statusText || '';
-      xhr.#responseURL = resp.url || url;
+      xhr.#responseURL = resp.url || _resolveUrl(xhr.#url);
 
       if (resp.headers) {
         resp.headers.forEach((v, k) => { xhr.#responseHeaders[k] = v; });
       }
 
       xhr._setReadyState(2); // HEADERS_RECEIVED
+      if (xhr.#sendId !== sendId) return;
 
       // Read the body as bytes, ALWAYS. Going through resp.text() and then
       // TextEncoder().encode() for the binary responseTypes is not a
@@ -9398,7 +9477,9 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
       // Emscripten loaders fetch .wasm and data files this way, so they saw
       // corrupted assets while fetch() was byte-correct.
       const buffer = await resp.arrayBuffer();
-      if (xhr.#aborted) return;
+      if (xhr.#sendId !== sendId) return;
+      xhr.#timeoutArmedPhase = false;
+      xhr.#clearTimeout();
 
       const wantsText = xhr.#responseType === '' || xhr.#responseType === 'text'
                      || xhr.#responseType === 'json' || xhr.#responseType === 'document';
@@ -9411,6 +9492,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
 
       xhr.#responseText = text;
       xhr._setReadyState(3); // LOADING
+      if (xhr.#sendId !== sendId) return;
 
       switch (xhr.#responseType) {
         case 'json':
@@ -9433,16 +9515,21 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
           xhr.#response = text;
       }
 
+      xhr.#inFlight = false;
+      xhr.#abortController = null;
       xhr._setReadyState(4); // DONE
       xhr._fireEvent('load');
       xhr._fireEvent('loadend');
     }).catch((err) => {
-      if (xhr.#aborted) return;
-      xhr.#status = 0;
+      if (xhr.#sendId !== sendId) return;
+      xhr.#timeoutArmedPhase = false;
+      xhr.#clearTimeout();
+      xhr.#inFlight = false;
+      xhr.#abortController = null;
+      xhr.#resetResponse();
       xhr.#readyState = 4;
       xhr._fireEvent('readystatechange');
       if (err && err.__aborted) {
-        xhr.#aborted = true;
         xhr._fireEvent('abort');
         xhr._fireEvent('loadend');
       } else {
@@ -9453,13 +9540,20 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
   }
 
   abort() {
-    this.#aborted = true;
-    if (this.#readyState > 0 && this.#readyState < 4) {
+    const wasInFlight = this.#inFlight;
+    const prevState = this.#readyState;
+    this.#cancelActive();
+    const abortGen = this.#sendId;
+    if (wasInFlight || prevState === 2 || prevState === 3) {
+      this.#resetResponse();
       this._setReadyState(4);
       this._fireEvent('abort');
       this._fireEvent('loadend');
     }
-    this.#readyState = 0;
+    if (this.#sendId === abortGen && this.#readyState === 4) {
+      this.#readyState = 0;
+      this.#resetResponse();
+    }
   }
 
   _setReadyState(state) {
@@ -12653,7 +12747,7 @@ function _attachResponseAbort(response, signal) {
     _addAbortAlgorithm(signal, response, _abortResponseBody);
   }
 }
-let _createDependentAbortSignal;
+let _createDependentAbortSignal, _createInternalAbortController;
 (function () {
   const BRAND = Symbol("AbortSignal");
   const dependentsFinalizer = new FinalizationRegistry(({sources, ref}) => {
@@ -12786,6 +12880,10 @@ let _createDependentAbortSignal;
     if (state.sources.size) dependentsFinalizer.register(signal,
       {sources:Array.from(state.sources), ref:state.ref}, state.ref);
     return signal;
+  };
+  _createInternalAbortController = function() {
+    const signal = new Signal(BRAND);
+    return { signal, abort(reason = null) { fire(signal, reason); } };
   };
   globalThis.AbortController = class AbortController {
     constructor() { this.signal = new globalThis.AbortSignal(BRAND); }

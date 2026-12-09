@@ -25175,6 +25175,383 @@ mod tests {
         check_fetch_abort_transport(true).await;
     }
 
+    async fn check_xhr_timeout_transport(after_headers: bool) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = format!("http://{}/slow", listener.local_addr().unwrap());
+        let (accepted_tx, mut accepted_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let Ok(Ok((mut stream, _))) = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                listener.accept(),
+            ).await else {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "accept timed out"));
+            };
+            let mut request = [0u8; 4096];
+            stream.read(&mut request).await.unwrap();
+            if after_headers {
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\
+                    X-Probe: yes\r\nAccess-Control-Allow-Origin: *\r\n\
+                    Access-Control-Expose-Headers: X-Probe\r\n\
+                    Connection: close\r\n\r\n").await.unwrap();
+            }
+            let _ = accepted_tx.send(());
+            match tokio::time::timeout(std::time::Duration::from_secs(3), stream.read(&mut request)).await {
+                Ok(result) => result,
+                Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "socket remained open")),
+            }
+        });
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let client = std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+        ));
+        rt.set_http_client(client.clone());
+        #[cfg(feature = "stealth")]
+        rt.set_stealth_client(std::sync::Arc::new(obscura_net::StealthHttpClient::with_proxy(
+            client.cookie_jar.clone(), None, true,
+        )));
+        let arm_script = if after_headers {
+            "if (xhr.readyState === 2) { globalThis.__headerAtState2 = xhr.getResponseHeader('x-probe'); xhr.timeout = 50; }"
+        } else {
+            ""
+        };
+        let initial_timeout = if after_headers { 0 } else { 200 };
+        rt.execute_script("start-xhr-timeout", &format!(r#"
+            globalThis.setTimeout = () => {{ throw new Error('tampered setTimeout'); }};
+            globalThis.AbortController = function() {{ throw new Error('tampered AbortController'); }};
+            globalThis.DOMException = function() {{ throw new Error('tampered DOMException'); }};
+            globalThis.__events = [];
+            globalThis.__result = null;
+            const xhr = new XMLHttpRequest();
+            xhr.onreadystatechange = () => {{
+                __events.push('state:' + xhr.readyState);
+                {arm_script}
+            }};
+            for (const name of ['loadstart', 'abort', 'error', 'timeout', 'load', 'loadend']) {{
+                xhr.addEventListener(name, () => {{
+                    __events.push(name);
+                    if (name === 'loadend') {{
+                        __result = {{
+                            readyState: xhr.readyState,
+                            status: xhr.status,
+                            statusText: xhr.statusText,
+                            responseText: xhr.responseText,
+                            response: xhr.response,
+                            responseURL: xhr.responseURL,
+                            header: xhr.getResponseHeader('x-probe'),
+                            own: Object.getOwnPropertyNames(xhr),
+                        }};
+                    }}
+                }});
+            }}
+            xhr.open('GET', {target:?}, true);
+            xhr.timeout = {initial_timeout};
+            xhr.send();
+        "#)).unwrap();
+
+        let mut accepted = false;
+        let settled = rt.resolve_promises_until(|rt| {
+            accepted |= accepted_rx.try_recv().is_ok();
+            rt.evaluate("__result !== null").unwrap() == serde_json::json!(true)
+        }, 2_000).await;
+        let socket_closed = matches!(server.await.unwrap(), Ok(0));
+        assert!(accepted, "server must accept request");
+        assert!(settled, "xhr timeout must settle without a server response");
+        assert!(socket_closed, "xhr timeout must cancel the native transport socket");
+        assert!(!rt.has_pending_network_requests());
+        assert_eq!(client.in_flight.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let events = rt.take_js_network_events();
+        assert_eq!(events.len(), 1, "one terminal failure event, no successful completion");
+        assert_eq!(events[0].status, 0);
+
+        let expected_events = if after_headers {
+            serde_json::json!(["state:1", "loadstart", "state:2", "state:4", "timeout", "loadend"])
+        } else {
+            serde_json::json!(["state:1", "loadstart", "state:4", "timeout", "loadend"])
+        };
+        if after_headers {
+            assert_eq!(rt.evaluate("__headerAtState2").unwrap(), serde_json::json!("yes"));
+        }
+        assert_eq!(rt.evaluate("__events").unwrap(), expected_events);
+        assert_eq!(rt.evaluate("__result").unwrap(), serde_json::json!({
+            "readyState": 4,
+            "status": 0,
+            "statusText": "",
+            "responseText": "",
+            "response": "",
+            "responseURL": "",
+            "header": null,
+            "own": [],
+        }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn xhr_timeout_cancels_transport_before_response_headers() {
+        check_xhr_timeout_transport(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn xhr_timeout_cancels_transport_and_resets_state_after_response_headers() {
+        check_xhr_timeout_transport(true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn xhr_abort_cancels_transport_and_resets_state() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (accepted_tx, mut accepted_rx) = tokio::sync::oneshot::channel();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut accepted_tx = Some(accepted_tx);
+            let mut closed_tx = Some(closed_tx);
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let acc = accepted_tx.take();
+                let cls = closed_tx.take();
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    let n = stream.read(&mut request).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&request[..n]);
+                    if head.starts_with("GET /slow ") {
+                        if let Some(tx) = acc { let _ = tx.send(()); }
+                        let res = tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            stream.read(&mut request),
+                        ).await;
+                        if let Some(tx) = cls { let _ = tx.send(matches!(res, Ok(Ok(0)))); }
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Probe: yes\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Probe\r\nConnection: close\r\n\r\nok"
+                        ).await;
+                    }
+                });
+            }
+        });
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let client = std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+        ));
+        rt.set_http_client(client.clone());
+        #[cfg(feature = "stealth")]
+        rt.set_stealth_client(std::sync::Arc::new(obscura_net::StealthHttpClient::with_proxy(
+            client.cookie_jar.clone(), None, true,
+        )));
+
+        // 1. abort() in flight cancels native socket and fires state:4 -> abort -> loadend
+        rt.execute_script("start-xhr-abort", &format!(r#"
+            globalThis.__events = [];
+            globalThis.__xhr = new XMLHttpRequest();
+            __xhr.onreadystatechange = () => __events.push('state:' + __xhr.readyState);
+            for (const name of ['loadstart', 'abort', 'error', 'timeout', 'load', 'loadend']) {{
+                __xhr.addEventListener(name, () => __events.push(name));
+            }}
+            __xhr.open('GET', {slow:?}, true);
+            __xhr.timeout = 5000;
+            __xhr.send();
+        "#, slow = format!("{base}/slow"))).unwrap();
+        assert!(rt.resolve_promises_until(|_| accepted_rx.try_recv().is_ok(), 2_000).await);
+        rt.execute_script("abort-xhr", "__xhr.abort();").unwrap();
+        let drained = rt.resolve_promises_until(|rt| !rt.has_pending_network_requests(), 2_000).await;
+        let socket_closed = closed_rx.await.unwrap_or(false);
+        assert!(drained);
+        assert!(socket_closed, "xhr.abort() must cancel the native transport socket");
+        assert_eq!(client.in_flight.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(rt.evaluate("__xhr.readyState").unwrap().as_f64(), Some(0.0));
+        assert_eq!(
+            rt.evaluate("__events").unwrap(),
+            serde_json::json!(["state:1", "loadstart", "state:4", "abort", "loadend"])
+        );
+
+        // 2. abort() in OPENED (before send) keeps readyState=1 so send() still works,
+        //    and abort() in DONE resets readyState=0 and clears response state.
+        rt.execute_script("xhr-abort-opened-and-done", &format!(r#"{{
+            globalThis.__openedDone = {{}};
+            const xhr = new XMLHttpRequest();
+            xhr.open('GET', {fast:?}, true);
+            xhr.abort();
+            __openedDone.afterOpenedAbort = xhr.readyState;
+            xhr.onload = () => {{
+                __openedDone.beforeDoneAbort = {{
+                    readyState: xhr.readyState,
+                    status: xhr.status,
+                    responseText: xhr.responseText,
+                    header: xhr.getResponseHeader('x-probe'),
+                }};
+                xhr.abort();
+                __openedDone.afterDoneAbort = {{
+                    readyState: xhr.readyState,
+                    status: xhr.status,
+                    responseText: xhr.responseText,
+                    response: xhr.response,
+                    responseURL: xhr.responseURL,
+                    header: xhr.getResponseHeader('x-probe'),
+                }};
+            }};
+            xhr.send();
+        }}"#, fast = format!("{base}/fast"))).unwrap();
+        rt.resolve_promises().await;
+        assert_eq!(rt.evaluate("__openedDone").unwrap(), serde_json::json!({
+            "afterOpenedAbort": 1,
+            "beforeDoneAbort": {
+                "readyState": 4,
+                "status": 200,
+                "responseText": "ok",
+                "header": "yes",
+            },
+            "afterDoneAbort": {
+                "readyState": 0,
+                "status": 0,
+                "responseText": "",
+                "response": "",
+                "responseURL": "",
+                "header": null,
+            },
+        }));
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn xhr_timeout_coercion_dynamic_updates_and_fast_timer_cleanup() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (reopen_accepted_tx, mut reopen_accepted_rx) = tokio::sync::oneshot::channel();
+        let (reopen_closed_tx, reopen_closed_rx) = tokio::sync::oneshot::channel();
+        let reopen_acc = std::sync::Arc::new(std::sync::Mutex::new(Some(reopen_accepted_tx)));
+        let reopen_cls = std::sync::Arc::new(std::sync::Mutex::new(Some(reopen_closed_tx)));
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let reopen_acc = reopen_acc.clone();
+                let reopen_cls = reopen_cls.clone();
+                tokio::spawn(async move {
+                    let mut req = [0u8; 4096];
+                    let n = stream.read(&mut req).await.unwrap_or(0);
+                    let line = String::from_utf8_lossy(&req[..n]);
+                    if line.starts_with("GET /fast ") {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\nok"
+                        ).await;
+                    } else if line.starts_with("GET /delay120 ") {
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\ndone"
+                        ).await;
+                    } else if line.starts_with("GET /stall-reopen ") {
+                        if let Some(tx) = reopen_acc.lock().unwrap().take() { let _ = tx.send(()); }
+                        let res = tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            stream.read(&mut req),
+                        ).await;
+                        if let Some(tx) = reopen_cls.lock().unwrap().take() {
+                            let _ = tx.send(matches!(res, Ok(Ok(0))));
+                        }
+                    } else {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            stream.read(&mut req),
+                        ).await;
+                    }
+                });
+            }
+        });
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let client = std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+        ));
+        rt.set_http_client(client.clone());
+        #[cfg(feature = "stealth")]
+        rt.set_stealth_client(std::sync::Arc::new(obscura_net::StealthHttpClient::with_proxy(
+            client.cookie_jar.clone(), None, true,
+        )));
+
+        // 1. WebIDL unsigned long coercion + fast response clears a 30s timeout timer
+        rt.execute_script("xhr-fast", &format!(r#"{{
+            const probe = new XMLHttpRequest();
+            const coercion = {{}};
+            probe.timeout = -5; coercion.neg = probe.timeout;
+            probe.timeout = 123.9; coercion.float = probe.timeout;
+            probe.timeout = NaN; coercion.nan = probe.timeout;
+            probe.timeout = '250'; coercion.str = probe.timeout;
+            globalThis.__coercion = coercion;
+
+            globalThis.__fast = null;
+            const xhr = new XMLHttpRequest();
+            xhr.open('GET', {fast:?}, true);
+            xhr.timeout = 30000;
+            xhr.onload = () => {{ globalThis.__fast = xhr.responseText; }};
+            xhr.ontimeout = () => {{ globalThis.__fast = 'TIMEOUT'; }};
+            xhr.send();
+        }}"#, fast = format!("{base}/fast"))).unwrap();
+        let started = std::time::Instant::now();
+        rt.resolve_promises().await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(2),
+            "fast completion must clear its 30s timeout timer so the event loop goes idle immediately");
+        assert_eq!(rt.evaluate("__fast").unwrap(), serde_json::json!("ok"));
+        assert_eq!(rt.evaluate("__coercion").unwrap(), serde_json::json!({
+            "neg": 4294967291u32, "float": 123, "nan": 0, "str": 250,
+        }));
+
+        // 2. Setting timeout AFTER send() triggers timeout
+        rt.execute_script("xhr-after-send", &format!(r#"{{
+            globalThis.__afterSend = null;
+            const xhr = new XMLHttpRequest();
+            xhr.open('GET', {stall:?}, true);
+            xhr.ontimeout = () => {{ globalThis.__afterSend = 'timeout'; }};
+            xhr.onload = () => {{ globalThis.__afterSend = 'load'; }};
+            xhr.send();
+            xhr.timeout = 60;
+        }}"#, stall = format!("{base}/stall"))).unwrap();
+        assert!(rt.resolve_promises_until(
+            |rt| rt.evaluate("__afterSend !== null").unwrap() == serde_json::json!(true),
+            2_000,
+        ).await);
+        assert_eq!(rt.evaluate("__afterSend").unwrap(), serde_json::json!("timeout"));
+
+        // 3. Setting timeout = 0 AFTER send() cancels armed timeout
+        rt.execute_script("xhr-clear-timeout", &format!(r#"{{
+            globalThis.__cleared = null;
+            const xhr = new XMLHttpRequest();
+            xhr.open('GET', {delay:?}, true);
+            xhr.timeout = 30;
+            xhr.ontimeout = () => {{ globalThis.__cleared = 'timeout'; }};
+            xhr.onload = () => {{ globalThis.__cleared = xhr.responseText; }};
+            xhr.send();
+            xhr.timeout = 0;
+        }}"#, delay = format!("{base}/delay120"))).unwrap();
+        assert!(rt.resolve_promises_until(
+            |rt| rt.evaluate("__cleared !== null").unwrap() == serde_json::json!(true),
+            2_000,
+        ).await);
+        assert_eq!(rt.evaluate("__cleared").unwrap(), serde_json::json!("done"));
+
+        // 4. Re-calling open() while an accepted request is in flight cancels its socket & timer
+        rt.execute_script("xhr-reopen-start", &format!(r#"
+            globalThis.__reopen = [];
+            globalThis.__reopenXhr = new XMLHttpRequest();
+            __reopenXhr.ontimeout = () => __reopen.push('timeout');
+            __reopenXhr.onload = () => __reopen.push('load:' + __reopenXhr.responseText);
+            __reopenXhr.open('GET', {stall:?}, true);
+            __reopenXhr.timeout = 5000;
+            __reopenXhr.send();
+        "#, stall = format!("{base}/stall-reopen"))).unwrap();
+        assert!(rt.resolve_promises_until(|_| reopen_accepted_rx.try_recv().is_ok(), 2_000).await);
+        let reopen_started = std::time::Instant::now();
+        rt.execute_script("xhr-reopen-second", &format!(r#"
+            __reopenXhr.open('GET', {fast:?}, true);
+            __reopenXhr.timeout = 5000;
+            __reopenXhr.send();
+        "#, fast = format!("{base}/fast"))).unwrap();
+        rt.resolve_promises().await;
+        assert!(reopen_started.elapsed() < std::time::Duration::from_secs(2),
+            "re-opened fast XHR must clear its 5s timeout timer immediately");
+        assert!(reopen_closed_rx.await.unwrap_or(false),
+            "re-calling open() must cancel the previous in-flight socket");
+        assert_eq!(rt.evaluate("__reopen").unwrap(), serde_json::json!(["load:ok"]));
+        server.abort();
+    }
+
     async fn held_fetch_body_runtime() -> (
         ObscuraJsRuntime, tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<std::io::Result<()>>,
