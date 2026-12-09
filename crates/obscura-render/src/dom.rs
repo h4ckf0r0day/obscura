@@ -6933,7 +6933,8 @@ fn layout_dom_once(
                 style.padding.left + style.padding.right + style.border.left + style.border.right;
             let vertical_edges =
                 style.padding.top + style.padding.bottom + style.border.top + style.border.bottom;
-            let default_height = crate::inline::used_line_height(style).max(1.0) + vertical_edges;
+            let used_line_height = crate::inline::used_line_height(style);
+            let default_height = used_line_height.max(1.0) + vertical_edges;
 
             let (intrinsic_width, intrinsic_height) = match input_type.as_str() {
                 "checkbox" | "radio" => (13.0, 13.0),
@@ -6962,9 +6963,13 @@ fn layout_dom_once(
                         .and_then(|value| value.parse::<u32>().ok())
                         .filter(|&value| value > 0)
                         .unwrap_or(20) as f32;
+                    let text_input_height = used_line_height
+                        .max(crate::inline::normal_line_height_for_style(style))
+                        .max(1.0)
+                        + vertical_edges;
                     (
                         size * font_size * 0.6 + font_size * 0.675 + horizontal_edges,
-                        default_height,
+                        text_input_height,
                     )
                 }
             };
