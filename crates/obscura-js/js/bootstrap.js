@@ -12251,8 +12251,8 @@ globalThis.__obscura_setFieldValue = function(el, field, value) {
   el[field] = value;
 };
 globalThis.__obscura_setHovered = function(el) {
-  if (typeof __obscuraCore.ops.op_set_hovered === 'function') {
-    __obscuraCore.ops.op_set_hovered(el?._nid | 0, 0);
+  if (__obscuraCore.ops.op_set_hovered?.(el?._nid | 0, _realmFrameId)) {
+    _domMutationEpoch++;
   }
 };
 
@@ -20556,10 +20556,15 @@ if (typeof ShadowRoot !== 'undefined' && !ShadowRoot.prototype.elementFromPoint)
 }
 const _nativeDocumentElementFromPoint = Document.prototype.elementFromPoint;
 Object.defineProperty(globalThis, '__obscura_inputElementFromPoint', {
-  value(x, y) {
+  value(x, y, nativeId) {
     const publicHit = document.elementFromPoint;
     if (publicHit !== _nativeDocumentElementFromPoint) {
       return typeof publicHit === 'function' ? publicHit.call(document, x, y) : null;
+    }
+    if (nativeId !== undefined) {
+      if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) return null;
+      const hit = nativeId === null ? null : _wrapEl(nativeId);
+      return !hit || hit === document.documentElement ? document.body || document.documentElement : hit;
     }
     const hit = globalThis.__obscura_deepElementFromPoint(x, y);
     return hit === document.documentElement && document.body ? document.body :

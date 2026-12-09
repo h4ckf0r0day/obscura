@@ -4492,6 +4492,70 @@ impl ObscuraJsRuntime {
         realms.child_frame_for_node(&parent, node)
     }
 
+    /// Native mouse routing may cross an origin boundary, but only through a
+    /// hit, live frame owner. CSSOM hit testing still stops at that owner.
+    #[cfg(feature = "render")]
+    pub fn frame_mouse_target(
+        &mut self,
+        mut x: f64,
+        mut y: f64,
+        mut ancestors: Option<&mut Vec<(u32, f64, f64, NodeId)>>,
+    ) -> (u32, f64, f64, Option<NodeId>) {
+        self.service_render_resources();
+        self.begin_javascript_task();
+        let realms = self.realm_states();
+        let realms = realms.borrow();
+        let mut frame = 0;
+        let mut state = self.state.clone();
+        for _ in 0..=realms.live_count() {
+            let (hit, embedded_point) = (|| {
+                let mut state = state.borrow_mut();
+                crate::ops::sample_live_document_animations(&mut state);
+                crate::ops::ensure_resolved_scroll_for_geometry(&mut state)?;
+                let (_, scroll) = state.resolved_scroll.as_ref()?;
+                let prepared = state.prepared_render.as_ref()?;
+                let dom = state.dom.as_ref()?;
+                let hit = prepared.hit_test(dom, scroll, x as f32, y as f32)?;
+                let is_frame = dom.with_node(hit, |node| node.as_element().is_some_and(|tag|
+                    matches!(tag.local.as_ref(), "iframe" | "frame"))) == Some(true);
+                let point = if is_frame {
+                    prepared.viewport_to_content_point(hit, scroll, x as f32, y as f32)
+                } else { None };
+                Some((Some(hit), point))
+            })().unwrap_or((None, None));
+            if let Some((owner, (local_x, local_y))) = hit.zip(embedded_point) {
+                if let Some((child, child_state)) = realms.child_frame_for_node(&state, owner)
+                    .and_then(|id| realms.by_frame_id(id).map(|state| (id, state)))
+                {
+                    if let Some(ancestors) = ancestors.as_deref_mut() {
+                        ancestors.push((frame, x, y, owner));
+                    }
+                    (x, y) = (f64::from(local_x), f64::from(local_y));
+                    frame = child;
+                    state = child_state;
+                    continue;
+                }
+            }
+            return (frame, x, y, hit);
+        }
+        (frame, x, y, None)
+    }
+
+    #[doc(hidden)]
+    pub fn dispatch_mouse_script(&mut self, frame: u32, script: &str) -> Result<(), String> {
+        if frame == 0 { return self.evaluate_script(script).map(|_| ()); }
+        let context = {
+            let realms = self.realm_states();
+            let realms = realms.borrow();
+            if realms.frame_timers_active(frame) != Some(true) {
+                return Err("Mouse event target frame was detached".into());
+            }
+            realms.context(frame).ok_or("Mouse event target frame is unavailable")?
+        };
+        self.begin_javascript_task();
+        self.eval_in_realm(&context, script, false).map(|_| ())
+    }
+
     #[doc(hidden)]
     pub fn frame_owner(&self, frame_id: u32) -> Option<(u32, NodeId)> {
         self.realm_states().borrow().frame_owner(frame_id)
