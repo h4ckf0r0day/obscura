@@ -9450,6 +9450,7 @@ pub fn build_extension() -> Extension {
         op_url_set(),
         op_url_resolve(),
         op_document_domain_candidate(),
+        crate::dom_matrix_css::op_parse_dom_matrix(),
         op_add_import_map(),
         op_encoding_for_label(),
         op_text_decode(),

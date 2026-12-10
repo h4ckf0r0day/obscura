@@ -38,6 +38,7 @@ thiserror = { workspace = true }
 anyhow = { workspace = true }
 reqwest = { workspace = true }
 html5ever = { workspace = true }
+cssparser = { workspace = true }
 deno_error = "0.7"
 base64 = { workspace = true }
 data-url = "0.3"

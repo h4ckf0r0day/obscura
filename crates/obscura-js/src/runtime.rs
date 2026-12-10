@@ -6301,6 +6301,7 @@ mod tests {
         let native_webgl = "";
         let native_webgl = native_webgl.replace("/* NATIVE_FUNCTION_INTRINSIC */", "");
         let source = include_str!("../js/bootstrap.js")
+            .replace("/* DOM_MATRIX */", include_str!("../js/dom_matrix.js"))
             .replace("/* INDEXED_DB */", include_str!("../js/indexed_db.js"))
             .replace("/* NATIVE_WEBGL */", &native_webgl);
         assert!(source.is_ascii(), "use Unicode escapes in bootstrap literals so source can be shared");

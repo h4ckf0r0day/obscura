@@ -13772,7 +13772,10 @@ function _structuredClone(value, seen, crossRealm = false) {
   // crypto.subtle). Anything else with a registered hook takes that path.
   if (typeof value[Symbol.toStringTag] === "string" && globalThis.__obscura_clone_hooks) {
     const hook = globalThis.__obscura_clone_hooks[value[Symbol.toStringTag]];
-    if (typeof hook === "function") return hook(value, seen);
+    if (typeof hook === "function") {
+      const copy = hook(value, seen);
+      if (copy !== undefined) return copy;
+    }
   }
   // Plain objects clone onto Object.prototype (like Chrome), not the source's
   // prototype. Define each property instead of assigning it: a source with an
@@ -19659,20 +19662,7 @@ if (typeof DOMPoint === 'undefined') {
     static fromPoint(p={}) { return new DOMPoint(p.x,p.y,p.z,p.w); }
   };
 }
-if (typeof DOMMatrix === 'undefined') {
-  globalThis.DOMMatrix = class DOMMatrix {
-    constructor() { this.a=1;this.b=0;this.c=0;this.d=1;this.e=0;this.f=0;this.is2D=true;this.isIdentity=true; }
-    static fromMatrix() { return new DOMMatrix(); }
-    static fromFloat32Array() { return new DOMMatrix(); }
-    static fromFloat64Array() { return new DOMMatrix(); }
-    multiply() { return new DOMMatrix(); }
-    inverse() { return new DOMMatrix(); }
-    translate() { return new DOMMatrix(); }
-    scale() { return new DOMMatrix(); }
-    rotate() { return new DOMMatrix(); }
-    transformPoint(p) { return new DOMPoint(p?.x||0,p?.y||0); }
-  };
-}
+/* DOM_MATRIX */
 
 if (typeof Image === 'undefined') {
   // In a real browser `new Image()` is `document.createElement('img')`, i.e. a
@@ -21510,6 +21500,7 @@ if (typeof Response !== 'undefined' && Response.prototype && !Response.prototype
     'ResizeObserver',
     'PerformanceObserver',
     'FileReader',
+    'DOMMatrix',
   ];
   for (var i = 0; i < INTERFACES.length; i++) {
     var ctor;

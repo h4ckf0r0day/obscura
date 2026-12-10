@@ -2121,6 +2121,7 @@ dependencies = [
  "anyhow",
  "base64",
  "cbc",
+ "cssparser",
  "ctr",
  "data-url",
  "deno_core",
