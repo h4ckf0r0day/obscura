@@ -16,7 +16,8 @@ pub struct BrowserContext {
     pub user_agent: String,
     /// The UA the caller set explicitly (`--user-agent`), or `None` when the
     /// profile default was resolved. Stealth mode uses it for the wire UA and
-    /// navigator.userAgent; `None` keeps the stealth defaults.
+    /// navigator.userAgent; `None` keeps the stealth defaults. When it names
+    /// another OS than the profile, the reported platform follows it.
     pub user_agent_override: Option<String>,
     pub platform: String,
     pub ua_platform: String,
@@ -186,11 +187,20 @@ impl BrowserContext {
             client.block_trackers = true;
         }
         let profile = crate::profiles::select_profile();
+        // An explicit User-Agent for another OS reports that OS's platform; one
+        // for the profile's own OS keeps the profile, including a pinned one.
+        let platform_profile = match user_agent
+            .as_deref()
+            .and_then(crate::profiles::profile_for_user_agent)
+        {
+            Some(matched) if matched.ua_platform != profile.ua_platform => matched,
+            _ => profile,
+        };
         let user_agent_override = user_agent.clone();
         let resolved_ua = user_agent.unwrap_or_else(|| profile.user_agent.to_string());
-        let platform = profile.platform.to_string();
-        let ua_platform = profile.ua_platform.to_string();
-        let ua_platform_version = profile.ua_platform_version.to_string();
+        let platform = platform_profile.platform.to_string();
+        let ua_platform = platform_profile.ua_platform.to_string();
+        let ua_platform_version = platform_profile.ua_platform_version.to_string();
         // Sync the http client's UA at construction so navigation requests pick it
         // up before any async setup runs. The lock has no other holders here, so
         // try_write always succeeds; we fall back silently if it ever fails.
@@ -408,6 +418,30 @@ mod tests {
         let client_ua = ctx.http_client.user_agent.read().await.clone();
         assert!(client_ua.contains("Chrome"));
         assert_eq!(ctx.user_agent, client_ua);
+    }
+
+    #[test]
+    fn explicit_user_agent_for_another_os_decides_the_reported_platform() {
+        let mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36";
+        let windows = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36";
+        let platform = |profile: &str, user_agent: &str| {
+            std::env::set_var("OBSCURA_PROFILE", profile);
+            let ctx = BrowserContext::with_full_options(
+                "test".to_string(),
+                None,
+                false,
+                Some(user_agent.to_string()),
+            );
+            [ctx.platform, ctx.ua_platform, ctx.ua_platform_version]
+        };
+        // Profile 0 is Windows and profile 4 is macOS 13.6.7. A User-Agent for
+        // the other OS takes that OS's newest profile; one for the same OS, or
+        // for no OS in the pool, keeps the selected profile.
+        assert_eq!(platform("0", mac), ["MacIntel", "macOS", "14.6.0"]);
+        assert_eq!(platform("0", windows), ["Win32", "Windows", "10.0.0"]);
+        assert_eq!(platform("4", windows), ["Win32", "Windows", "15.0.0"]);
+        assert_eq!(platform("4", mac), ["MacIntel", "macOS", "13.6.7"]);
+        assert_eq!(platform("4", "Custom-UA/1.0"), ["MacIntel", "macOS", "13.6.7"]);
     }
 
     #[tokio::test(flavor = "current_thread")]
