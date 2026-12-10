@@ -375,6 +375,9 @@ pub(crate) fn partition_declarations(css: &str) -> (String, String) {
                 is_important = true;
             }
         }
+        if is_invalid_color_declaration(name.trim(), value) {
+            continue;
+        }
         let out = if is_important {
             &mut important
         } else {
@@ -386,6 +389,40 @@ pub(crate) fn partition_declarations(css: &str) -> (String, String) {
         out.push(';');
     }
     (normal, important)
+}
+
+/// Whether a color declaration is invalid at parse time and must be dropped
+/// before the cascade, as browsers do. Applying it instead reset the color to
+/// inherited (or the background to transparent) and let `color:notset
+/// !important` beat a valid rule. Only plain keywords and hex values are
+/// judged here: a value with a function may be a color syntax the renderer
+/// does not parse yet, and `var()` is checked after substitution. Keywords
+/// that are valid but not parsed to RGBA (`currentcolor`, system colors,
+/// vendor keywords such as `-webkit-link`) are kept.
+fn is_invalid_color_declaration(name: &str, value: &str) -> bool {
+    // CSS-wide keywords, `currentcolor`, and the CSS Color 4 system colors,
+    // including the deprecated ones browsers still accept.
+    const VALID_KEYWORDS: &[&str] = &[
+        "initial", "inherit", "unset", "revert", "revert-layer", "currentcolor",
+        "accentcolor", "accentcolortext", "activetext", "buttonborder", "buttonface",
+        "buttontext", "canvas", "canvastext", "field", "fieldtext", "graytext", "highlight",
+        "highlighttext", "linktext", "mark", "marktext", "selecteditem", "selecteditemtext",
+        "visitedtext", "activeborder", "activecaption", "appworkspace", "background",
+        "buttonhighlight", "buttonshadow", "captiontext", "inactiveborder", "inactivecaption",
+        "inactivecaptiontext", "infobackground", "infotext", "menu", "menutext", "scrollbar",
+        "threeddarkshadow", "threedface", "threedhighlight", "threedlightshadow",
+        "threedshadow", "window", "windowframe", "windowtext",
+    ];
+    let is_color_property = ["color", "background-color", "-webkit-text-fill-color"]
+        .iter()
+        .any(|property| name.eq_ignore_ascii_case(property));
+    if !is_color_property || value.contains('(') || value.starts_with('-') {
+        return false;
+    }
+    let keyword = VALID_KEYWORDS
+        .iter()
+        .any(|keyword| value.eq_ignore_ascii_case(keyword));
+    !keyword && parse_color(value).is_none()
 }
 
 /// Apply only `color-scheme` from a declaration list. The stylesheet cascade
@@ -11097,6 +11134,36 @@ mod tests {
             laid.rects[&form].width, 465.0,
             "435px content max-width plus 15px padding on both sides"
         );
+    }
+
+    #[test]
+    fn invalid_color_declarations_are_dropped_before_the_cascade() {
+        use obscura_dom::tree_sink::parse_html;
+
+        let tree = parse_html(
+            r#"<style>
+                body { color: rgb(34, 34, 34) }
+                .nav a { color: rgb(21, 39, 63); background-color: rgb(0, 128, 0) }
+                .nav a.important { color: notset !important; background-color: notset !important }
+                .nav a.normal { color: bogus; background-color: #12345 }
+                .nav a.keyword { color: currentcolor; background-color: Canvas }
+            </style>
+            <div class="nav">
+              <a id="important" class="important">a</a>
+              <a id="normal" class="normal">b</a>
+              <a id="keyword" class="keyword">c</a>
+            </div>"#,
+        );
+        let laid = crate::dom::layout_dom(&tree, (800.0, 600.0));
+        let style = |id: &str| &laid.styles[&tree.get_element_by_id(id).unwrap()];
+
+        for id in ["important", "normal"] {
+            assert_eq!(style(id).color, Some([21, 39, 63, 255]), "{id}");
+            assert_eq!(style(id).background_color, Some([0, 128, 0, 255]), "{id}");
+        }
+        // Valid keywords the color parser does not resolve still win.
+        assert_eq!(style("keyword").color, Some([34, 34, 34, 255]));
+        assert_ne!(style("keyword").background_color, Some([0, 128, 0, 255]));
     }
 
     #[test]
