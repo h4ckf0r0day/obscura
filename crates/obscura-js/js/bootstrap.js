@@ -13993,21 +13993,39 @@ globalThis.atob = globalThis.atob || ((s) => {
         "SecurityError"
       );
     }
-    // Same-origin restriction (HTML spec): pushState/replaceState may only
-    // rewrite the URL within the document's origin. Without this a page could
-    // spoof its own URL to a cross-origin or file:// value, which the host then
-    // adopts as page.url via sync_virtual_url (#1055). Opaque-origin documents
-    // (about:blank, file:) have no comparable origin, so they are left as-is.
+    // HTML Living Standard "can have its URL rewritten": match scheme,
+    // userinfo, host, and port; allow path/query changes only for http(s),
+    // query/fragment changes for file:, and fragment-only changes for opaque
+    // schemes (data:, about:, blob:).
     let baseUrl = null;
     try { baseUrl = new URL(base); } catch (e) {}
-    if (baseUrl && baseUrl.origin && baseUrl.origin !== "null" && target.origin !== baseUrl.origin) {
+    const sameBaseParts = baseUrl
+      && baseUrl.protocol === target.protocol
+      && baseUrl.username === target.username
+      && baseUrl.password === target.password
+      && baseUrl.host === target.host;
+    const canRewrite = sameBaseParts && (
+      target.protocol === "http:" || target.protocol === "https:"
+        ? true
+        : target.protocol === "file:"
+          ? baseUrl.pathname === target.pathname
+          // URL.search hides the difference between an empty and an absent query.
+          : baseUrl.href.split("#", 1)[0] === target.href.split("#", 1)[0]
+    );
+    if (!canRewrite) {
       throw new DOMException(
         "Failed to execute '" + method + "' on 'History': A history state object with URL '" +
-          target.href + "' cannot be created in a document with origin '" + baseUrl.origin + "'.",
+          target.href + "' cannot be created in a document with origin '" +
+          (baseUrl ? baseUrl.origin : "null") + "'.",
         "SecurityError"
       );
     }
     return target.href;
+  };
+  const ensureInitialUrlCaptured = () => {
+    if (stack[0].url === undefined) {
+      stack[0].url = _domParse("document_url") || "about:blank";
+    }
   };
   const applyVirtual = (action) => {
     const entry = stack[idx];
@@ -14030,6 +14048,7 @@ globalThis.atob = globalThis.atob || ((s) => {
     value: (url, replace) => {
       const prevUrl = __currentUrl();
       if (prevUrl === url) return;
+      ensureInitialUrlCaptured();
       if (replace) {
         stack[idx] = {state: null, url};
       } else {
@@ -14078,6 +14097,7 @@ globalThis.atob = globalThis.atob || ((s) => {
     pushState(state, _title, url) {
       const prevUrl = __currentUrl();
       const resolved = resolveHistoryUrl(url, 'pushState');
+      ensureInitialUrlCaptured();
       // Truncate forward entries (real Chrome drops the forward stack on a
       // new push) then append + advance.
       stack.length = idx + 1;
@@ -14090,6 +14110,7 @@ globalThis.atob = globalThis.atob || ((s) => {
     replaceState(state, _title, url) {
       const prevUrl = __currentUrl();
       const resolved = resolveHistoryUrl(url, 'replaceState');
+      ensureInitialUrlCaptured();
       stack[idx] = {state: state ?? null, url: resolved};
       applyVirtual('replace');
       fireHashChangeIfNeeded(prevUrl);
@@ -14128,6 +14149,7 @@ globalThis.atob = globalThis.atob || ((s) => {
     value: Object.freeze({
       take() {
         if (!dirty) return null;
+        ensureInitialUrlCaptured();
         const urls = setPrototypeOf([], null);
         const first = changedEnd ? changedStart : syncedLength;
         for (let i = first; i < changedEnd; i++) urls[i - first] = stack[i].url ?? _domParse('document_url');

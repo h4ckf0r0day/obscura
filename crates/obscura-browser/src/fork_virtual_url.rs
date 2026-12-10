@@ -17,6 +17,24 @@ use obscura_js::runtime::HistoryUpdate;
 
 use crate::page::Page;
 
+/// HTML Living Standard "can have its URL rewritten":
+/// https://html.spec.whatwg.org/multipage/nav-history-apis.html#can-have-its-url-rewritten
+pub(crate) fn can_rewrite_document_url(current: &Url, target: &Url) -> bool {
+    if current.scheme() != target.scheme()
+        || current.username() != target.username()
+        || current.password() != target.password()
+        || current.host() != target.host()
+        || current.port_or_known_default() != target.port_or_known_default()
+    {
+        return false;
+    }
+    match target.scheme() {
+        "http" | "https" => true,
+        "file" => current.path() == target.path(),
+        _ => current.path() == target.path() && current.query() == target.query(),
+    }
+}
+
 impl Page {
     /// Adopt a URL the page routed to itself, without fetching anything.
     ///
@@ -50,18 +68,33 @@ impl Page {
         let Ok(parsed) = Url::parse(virtual_url) else {
             return false;
         };
-        // page.url keys the file:// sub-resource gate (#1069).
-        if crate::page::cross_scheme_to_file(&self.url_string(), virtual_url) {
+        let Some(current) = self.url.as_ref() else {
+            return false;
+        };
+        // Enforce HTML "can have its URL rewritten" so opaque-origin documents
+        // (data:, about:blank, file:) or cross-scheme URLs (blob: -> https:)
+        // cannot escalate Page.url or ObscuraState.url into another origin.
+        if !can_rewrite_document_url(current, &parsed) {
             return false;
         }
-        let changed = self.url.as_ref() != Some(&parsed);
+        let changed = current != &parsed;
         if matches!(&value, HistoryUpdate::Entries { .. }) {
-            self.apply_history_update(value);
+            if !self.apply_history_update(value) {
+                return false;
+            }
             self.url = Some(parsed);
+            let url = self.url_string();
+            if let Some(js) = &self.js {
+                js.set_url(&url);
+            }
             self.sync_js_session_history();
         } else if changed {
             self.url = Some(parsed);
-            self.push_same_document_history(self.url_string());
+            let url = self.url_string();
+            if let Some(js) = &self.js {
+                js.set_url(&url);
+            }
+            self.push_same_document_history(url);
         }
         changed
     }
