@@ -4,6 +4,8 @@ pub use document_progress::{DocumentInterruption, DocumentProgress, DocumentRequ
 pub mod cookies;
 pub mod encoding;
 pub mod interceptor;
+pub mod proxy_pool;
+pub use proxy_pool::{ProxyPool, ProxyPoolError};
 pub mod robots;
 pub mod blocklist;
 #[cfg(feature = "stealth")]
