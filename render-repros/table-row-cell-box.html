@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  table { border-spacing: 0; font: 14px/16px Arial; }
+  td { padding: 8px; }
+  tr + tr { background: #dce8f8; }
+  .collapse { border-collapse: collapse; }
+  .thin td { border-bottom: 1px solid #222; }
+  .thick td { border-bottom: 4px solid #222; }
+  .box td { border: 2px solid #222; }
+  .small { font: 10px/11px Arial; }
+</style>
+<table class="thin"><tr><td>A</td></tr><tr><td>B</td></tr></table>
+<table class="collapse thin"><tr><td>A</td></tr><tr><td>B</td></tr></table>
+<table class="collapse thick"><tr><td>A</td></tr><tr><td>B</td></tr></table>
+<table class="collapse box"><tr><td>A</td></tr><tr><td>B</td></tr></table>
+<table class="thin">
+  <tr><td><span>A</span><div class="small">Small line</div></td></tr>
+  <tr><td>B<div class="small">Small line</div></td></tr>
+  <tr><td><div>C</div><div class="small">Small line</div></td></tr>
+</table>
