@@ -29336,6 +29336,49 @@ mod tests {
         );
     }
 
+    /// App bootstraps call navigator.serviceWorker.getRegistration() to decide
+    /// whether to unregister a stale worker. The method was missing, so the
+    /// call threw "getRegistration is not a function" and aborted startup.
+    #[tokio::test(flavor = "current_thread")]
+    async fn service_worker_get_registration_matches_chrome() {
+        let mut rt = setup_runtime("<div></div>");
+        let result = rt
+            .evaluate_for_cdp(
+                r#"(async () => {
+                    const sw = navigator.serviceWorker;
+                    const outcome = async (promise) => {
+                        try { return ['ok', String(await promise)]; }
+                        catch (e) { return ['err', e.name]; }
+                    };
+                    return [
+                        typeof sw.getRegistration,
+                        sw.getRegistration.length,
+                        String(sw.getRegistration).includes('[native code]'),
+                        await outcome(sw.getRegistration()),
+                        await outcome(sw.getRegistration('/scope/')),
+                        await outcome(sw.getRegistration('http://example.com/other')),
+                        await outcome(sw.getRegistration('https://other.example/')),
+                        await outcome(sw.getRegistration('http://[')),
+                        typeof ServiceWorkerContainer.prototype.getRegistration,
+                    ];
+                })()"#,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(!result.thrown);
+        assert_eq!(
+            result.value.unwrap(),
+            serde_json::json!([
+                "function", 0, true,
+                ["ok", "undefined"], ["ok", "undefined"], ["ok", "undefined"],
+                ["err", "SecurityError"], ["err", "TypeError"],
+                "function"
+            ])
+        );
+    }
+
     #[test]
     fn text_codec_streams_expose_browser_shape() {
         let mut rt = setup_runtime("<div></div>");
