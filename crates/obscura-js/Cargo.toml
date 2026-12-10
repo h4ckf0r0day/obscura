@@ -39,6 +39,7 @@ anyhow = { workspace = true }
 reqwest = { workspace = true }
 html5ever = { workspace = true }
 deno_error = "0.7"
+futures-util = "0.3"
 base64 = { workspace = true }
 data-url = "0.3"
 sha1 = "0.10"
@@ -59,3 +60,7 @@ obscura-render = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 obscura-webgl = { path = "../obscura-webgl", optional = true }
+
+[dev-dependencies]
+# Local WebSocket server for websocket_tests.rs.
+tokio-tungstenite = { workspace = true }
