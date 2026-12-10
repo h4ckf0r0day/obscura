@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{error, info, warn};
 
 use crate::dispatch::{self, CdpContext};
+use obscura_net::StealthPlatform;
 
 // PR #36 comment 4341743194: the deferral queue in `process_with_interception`
 // must be bounded so a stalled navigation cannot OOM the process. When the cap
@@ -401,6 +402,28 @@ pub async fn start_with_serve_options_limit_and_ready_file(
     max_connections: usize,
     ready_file: Option<&Path>,
 ) -> anyhow::Result<()> {
+    start_with_serve_options_and_platform(
+        port, host, proxy, stealth, user_agent, allow_file_access, storage_dir,
+        allow_private_network, max_connections, StealthPlatform::default(), ready_file,
+    )
+    .await
+}
+
+/// Full serve entry point with an explicit stealth OS family.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_with_serve_options_and_platform(
+    port: u16,
+    host: &str,
+    proxy: Option<String>,
+    stealth: bool,
+    user_agent: Option<String>,
+    allow_file_access: bool,
+    storage_dir: Option<std::path::PathBuf>,
+    allow_private_network: bool,
+    max_connections: usize,
+    platform: StealthPlatform,
+    ready_file: Option<&Path>,
+) -> anyhow::Result<()> {
     let ip: std::net::IpAddr = host
         .parse()
         .map_err(|e| anyhow::anyhow!("invalid --host '{}': {}", host, e))?;
@@ -476,6 +499,7 @@ pub async fn start_with_serve_options_limit_and_ready_file(
         "default".to_string(), proxy, stealth, user_agent, storage_dir, allow_private_network,
     );
     bctx.set_allow_file_access(allow_file_access);
+    bctx.stealth_platform = platform;
     let shared_ctx = Arc::new(bctx);
     let accept_user_agent = crate::domains::browser::user_agent(&shared_ctx).to_string();
     if let Some(path) = ready_file {

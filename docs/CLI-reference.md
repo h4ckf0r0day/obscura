@@ -1,7 +1,8 @@
 ## `obscura`
 
-`--verbose`, `--proxy`, `--stealth`, `--obey-robots`, `--user-agent`, and
-`--allow-private-network` work before or after a subcommand. `--obey-robots`
+`--verbose`, `--proxy`, `--stealth`, `--platform`, `--obey-robots`,
+`--user-agent`, and `--allow-private-network` work before or after a
+subcommand. `--obey-robots`
 applies to `fetch` and `scrape`. Pass `--port` after `serve`, `webdriver`, or `mcp`; the
 top-level port selects CDP when no subcommand is given.
 
@@ -16,14 +17,25 @@ subcommand.
 -p, --port <PORT>            CDP port (default 9222)
     --proxy <URL>            HTTP or SOCKS5 proxy
     --stealth                Consistent browser fingerprint + tracker blocking
+    --platform <PLATFORM>    Stealth identity OS: windows, macos, linux, or host
+                             (default: windows)
     --obey-robots            Respect robots.txt
     --user-agent <UA>        Override the User-Agent
     --storage-dir <DIR>      Persistent cookies and localStorage
+    --identity <NAME>        Use a saved identity (global)
     --allow-private-network  Permit loopback / RFC1918 / link-local
     --v8-flags <FLAGS>       Raw V8 flags, applied at startup
 -h, --help                   Help
 -V, --version                Version
 ```
+
+`--platform` picks the OS family the `--stealth` identity claims: User-Agent,
+client hints, HTTP/2 fingerprint, and `navigator` all agree on it. It applies
+to `fetch`, `serve`, `scrape`, `mcp`, and the bare CDP command. The default is
+Windows, the identity `--stealth` has always used; `host` picks the OS family
+the binary runs on (the identity is always x86_64). A `--user-agent` override controls
+the UA and the OS exposed in client hints and `navigator`, not the transport profile.
+In non-stealth builds the flag is accepted but inert.
 
 ## `obscura fetch <URL>`
 
@@ -147,7 +159,7 @@ Run a JS expression across many URLs in parallel.
 -v, --verbose                Enable debug logging
 ```
 
-`--stealth`, `--proxy`, and `--allow-private-network` are global flags: they work before or after any subcommand, so each worker in a `scrape` run inherits stealth too.
+`--stealth`, `--platform`, `--proxy`, and `--allow-private-network` are global flags: they work before or after any subcommand, so each worker in a `scrape` run inherits stealth and its platform too.
 
 `scrape` takes URLs as arguments and does not read them from stdin. To scrape
 a URL list file, pass it through `xargs`:
@@ -184,6 +196,24 @@ other tools remain available; it is not an access-control setting.
 
 Render-enabled builds add `browser_screenshot` and `browser_pdf` to the MCP
 tool list. Streaming screencasts are available through CDP rather than MCP.
+
+## `obscura identity`
+
+Manage named identities. See [Manage identities](Manage-identities.md).
+
+```
+add <NAME>                   Create an identity (--force replaces its settings)
+    --profile <N>            Browser profile index
+    --timezone <TZ>          IANA timezone
+    --geolocation <LAT,LON>  navigator.geolocation coordinates
+    --storage-dir <DIR>      Storage location (default <identity>/storage)
+    --fingerprint-seed <N>   Persist randomized JavaScript fingerprint values
+                             Also takes the global --proxy, --user-agent, --stealth
+list                         List identities
+show <NAME>                  Print settings and paths, literal password masked
+remove <NAME>                Delete an identity and its default storage
+profiles                     List built-in browser profiles
+```
 
 ## Worker navigation responses
 

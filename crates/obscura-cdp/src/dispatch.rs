@@ -1603,6 +1603,25 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "stealth")]
+    #[tokio::test]
+    async fn get_version_reports_the_stealth_platform_user_agent() {
+        let mut bctx = BrowserContext::with_options("default".into(), None, true);
+        bctx.stealth_platform = obscura_net::StealthPlatform::Windows;
+        let mut ctx = CdpContext::new_with_shared_context(Arc::new(bctx));
+        let req = CdpRequest {
+            id: 1,
+            method: "Browser.getVersion".into(),
+            params: json!({}),
+            session_id: None,
+        };
+        let resp = dispatch(&req, &mut ctx).await;
+        assert_eq!(
+            resp.result.unwrap()["userAgent"],
+            obscura_net::StealthPlatform::Windows.user_agent()
+        );
+    }
+
     #[tokio::test]
     async fn send_message_to_target_rejects_invalid_message() {
         let mut ctx = CdpContext::new();
