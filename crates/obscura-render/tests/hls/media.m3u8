@@ -1,0 +1,9 @@
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:1
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:1.0,
+playlist0.m4s
+#EXTINF:1.0,
+playlist1.m4s
+#EXT-X-ENDLIST

@@ -5,6 +5,10 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(obscura_external_bootstrap)");
     println!("cargo:rerun-if-changed=js/bootstrap.js");
     println!("cargo:rerun-if-changed=js/indexed_db.js");
+    println!("cargo:rerun-if-changed=js/video.js");
+    println!("cargo:rerun-if-changed=js/hls.js");
+    println!("cargo:rerun-if-changed=js/media_source.js");
+    println!("cargo:rerun-if-changed=js/mp4_timeline.js");
     println!("cargo:rerun-if-changed=build.rs");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
@@ -26,7 +30,11 @@ fn main() {
     let native_webgl = native_webgl.replace("/* NATIVE_FUNCTION_INTRINSIC */", "");
     let bootstrap_source = include_str!("js/bootstrap.js")
         .replace("/* INDEXED_DB */", include_str!("js/indexed_db.js"))
-        .replace("/* NATIVE_WEBGL */", &native_webgl);
+        .replace("/* NATIVE_WEBGL */", &native_webgl)
+        .replace("/* VIDEO */", include_str!("js/video.js"))
+        .replace("/* MEDIA SOURCE */", include_str!("js/media_source.js"))
+        .replace("/* MP4 TIMELINE */", include_str!("js/mp4_timeline.js"))
+        .replace("/* HLS */", include_str!("js/hls.js"));
     let bootstrap_js = bootstrap_source.as_str();
 
     if is_cross {

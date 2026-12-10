@@ -5514,8 +5514,13 @@ fn paint_laid_dom_scrolled(
             }
         }
 
-        if box_on_surface && name.local.as_ref() == "canvas" {
-            if let Some(surface) = canvas_surfaces.surface(nid) {
+        let media_surface = match name.local.as_ref() {
+            "canvas" => canvas_surfaces.surface(nid),
+            "video" if cfg!(feature = "video") => canvas_surfaces.surface(nid),
+            _ => None,
+        };
+        if box_on_surface {
+            if let Some(surface) = media_surface {
                 // A canvas bitmap is replaced content: CSS sizing and
                 // object-fit operate on the content box, never the padding or
                 // border box. Keep padding available for the element's own
@@ -5551,7 +5556,7 @@ fn paint_laid_dom_scrolled(
         }
         paint_css_outline(&mut pixmap, &rect, style, element_clip_mask, raster_scale);
 
-        if box_on_surface && matches!(name.local.as_ref(), "img" | "video") {
+        if box_on_surface && media_surface.is_none() && matches!(name.local.as_ref(), "img" | "video") {
             if let Some(source) = selected_images.get(&nid) {
                 // `visible_rect` is the border box already intersected with the
                 // ancestor overflow clip: the raster must not paint past it (a

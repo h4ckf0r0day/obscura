@@ -4612,6 +4612,9 @@ class Element extends Node {
     const customOldValue = _customElementObserves(this, n) ? this.getAttribute(n) : undefined;
     const value = String(v);
     _dom("set_attribute", this._nid, n + "\0" + value);
+    if (n === 'src' && this.localName === 'video' && this instanceof HTMLVideoElement) {
+      HTMLVideoElement.prototype.load.call(this);
+    }
     if (detailsWasOpen !== null) _queueDetailsToggle(this, detailsWasOpen);
     if (n === "src" && this.localName === "iframe" && !this.hasAttribute('srcdoc')) {
       if (value && value !== "about:blank") this._loadIframeSrc(value);
@@ -4682,6 +4685,9 @@ class Element extends Node {
     const customOldValue = _customElementObserves(this, n) ? this.getAttribute(n) : null;
     const handlerWasPresent = n.startsWith('on') && this.hasAttribute(n);
     _dom("remove_attribute", this._nid, n);
+    if (n === 'src' && this.localName === 'video' && this instanceof HTMLVideoElement) {
+      HTMLVideoElement.prototype.load.call(this);
+    }
     if (detailsWasOpen !== null) _queueDetailsToggle(this, detailsWasOpen);
     if (observedOldValue !== null) _queueAttributeMutationRecord(this, n, null, observedOldValue);
     if (this._nullNamespaceAttrs instanceof Map) {
@@ -7987,6 +7993,9 @@ _markNative(HTMLImageElement.prototype.decode);
 // Report only capabilities backed by a real decoder. Poster rendering is an
 // image operation and does not make any audio/video container playable.
 class HTMLMediaElement extends Element {
+  #volume = 1;
+  #muted;
+
   static NETWORK_EMPTY = 0;
   static NETWORK_IDLE = 1;
   static NETWORK_LOADING = 2;
@@ -8023,10 +8032,23 @@ class HTMLMediaElement extends Element {
   get currentTime() { return 0; }
   set currentTime(v) {}
   get duration() { return NaN; }
-  get volume() { return 1; }
-  set volume(v) {}
-  get muted() { return false; }
-  set muted(v) {}
+  get volume() { return this.#volume; }
+  set volume(value) {
+    const volume = +value;
+    if (!Number.isFinite(volume)) throw new TypeError('Volume must be finite');
+    if (volume < 0 || volume > 1) throw new DOMException('Volume must be between 0 and 1', 'IndexSizeError');
+    if (volume === this.#volume) return;
+    this.#volume = volume;
+    this.dispatchEvent(new Event('volumechange'));
+  }
+  get muted() { return this.#muted ?? this.defaultMuted; }
+  set muted(value) {
+    const changed = this.muted !== Boolean(value);
+    this.#muted = Boolean(value);
+    if (changed) this.dispatchEvent(new Event('volumechange'));
+  }
+  get defaultMuted() { return this.hasAttribute('muted'); }
+  set defaultMuted(value) { this.toggleAttribute('muted', Boolean(value)); }
   get src() {
     const raw = this.getAttribute("src");
     if (!raw) return "";
@@ -8048,17 +8070,8 @@ _markNative(HTMLMediaElement.prototype.canPlayType);
 _markNative(HTMLMediaElement.prototype.play);
 _markNative(HTMLMediaElement.prototype.load);
 _markNative(HTMLMediaElement.prototype.pause);
-class HTMLVideoElement extends HTMLMediaElement {
-  get poster() {
-    const raw = this.getAttribute("poster");
-    if (!raw) return "";
-    try { return new URL(raw, this.baseURI || globalThis.location?.href || "about:blank").href; }
-    catch (_error) { return raw; }
-  }
-  set poster(value) { this.setAttribute("poster", value); }
-  get videoWidth() { return 0; }
-  get videoHeight() { return 0; }
-}
+/* MEDIA SOURCE */
+/* VIDEO */
 class HTMLAudioElement extends HTMLMediaElement {}
 class HTMLTrackElement extends Element {
   static NONE = 0;
@@ -8481,6 +8494,13 @@ function _isWindowReflectingBodyElement(element) {
 }
 
 globalThis.Window = globalThis.Window || function Window() {};
+Object.setPrototypeOf(globalThis.Window.prototype, Object.getPrototypeOf(globalThis));
+for (const name of ["addEventListener", "removeEventListener", "dispatchEvent"]) {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
+  Object.defineProperty(globalThis.Window.prototype, name, descriptor);
+  delete globalThis[name];
+}
+Object.setPrototypeOf(globalThis, globalThis.Window.prototype);
 Object.defineProperty(globalThis.Window, Symbol.hasInstance, {
   value(obj) { return obj === globalThis || (obj && obj.window === obj); },
   configurable: true,
@@ -18850,7 +18870,8 @@ URL.createObjectURL = function(blob) {
   const isBlob = blob != null && typeof blob === 'object' &&
     (blob._bytes !== undefined ||
      (typeof Blob === 'function' && blob instanceof Blob));
-  if (!isBlob) {
+  const isMediaSource = _mediaSourceSlots.has(blob);
+  if (!isBlob && !isMediaSource) {
     throw new TypeError("Failed to execute 'createObjectURL' on 'URL': parameter 1 is not of type 'Blob'.");
   }
   {
@@ -18866,6 +18887,10 @@ URL.createObjectURL = function(blob) {
           return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
         });
     const id = 'blob:' + origin + '/' + uuid;
+    if (isMediaSource) {
+      _mediaSourceUrls.set(id, blob);
+      return id;
+    }
     // Store synchronously so a Worker built from the blob URL in the same
     // tick sees its source. Blob-URL Worker construction is synchronous in
     // real browsers; the previous async blob.text().then() store raced the
@@ -18886,6 +18911,7 @@ URL.createObjectURL = function(blob) {
   }
 };
 URL.revokeObjectURL = function(url) {
+  _mediaSourceUrls.delete(String(url));
   delete globalThis.__blobStore[url];
 };
 
@@ -20783,6 +20809,7 @@ globalThis.__obscura_init_frames = function() {
 };
 
 globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
+  _installMediaSource();
   // The host sets __obscura_frameId on a frame realm before calling this.
   _realmFrameId = globalThis.__obscura_frameId >>> 0;
   _realmContextId = __obscuraCore.ops.op_frame_context(_realmFrameId);

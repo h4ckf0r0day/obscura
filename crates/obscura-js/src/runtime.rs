@@ -6302,7 +6302,11 @@ mod tests {
         let native_webgl = native_webgl.replace("/* NATIVE_FUNCTION_INTRINSIC */", "");
         let source = include_str!("../js/bootstrap.js")
             .replace("/* INDEXED_DB */", include_str!("../js/indexed_db.js"))
-            .replace("/* NATIVE_WEBGL */", &native_webgl);
+            .replace("/* NATIVE_WEBGL */", &native_webgl)
+            .replace("/* VIDEO */", include_str!("../js/video.js"))
+            .replace("/* MEDIA SOURCE */", include_str!("../js/media_source.js"))
+            .replace("/* MP4 TIMELINE */", include_str!("../js/mp4_timeline.js"))
+            .replace("/* HLS */", include_str!("../js/hls.js"));
         assert!(source.is_ascii(), "use Unicode escapes in bootstrap literals so source can be shared");
         if cfg!(obscura_external_bootstrap) {
             assert_eq!(super::SNAPSHOT.windows(source.len())
@@ -29662,7 +29666,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_media_capabilities_and_readiness_are_honest() {
+    fn media_capabilities_and_initial_readiness_match_the_build() {
         let mut rt = setup_runtime(
             r#"<video id="media" src="https://example.test/movie.mp4"
                 poster="https://example.test/poster.png"></video>"#,
@@ -29688,8 +29692,8 @@ mod tests {
         assert_eq!(
             result,
             serde_json::json!([
-                "",
-                "",
+                if cfg!(feature = "mp4") { "maybe" } else { "" },
+                if cfg!(feature = "video") { "maybe" } else { "" },
                 0,
                 0,
                 0,
