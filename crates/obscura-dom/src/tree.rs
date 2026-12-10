@@ -331,6 +331,7 @@ pub(crate) struct DomTreeInner {
     /// into a shadow tree by accident.
     shadow_roots: HashMap<NodeId, ShadowRoot>,
     shadow_roots_by_host: HashMap<NodeId, NodeId>,
+    shadow_root_generation: u64,
     /// Full-document HTML parsing enables declarative shadow roots. Fragment
     /// parsing (including innerHTML) deliberately leaves this false.
     pub(crate) allow_declarative_shadow_roots: bool,
@@ -373,6 +374,7 @@ impl DomTree {
                 focused: None,
                 shadow_roots: HashMap::new(),
                 shadow_roots_by_host: HashMap::new(),
+                shadow_root_generation: 0,
                 allow_declarative_shadow_roots: false,
                 quirks: false,
             }),
@@ -745,6 +747,7 @@ impl DomTree {
         };
         inner.shadow_roots.insert(root, info);
         inner.shadow_roots_by_host.insert(host, root);
+        inner.shadow_root_generation = inner.shadow_root_generation.wrapping_add(1);
         let connected = inner
             .nodes
             .get(host.index())
@@ -763,6 +766,11 @@ impl DomTree {
     /// Whether any native shadow roots exist, including detached roots.
     pub fn has_shadow_roots(&self) -> bool {
         !self.inner.borrow().shadow_roots.is_empty()
+    }
+
+    /// Monotonic generation bumped whenever a shadow root is attached or freed.
+    pub fn shadow_root_generation(&self) -> u64 {
+        self.inner.borrow().shadow_root_generation
     }
 
     pub fn shadow_root_info(&self, root: NodeId) -> Option<ShadowRoot> {
@@ -1368,9 +1376,11 @@ impl DomTree {
                 if inner.shadow_roots_by_host.get(&root.host) == Some(&id) {
                     inner.shadow_roots_by_host.remove(&root.host);
                 }
+                inner.shadow_root_generation = inner.shadow_root_generation.wrapping_add(1);
             }
             if let Some(root_id) = inner.shadow_roots_by_host.remove(&id) {
                 inner.shadow_roots.remove(&root_id);
+                inner.shadow_root_generation = inner.shadow_root_generation.wrapping_add(1);
             }
         }
 
