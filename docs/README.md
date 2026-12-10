@@ -31,6 +31,7 @@ the wreq/BoringSSL transport and browser-identity protections.
 - [Watch agent sessions live](Watch-agent-sessions-live.md)
 - [Use as a Rust library](Use-as-a-Rust-library.md)
 - [Persist cookies and storage](Persist-cookies-and-storage.md)
+- [Manage identities](Manage-identities.md)
 - [Intercept and modify requests](Intercept-and-modify-requests.md)
 - [Run in production at scale](Run-in-production-at-scale.md)
 

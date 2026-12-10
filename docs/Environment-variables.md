@@ -217,7 +217,10 @@ OBSCURA_GEOLOCATION="40.7128,-74.0060" obscura serve
 
 ### `OBSCURA_PROFILE`
 
-Pin a specific browser profile from the built-in pool by index (`0`-based). Each profile keeps `navigator.platform`, `userAgentData`, and the UA string internally consistent. Without it a single stable profile is used.
+Pin a specific browser profile from the built-in pool by index (`0`-based).
+Each profile keeps `navigator.platform`, `userAgentData`, and the UA string
+internally consistent. The stealth HTTP transport uses its own profile.
+Neither profile selection pins randomized JavaScript fingerprint values.
 
 ```bash
 OBSCURA_PROFILE=2 obscura serve
@@ -229,6 +232,33 @@ Opt into picking a random profile per browser context instead of the stable defa
 
 ```bash
 OBSCURA_ROTATE_PROFILE=1 obscura serve
+```
+
+### `OBSCURA_FINGERPRINT_SEED`
+
+Set a process-wide seed for Obscura's randomized JavaScript fingerprint
+values. Use a decimal integer from `0` to `4294967295`. With the same seed,
+Obscura build and identity settings, seeded values are reproducible across
+navigations, pages, frames, workers, CDP connections, and restarts. This works
+with or without `--stealth` and does not require `--storage-dir`.
+
+Unset keeps per-document randomization. Invalid values log a warning and are
+ignored. The seed does not select a UA or TLS profile, change network settings,
+or override CDP emulation. Native rendering can still depend on host fonts and
+other inputs. Reuse a seed only for sessions you want to be linkable.
+
+```bash
+OBSCURA_FINGERPRINT_SEED=3742901571 obscura serve --stealth
+```
+
+### `OBSCURA_IDENTITIES_DIR`
+
+Directory holding saved identities. Defaults to
+`$XDG_CONFIG_HOME/obscura/identities`, `~/.config/obscura/identities`, or
+`%APPDATA%\obscura\identities` on Windows. See [Manage identities](Manage-identities.md).
+
+```bash
+OBSCURA_IDENTITIES_DIR=/srv/obscura/identities obscura --identity alice serve
 ```
 
 ## MCP

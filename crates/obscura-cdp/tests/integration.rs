@@ -26,6 +26,7 @@ integration_tests!(
     backspace_surrogate,
     binding_called_session,
     browser_close_reply,
+    browser_version_user_agent,
     call_function_on_object_id_arg,
     capture_screenshot_direct_raster,
     cdp_click_submit_parity,

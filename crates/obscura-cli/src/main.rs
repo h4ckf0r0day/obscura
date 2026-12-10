@@ -1,4 +1,5 @@
 mod batch;
+mod identity;
 #[cfg(feature = "webdriver")]
 mod webdriver;
 
@@ -9,6 +10,7 @@ mod pool;
 
 use clap::{Parser, Subcommand};
 use obscura_browser::{BrowserContext, Page};
+use obscura_net::StealthPlatform;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command as TokioCommand;
 use tokio::time::{timeout, Duration};
@@ -38,6 +40,13 @@ struct Args {
     #[arg(long, global = true)]
     stealth: bool,
 
+    /// The OS family the stealth identity claims: windows, macos, linux, or
+    /// host (the OS family this binary runs on). Defaults to windows, the
+    /// identity --stealth has always used. The identity is always x86_64.
+    /// Global. In builds without stealth transport support, it has no effect.
+    #[arg(long, value_name = "PLATFORM", global = true)]
+    platform: Option<String>,
+
     /// Respect robots.txt before navigating to an HTTP(S) URL.
     /// Global: applies to fetch and scrape.
     #[arg(long, global = true)]
@@ -51,6 +60,12 @@ struct Args {
 
     #[arg(long)]
     storage_dir: Option<std::path::PathBuf>,
+
+    /// Run as a saved identity (see `obscura identity`): its proxy, browser
+    /// profile, timezone, geolocation, User-Agent, stealth settings, seed, and
+    /// storage dir. Explicit flags override the identity's values. Global.
+    #[arg(long, global = true, value_name = "NAME")]
+    identity: Option<String>,
 
     /// Permit fetches to loopback, RFC1918, and link-local addresses.
     /// Default is to block them (SSRF fix from #4). Use this for local
@@ -252,6 +267,49 @@ enum Command {
         #[arg(long)]
         user_agent: Option<String>,
     },
+    /// Manage named identities: a proxy, browser profile, timezone,
+    /// geolocation, User-Agent, and cookie storage used together via
+    /// `--identity <NAME>`.
+    Identity {
+        #[command(subcommand)]
+        action: IdentityAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum IdentityAction {
+    /// Create an identity, or replace its settings with --force.
+    /// Takes the global --proxy, --user-agent, --platform, and --stealth flags. Write a
+    /// proxy password as ${VAR} to read it from the environment at run time.
+    Add {
+        name: String,
+        /// Browser profile index (see `obscura identity profiles`).
+        #[arg(long)]
+        profile: Option<usize>,
+        /// Persist this seed for randomized JavaScript fingerprint values.
+        #[arg(long)]
+        fingerprint_seed: Option<u32>,
+        /// IANA timezone, e.g. America/New_York. Match the proxy region.
+        #[arg(long)]
+        timezone: Option<String>,
+        /// navigator.geolocation coordinates as "lat,lon".
+        #[arg(long, allow_hyphen_values = true)]
+        geolocation: Option<String>,
+        /// Cookie and localStorage directory. Defaults to <identity>/storage.
+        #[arg(long)]
+        storage_dir: Option<std::path::PathBuf>,
+        /// Replace the settings of an existing identity. Storage is kept.
+        #[arg(long)]
+        force: bool,
+    },
+    /// List saved identities.
+    List,
+    /// Print an identity's settings and paths. Literal passwords are masked.
+    Show { name: String },
+    /// Delete an identity and its default storage directory.
+    Remove { name: String },
+    /// List the built-in browser profiles usable with --profile.
+    Profiles,
 }
 
 #[derive(Clone, Debug, clap::ValueEnum, PartialEq, Eq)]
@@ -335,6 +393,121 @@ fn configure_font_directories(font_dirs: &[std::path::PathBuf]) -> anyhow::Resul
     }
     #[cfg(not(feature = "render"))]
     anyhow::bail!("--font-dir requires a render-enabled build")
+}
+
+fn apply_identity(args: &mut Args, id: identity::Resolved) {
+    // SAFETY: runs before any V8 isolate or worker thread starts.
+    unsafe {
+        if let Some(index) = id.profile {
+            std::env::set_var("OBSCURA_PROFILE", index.to_string());
+        }
+        if let Some(ref tz) = id.timezone {
+            std::env::set_var("OBSCURA_TIMEZONE", tz);
+        }
+        if let Some(ref geo) = id.geolocation {
+            std::env::set_var("OBSCURA_GEOLOCATION", geo);
+        }
+        if let Some(seed) = id.fingerprint_seed {
+            std::env::set_var("OBSCURA_FINGERPRINT_SEED", seed.to_string());
+        }
+    }
+    args.proxy = args.proxy.take().or(id.proxy);
+    args.user_agent = args.user_agent.take().or(id.user_agent);
+    args.platform = args.platform.take().or(id.platform);
+    args.storage_dir = args.storage_dir.take().or(Some(id.storage_dir));
+    args.stealth |= id.stealth;
+}
+
+fn run_identity_command(action: IdentityAction, args: &Args) -> anyhow::Result<()> {
+    let root = identity::root_dir()?;
+    match action {
+        IdentityAction::Add {
+            name,
+            profile,
+            fingerprint_seed,
+            timezone,
+            geolocation,
+            storage_dir,
+            force,
+        } => {
+            let new = identity::Identity {
+                proxy: args.proxy.clone(),
+                profile,
+                fingerprint_seed,
+                platform: args.platform.clone(),
+                timezone,
+                geolocation,
+                user_agent: args.user_agent.clone(),
+                stealth: args.stealth,
+                storage_dir,
+            };
+            let path = identity::save(&root, &name, &new, force)?;
+            println!("Saved identity {name:?} to {}", path.display());
+            if new.proxy.as_deref().is_some_and(identity::has_literal_password) {
+                eprintln!(
+                    "Note: the proxy password is stored in plain text. Use ${{VAR}} in \
+                     the proxy URL to read it from the environment instead."
+                );
+            }
+        }
+        IdentityAction::List => {
+            let names = identity::list(&root)?;
+            if names.is_empty() {
+                eprintln!("No identities in {}", root.display());
+            }
+            for name in names {
+                let summary = match identity::load(&root, &name) {
+                    Ok((id, _)) => identity_summary(&id),
+                    Err(e) => format!("error: {e:#}"),
+                };
+                println!("{name:<20} {summary}");
+            }
+        }
+        IdentityAction::Show { name } => {
+            let (id, dir) = identity::load(&root, &name)?;
+            let mut shown = id.clone();
+            shown.proxy = id.proxy.as_deref().map(identity::display_proxy);
+            let storage = id.storage_dir_in(&dir);
+            let mut json = serde_json::to_value(&shown)?;
+            json["config"] = dir.join(identity::CONFIG_FILE).display().to_string().into();
+            json["storage_dir"] = storage.display().to_string().into();
+            json["has_cookies"] = storage.join("cookies.json").is_file().into();
+            println!("{}", serde_json::to_string_pretty(&json)?);
+        }
+        IdentityAction::Remove { name } => {
+            let kept = identity::remove(&root, &name)?;
+            println!("Removed identity {name:?}");
+            if let Some(dir) = kept {
+                println!("Kept its custom storage dir {}", dir.display());
+            }
+        }
+        IdentityAction::Profiles => {
+            for (index, p) in obscura_browser::profiles::PROFILES.iter().enumerate() {
+                println!("{index}  {:<8} {}", p.ua_platform, p.user_agent);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn identity_summary(id: &identity::Identity) -> String {
+    let mut parts = Vec::new();
+    if let Some(index) = id.profile {
+        parts.push(format!("profile={index}"));
+    }
+    if let Some(ref tz) = id.timezone {
+        parts.push(format!("tz={tz}"));
+    }
+    if id.stealth {
+        parts.push("stealth".to_string());
+    }
+    if let Some(ref platform) = id.platform {
+        parts.push(format!("platform={platform}"));
+    }
+    if let Some(ref proxy) = id.proxy {
+        parts.push(format!("proxy={}", identity::display_proxy(proxy)));
+    }
+    parts.join("  ")
 }
 
 fn merge_proxy(global_proxy: Option<String>, command_proxy: Option<String>) -> Option<String> {
@@ -453,7 +626,31 @@ fn operator_network_error(error: impl std::fmt::Display) -> String {
 
 #[tokio::main(flavor = "current_thread")]
 async fn run_cli() -> anyhow::Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+
+    if let Some(Command::Identity { .. }) = args.command {
+        if args.identity.is_some() {
+            anyhow::bail!("--identity cannot be combined with `obscura identity`");
+        }
+        let Some(Command::Identity { action }) = args.command.take() else {
+            unreachable!()
+        };
+        return run_identity_command(action, &args);
+    }
+
+    // Applied before the timezone block below and before any worker spawns, so
+    // the env-driven settings reach V8 and child processes the same way the
+    // OBSCURA_* variables do. An identity overrides those variables; explicit
+    // flags still override the identity.
+    if let Some(ref name) = args.identity {
+        let root = identity::root_dir()?;
+        let command_proxy = match args.command.as_ref() {
+            Some(Command::Serve { proxy, .. } | Command::Mcp { proxy, .. }) => proxy.as_ref(),
+            _ => None,
+        };
+        let resolved = identity::load_resolved(&root, name, args.proxy.is_some() || command_proxy.is_some())?;
+        apply_identity(&mut args, resolved);
+    }
 
     // Pin the process timezone before V8/ICU reads it. V8 sources the zone for
     // both Date (getTimezoneOffset, toString) and Intl.DateTimeFormat from TZ; left
@@ -486,6 +683,10 @@ async fn run_cli() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
+    if let Some(ref name) = args.identity {
+        tracing::info!("Identity: {}", name);
+    }
+
     let v8_flags = effective_v8_flags(args.v8_flags.as_deref());
     tracing::debug!("V8 flags: {}", v8_flags);
     obscura_js::set_v8_flags(&v8_flags);
@@ -508,6 +709,13 @@ async fn run_cli() -> anyhow::Result<()> {
     let global_storage_dir = args.storage_dir.clone();
     let stealth = args.stealth;
     let obey_robots = args.obey_robots;
+    let stealth_platform = match args.platform.as_deref() {
+        Some(raw) => raw
+            .trim()
+            .parse::<obscura_net::StealthPlatform>()
+            .map_err(|e| anyhow::anyhow!("invalid --platform value: {e}"))?,
+        None => obscura_net::StealthPlatform::default(),
+    };
 
     match args.command {
         #[cfg(feature = "webdriver")]
@@ -520,6 +728,7 @@ async fn run_cli() -> anyhow::Result<()> {
                 global_user_agent,
                 global_storage_dir,
                 args.allow_private_network,
+                stealth_platform,
             ).await?;
         }
         Some(Command::Serve {
@@ -607,10 +816,11 @@ async fn run_cli() -> anyhow::Result<()> {
                     max_connections,
                     policy,
                     Duration::from_secs(worker_drain_timeout),
+                    stealth_platform,
                 )
                 .await?;
             } else {
-                obscura_cdp::start_with_serve_options_limit_and_ready_file(
+                obscura_cdp::start_with_serve_options_and_platform(
                     port,
                     &host,
                     proxy,
@@ -620,6 +830,7 @@ async fn run_cli() -> anyhow::Result<()> {
                     storage_dir,
                     args.allow_private_network,
                     max_connections,
+                    stealth_platform,
                     ready_file.as_deref(),
                 )
                 .await?;
@@ -668,7 +879,8 @@ async fn run_cli() -> anyhow::Result<()> {
                     global_proxy,
                     output,
                     quiet,
-                    stealth
+                    stealth,
+                    stealth_platform,
                 )
                 .await?;
             } else {
@@ -688,6 +900,7 @@ async fn run_cli() -> anyhow::Result<()> {
                     &wait_until,
                     user_agent,
                     stealth,
+                    stealth_platform,
                     eval,
                     output,
                     quiet,
@@ -720,6 +933,7 @@ async fn run_cli() -> anyhow::Result<()> {
                 stealth,
                 obey_robots,
                 global_user_agent.clone(),
+                stealth_platform,
             )
             .await?;
         }
@@ -745,18 +959,33 @@ async fn run_cli() -> anyhow::Result<()> {
                 }
             }
             if http {
-                obscura_mcp::http::run_with_slim(host, port, mcp_proxy, user_agent, stealth, slim).await?;
+                obscura_mcp::http::run_with_platform(host, port, mcp_proxy, user_agent, stealth, stealth_platform, slim)
+                    .await?;
             } else {
-                obscura_mcp::run_with_slim(mcp_proxy, user_agent, stealth, slim).await?;
+                obscura_mcp::run_with_platform(mcp_proxy, user_agent, stealth, stealth_platform, slim).await?;
             }
         }
+        Some(Command::Identity { .. }) => unreachable!("handled before setup"),
         None => {
             validate_optional_proxy(args.proxy.as_deref())?;
             print_banner(args.port);
             if let Some(ref proxy) = args.proxy {
                 tracing::info!("Using proxy: {}", redact_proxy_url(proxy));
             }
-            obscura_cdp::start_with_options(args.port, args.proxy, stealth).await?;
+            obscura_cdp::start_with_serve_options_and_platform(
+                args.port,
+                "127.0.0.1",
+                args.proxy,
+                stealth,
+                global_user_agent,
+                false,
+                global_storage_dir,
+                args.allow_private_network,
+                obscura_cdp::DEFAULT_MAX_CONNECTIONS,
+                stealth_platform,
+                None,
+            )
+            .await?;
         }
     }
 
@@ -951,6 +1180,7 @@ async fn run_multi_worker_serve(
     max_connections: usize,
     policy: pool::RecyclePolicy,
     drain_timeout: Duration,
+    platform: StealthPlatform,
 ) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt as _;
     use tokio::net::TcpListener;
@@ -1001,6 +1231,7 @@ async fn run_multi_worker_serve(
         if stealth {
             cmd.arg("--stealth");
         }
+        cmd.arg("--platform").arg(platform.name());
         cmd.stdout(std::process::Stdio::null());
         cmd.stderr(std::process::Stdio::inherit());
         cmd
@@ -1250,6 +1481,7 @@ async fn run_fetch(
     wait_until: &str,
     user_agent: Option<String>,
     stealth: bool,
+    platform: StealthPlatform,
     eval: Option<String>,
     output: Option<std::path::PathBuf>,
     quiet: bool,
@@ -1276,6 +1508,7 @@ async fn run_fetch(
             user_agent.clone(),
             timeout_secs,
             stealth,
+            platform,
         )
         .await?;
         write_or_print_bytes(&bytes, output.as_ref()).await?;
@@ -1295,6 +1528,7 @@ async fn run_fetch(
     // user running `obscura fetch file://...` on their own files is the
     // intended case; only network-facing servers (serve, mcp) keep it off.
     context.set_allow_file_access(true);
+    context.stealth_platform = platform;
     let context = Arc::new(context);
     let mut page = Page::new("fetch-page".to_string(), context.clone());
     // Keep the browser's end-to-end navigation ceiling aligned with the CLI
@@ -1664,6 +1898,8 @@ async fn fetch_original_response(
     user_agent: Option<String>,
     timeout_secs: u64,
     stealth: bool,
+    #[allow(unused_variables)]
+    platform: StealthPlatform,
 ) -> anyhow::Result<obscura_net::Response> {
     let url = url::Url::parse(url_str)
         .map_err(|e| anyhow::anyhow!("Invalid URL '{}': {}", url_str, e))?;
@@ -1683,10 +1919,11 @@ async fn fetch_original_response(
             // CLI mirrors --allow-private-network into
             // OBSCURA_ALLOW_PRIVATE_NETWORK at startup, which this client
             // honours.
-            let client = obscura_net::StealthHttpClient::with_proxy(
+            let client = obscura_net::StealthHttpClient::with_proxy_and_platform(
                 Arc::new(obscura_net::CookieJar::new()),
                 proxy.as_deref(),
                 false,
+                platform,
             )
             .with_user_agent(user_agent);
             return match timeout(Duration::from_secs(timeout_secs), client.fetch(&url)).await {
@@ -1721,9 +1958,10 @@ async fn fetch_original_bytes(
     user_agent: Option<String>,
     timeout_secs: u64,
     stealth: bool,
+    platform: StealthPlatform,
 ) -> anyhow::Result<Vec<u8>> {
     Ok(
-        fetch_original_response(url_str, proxy, user_agent, timeout_secs, stealth)
+        fetch_original_response(url_str, proxy, user_agent, timeout_secs, stealth, platform)
             .await?
             .body,
     )
@@ -1766,6 +2004,7 @@ async fn run_batch_fetch(
     output: Option<std::path::PathBuf>,
     quiet: bool,
     stealth: bool,
+    platform: StealthPlatform,
 ) -> anyhow::Result<()> {
     let total = urls.len();
     if total == 0 {
@@ -1795,6 +2034,7 @@ async fn run_batch_fetch(
                 (*user_agent).clone(),
                 timeout_secs,
                 stealth,
+                platform,
             )
             .await;
             let elapsed_ms = task_start.elapsed().as_millis();
@@ -2129,6 +2369,7 @@ async fn run_parallel_scrape(
     stealth: bool,
     obey_robots: bool,
     user_agent: Option<String>,
+    platform: StealthPlatform,
 ) -> anyhow::Result<()> {
     let total = urls.len();
     let start = Instant::now();
@@ -2184,6 +2425,7 @@ async fn run_parallel_scrape(
                 .env("OBSCURA_STEALTH", if stealth { "1" } else { "" })
                 .env("OBSCURA_OBEY_ROBOTS", if obey_robots { "1" } else { "" })
                 .env("OBSCURA_USER_AGENT", user_agent.as_deref().unwrap_or(""))
+                .env("OBSCURA_STEALTH_PLATFORM", platform.name())
                 .spawn()
             {
                 Ok(c) => c,
@@ -2525,8 +2767,9 @@ mod tests {
         extract_readable_text, fetch_original_bytes, is_quiet_command, link_kind_from_rel,
         merge_proxy, merge_storage_dir, merge_user_agent, normalize_v8_flags, read_urls_from_file,
         redact_proxy_url, resolve_asset_url, select_log_filter, write_or_print,
-        write_or_print_bytes, Args, Command, DumpFormat, DEFAULT_V8_FLAGS,
+        write_or_print_bytes, Args, Command, DumpFormat, StealthPlatform, DEFAULT_V8_FLAGS,
     };
+    use super::{apply_identity, identity, IdentityAction};
     use clap::Parser;
     use obscura_dom::parse_html;
 
@@ -2781,9 +3024,16 @@ mod tests {
             .expect("seed temp PNG fixture");
 
         let file_url = format!("file://{}", path.display());
-        let bytes = fetch_original_bytes(&file_url, None, None, 5, false)
-            .await
-            .expect("fetch_original_bytes should round-trip the file body");
+        let bytes = fetch_original_bytes(
+            &file_url,
+            None,
+            None,
+            5,
+            false,
+            StealthPlatform::default(),
+        )
+        .await
+        .expect("fetch_original_bytes should round-trip the file body");
 
         let _ = tokio::fs::remove_file(&path).await;
 
@@ -2817,9 +3067,16 @@ mod tests {
             .expect("seed temp PNG fixture");
 
         let file_url = format!("file://{}", path.display());
-        let bytes = fetch_original_bytes(&file_url, None, None, 5, true)
-            .await
-            .expect("fetch_original_bytes should still round-trip file:// with stealth=true");
+        let bytes = fetch_original_bytes(
+            &file_url,
+            None,
+            None,
+            5,
+            true,
+            StealthPlatform::default(),
+        )
+        .await
+        .expect("fetch_original_bytes should still round-trip file:// with stealth=true");
 
         let _ = tokio::fs::remove_file(&path).await;
 
@@ -3457,5 +3714,88 @@ mod tests {
         assert_eq!(lines.len(), 1, "got {lines:?}");
         assert!(lines[0].contains("\"https://example.test/ok.html\""));
         assert!(lines[0].contains("\"iframe\""));
+    }
+
+    fn resolved_identity() -> identity::Resolved {
+        identity::Resolved {
+            proxy: Some("http://id-proxy:1".into()),
+            profile: None,
+            fingerprint_seed: None,
+            platform: Some("macos".into()),
+            timezone: None,
+            geolocation: None,
+            user_agent: Some("IdentityUA".into()),
+            stealth: true,
+            storage_dir: "/ids/bob/storage".into(),
+        }
+    }
+
+    #[test]
+    fn identity_fills_unset_global_flags() {
+        let mut args =
+            Args::try_parse_from(["obscura", "fetch", "--identity", "bob", "https://example.com"])
+                .unwrap();
+        assert_eq!(args.identity.as_deref(), Some("bob"));
+        apply_identity(&mut args, resolved_identity());
+        assert_eq!(args.proxy.as_deref(), Some("http://id-proxy:1"));
+        assert_eq!(args.user_agent.as_deref(), Some("IdentityUA"));
+        assert_eq!(args.platform.as_deref(), Some("macos"));
+        assert_eq!(args.storage_dir, Some("/ids/bob/storage".into()));
+        assert!(args.stealth);
+    }
+
+    #[test]
+    fn explicit_flags_override_identity() {
+        let mut args = Args::try_parse_from([
+            "obscura",
+            "--identity",
+            "bob",
+            "--proxy",
+            "http://cli-proxy:2",
+            "--user-agent",
+            "CliUA",
+            "--platform",
+            "linux",
+            "--storage-dir",
+            "/cli/storage",
+            "fetch",
+            "https://example.com",
+        ])
+        .unwrap();
+        apply_identity(&mut args, resolved_identity());
+        assert_eq!(args.proxy.as_deref(), Some("http://cli-proxy:2"));
+        assert_eq!(args.user_agent.as_deref(), Some("CliUA"));
+        assert_eq!(args.platform.as_deref(), Some("linux"));
+        assert_eq!(args.storage_dir, Some("/cli/storage".into()));
+    }
+
+    #[test]
+    fn identity_add_reads_global_proxy_and_stealth() {
+        let args = Args::try_parse_from([
+            "obscura",
+            "identity",
+            "add",
+            "bob",
+            "--proxy",
+            "http://u:${PW}@h:1",
+            "--stealth",
+            "--profile",
+            "5",
+            "--geolocation",
+            "-33.86,151.2",
+        ])
+        .unwrap();
+        assert_eq!(args.proxy.as_deref(), Some("http://u:${PW}@h:1"));
+        assert!(args.stealth);
+        match args.command {
+            Some(Command::Identity {
+                action: IdentityAction::Add { name, profile, geolocation, .. },
+            }) => {
+                assert_eq!(name, "bob");
+                assert_eq!(profile, Some(5));
+                assert_eq!(geolocation.as_deref(), Some("-33.86,151.2"));
+            }
+            _ => panic!("expected identity add"),
+        }
     }
 }

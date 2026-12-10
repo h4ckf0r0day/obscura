@@ -133,6 +133,10 @@ obscura serve --port 9222 --storage-dir ./identity-a
 obscura serve --port 9223 --storage-dir ./identity-b
 ```
 
+To keep each storage directory paired with its own proxy, browser profile,
+and timezone, save them as named identities and run with `--identity <NAME>`.
+See [Manage identities](Manage-identities.md).
+
 ## Clear state
 
 ```bash

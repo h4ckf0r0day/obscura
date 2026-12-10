@@ -4180,6 +4180,24 @@ fn op_runtime_events_enabled(state: &OpState) -> bool {
         .runtime_events_enabled
 }
 
+#[op2(fast)]
+fn op_fingerprint_seed() -> f64 {
+    static SEED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    SEED.get_or_init(|| {
+        match std::env::var("OBSCURA_FINGERPRINT_SEED") {
+            Ok(value) => {
+                if let Ok(seed) = value.trim().parse::<u32>() {
+                    return Some(seed);
+                }
+            }
+            Err(std::env::VarError::NotPresent) => return None,
+            Err(std::env::VarError::NotUnicode(_)) => {}
+        }
+        tracing::warn!("Ignoring invalid OBSCURA_FINGERPRINT_SEED; expected an unsigned 32-bit decimal integer");
+        None
+    }).map_or(-1.0, f64::from)
+}
+
 pub(crate) fn record_uncaught_exception(
     state: &mut ObscuraState,
     error: &deno_core::error::JsError,
@@ -9400,6 +9418,7 @@ pub fn build_extension() -> Extension {
         op_cssom_stylesheet_update(),
         op_cssom_stylesheet_clear(),
         op_runtime_events_enabled(),
+        op_fingerprint_seed(),
         op_console_msg(),
         op_report_browser_exception(),
         op_fetch_url(),

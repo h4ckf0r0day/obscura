@@ -8,6 +8,7 @@ use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::time::Duration;
 
 use crate::{dispatch, BrowserState};
+use obscura_net::StealthPlatform;
 
 /// Hard cap on a single MCP request body. The client-supplied `Content-Length`
 /// is used to pre-size the read buffer; without a ceiling a request advertising
@@ -273,11 +274,36 @@ fn cors_header(origin: Option<&str>, allowlist: Option<&str>) -> String {
 
 /// MCP Streamable HTTP transport (POST /mcp → JSON response).
 ///
-pub async fn run(host: String, port: u16, proxy: Option<String>, user_agent: Option<String>, stealth: bool) -> Result<()> {
+pub async fn run(
+    host: String,
+    port: u16,
+    proxy: Option<String>,
+    user_agent: Option<String>,
+    stealth: bool,
+) -> Result<()> {
     run_with_slim(host, port, proxy, user_agent, stealth, false).await
 }
 
-pub async fn run_with_slim(host: String, port: u16, proxy: Option<String>, user_agent: Option<String>, stealth: bool, slim: bool) -> Result<()> {
+pub async fn run_with_slim(
+    host: String,
+    port: u16,
+    proxy: Option<String>,
+    user_agent: Option<String>,
+    stealth: bool,
+    slim: bool,
+) -> Result<()> {
+    run_with_platform(host, port, proxy, user_agent, stealth, StealthPlatform::default(), slim).await
+}
+
+pub async fn run_with_platform(
+    host: String,
+    port: u16,
+    proxy: Option<String>,
+    user_agent: Option<String>,
+    stealth: bool,
+    platform: StealthPlatform,
+    slim: bool,
+) -> Result<()> {
     let addr: std::net::SocketAddr = format!("{}:{}", host, port).parse()?;
     let auth_token = token_from_env()?;
     if !addr.ip().is_loopback() && auth_token.is_none() {
@@ -291,7 +317,7 @@ pub async fn run_with_slim(host: String, port: u16, proxy: Option<String>, user_
         tracing::info!("MCP bearer authentication enabled");
     }
 
-    let mut state = BrowserState::new(proxy, user_agent, stealth);
+    let mut state = BrowserState::with_platform(proxy, user_agent, stealth, platform);
     state.slim_tools = slim;
     let allowed_origins = Arc::new(allowed_origins_env());
     let auth_token = Arc::new(auth_token);
