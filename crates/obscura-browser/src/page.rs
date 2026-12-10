@@ -11093,6 +11093,10 @@ mod tests {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         std::thread::spawn(move || {
+                            // Windows accepted sockets inherit the listener's
+                            // non-blocking mode, which would make read() return
+                            // WouldBlock before the request arrives.
+                            stream.set_nonblocking(false).unwrap();
                             stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
                             let mut request = [0u8; 2048];
                             let read = stream.read(&mut request).unwrap_or(0);
