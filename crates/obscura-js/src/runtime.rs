@@ -54,6 +54,37 @@ impl obscura_render::CanvasSurfaceSource for RuntimeCanvasSurfaceSource<'_> {
     }
 }
 
+/// One independent print layout and access to the page's retained resources.
+#[cfg(feature = "render")]
+pub struct PrintLayout<'a> {
+    dom: &'a DomTree,
+    render: obscura_render::PreparedRender,
+    resources: &'a mut obscura_render::RenderResourceCache,
+    element_scroll_offsets: &'a HashMap<NodeId, (f32, f32)>,
+    canvas: RuntimeCanvasSurfaceSource<'a>,
+}
+
+#[cfg(feature = "render")]
+impl PrintLayout<'_> {
+    pub fn content_extent(&self, backgrounds: bool) -> (f32, f32) {
+        self.render.print_content_extent(self.dom, backgrounds)
+    }
+
+    pub fn screenshot_page(
+        &mut self,
+        region: obscura_render::CaptureRegion,
+        backgrounds: bool,
+    ) -> Result<Vec<u8>, obscura_render::CaptureError> {
+        let scroll = self.render.resolve_scroll_state_for_viewport(
+            self.dom, (region.x, region.y), self.element_scroll_offsets,
+            (region.width, region.height),
+        );
+        obscura_render::screenshot_prepared_region_with_scroll_and_backgrounds_and_canvas_surfaces(
+            self.dom, &mut self.render, self.resources, &scroll, region, backgrounds, &self.canvas,
+        )
+    }
+}
+
 static SNAPSHOT: &[u8] = include_bytes!(env!("OBSCURA_SNAPSHOT_PATH"));
 
 /// Serialize first initialization (#430), then allow two snapshot restorations
@@ -2286,6 +2317,44 @@ impl ObscuraJsRuntime {
                 paint_backgrounds,
                 &canvas_surfaces,
             )
+        })
+    }
+
+    /// Use the paper's CSS viewport for print without replacing live styles,
+    /// scroll geometry, animation state, or dimensions exposed to JavaScript.
+    #[cfg(feature = "render")]
+    pub fn with_print_layout<R>(
+        &self,
+        viewport: (f32, f32),
+        sample: obscura_render::AnimationSample,
+        consume: impl FnOnce(PrintLayout<'_>) -> R,
+    ) -> Option<R> {
+        if !sample.time.milliseconds.is_finite() || sample.time.milliseconds < 0.0 {
+            return None;
+        }
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        native_canvas::flush_for_capture(&self.state);
+        let mut state = self.state.borrow_mut();
+        let base_url = document_base_url(&state);
+        let live_viewport = state.viewport;
+        let mut timeline = state.animation_timeline.clone();
+        let media = obscura_render::CssMediaType::Print
+            .with_reduced_motion(state.render_media.reduced_motion())
+            .with_dark_color_scheme(state.render_media.dark_color_scheme());
+        let ObscuraState { dom, render_resources, dynamic_fonts, canvas_surfaces,
+            element_scroll_offsets, .. } = &mut *state;
+        let dom = dom.as_ref()?;
+        timeline.materialize_start_candidates(dom);
+        let mut stylesheet_cache = obscura_render::StylesheetCache::default();
+        render_resources.with_independent_layout(live_viewport, |resources| {
+            let render = obscura_render::prepare_dom_with_dynamic_fonts_and_stylesheet_cache_for_media_with_animation_state(
+                dom, viewport, base_url.as_deref(), resources, dynamic_fonts,
+                &mut stylesheet_cache, media, sample, &mut timeline,
+            )?;
+            Some(consume(PrintLayout {
+                dom, render, resources, element_scroll_offsets,
+                canvas: RuntimeCanvasSurfaceSource(canvas_surfaces),
+            }))
         })
     }
 

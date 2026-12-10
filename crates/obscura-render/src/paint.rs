@@ -339,6 +339,7 @@ pub struct RenderResourceCache {
     sync_misses: Vec<(String, Option<ImageRequestProfile>, bool)>,
     sync_miss_keys: HashSet<String>,
     document_scoped: bool,
+    alternate_image_viewport: Option<(f32, f32)>,
     html_image_requests: RefCell<HtmlImageRequests>,
     loader: Box<dyn RenderResourceLoader>,
 }
@@ -385,6 +386,7 @@ impl RenderResourceCache {
             sync_misses: Vec::new(),
             sync_miss_keys: HashSet::new(),
             document_scoped: false,
+            alternate_image_viewport: None,
             html_image_requests: RefCell::new(HtmlImageRequests::default()),
             loader: Box::new(loader),
         }
@@ -403,6 +405,30 @@ impl RenderResourceCache {
     /// the page transport instead.
     pub fn sync_loading_enabled(&self) -> bool {
         self.sync_loading_enabled
+    }
+
+    /// Share retained bytes and report the exact resource misses for a capture
+    /// at another viewport without changing the live document's image attempts.
+    pub fn with_independent_layout<R>(
+        &mut self,
+        live_viewport: (f32, f32),
+        capture: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let alternate = self.alternate_image_viewport.replace(live_viewport);
+        let document_scoped = std::mem::replace(&mut self.document_scoped, false);
+        let sync_loading = self.set_sync_loading_enabled(false);
+        let intrinsics = std::mem::take(&mut self.content_image_intrinsics);
+        let intrinsic_order = std::mem::take(&mut self.content_image_intrinsic_order);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| capture(self)));
+        self.content_image_intrinsics = intrinsics;
+        self.content_image_intrinsic_order = intrinsic_order;
+        self.document_scoped = document_scoped;
+        self.alternate_image_viewport = alternate;
+        self.set_sync_loading_enabled(sync_loading);
+        match result {
+            Ok(value) => value,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 
     /// Retain HTML image outcomes for this document. Successful selected URLs
@@ -1539,6 +1565,20 @@ impl PreparedRender {
 
     pub fn content_size(&self) -> (f32, f32) {
         self.content_size
+    }
+
+    /// Continuous print content can stop before the bottom of the last sheet.
+    /// A canvas background or viewport-fixed content still needs the page area.
+    pub fn print_content_extent(&self, tree: &DomTree, backgrounds: bool) -> (f32, f32) {
+        let needs_full_page = !self.viewport_fixed.is_empty()
+            || (backgrounds && canvas_background_source(tree, &self.layout)
+                .and_then(|background| self.layout.styles.get(&background.source))
+                .is_some_and(style_has_canvas_background));
+        self.layout.scrolling_content_extent_with_fixed(
+            tree,
+            (self.viewport.0, if needs_full_page { self.viewport.1 } else { 0.0 }),
+            &self.viewport_fixed,
+        )
     }
 
     pub fn viewport_fixed_nodes(&self) -> &std::collections::HashSet<obscura_dom::tree::NodeId> {
@@ -10291,21 +10331,35 @@ fn collect_image_intrinsics(
             Some(Source::VideoPoster(poster)) => (poster, 1.0),
             None => continue,
         };
-        let resolved_url = resolve_resource_url(&url, base_url).unwrap_or(url);
+        let mut resolved_url = resolve_resource_url(&url, base_url).unwrap_or(url);
+        let mut density = density;
         let profile = image_request_profile(tree, nid);
-        selected.insert(
-            nid,
-            SelectedImage {
-                resolved_url: resolved_url.clone(),
-                density,
-                profile,
-            },
-        );
-        let intrinsic = if is_html_image {
+        let mut intrinsic = if is_html_image {
             cache.html_image_intrinsic(tree, nid, &resolved_url, profile)
         } else {
             cache.profiled_image_intrinsic(&resolved_url, profile)
         };
+        // Printing can select an image for a new width. While the paper
+        // candidate is pending, keep the already available screen image.
+        if is_html_image && intrinsic.is_none() && !cache.has_live_image_outcome(&resolved_url, profile) {
+            if let Some((alternate_url, alternate_density)) = cache.alternate_image_viewport
+                .filter(|&live_viewport| live_viewport != viewport)
+                .and_then(|live_viewport| resolve_img_url(tree, nid, live_viewport))
+            {
+                if let Some(alternate_url) = resolve_resource_url(&alternate_url, base_url) {
+                    if alternate_url != resolved_url
+                        && cache.cached_profiled_image_metadata(&alternate_url, None, profile).flatten().is_some()
+                    {
+                        intrinsic = cache.profiled_image_intrinsic(&alternate_url, profile);
+                        if intrinsic.is_some() {
+                            resolved_url = alternate_url;
+                            density = alternate_density;
+                        }
+                    }
+                }
+            }
+        }
+        selected.insert(nid, SelectedImage { resolved_url, density, profile });
         if let Some(mut intrinsic) = intrinsic {
             // A 2x (or w-descriptor) candidate's raw pixels are density times
             // its CSS size. A ratio is dimensionless and remains unchanged.
@@ -13317,6 +13371,39 @@ mod tests {
         cache.seed_image("https://assets.test/image.svg".into(), profile,
             b"<svg xmlns='http://www.w3.org/2000/svg' width='20' height='10'/>".to_vec());
         assert_eq!(cache.profiled_image_intrinsic("//assets.test/image.svg", profile).unwrap().natural_size(), Some((20.0, 10.0)));
+    }
+
+    #[test]
+    fn print_image_selection_keeps_the_loaded_screen_source_until_the_paper_source_is_ready() {
+        let tree = obscura_dom::tree_sink::parse_html(r#"
+            <picture>
+              <source media="(max-width:760px)" srcset="paper.svg">
+              <img id="image" src="screen.svg">
+            </picture>
+        "#);
+        let id = tree.get_element_by_id("image").unwrap();
+        let base = Some("https://assets.test/");
+        let screen = "https://assets.test/screen.svg";
+        let paper = "https://assets.test/paper.svg";
+        let profile = ImageRequestProfile::NoCorsInclude;
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='20' height='10'/>";
+        let mut cache = RenderResourceCache::with_loader(|_: &str| panic!("must use retained bytes"));
+        cache.set_document_scoped(true);
+        cache.seed_image(screen.into(), profile, svg.to_vec());
+        let selection = |cache: &mut RenderResourceCache| {
+            cache.with_independent_layout((1000.0, 600.0), |cache| {
+                let (intrinsic, images) = collect_image_intrinsics(&tree, (750.0, 1100.0), base, cache);
+                assert_eq!(intrinsic[&id].natural_size(), Some((20.0, 10.0)));
+                images[&id].resolved_url.clone()
+            })
+        };
+        assert_eq!(selection(&mut cache), screen);
+        assert_eq!(cache.take_sync_misses(), vec![(paper.into(), Some(profile), false)]);
+        cache.seed_image(paper.into(), profile, svg.to_vec());
+        assert_eq!(selection(&mut cache), paper);
+        assert!(cache.take_sync_misses().is_empty());
+        assert!(cache.document_scoped);
+        assert!(cache.alternate_image_viewport.is_none());
     }
 
     #[test]
