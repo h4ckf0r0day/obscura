@@ -1002,6 +1002,22 @@ pub(crate) struct WaapiSampleState {
     pub opacity_fast_path: bool,
 }
 
+/// Sparse retained provenance for direct visual declarative CSS `@keyframes`
+/// sampling (`transform` and `opacity`). Pre-resolving stops during the full
+/// cascade preserves `var(...)` substitution and shadow-tree `@keyframes`
+/// lookup without rebuilding layout on subsequent animation frames.
+#[cfg(any(feature = "paint", test))]
+#[derive(Debug, Clone)]
+pub(crate) struct CssAnimationSampleState {
+    pub underlying_transform_ops: Vec<TransformOp>,
+    pub underlying_opacity: Option<f32>,
+    pub transform_track: Option<Vec<(f32, Vec<TransformOp>)>>,
+    pub opacity_track: Option<Vec<(f32, f32)>>,
+    pub visual_only: bool,
+    pub transform_fast_path: bool,
+    pub opacity_fast_path: bool,
+}
+
 /// The subset of CSS that influences box layout. Expanded in later phases.
 #[derive(Debug, Clone, Default)]
 pub struct LayoutStyle {
@@ -1643,6 +1659,10 @@ pub struct LayoutStyle {
     /// the registered effects, so sparse keyframes never compound on the
     /// previously sampled transform.
     pub(crate) waapi_sample_state: Option<Box<WaapiSampleState>>,
+    /// Pre-resolved visual declarative CSS `@keyframes` tracks and their
+    /// underlying cascade values immediately below the CSS animations origin.
+    #[cfg(any(feature = "paint", test))]
+    pub(crate) css_animation_sample_state: Option<Box<CssAnimationSampleState>>,
     /// Individual CSS `translate` property. This composes independently with
     /// the legacy `transform` property, so `transform:none` must not clear it.
     /// Functional values are retained separately until the final border box
@@ -2355,6 +2375,35 @@ impl AnimationTimelineState {
                 .hold_time_ms
                 .unwrap_or_else(|| (document_time_ms - instance.start_ms).max(0.0)),
         }
+    }
+
+    /// Read-only local sample time for an already-running or already-paused
+    /// declarative CSS animation instance. Returns `None` whenever a full
+    /// timeline transition would mutate instance state.
+    #[cfg(any(feature = "paint", test))]
+    pub(crate) fn sample_existing_css(
+        &self,
+        node: obscura_dom::tree::NodeId,
+        name: &str,
+        play_state: AnimationPlayState,
+        sample: AnimationSample,
+    ) -> Option<AnimationSampleTime> {
+        if sample.mode != AnimationSampleMode::DocumentTime
+            || self.has_pending_start_candidates()
+            || self.display_suppressed.contains(&node)
+        {
+            return None;
+        }
+        let instance = self.instances.get(&node)?;
+        let paused = play_state == AnimationPlayState::Paused;
+        if instance.key.name != name || instance.was_paused != paused {
+            return None;
+        }
+        Some(AnimationSampleTime {
+            milliseconds: instance
+                .hold_time_ms
+                .unwrap_or_else(|| (sample.time.milliseconds - instance.start_ms).max(0.0)),
+        })
     }
 
     pub(crate) fn clear_animation(&mut self, node: obscura_dom::tree::NodeId, sample: AnimationSample) {
