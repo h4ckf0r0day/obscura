@@ -5392,6 +5392,8 @@ class Element extends Node {
   }
   get disabled() { return this.hasAttribute("disabled"); }
   set disabled(v) { if (v) this.setAttribute("disabled", ""); else this.removeAttribute("disabled"); }
+  get multiple() { return this.hasAttribute("multiple"); }
+  set multiple(v) { if (v) this.setAttribute("multiple", ""); else this.removeAttribute("multiple"); }
   get type() {
     // select and textarea report fixed IDL types, not the content attribute.
     // jQuery's select valHook branches on type === "select-one" to decide
