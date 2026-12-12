@@ -56,12 +56,63 @@ impl obscura_render::CanvasSurfaceSource for RuntimeCanvasSurfaceSource<'_> {
 
 static SNAPSHOT: &[u8] = include_bytes!(env!("OBSCURA_SNAPSHOT_PATH"));
 
-/// Serialize first initialization (#430), then allow two snapshot restorations
-/// at a time. Unbounded construction increases CPU and peak memory contention.
+/// Serialize first initialization (#430), then allow a bounded number of
+/// snapshot restorations at a time. Unbounded construction increases CPU and
+/// peak memory contention; a bound that ignores the host leaves most of a
+/// larger machine idle while pages queue to start.
 static ISOLATE_CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static ISOLATE_CREATE_SECOND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static NEXT_ISOLATE_CREATE_SLOT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static ISOLATE_CREATE_SLOTS: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+    std::sync::OnceLock::new();
+
+/// How many snapshot restorations may run at once on a host with `cores`
+/// logical CPUs.
+///
+/// Half the cores, never fewer than the two this was fixed at before, and
+/// never more than four. On a 16-core host crawling with 25 pages, four took
+/// 45% less time than two for 10% more CPU and 6% more peak memory; six
+/// bought another 7% of time for a further 10% of CPU and 10% of memory, and
+/// nothing above six was faster. `configured` is
+/// `OBSCURA_ISOLATE_STARTUP_CONCURRENCY`; anything that is not a positive
+/// integer is ignored.
+fn isolate_create_concurrency(cores: usize, configured: Option<&str>) -> usize {
+    configured
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|slots| *slots > 0)
+        .unwrap_or_else(|| (cores / 2).clamp(2, 4))
+}
+
+/// One of the restoration slots, held for the length of a construction.
+struct IsolateCreateSlot;
+
+impl IsolateCreateSlot {
+    fn pool() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
+        ISOLATE_CREATE_SLOTS.get_or_init(|| {
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            let configured = std::env::var("OBSCURA_ISOLATE_STARTUP_CONCURRENCY").ok();
+            let slots = isolate_create_concurrency(cores, configured.as_deref());
+            (std::sync::Mutex::new(slots), std::sync::Condvar::new())
+        })
+    }
+
+    fn acquire() -> Self {
+        let (free, released) = Self::pool();
+        let mut free = free.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *free == 0 {
+            free = released.wait(free).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        *free -= 1;
+        Self
+    }
+}
+
+impl Drop for IsolateCreateSlot {
+    fn drop(&mut self) {
+        let (free, released) = Self::pool();
+        *free.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+        released.notify_one();
+    }
+}
+
 static READ_ONLY_HEAP_RETAINED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -750,15 +801,11 @@ impl ObscuraJsRuntime {
             // captures the current tokio handle at `JsRuntime::new` time and
             // aborts if a V8 delayed task is posted without one.
             let _tokio_guard = enter_tokio_context();
-            let create_lock = if ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Acquire)
-                && NEXT_ISOLATE_CREATE_SLOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2 != 0 {
-                &ISOLATE_CREATE_SECOND_LOCK
-            } else {
-                &ISOLATE_CREATE_LOCK
-            };
-            let _create_guard = create_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Until one isolate exists every constructor queues on the lock;
+            // after that only the slots bound them.
+            let _first_guard = (!ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Acquire))
+                .then(|| ISOLATE_CREATE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+            let _create_slot = IsolateCreateSlot::acquire();
 
             // ICU falls back to the host OS locale when no default is set,
             // so Intl.* formats and resolvedOptions().locale leaked the
@@ -6359,7 +6406,8 @@ mod tests {
     #[test]
     fn one_busy_isolate_constructor_does_not_block_all_pages() {
         let warmup = ObscuraJsRuntime::new();
-        let guard = ISOLATE_CREATE_LOCK.lock().unwrap();
+        // Stands in for a constructor that is stuck: it holds one slot.
+        let guard = IsolateCreateSlot::acquire();
         let (tx, rx) = std::sync::mpsc::channel();
         let workers = (0..8).map(|id| {
             let tx = tx.clone();
@@ -6456,6 +6504,44 @@ mod tests {
             }
         })).collect::<Vec<_>>();
         for worker in workers { worker.join().unwrap(); }
+    }
+
+    #[test]
+    fn isolate_startup_concurrency_follows_the_host_within_bounds() {
+        let automatic = |cores| isolate_create_concurrency(cores, None);
+        // Never below the previous fixed limit, so a small host is unchanged.
+        assert_eq!([automatic(1), automatic(2), automatic(4), automatic(5)], [2, 2, 2, 2]);
+        assert_eq!([automatic(6), automatic(7), automatic(8)], [3, 3, 4]);
+        // Capped: more than this bought little time for its CPU and memory.
+        assert_eq!([automatic(12), automatic(16), automatic(256)], [4, 4, 4]);
+        // An operator's value wins, including one above the cap or below two.
+        assert_eq!(isolate_create_concurrency(16, Some("1")), 1);
+        assert_eq!(isolate_create_concurrency(2, Some(" 12 ")), 12);
+        for ignored in ["0", "-3", "", "many", "2.5"] {
+            assert_eq!(isolate_create_concurrency(6, Some(ignored)), 3, "{ignored:?}");
+        }
+    }
+
+    // The bound is real: with every slot held, a constructor waits, and it
+    // proceeds as soon as one slot is released.
+    #[test]
+    fn isolate_constructors_wait_for_a_free_slot() {
+        let warmup = ObscuraJsRuntime::new();
+        let slots = *IsolateCreateSlot::pool().0.lock().unwrap();
+        let held: Vec<_> = (0..slots).map(|_| IsolateCreateSlot::acquire()).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let rt = ObscuraJsRuntime::new();
+            tx.send(()).unwrap();
+            drop(rt);
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            "a constructor started while every slot was held");
+        drop(held);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+            "a constructor did not start after the slots were released");
+        waiter.join().unwrap();
+        drop(warmup);
     }
 
     #[test]
