@@ -5756,3 +5756,114 @@ fn a_functional_zero_basis_preserves_intrinsic_column_content() {
         assert_eq!(rect.height, 100.0, "{basis}: {rect:?}");
     }
 }
+
+#[test]
+fn inline_flex_scroll_container_item_preserves_intrinsic_content_contribution() {
+    let html = r#"<!doctype html><style>
+        body { margin: 0; font: 12px/18px sans-serif; }
+        .tag { display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border: 1px solid transparent; box-sizing: border-box; }
+        .clip { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    </style>
+    <div id="t1" class="tag"><span id="s1" class="clip" style="flex:1">ROW</span></div><br>
+    <div id="t2" class="tag"><span id="s2" class="clip" style="flex:1 1 0px">ROW</span></div><br>
+    <div id="t3" class="tag"><span id="s3" class="clip" style="flex:0 1 0px">ROW</span></div><br>
+    <div id="t4" class="tag"><span id="s4" class="clip" style="flex:0 0 10px">LONGTEXT</span></div><br>
+    <div id="t5" class="tag"><span id="s5" class="clip" style="width:20px">LONGTEXT</span></div><br>
+    <div id="t6" class="tag" style="max-width:60px"><span id="s6a" class="clip" style="flex:1">AAA</span><span id="s6b" class="clip" style="flex:1">BBBBBBBBBB</span></div><br>
+    <div id="t7" class="tag" style="width:40px"><span id="s7" class="clip" style="flex:1">LONGTEXT</span></div><br>
+    <div id="t8" class="tag"><span id="s8" style="flex:1; overflow-y:auto; white-space:nowrap">ROW</span></div><br>
+    <div id="t9" class="tag"><span id="s9" class="clip" style="flex:1; min-width:5px">ROW</span></div><br>
+    <div id="p01_row" style="display:inline-flex"><span id="p01_row_c" class="clip" style="flex:0 1 10px">LONGTEXT_100PX</span></div><br>
+    <div id="p01_col" style="display:flex; flex-direction:column; width:200px"><div id="p01_col_c" style="flex:0 1 10px; overflow:hidden"><div style="height:200px"></div></div></div>
+    <div id="p02_a" style="display:inline-flex"><span id="p02_a1" class="clip" style="flex:1 0 100px">A</span><span id="p02_a2" style="width:200px">B</span></div><br>
+    <div id="p02_b" style="display:inline-flex"><span id="p02_b1" class="clip" style="flex:1 0.5 100px">A</span><span id="p02_b2" style="width:200px">B</span></div><br>
+    <div id="p03_empty" style="display:inline-flex; padding:0 20px"><div id="p03_empty_c" style="flex:1; overflow:hidden"></div></div><br>
+    <div id="p03_short" style="display:inline-flex; padding:0 20px"><span id="p03_short_c" class="clip" style="flex:1">1</span></div><br>
+    <div id="p11_margin" style="display:inline-flex"><span id="p11_margin_c" class="clip" style="flex:1; max-width:50px; margin:0 20px">LONGTEXT_100PX</span></div><br>
+    <div id="col_min0" style="display:flex; flex-direction:column; width:200px"><div id="col_min0_c" style="flex:1; overflow:hidden; min-height:0"><div style="height:100px"></div></div></div>
+    <div id="col_min50" style="display:flex; flex-direction:column; width:200px"><div id="col_min50_c" style="flex:1; overflow:hidden; min-height:50px"><div style="height:100px"></div></div></div>
+    <div id="p04_pct0" style="display:inline-flex"><span id="p04_pct0_c" class="clip" style="flex:0 1 0%">ROW</span></div><br>
+    <div id="p04_w0" style="display:inline-flex"><span id="p04_w0_c" class="clip" style="flex:1 1 auto; width:0">ROW</span></div><br>
+    <div style="display:flex; width:400px">
+      <div id="a_min0" style="display:flex; flex:1; min-width:0"><div id="ac_min0" style="flex:1; overflow:hidden"><div style="width:1000px; height:20px"></div></div></div>
+      <div style="width:100px; flex-shrink:0; height:20px"></div>
+    </div>
+    <div style="display:flex; width:400px">
+      <div id="a_auto" style="display:flex; flex:1"><div id="ac_auto" style="flex:1; overflow:hidden"><div style="width:1000px; height:20px"></div></div></div>
+      <div style="width:100px; flex-shrink:0; height:20px"></div>
+    </div>"#;
+    let tree = parse_html(html);
+    let layout = layout_dom(&tree, (1200.0, 900.0));
+    let rect = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()];
+
+    // flex: 1 / flex: 1 1 0px / overflow-y: auto / definite min-width contribute content width.
+    assert!(rect("s1").width >= 20.0 && rect("s1").width <= 36.0, "unexpected s1 width: {:?}", rect("s1"));
+    assert_eq!(rect("t1").width, rect("s1").width + 18.0);
+    assert_eq!(rect("t2").width, rect("t1").width);
+    assert_eq!(rect("s2").width, rect("s1").width);
+    assert_eq!(rect("t8").width, rect("t1").width);
+    assert_eq!(rect("t9").width, rect("t1").width);
+
+    // Non-growing zero/fixed basis and definite preferred widths keep their authored constraints.
+    assert_eq!(rect("t3").width, 18.0);
+    assert_eq!(rect("s3").width, 0.0);
+    assert_eq!(rect("t4").width, 28.0);
+    assert_eq!(rect("s4").width, 10.0);
+    assert_eq!(rect("t5").width, 38.0);
+    assert_eq!(rect("s5").width, 20.0);
+
+    // Non-growing shrinkable non-zero basis stays capped at flex-basis (row and column).
+    assert_eq!(rect("p01_row").width, 10.0);
+    assert_eq!(rect("p01_row_c").width, 10.0);
+    assert_eq!(rect("p01_col").height, 10.0);
+    assert_eq!(rect("p01_col_c").height, 10.0);
+
+    // Growing non-shrinkable and fractional-shrink basis must not underflow or swallow siblings.
+    assert_eq!(rect("p02_a").width, 300.0);
+    assert_eq!(rect("p02_a1").width, 100.0);
+    assert_eq!(rect("p02_a2").width, 200.0);
+    assert!(
+        rect("p02_b").width >= 204.0 && rect("p02_b").width <= 216.0,
+        "fractional flex-shrink must shrink cleanly without negative underflow: {:?}",
+        rect("p02_b")
+    );
+
+    // Container padding/border must not double-count onto empty or short scroll-container children.
+    assert_eq!(rect("p03_empty").width, 40.0);
+    assert_eq!(rect("p03_empty_c").width, 0.0);
+    assert!(
+        rect("p03_short").width >= 44.0 && rect("p03_short").width <= 52.0,
+        "short text inside 40px-padded inline-flex must not inflate to 80px: {:?}",
+        rect("p03_short")
+    );
+
+    // Margin must be added outside border-box min/max clamping.
+    assert_eq!(rect("p11_margin").width, 90.0);
+    assert_eq!(rect("p11_margin_c").width, 50.0);
+
+    // Auto-height column flex with explicit min-height: 0 / 50px preserves content height.
+    assert_eq!(rect("col_min0").height, 100.0);
+    assert_eq!(rect("col_min0_c").height, 100.0);
+    assert_eq!(rect("col_min50").height, 100.0);
+    assert_eq!(rect("col_min50_c").height, 100.0);
+
+    // Indefinite 0% basis contributes content; explicit width: 0 keeps 0px.
+    assert_eq!(rect("p04_pct0").width, rect("s1").width);
+    assert_eq!(rect("p04_w0").width, 0.0);
+    assert_eq!(rect("p04_w0_c").width, 0.0);
+
+    // max-width constrained inline-flex preserves equal flex: 1 distribution (0px basis kept intact).
+    assert_eq!(rect("t6").width, 60.0);
+    assert_eq!(rect("s6a").width, 21.0);
+    assert_eq!(rect("s6b").width, 21.0);
+
+    // Definite width inline-flex still truncates its child to available inner width.
+    assert_eq!(rect("t7").width, 40.0);
+    assert_eq!(rect("s7").width, 22.0);
+
+    // Nested flex matches Chromium: min-width: 0 shrinks to 300px; auto min-width propagates 1000px.
+    assert_eq!(rect("a_min0").width, 300.0);
+    assert_eq!(rect("ac_min0").width, 300.0);
+    assert_eq!(rect("a_auto").width, 1000.0);
+    assert_eq!(rect("ac_auto").width, 1000.0);
+}
