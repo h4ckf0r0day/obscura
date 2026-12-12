@@ -166,6 +166,13 @@ pub struct JsNetworkEvent {
 #[cfg(feature = "render")]
 pub use obscura_render::ImageRequestProfile;
 
+#[cfg(feature = "render")]
+pub(crate) struct InFlightImageRequest {
+    pub(crate) cancel: tokio::sync::oneshot::Sender<()>,
+    waiters: Vec<tokio::sync::oneshot::Sender<()>>,
+    intercepted: bool,
+}
+
 /// A live Canvas2D backing store retained from V8. `JsBuffer` owns a shared
 /// reference to the ArrayBuffer backing store, so the pixels stay valid while
 /// the canvas wrapper and native page state share it. Paint only borrows these
@@ -663,13 +670,13 @@ pub struct ObscuraState {
     pub render_resources: obscura_render::RenderResourceCache,
     #[cfg(feature = "native-webgl")]
     pub(crate) webgl_image_provenance: HashMap<(String, ImageRequestProfile), WebGlImageProvenance>,
-    /// Cancellation handle and waiters sharing an HTMLImageElement request. The key keeps
-    /// navigation identity and request credentials separate so neither stale
-    /// pages nor incompatible CORS profiles share a completion.
+    /// HTMLImageElement requests are scoped to a navigation, a document.write
+    /// stream, and a cache cohort and credential profile.
     #[cfg(feature = "render")]
-    pub render_image_in_flight:
-        HashMap<(u64, String, ImageRequestProfile, Option<u64>),
-            (tokio::sync::oneshot::Sender<()>, Vec<tokio::sync::oneshot::Sender<()>>)>,
+    pub(crate) render_image_in_flight:
+        HashMap<((u64, u64), String, ImageRequestProfile, Option<u64>), InFlightImageRequest>,
+    #[cfg(feature = "render")]
+    pub(crate) image_write_generation: u64,
     /// Page-transport loads for resources that cache-only layout or paint
     /// missed. The owning page fetches them and sends the outcome here; the
     /// runtime applies results at its own event-loop turns and at every
@@ -842,6 +849,7 @@ impl ObscuraState {
         {
             let (reduce, dark) = parent.media_preferences.get();
             self.render_media = self.render_media.with_reduced_motion(reduce).with_dark_color_scheme(dark);
+            self.render_resource_limiter = parent.render_resource_limiter.clone();
         }
         self.cookie_jar = parent.cookie_jar.clone();
         // A frame shares its page's Web Storage Arcs. The ops key by the frame
@@ -947,6 +955,8 @@ impl ObscuraState {
             webgl_image_provenance: HashMap::new(),
             #[cfg(feature = "render")]
             render_image_in_flight: HashMap::new(),
+            #[cfg(feature = "render")]
+            image_write_generation: 0,
             #[cfg(feature = "render")]
             render_resource_tx,
             #[cfg(feature = "render")]
@@ -2275,7 +2285,7 @@ impl RenderResourceFetcher {
         }
     }
 
-    pub(crate) async fn fetch(&self, url: &url::Url, request: ResourceRequest) -> (Option<obscura_net::Response>, Option<JsNetworkEvent>) {
+    pub(crate) async fn fetch(&self, url: &url::Url, request: ResourceRequest, on_intercept: impl FnOnce()) -> (Option<obscura_net::Response>, Option<JsNetworkEvent>) {
         let Some(interception) = self.interception.as_ref().filter(|interception| {
             matches!(url.scheme(), "http" | "https") && should_intercept_url(true, &interception.patterns, url.as_str())
         }) else { return (self.fetch_unintercepted(url, request).await, None); };
@@ -2304,6 +2314,7 @@ impl RenderResourceFetcher {
             if interception.tx.send(InterceptedRequest { request_id: request_id.clone(), page_id: interception.page_id.clone(),
                 url: url.to_string(), method: method.clone(), headers: request_headers,
                 resource_type: kind.into(), resolver }).is_ok() {
+                on_intercept();
                 event = Some(JsNetworkEvent { request_id, intercepted: true, url: url.to_string(), method: method.clone(),
                     resource_type: kind.into(), status: 0, response_headers: HashMap::new(), body_size: 0,
                     timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64(),
@@ -3894,6 +3905,19 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             dom.set_quirks(false);
             *gs.write_stream.borrow_mut() = Some(DocumentWriteStream::new(true));
             gs.document_write_inserted_script.set(false);
+            drop(gs);
+            #[cfg(feature = "render")]
+            {
+                let mut gs = shared.borrow_mut();
+                gs.image_write_generation = gs.image_write_generation.wrapping_add(1);
+                // Allow requests already handed to Fetch interception to
+                // complete on their announced ID. Other old images no longer
+                // occupy permits, and old results cannot seed the new stream.
+                gs.render_image_in_flight.retain(|_, request| {
+                    request.waiters.clear();
+                    request.intercepted
+                });
+            }
             "true".into()
         }
         "set_text_content" => {
@@ -10221,6 +10245,9 @@ fn op_image_metadata(state: &OpState, nid: u32, cached_only: bool, frame_id: u32
     // Resolve the calling frame's document: a frame's node ids are not the page's.
     let shared = frame_state(state, frame_id);
     let gs = shared.borrow();
+    if gs.frame_id != frame_id {
+        return serde_json::json!({ "ok": false, "currentSrc": "" }).to_string();
+    }
     let node_id = NodeId::new(nid);
     let is_image = gs.dom.as_ref().is_some_and(|dom| {
         dom.get_node(node_id).is_some_and(|node| {
@@ -10286,11 +10313,14 @@ fn load_image_metadata_without_page_transport(gs: &mut ObscuraState, node_id: No
 fn finish_async_image_metadata(
     shared: &SharedState,
     node_id: NodeId,
-    document_generation: u64,
+    (document_generation, write_generation): (u64, u64),
     expected_url: &str,
     request_profile: ImageRequestProfile,
 ) -> String {
     let gs = shared.borrow();
+    if gs.image_write_generation != write_generation {
+        return serde_json::json!({ "state": "error", "ok": false, "currentSrc": expected_url }).to_string();
+    }
     if gs.document_generation != document_generation {
         return serde_json::json!({ "state": "stale", "currentSrc": expected_url }).to_string();
     }
@@ -10322,19 +10352,29 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
     // An async op cannot ask V8 which realm called it; the JS side passes its
     // frame id. Without this, an <img> inside an iframe was looked up in the
     // page's DOM, answered "stale" forever, and never fired load/error.
-    let shared = {
+    let (shared, frame_cancel) = {
         let state = state.borrow();
-        frame_state(&state, frame_id)
+        let shared = frame_state(&state, frame_id);
+        if shared.borrow().frame_id != frame_id {
+            return serde_json::json!({ "ok": false, "currentSrc": "" }).to_string();
+        }
+        let cancel = if frame_id == 0 { None } else {
+            let registry = state.borrow::<Rc<RefCell<RealmStates>>>().borrow();
+            registry.cancel_inactive_frame_timers();
+            registry.frame_timers.get(&frame_id).map(|timers| timers.cancel.clone())
+        };
+        (shared, cancel)
     };
     let node_id = NodeId::new(nid);
     let (
-        document_generation,
+        document_identity,
         selected_url,
         request_profile,
         resource_request,
         fetcher,
         has_page_transport,
         page_in_flight,
+        limiter,
         blocked,
     ) = {
         let gs = shared.borrow();
@@ -10360,6 +10400,11 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
             .or_else(|_| url::Url::parse(&selected_url))
             .unwrap_or_else(|_| url::Url::parse("about:blank").unwrap());
         let mut request = ResourceRequest::subresource(ResourceType::Image, &initiator);
+        if let Some(origin) = gs.inherited_origin.as_deref() {
+            // about:blank/srcdoc inherit an effective origin, independently
+            // of their URL/referrer. An opaque inherited origin stays opaque.
+            request.initiator = url::Url::parse(origin).ok();
+        }
         match profile {
             ImageRequestProfile::CorsInclude => {
                 request.mode = RequestMode::Cors;
@@ -10375,13 +10420,14 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
             pattern == "*" || selected_url.contains(pattern) || glob_match(pattern, &selected_url)
         });
         (
-            gs.document_generation,
+            (gs.document_generation, gs.image_write_generation),
             selected_url,
             profile,
             request,
             RenderResourceFetcher::from_state(&gs),
             has_page_transport(&gs),
             Arc::clone(&gs.page_in_flight),
+            Arc::clone(&gs.render_resource_limiter),
             blocked,
         )
     };
@@ -10392,26 +10438,36 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
 
     // Different CORS/credential profiles do not share an in-flight response.
     let image_request_generation = shared.borrow().render_resources.begin_html_image_request(&selected_url, request_profile);
-    let request_key = (document_generation, selected_url.clone(), request_profile, image_request_generation);
+    let request_key = (document_identity, selected_url.clone(), request_profile, image_request_generation);
     let (follower, cancel_rx) = {
         let mut gs = shared.borrow_mut();
-        if let Some((_, waiters)) = gs.render_image_in_flight.get_mut(&request_key) {
+        if let Some(request) = gs.render_image_in_flight.get_mut(&request_key) {
             let (sender, receiver) = tokio::sync::oneshot::channel();
-            waiters.push(sender);
+            request.waiters.push(sender);
             (Some(receiver), None)
         } else {
             let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-            gs.render_image_in_flight
-                .insert(request_key.clone(), (cancel_tx, Vec::new()));
+            gs.render_image_in_flight.insert(request_key.clone(), InFlightImageRequest {
+                cancel: cancel_tx,
+                waiters: Vec::new(),
+                intercepted: false,
+            });
             (None, Some(cancel_rx))
         }
     };
+    let cancelled = || serde_json::json!({
+        "state": "error", "ok": false, "currentSrc": selected_url,
+    }).to_string();
     if let Some(receiver) = follower {
-        let _ = receiver.await;
+        let finished = match frame_cancel {
+            Some(cancel) => receiver.or_cancel(cancel).await.is_ok_and(|result| result.is_ok()),
+            None => receiver.await.is_ok(),
+        };
+        if !finished { return cancelled(); }
         return finish_async_image_metadata(
             &shared,
             node_id,
-            document_generation,
+            document_identity,
             &selected_url,
             request_profile,
         );
@@ -10428,23 +10484,46 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
     let _page_in_flight = PageImageInFlightGuard(page_in_flight);
 
     #[cfg(feature = "native-webgl")]
-    let webgl_origin = if std::env::var("OBSCURA_WEBGL_ENABLE").as_deref() == Ok("1") {
+    let webgl_enabled = std::env::var("OBSCURA_WEBGL_ENABLE").as_deref() == Ok("1");
+    #[cfg(feature = "native-webgl")]
+    let webgl_origin = if webgl_enabled {
         resource_request.initiator.as_ref().map(url::Url::origin)
     } else { None };
     let parsed_url = url::Url::parse(&selected_url).ok();
-    let fetch = async { if blocked || parsed_url.is_none() {
-        (None, None)
-    } else {
-        let parsed_url = parsed_url.as_ref().unwrap();
-        fetcher.fetch(parsed_url, resource_request).await
-    } };
+    let fetch = async {
+        let Some(parsed_url) = parsed_url.as_ref().filter(|_| !blocked) else {
+            return (None, None);
+        };
+        // Share the page's existing resource budget. Acquiring inside this
+        // future lets document replacement cancel queued requests as well.
+        let Ok(_permit) = limiter.acquire_owned().await else {
+            return (None, None);
+        };
+        fetcher.fetch(parsed_url, resource_request, || {
+            if let Some(request) = shared.borrow_mut().render_image_in_flight.get_mut(&request_key) {
+                request.intercepted = true;
+            }
+        }).await
+    };
+    let fetch = async {
+        match frame_cancel {
+            Some(cancel) => fetch.or_cancel(cancel).await,
+            None => Ok(fetch.await),
+        }
+    };
     let (response, network_event) = tokio::select! {
-        response = fetch => response,
-        _ = cancel_rx => (None, None),
+        biased;
+        // A replacement may already own this URL key. Cancellation must not
+        // seed its cache or remove its entry, even if the old fetch is ready.
+        _ = cancel_rx => return cancelled(),
+        response = fetch => match response {
+            Ok(response) => response,
+            Err(_) => return cancelled(),
+        },
     };
     if let Some(event) = network_event {
         let mut gs = shared.borrow_mut();
-        if gs.document_generation == document_generation {
+        if gs.document_generation == document_identity.0 {
             record_network_completion(&mut gs, event, |_| match &response {
                 Some(response) => CachedNetworkResponseBody::raw(&response.body, response.content_type()),
                 None => CachedNetworkResponseBody::raw(&[], None),
@@ -10452,15 +10531,16 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
         }
     }
     #[cfg(feature = "native-webgl")]
-    let webgl_origin_clean = webgl_origin.as_ref().map(|origin| {
-        // CORS-mode transport validates each response, including redirects.
-        request_profile != ImageRequestProfile::NoCorsInclude || (
+    let webgl_origin_clean = webgl_enabled.then(|| {
+        // CORS-mode transport validates each response, including redirects
+        // and responses requested from an opaque origin.
+        request_profile != ImageRequestProfile::NoCorsInclude || webgl_origin.as_ref().is_some_and(|origin| {
             parsed_url.as_ref().is_some_and(|url| url.origin() == *origin)
                 && response.as_ref().is_some_and(|response| {
                     response.url.origin() == *origin
                         && response.redirected_from.iter().all(|url| url.origin() == *origin)
                 })
-        )
+        })
     });
     let bytes = response.and_then(|response| {
         (200..300)
@@ -10469,7 +10549,9 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
     });
     let waiters = {
         let mut gs = shared.borrow_mut();
-        if gs.document_generation == document_generation && gs.render_image_in_flight.contains_key(&request_key) {
+        if (gs.document_generation, gs.image_write_generation) == document_identity
+            && gs.render_image_in_flight.contains_key(&request_key)
+        {
             match bytes {
                 Some(bytes) => {
                     if obscura_render::image_intrinsic_dimensions(&bytes).is_some() {
@@ -10500,7 +10582,7 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
         }
         gs.render_image_in_flight
             .remove(&request_key)
-            .map(|(_, waiters)| waiters)
+            .map(|request| request.waiters)
             .unwrap_or_default()
     };
     for waiter in waiters {
@@ -10509,7 +10591,7 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
     finish_async_image_metadata(
         &shared,
         node_id,
-        document_generation,
+        document_identity,
         &selected_url,
         request_profile,
     )
