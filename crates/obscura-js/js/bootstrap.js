@@ -8767,7 +8767,8 @@ globalThis.navigator = {
   var _navProto = Object.create(Navigator.prototype);
 
   function defGetter(key, fn) {
-    _markNative(fn);
+    Object.defineProperty(fn, 'name', { value: 'get ' + key, configurable: true });
+    _markNativeGetter(fn, key);
     Object.defineProperty(_navProto, key, {
       get: fn, set: undefined, enumerable: true, configurable: true,
     });
@@ -18640,6 +18641,46 @@ navigator.keyboard = {
 navigator.gpu = { requestAdapter() { return Promise.resolve(null); } };
 navigator.wakeLock = { request() { return Promise.reject(new DOMException('Not allowed', 'NotAllowedError')); } };
 
+// Chrome keeps every Navigator member on the prototype chain: the instance has
+// no own properties, so Object.keys/JSON.stringify(navigator) are empty and
+// own-property counts match a browser. Later installs above still assign onto
+// the instance, so move anything own and configurable onto the thin prototype
+// above Navigator.prototype: methods stay methods and data values become
+// enumerable getters, the accessor shapes Chrome exposes.
+(function _prototypeNavigatorMembers() {
+  var navProto = Object.getPrototypeOf(navigator);
+  if (!navProto || navProto === Navigator.prototype) { return; }
+  var names = Object.getOwnPropertyNames(navigator);
+  for (var i = 0; i < names.length; i++) {
+    var name = names[i];
+    var d;
+    try { d = Object.getOwnPropertyDescriptor(navigator, name); } catch (e) { continue; }
+    if (!d || !d.configurable) { continue; }
+    try { delete navigator[name]; } catch (e) { continue; }
+    try {
+      if ('value' in d) {
+        if (typeof d.value === 'function') {
+          Object.defineProperty(navProto, name, {
+            value: _markNative(d.value), writable: true, enumerable: true, configurable: true,
+          });
+        } else {
+          // const keeps one binding per iteration; a var would make every
+          // getter return the last moved value.
+          const value = d.value;
+          const getter = function() { return value; };
+          Object.defineProperty(getter, 'name', { value: 'get ' + name, configurable: true });
+          _markNativeGetter(getter, name);
+          Object.defineProperty(navProto, name, { get: getter, enumerable: true, configurable: true });
+        }
+      } else {
+        if (typeof d.get === 'function') { _markNativeGetter(d.get, name); }
+        if (typeof d.set === 'function') { _markNativeSetter(d.set, name); }
+        Object.defineProperty(navProto, name, { get: d.get, set: d.set, enumerable: true, configurable: true });
+      }
+    } catch (e) {}
+  }
+})();
+
 globalThis.opener = null;
 
 const WORKER_GLOBALS = [
@@ -21563,6 +21604,22 @@ if (typeof Response !== 'undefined' && Response.prototype && !Response.prototype
     var val;
     try { val = globalThis[name]; } catch (e) { continue; }
     if (typeof val === 'function') { walk(val); }
+  }
+})();
+
+// Functions installed by assignment (`globalThis.fetch = (...) => ...`) keep an
+// empty `name`, so the native toString mask prints `function () { [native
+// code] }` and code that reads fn.name sees a different global surface than
+// Chrome. Name each global function after the property it was installed on;
+// the first alias wins because later aliases then see a non-empty name.
+(function _nameGlobalFunctions() {
+  var names = Object.getOwnPropertyNames(globalThis);
+  for (var i = 0; i < names.length; i++) {
+    var name = names[i];
+    var value;
+    try { value = globalThis[name]; } catch (e) { continue; }
+    if (typeof value !== 'function' || value.name !== '') { continue; }
+    try { Object.defineProperty(value, 'name', { value: name, configurable: true }); } catch (e) {}
   }
 })();
 
