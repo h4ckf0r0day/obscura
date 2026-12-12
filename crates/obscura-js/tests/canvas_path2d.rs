@@ -13,7 +13,7 @@ fn runtime() -> ObscuraJsRuntime {
 #[test]
 fn path2d_curves_draw_through_stroke_and_fill() {
     let mut runtime = runtime();
-    let evaluated = runtime
+    let value = runtime
         .evaluate(
             r#"(() => {
             const ctx = document.getElementById('canvas').getContext('2d');
@@ -59,7 +59,6 @@ fn path2d_curves_draw_through_stroke_and_fill() {
         })()"#,
         )
         .unwrap();
-    let value: serde_json::Value = serde_json::from_str(&evaluated).unwrap();
     assert!(value["curvePixels"].as_u64().unwrap() > 10);
     assert_eq!(value["bezierType"], json!("function"));
     assert_eq!(value["quadraticType"], json!("function"));
