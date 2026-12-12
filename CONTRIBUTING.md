@@ -77,15 +77,25 @@ unsupported error rather than panic or silently produce an invalid result.
 single V8 isolate per process, so the runtime tests fail under it. `nextest`
 runs each test in its own process, which is the only supported way.
 
-The authoritative behavioral gate is the **obstacle course** in the companion
-repo [`obscura-benchmark`](https://github.com/h4ckf0r0day/obscura-benchmark)
-(33 capability and speed stages, must stay 33/33):
+### Obstacle course
+
+After building the render release, run the obstacle course from the Obscura
+repository root. Clone the companion repository alongside Obscura once:
 
 ```bash
-OBSCURA_BIN=./target/release/obscura python3 obstacle-course/run.py --runs 1 --warmup 0
+git clone https://github.com/h4ckf0r0day/obscura-benchmark.git ../obscura-benchmark
 ```
 
-It serves local fixtures, so it is deterministic and offline.
+To use the same fixtures as CI, run `git -C ../obscura-benchmark checkout <ref>`
+with the `ref` from the “Checkout pinned obstacle course” step in the
+[CI workflow](.github/workflows/ci.yml). From the Obscura root, run:
+
+```bash
+OBSCURA_BIN="$PWD/target/release/obscura" \
+  python3 ../obscura-benchmark/obstacle-course/run.py --runs 1 --warmup 0
+```
+
+The runner serves local fixtures. All 33 stages must pass.
 
 ## Rendering changes
 
