@@ -4862,8 +4862,29 @@ impl ObscuraJsRuntime {
                 if (v === null) {{ t = 'object'; st = 'null'; }}
                 else if (v === undefined) {{ t = 'undefined'; }}
                 else if (Array.isArray(v)) {{
-                    st = 'array'; cn = 'Array';
-                    desc = 'Array(' + v.length + ')';
+                    // An array is reported under its own class name, as
+                    // Chrome reports a subclass (and HTMLCollection, which is
+                    // an Array subclass here).
+                    st = 'array';
+                    cn = (v.constructor && typeof v.constructor.name === 'string' && v.constructor.name) || 'Array';
+                    desc = cn + '(' + v.length + ')';
+                }}
+                else if (t === 'object' && (function() {{
+                    // A DOM list is recognised by its tag, which an object
+                    // that merely has a length and a constructor named like
+                    // one does not carry. The tag is read before the length,
+                    // so a page's own length getter is never called.
+                    try {{
+                        var tag = Object.prototype.toString.call(v);
+                        return tag === '[object NodeList]' || tag === '[object DOMTokenList]' || tag === '[object HTMLCollection]';
+                    }} catch (e) {{ return false; }}
+                }})()) {{
+                    // Chrome's inspector gives these DOM lists the array
+                    // subtype. Clients such as go-rod check it before they
+                    // read the elements with Runtime.getProperties.
+                    st = 'array';
+                    cn = Object.prototype.toString.call(v).slice(8, -1);
+                    desc = cn + '(' + v.length + ')';
                 }}
                 else if (t === 'object' && typeof v._nid === 'number') {{
                     st = 'node';
@@ -22699,6 +22720,45 @@ mod tests {
         assert_eq!(result.subtype.as_deref(), Some("node"));
         assert_eq!(result.js_type, "object");
         assert!(result.object_id.is_some());
+    }
+
+    // Chrome reports DOM lists with the array subtype, their own class name
+    // and their length in the description.
+    #[tokio::test(flavor = "current_thread")]
+    async fn evaluate_for_cdp_reports_dom_lists_as_arrays() {
+        let mut rt = setup_runtime("<html><body class='a b'><a href='/f'>one</a><a href='/g'>two</a></body></html>");
+        for (expression, class_name, description) in [
+            ("document.querySelectorAll('a')", "NodeList", "NodeList(2)"),
+            ("document.querySelectorAll('nothing')", "NodeList", "NodeList(0)"),
+            ("document.body.childNodes", "NodeList", "NodeList(2)"),
+            ("document.getElementsByTagName('a')", "HTMLCollection", "HTMLCollection(2)"),
+            ("document.body.children", "HTMLCollection", "HTMLCollection(2)"),
+            ("document.body.classList", "DOMTokenList", "DOMTokenList(2)"),
+            ("[1, 2, 3]", "Array", "Array(3)"),
+        ] {
+            let result = rt.evaluate_for_cdp(expression, false, false).await.unwrap();
+            assert_eq!(result.js_type, "object", "{expression}");
+            assert_eq!(result.subtype.as_deref(), Some("array"), "{expression}");
+            assert_eq!(result.class_name, class_name, "{expression}");
+            assert_eq!(result.description, description, "{expression}");
+            assert!(result.object_id.is_some(), "{expression}");
+        }
+        // An ordinary object with a length is not a list, whatever it calls
+        // its constructor, and its length getter is not run to find out.
+        for expression in [
+            "({length: 2})",
+            "({length: 2, constructor: {name: 'NodeList'}})",
+            "(() => { class NodeList { constructor() { this.length = 3; } } return new NodeList(); })()",
+            "({ get length() { throw new Error('x'); } })",
+        ] {
+            let plain = rt.evaluate_for_cdp(expression, false, false).await.unwrap();
+            assert_eq!(plain.subtype, None, "{expression}");
+            assert!(!plain.description.contains('('), "{expression}: {}", plain.description);
+        }
+        // An Array subclass keeps its own name.
+        let subclass = rt.evaluate_for_cdp("(() => { class Foo extends Array {} return Foo.from([1, 2]); })()", false, false).await.unwrap();
+        assert_eq!((subclass.subtype.as_deref(), subclass.class_name.as_str(), subclass.description.as_str()),
+            (Some("array"), "Foo", "Foo(2)"));
     }
 
     #[tokio::test(flavor = "current_thread")]
