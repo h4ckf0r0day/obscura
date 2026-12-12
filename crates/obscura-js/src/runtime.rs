@@ -12257,6 +12257,99 @@ mod tests {
     }
 
     #[test]
+    fn multiple_attribute_reflects_on_input_and_select_elements() {
+        let mut rt = setup_runtime(
+            r#"<html><body>
+                <input id="m" type="file" multiple>
+                <select id="x" multiple><option>a</option><option>b</option><option>c</option></select>
+                <div id="d"></div>
+            </body></html>"#,
+        );
+        let result = rt.evaluate(r#"(() => {
+            const m = document.getElementById('m');
+            const x = document.getElementById('x');
+            const d = document.getElementById('d');
+            const repro = [
+                m.multiple,
+                x.multiple,
+                'multiple' in HTMLInputElement.prototype,
+                'multiple' in HTMLSelectElement.prototype,
+            ];
+            const enumerated = [];
+            const states = [['input', HTMLInputElement.prototype], ['select', HTMLSelectElement.prototype]].map(([tag, proto]) => {
+                const el = document.createElement(tag);
+                const values = [[el.multiple, el.getAttribute('multiple')]];
+                el.multiple = true;
+                values.push([el.multiple, el.getAttribute('multiple')]);
+                el.multiple = false;
+                values.push([el.multiple, el.getAttribute('multiple')]);
+                el.setAttribute('multiple', 'false');
+                values.push([el.multiple, el.getAttribute('multiple')]);
+                el.removeAttribute('multiple');
+                values.push([el.multiple, el.getAttribute('multiple')]);
+                for (const key in el) if (key === 'multiple') enumerated.push(el[key]);
+                const desc = Object.getOwnPropertyDescriptor(proto, 'multiple');
+                const native = desc.get.toString().includes('[native code]') && desc.set.toString().includes('[native code]');
+                const rejected = [d, {}, Object.create(proto),
+                    document.createElementNS('urn:foreign', tag),
+                    document.createElementNS('http://www.w3.org/1999/xhtml', tag.toUpperCase())]
+                    .every(bad => [() => desc.get.call(bad), () => desc.set.call(bad, true)].every(fn => {
+                        try { fn(); return false; } catch (e) { return e instanceof TypeError; }
+                    }));
+                return { values, native, rejected };
+            });
+
+            const toggleSelect = document.createElement('select');
+            toggleSelect.innerHTML = '<option>a</option><option>b</option><option>c</option>';
+            const beforeType = toggleSelect.type;
+            toggleSelect.multiple = true;
+            toggleSelect.options[0].selected = true;
+            toggleSelect.options[2].selected = true;
+            const afterType = toggleSelect.type;
+            const selectedCount = toggleSelect.selectedOptions.length;
+            toggleSelect.multiple = false;
+
+            const toggleInput = document.createElement('input');
+            toggleInput.type = 'file';
+            toggleInput.multiple = true;
+            __obscura_setInputFiles(toggleInput, [
+                { name: 'one.txt', type: 'text/plain', b64: 'b25l' },
+                { name: 'two.txt', type: 'text/plain', b64: 'dHdv' },
+            ]);
+
+            return {
+                repro,
+                divHas: 'multiple' in d,
+                divVal: d.multiple === undefined,
+                enumerated,
+                states,
+                select: [beforeType, afterType, selectedCount, toggleSelect.type],
+                inputFiles: toggleInput.files.length,
+            };
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!({
+            "repro": [true, true, true, true],
+            "divHas": false,
+            "divVal": true,
+            "enumerated": [false, false],
+            "states": [
+                {
+                    "values": [[false, null], [true, ""], [false, null], [true, "false"], [false, null]],
+                    "native": true,
+                    "rejected": true,
+                },
+                {
+                    "values": [[false, null], [true, ""], [false, null], [true, "false"], [false, null]],
+                    "native": true,
+                    "rejected": true,
+                },
+            ],
+            "select": ["select-one", "select-multiple", 2, "select-one"],
+            "inputFiles": 2,
+        }));
+    }
+
+    #[test]
     fn hyperlink_content_attributes_reflect_through_the_idl_surface() {
         let mut rt = setup_runtime(
             r#"<html><body>

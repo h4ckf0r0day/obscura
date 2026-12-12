@@ -656,6 +656,33 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_multiple_reflects_in_child_realms() {
+        let mut parent = page("https://parent.example/", "<html><body></body></html>");
+        let _frame = FrameRealm::new(&mut parent, 1, 0, "https://parent.example/frame",
+            "<html><body><input type='file'><select multiple><option>a</option></select><div></div></body></html>").unwrap();
+        assert_eq!(parent.evaluate(r#"(() => {
+            const doc = globalThis.__obscura_frameObjects[1].document;
+            const input = doc.querySelector('input');
+            const select = doc.querySelector('select');
+            const div = doc.querySelector('div');
+            const inputDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'multiple');
+            const selectDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'multiple');
+            const before = [inputDesc.get.call(input), selectDesc.get.call(select)];
+            inputDesc.set.call(input, true);
+            selectDesc.set.call(select, false);
+            const after = [input.multiple, input.hasAttribute('multiple'), select.multiple, select.hasAttribute('multiple')];
+            const rejected = [() => inputDesc.get.call(div), () => selectDesc.get.call(div)].map(call => {
+                try { call(); return false; } catch (e) { return e instanceof TypeError; }
+            });
+            return { before, after, rejected };
+        })()"#).unwrap(), serde_json::json!({
+            "before": [false, true],
+            "after": [true, true, false, false],
+            "rejected": [true, true],
+        }));
+    }
+
+    #[test]
     fn borrowed_style_getter_keeps_the_elements_declaration() {
         let mut parent = page("https://parent.example/", "<html><body></body></html>");
         let _frame = FrameRealm::new(&mut parent, 1, 0,
