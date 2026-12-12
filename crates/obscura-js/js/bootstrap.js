@@ -1797,7 +1797,7 @@ class MessageChannel {
 globalThis.MessageChannel = MessageChannel;
 globalThis.MessagePort = MessagePort;
 
-const _cssCamelToKebab = (s) => s.replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
+const _cssCamelToKebab = (s) => s.startsWith("--") ? s : s.replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
 const _cssKebabToCamel = (s) => s.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 
 // Standard CSS property names (camelCase). Real CSSStyleDeclaration exposes every
@@ -10562,7 +10562,7 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
 
   const lookup = (rawProp) => {
     if (typeof rawProp !== 'string') return '';
-    let kebab = rawProp.replace(/([A-Z])/g, '-$1').toLowerCase();
+    let kebab = rawProp.startsWith('--') ? rawProp : rawProp.replace(/([A-Z])/g, '-$1').toLowerCase();
     // CSSOM camelCase vendor properties omit the punctuation from their JS
     // spelling (`webkitLineClamp`) but computed-property names retain it
     // (`-webkit-line-clamp`). Normalize the prefix once for every WebKit
