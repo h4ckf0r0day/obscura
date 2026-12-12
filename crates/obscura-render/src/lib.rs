@@ -282,6 +282,10 @@ pub mod inline {
         TextEngine::new().selected_line_height(style)
     }
 
+    pub(crate) fn normal_line_height_for_style(style: &crate::LayoutStyle) -> f32 {
+        style.font_size.unwrap_or(16.0) * 1.2
+    }
+
     pub(crate) fn is_replaced(local: &str) -> bool {
         matches!(
             local,
