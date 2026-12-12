@@ -312,15 +312,19 @@ impl FrameRealm {
         serde_json::from_str(&json).map_err(|error| error.to_string())
     }
 
-    /// Runs the frame document's classic scripts, in document order.
+    /// Runs the frame document's scripts, in document order.
     ///
     /// `load_external` resolves a `src=` script to its source text; returning
     /// `None` skips it, which is what a failed subresource fetch looks like to
     /// the page. One script throwing does not stop the ones after it, matching
     /// how a browser treats separate classic scripts.
     ///
-    /// Module scripts are skipped and reported: they need the frame's own module
-    /// loader, which is not wired up yet.
+    /// Classic scripts and module scripts both run in the frame's realm. A
+    /// module keeps its own semantics: it is compiled and evaluated as a
+    /// module, not as a classic script, so its body stays strict and its
+    /// bindings stay inside the frame. A module with static imports is
+    /// reported instead of run, because resolving imports needs a module graph
+    /// the frame realm does not own yet.
     ///
     /// Returns one message per script that failed or was skipped.
     pub fn run_document_scripts(
@@ -338,10 +342,7 @@ impl FrameRealm {
 
         let mut problems = Vec::new();
         for (index, script) in scripts.iter().enumerate() {
-            if !script.is_classic() {
-                if script.type_attribute == "module" {
-                    problems.push(format!("frame module script {index} skipped: not supported"));
-                }
+            if !script.is_classic() && !script.is_module() {
                 continue;
             }
 
@@ -360,15 +361,20 @@ impl FrameRealm {
             if source.trim().is_empty() {
                 continue;
             }
-            let (previous, generation) = {
-                let mut state = state.borrow_mut();
-                (state.current_script.replace(script.node), state.document_generation)
+            let result = if script.is_module() {
+                parent.eval_module_in_realm(&self.context, &name, &source)
+            } else {
+                let (previous, generation) = {
+                    let mut state = state.borrow_mut();
+                    (state.current_script.replace(script.node), state.document_generation)
+                };
+                let result = self.execute_script(parent, &source);
+                {
+                    let mut state = state.borrow_mut();
+                    if state.document_generation == generation { state.current_script = previous; }
+                }
+                result
             };
-            let result = self.execute_script(parent, &source);
-            {
-                let mut state = state.borrow_mut();
-                if state.document_generation == generation { state.current_script = previous; }
-            }
             if let Err(error) = result {
                 problems.push(format!("frame script {name} failed: {error}"));
             }
@@ -376,7 +382,7 @@ impl FrameRealm {
         problems
     }
 
-    /// Absolute URLs of the frame's `src=` classic scripts, in document order.
+    /// Absolute URLs of the frame's `src=` scripts, in document order.
     ///
     /// A caller that fetches over the network needs the list before running
     /// anything, because `run_document_scripts` resolves sources synchronously.
@@ -384,7 +390,9 @@ impl FrameRealm {
         self.list_scripts()
             .unwrap_or_default()
             .iter()
-            .filter(|script| script.is_classic() && !script.src.is_empty())
+            .filter(|script| {
+                !script.src.is_empty() && (script.is_classic() || script.is_module())
+            })
             .map(|script| self.resolve(&script.src))
             .collect()
     }
@@ -444,6 +452,11 @@ impl DocumentScript {
                 self.type_attribute.as_str(),
                 "text/javascript" | "application/javascript" | "text/ecmascript"
             )
+    }
+
+    /// `type="module"` is an ES module; every other non-classic type is data.
+    fn is_module(&self) -> bool {
+        self.type_attribute == "module"
     }
 }
 
@@ -1125,6 +1138,201 @@ mod tests {
         );
     }
 
+    /// A child document's module script belongs to the frame's realm. It has to
+    /// run there rather than in the page realm: module code is strict, so a
+    /// body evaluated as a classic script would report the page's global
+    /// `this` and leak its bindings to the parent (#1528).
+    #[tokio::test(flavor = "current_thread")]
+    async fn frame_runs_its_inline_module_in_its_own_realm() {
+        let mut parent = page("https://parent.example/", "<html><body></body></html>");
+        let frame = FrameRealm::new(
+            &mut parent,
+            1,
+            0,
+            "https://parent.example/child",
+            r#"<html><body>
+               <script>window.classicRan = true;</script>
+               <script type="module">
+                 window.childModuleRan = true;
+                 window.moduleThis = this;
+                 window.moduleStrict = (function () { return this === undefined; })();
+                 window.moduleCurrentScript = document.currentScript;
+                 window.moduleMicrotask = false;
+                 Promise.resolve().then(() => { window.moduleMicrotask = true; });
+               </script>
+               </body></html>"#,
+        )
+        .expect("frame realm");
+
+        let problems = frame.run_document_scripts(&mut parent, |_| None);
+
+        assert!(problems.is_empty(), "unexpected problems: {problems:?}");
+        assert_eq!(
+            frame
+                .evaluate(
+                    &mut parent,
+                    "[window.classicRan === true, window.childModuleRan === true, \
+                      window.moduleThis === undefined, window.moduleStrict, \
+                      window.moduleCurrentScript === null]",
+                )
+                .unwrap(),
+            serde_json::json!([true, true, true, true, true]),
+        );
+        // The module's globals are the frame's, never the page's.
+        assert_eq!(
+            parent.evaluate("typeof window.childModuleRan").unwrap(),
+            serde_json::json!("undefined"),
+        );
+        // Its microtasks keep running against the frame realm as well.
+        parent.run_event_loop_bounded(20).await.unwrap();
+        assert_eq!(
+            frame
+                .evaluate(&mut parent, "window.moduleMicrotask")
+                .unwrap(),
+            serde_json::json!(true),
+        );
+        assert_eq!(
+            parent.evaluate("typeof window.moduleMicrotask").unwrap(),
+            serde_json::json!("undefined"),
+        );
+    }
+
+    /// A module in a frame document is fetched like any other author script,
+    /// and its body runs in the frame's realm.
+    #[test]
+    fn frame_runs_a_fetched_module_from_its_own_document() {
+        let mut parent = page("https://parent.example/", "<html><body></body></html>");
+        let frame = FrameRealm::new(
+            &mut parent,
+            1,
+            0,
+            "https://child.example/dir/page",
+            r#"<html><body>
+               <script type="module" src="module.js"></script>
+               </body></html>"#,
+        )
+        .expect("frame realm");
+
+        let requested = RefCell::new(Vec::new());
+        let problems = frame.run_document_scripts(&mut parent, |url| {
+            requested.borrow_mut().push(url.to_string());
+            Some("window.externalModuleRan = true;".into())
+        });
+
+        assert!(problems.is_empty(), "unexpected problems: {problems:?}");
+        assert_eq!(
+            requested.into_inner(),
+            vec!["https://child.example/dir/module.js".to_string()],
+        );
+        assert_eq!(
+            frame
+                .evaluate(&mut parent, "window.externalModuleRan === true")
+                .unwrap(),
+            serde_json::json!(true),
+        );
+    }
+
+    /// A module that throws reports like a classic script error instead of
+    /// failing silently, and the scripts after it still run.
+    #[test]
+    fn frame_module_error_is_reported_and_does_not_stop_later_scripts() {
+        let mut parent = page("https://parent.example/", "<html><body></body></html>");
+        let frame = FrameRealm::new(
+            &mut parent,
+            1,
+            0,
+            "https://child.example/",
+            r#"<html><body>
+               <script type="module">throw new Error('modboom');</script>
+               <script>window.scriptAfterBoom = true;</script>
+               </body></html>"#,
+        )
+        .expect("frame realm");
+
+        let problems = frame.run_document_scripts(&mut parent, |_| None);
+
+        assert_eq!(
+            problems,
+            vec!["frame script inline 0 failed: Error: modboom".to_string()],
+        );
+        assert_eq!(
+            frame
+                .evaluate(&mut parent, "window.scriptAfterBoom === true")
+                .unwrap(),
+            serde_json::json!(true),
+        );
+    }
+
+    /// Dynamic `import()` inside a frame module is refused in place. Without
+    /// the refusal it reaches the page's module loader, which would fetch and
+    /// evaluate the dependency in the parent realm, so the rejection code is
+    /// the proof: `ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING` is only produced
+    /// when the loader was never consulted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn frame_module_dynamic_import_is_refused_before_the_page_sees_it() {
+        let mut parent = page("https://parent.example/", "<html><body></body></html>");
+        let frame = FrameRealm::new(
+            &mut parent,
+            1,
+            0,
+            "https://parent.example/child",
+            r#"<html><body>
+               <script type="module">
+                 window.dynamicImport = 'pending';
+                 import('https://parent.example/dep.js').then(
+                   () => { window.dynamicImport = 'resolved'; },
+                   (error) => { window.dynamicImport = 'rejected:' + error.code; },
+                 );
+               </script>
+               </body></html>"#,
+        )
+        .expect("frame realm");
+
+        let problems = frame.run_document_scripts(&mut parent, |_| None);
+        assert!(problems.is_empty(), "unexpected problems: {problems:?}");
+
+        parent.run_event_loop_bounded(20).await.unwrap();
+
+        assert_eq!(
+            frame
+                .evaluate(&mut parent, "window.dynamicImport")
+                .unwrap(),
+            serde_json::json!("rejected:ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING"),
+        );
+    }
+
+    /// Static imports need the frame's own module graph, which is not wired up.
+    /// Such a module is reported and its body never runs, in either realm.
+    #[test]
+    fn frame_module_with_static_imports_is_reported_and_not_run() {
+        let mut parent = page("https://parent.example/", "<html><body></body></html>");
+        let frame = FrameRealm::new(
+            &mut parent,
+            1,
+            0,
+            "https://child.example/",
+            r#"<html><body>
+               <script type="module">import './child.js'; window.childModuleRan = true;</script>
+               </body></html>"#,
+        )
+        .expect("frame realm");
+
+        let problems = frame.run_document_scripts(&mut parent, |_| None);
+
+        assert_eq!(problems.len(), 1, "unexpected problems: {problems:?}");
+        assert!(problems[0].contains("child.js"), "{problems:?}");
+        assert_eq!(
+            frame
+                .evaluate(&mut parent, "typeof window.childModuleRan")
+                .unwrap(),
+            serde_json::json!("undefined"),
+        );
+        assert_eq!(
+            parent.evaluate("typeof window.childModuleRan").unwrap(),
+            serde_json::json!("undefined"),
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn frame_posted_task_runs_in_its_creation_realm() {
         let mut parent = page("https://parent.example/", "<html><body></body></html>");
@@ -1343,15 +1551,14 @@ mod tests {
 
         assert_eq!(
             frame.evaluate(&mut parent, "window.log.join(',')").unwrap(),
-            serde_json::json!("a,b")
+            serde_json::json!("a,module,b")
         );
-        assert_eq!(problems.len(), 3, "problems: {problems:?}");
+        assert_eq!(problems.len(), 2, "problems: {problems:?}");
         assert!(problems.iter().any(|p| p.contains("boom")), "{problems:?}");
         assert!(
             problems.iter().any(|p| p.contains("missing.js")),
             "{problems:?}"
         );
-        assert!(problems.iter().any(|p| p.contains("module")), "{problems:?}");
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -373,6 +373,22 @@ fn exception_text(
     }
 }
 
+/// Text of a module's evaluation error. V8 keeps it on the module rather than
+/// in the try-catch once evaluation has run, so `exception_text` alone would
+/// report "unknown error".
+fn module_exception_text(
+    scope: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>,
+    module: &v8::Module,
+) -> String {
+    if module.get_status() == v8::ModuleStatus::Errored {
+        let exception = module.get_exception();
+        if !exception.is_undefined() {
+            return exception.to_rust_string_lossy(scope);
+        }
+    }
+    exception_text(scope)
+}
+
 fn cdp_result_record<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
@@ -1090,6 +1106,95 @@ impl ObscuraJsRuntime {
             Some(_) => Ok(String::new()),
             None => Err(exception_text(tc_scope)),
         }
+    }
+
+    /// Evaluates `source` as an ES module inside `realm`.
+    ///
+    /// deno_core's module map holds one graph per page and evaluates it in the
+    /// main context, so a frame module sent through it would run against the
+    /// parent realm. This compiles and evaluates the module in `realm`'s own
+    /// context instead, which is what keeps the two realms apart.
+    ///
+    /// Imports are refused: resolving them needs the page's module loader,
+    /// which has no frame equivalent yet. Static imports throw from the resolve
+    /// callback; dynamic `import()` is stopped by the host-defined options tag
+    /// deno_core reads before it reaches that loader.
+    pub(crate) fn eval_module_in_realm(
+        &mut self,
+        realm: &deno_core::v8::Global<deno_core::v8::Context>,
+        name: &str,
+        source: &str,
+    ) -> Result<(), String> {
+        use deno_core::v8;
+
+        let mut entered = self.runtime();
+        let isolate = entered.v8_isolate();
+        v8::scope!(let scope, isolate);
+        let context = v8::Local::new(scope, realm);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        v8::tc_scope!(let tc_scope, scope);
+
+        let code = v8::String::new(tc_scope, source).ok_or("source too large")?;
+        let resource_name = v8::String::new(tc_scope, name).ok_or("module name too large")?;
+        // Without this tag deno_core's dynamic-import host callback falls through
+        // to the page's module map, which would fetch and evaluate the dependency
+        // in the *page* realm. The tag makes `import()` reject inside the frame
+        // instead, so a module can never reach the parent loader. The rejection
+        // carries deno_core's own node:vm marker code, the only "dynamic import
+        // is not available" signal the embedding exposes.
+        let host_defined_options = deno_core::create_host_defined_options_with_kind(
+            tc_scope,
+            deno_core::host_defined_options_kind::VM_DYNAMIC_IMPORT_MISSING,
+        );
+        let origin = v8::ScriptOrigin::new(
+            tc_scope,
+            resource_name.into(),
+            0,
+            0,
+            false,
+            0,
+            None,
+            false,
+            false,
+            true,
+            Some(host_defined_options),
+        );
+        let mut compiled = v8::script_compiler::Source::new(code, Some(&origin));
+        let Some(module) = v8::script_compiler::compile_module(tc_scope, &mut compiled) else {
+            return Err(exception_text(tc_scope));
+        };
+        // A resolve callback that throws is how V8 reports a specifier the host
+        // cannot resolve; the module then never instantiates or evaluates.
+        fn refuse_import<'s>(
+            context: v8::Local<'s, v8::Context>,
+            specifier: v8::Local<'s, v8::String>,
+            _attributes: v8::Local<'s, v8::FixedArray>,
+            _referrer: v8::Local<'s, v8::Module>,
+        ) -> Option<v8::Local<'s, v8::Module>> {
+            v8::callback_scope!(unsafe scope, context);
+            let specifier = specifier.to_rust_string_lossy(scope);
+            let message = v8::String::new(
+                scope,
+                &format!("cannot import '{specifier}': a frame has no module loader yet"),
+            )?;
+            let error = v8::Exception::type_error(scope, message);
+            scope.throw_exception(error);
+            None
+        }
+        if module.instantiate_module(tc_scope, refuse_import) != Some(true) {
+            return Err(exception_text(tc_scope));
+        }
+        // The body runs synchronously up to its first await. A module that
+        // awaits keeps its promise pending, which the page's event loop settles
+        // like any other promise.
+        let evaluated = module.evaluate(tc_scope);
+        if evaluated.is_none() || module.get_status() == v8::ModuleStatus::Errored {
+            // A top-level throw is reported, not swallowed: the frame script
+            // runner turns this into the same problem entry a classic script
+            // error gets.
+            return Err(module_exception_text(tc_scope, &module));
+        }
+        Ok(())
     }
 
     /// Copies the browser-identity globals from the main realm into `realm`.
