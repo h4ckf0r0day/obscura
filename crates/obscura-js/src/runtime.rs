@@ -8314,7 +8314,8 @@ mod tests {
             globalThis.__workerReplies = [];
             const source = `
                 const names = ['Object', 'Array', 'Promise', 'JSON', 'Uint8Array', 'Date', 'Reflect', 'WebAssembly', 'Headers', 'AbortController',
-                               'ByteLengthQueuingStrategy', 'CountQueuingStrategy'];
+                               'ByteLengthQueuingStrategy', 'CountQueuingStrategy',
+                               'CompressionStream', 'DecompressionStream'];
                 postMessage({
                     missing: names.filter(n => typeof self[n] === 'undefined'),
                     viaGlobalThis: names.filter(n => typeof globalThis[n] === 'undefined'),
