@@ -1550,6 +1550,12 @@ pub struct LayoutStyle {
     /// own box (including any `::before`/`::after` content attached to it).
     pub is_inline_block: bool,
 
+    /// Bitmask of inline-size slots (0 = width, 2 = min-width, 4 = max-width)
+    /// temporarily neutralized by `defer_cyclic_flex_inline_sizes` before tree
+    /// construction, so `build_any` / `build` still distinguish authored auto
+    /// width from a deferred percentage or functional width.
+    pub(crate) deferred_inline_slots: u8,
+
     /// `display: flow-root`: generates a normal block box but establishes a
     /// new block formatting context, containing descendant floats and stopping
     /// their exclusion bands from propagating into outside siblings.
