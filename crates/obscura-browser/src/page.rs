@@ -8845,6 +8845,31 @@ mod tests {
         assert_eq!(page.frame_urls(), vec!["about:srcdoc", "about:srcdoc"]);
     }
 
+    /// A child document's module script belongs to the child realm (#1528).
+    /// An implementation that sent the module through the page's loader would
+    /// run it against the page and set the parent's flag instead.
+    #[tokio::test(flavor = "current_thread")]
+    async fn iframe_srcdoc_runs_an_inline_module_in_the_frame_realm() {
+        let mut page = import_map_test_page("frame-inline-module", "https://parent.test",
+            "<body><p>parent</p></body>");
+        page.evaluate_script(r#"(() => {
+            const frame = document.createElement('iframe');
+            frame.srcdoc = `<body><p>Child document</p>
+                <script>window.childClassicRan = true;<\/script>
+                <script type="module">window.childModuleRan = true;<\/script></body>`;
+            document.body.appendChild(frame);
+            return 1;
+        })()"#).unwrap();
+        pump_srcdoc_frames(&mut page).await;
+        assert_eq!(page.evaluate_script(r#"(() => {
+            const frame = document.querySelector('iframe');
+            return [frame.contentDocument.body.textContent.includes('Child document'),
+                frame.contentWindow.childClassicRan === true,
+                frame.contentWindow.childModuleRan === true,
+                window.childModuleRan === true];
+        })()"#).unwrap(), serde_json::json!([true, true, true, false]));
+    }
+
     /// A child realm's node ids index its own document. Native ops that
     /// resolved the page's document instead left a frame's `<img>` without a
     /// load or error event, returned a null 2D context for a frame's canvas,

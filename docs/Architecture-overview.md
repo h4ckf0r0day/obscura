@@ -118,14 +118,19 @@ document base, and unsandboxed Web Storage uses the creator's origin.
 `srcdoc` takes precedence over `src`, including an empty value. Parser input,
 connected `innerHTML`, property/attribute changes and removal use the same
 loading path. Replaced or detached documents are retired before stale loads
-can run. The iframe's `load` event follows classic author scripts.
+can run. The iframe's `load` event follows the document's author scripts; a
+module that suspends on top-level await does not delay it.
 Navigation runs as a posted task, after microtasks. Parsing uses srcdoc
 standards mode without requiring a doctype and honors script-disabled
 `noscript` content.
 
 Sandboxed `srcdoc` enforces opaque document access and script disabling,
 including inherited restrictions on nested frames. This does not implement
-every HTML sandbox policy. Frame module scripts remain unsupported.
+every HTML sandbox policy. A frame document's module scripts run in the child
+realm like its classic scripts, in document order rather than deferred. A
+static import throws during instantiation, so that module's body never runs. A
+dynamic `import()` rejects inside the frame, so the imported module is never
+fetched or evaluated, because a frame has no module loader of its own.
 CDP `DOM.describeNode` and `DOM.getOuterHTML` resolve remote node handles in
 their native owning document, including handles obtained through the parent.
 The document element carries that document's protocol frame ID, so Playwright
