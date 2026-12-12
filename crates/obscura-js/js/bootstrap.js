@@ -19823,6 +19823,27 @@ if (typeof EventSource === 'undefined') {
   };
 }
 
+function _wsBase64(bytes) {
+  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let binary = '';
+  for (let i = 0; i < view.length; i += 0x8000) {
+    binary += String.fromCharCode.apply(null, view.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+function _wsSendPayload(data) {
+  if (typeof data === 'string') return { text: data };
+  if (data instanceof ArrayBuffer) return { binary: _wsBase64(new Uint8Array(data)) };
+  if (ArrayBuffer.isView(data)) {
+    return { binary: _wsBase64(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)) };
+  }
+  if (typeof Blob !== 'undefined' && data instanceof Blob) {
+    return { blob: data };
+  }
+  return { text: String(data) };
+}
+
 if (typeof WebSocket === 'undefined') {
   globalThis.WebSocket = class WebSocket {
     constructor(url, protocols) {
@@ -19840,23 +19861,171 @@ if (typeof WebSocket === 'undefined') {
       this.extensions = '';
       this.protocol = Array.isArray(protocols) ? (protocols[0] || '') : (protocols || '');
       this.onopen = null; this.onmessage = null; this.onerror = null; this.onclose = null;
+      this._rid = -1;
+      this._closeTimer = 0;
       _makeListenerBox(this);
-      Promise.resolve().then(() => {
-        if (this.readyState !== 0) return;
-        this.readyState = 1; // OPEN
-        const ev = new Event('open');
-        if (typeof this.onopen === 'function') { try { this.onopen(ev); } catch (e) {} }
-        try { this.dispatchEvent(ev); } catch (e) {}
-      });
+
+      const ops = __obscuraCore && __obscuraCore.ops;
+      if (!ops || typeof ops.op_ws_connect !== 'function') {
+        throw new Error('Obscura WebSocket transport is unavailable');
+      }
+
+      const socket = this;
+      Promise.resolve()
+        .then(() => ops.op_ws_connect(url))
+        .then((rid) => {
+          rid = Number(rid);
+          if (!Number.isFinite(rid) || rid < 0) throw new Error('WebSocket resource was not created');
+          socket._rid = rid;
+          if (socket.readyState !== 0) {
+            try { ops.op_ws_close(rid); } catch (e) {}
+            return;
+          }
+          socket.readyState = 1; // OPEN
+          const ev = new Event('open');
+          if (typeof socket.onopen === 'function') { try { socket.onopen(ev); } catch (e) {} }
+          try { socket.dispatchEvent(ev); } catch (e) {}
+          socket._pump();
+        })
+        .catch((error) => {
+          if (socket.readyState >= 2) return;
+          const message = String(error && error.message || error);
+          socket._emitError(message);
+          socket._finishClose(1006, message, false);
+        });
     }
-    send(data) { /* drop; no real socket */ }
-    close(code, reason) {
-      if (this.readyState >= 2) return;
+
+    _emitError(message) {
+      if (this.readyState === 3) return;
+      const ev = new Event('error');
+      ev.message = String(message || 'WebSocket error');
+      if (typeof this.onerror === 'function') { try { this.onerror(ev); } catch (e) {} }
+      try { this.dispatchEvent(ev); } catch (e) {}
+    }
+
+    _pump() {
+      const socket = this;
+      const ops = __obscuraCore.ops;
+      const step = () => {
+        if ((socket.readyState !== 1 && socket.readyState !== 2) || socket._rid < 0) return;
+        Promise.resolve(ops.op_ws_next(socket._rid))
+          .then((raw) => {
+            if (socket.readyState !== 1 && socket.readyState !== 2) return;
+            const frame = raw == null ? null : JSON.parse(raw);
+            if (!frame) {
+              socket._emitError(socket.readyState === 2
+                ? 'WebSocket closed before the close handshake completed'
+                : 'WebSocket connection closed without a close frame');
+              socket._finishClose(1006, '', false);
+              return;
+            }
+            if (frame.type === 'error') {
+              socket._emitError(frame.message);
+              socket._finishClose(1006, frame.message || '', false);
+              return;
+            }
+            if (frame.type === 'close') {
+              socket._finishClose(frame.code || 1000, frame.reason || '', true);
+              return;
+            }
+            let data;
+            if (frame.type === 'text') {
+              data = frame.text;
+            } else {
+              const bytes = _base64ToUint8Array(frame.data);
+              data = socket.binaryType === 'arraybuffer' ? bytes.buffer : new Blob([bytes]);
+            }
+            const ev = new MessageEvent('message', { data });
+            try { ev.origin = new URL(socket.url).origin; } catch (e) {}
+            if (typeof socket.onmessage === 'function') { try { socket.onmessage(ev); } catch (e) {} }
+            try { socket.dispatchEvent(ev); } catch (e) {}
+            step();
+          })
+          .catch((error) => {
+            if (socket.readyState === 3) return;
+            const message = String(error && error.message || error);
+            socket._emitError(message);
+            socket._finishClose(1006, message, false);
+          });
+      };
+      step();
+    }
+
+    _finishClose(code, reason, clean) {
+      if (this.readyState === 3) return;
+      if (this._closeTimer) {
+        clearTimeout(this._closeTimer);
+        this._closeTimer = 0;
+      }
       this.readyState = 3; // CLOSED
+      const rid = this._rid;
+      this._rid = -1;
+      if (rid >= 0) {
+        try { __obscuraCore.ops.op_ws_close(rid); } catch (e) {}
+      }
       const ev = new Event('close');
-      ev.code = code || 1000; ev.reason = reason || ''; ev.wasClean = true;
+      ev.code = code; ev.reason = reason || ''; ev.wasClean = !!clean;
       if (typeof this.onclose === 'function') { try { this.onclose(ev); } catch (e) {} }
       try { this.dispatchEvent(ev); } catch (e) {}
+    }
+
+    send(data) {
+      if (this.readyState !== 1 || this._rid < 0) {
+        throw new DOMException("Failed to execute 'send' on 'WebSocket': still in CONNECTING state.", 'InvalidStateError');
+      }
+      const socket = this;
+      const payload = _wsSendPayload(data);
+      const ops = __obscuraCore.ops;
+      const rid = this._rid;
+      let reply;
+      if (payload.blob) {
+        reply = payload.blob.arrayBuffer().then((buffer) =>
+          ops.op_ws_send_binary(rid, _wsBase64(new Uint8Array(buffer)))
+        );
+      } else if (payload.text !== undefined) {
+        reply = ops.op_ws_send_text(rid, payload.text);
+      } else {
+        reply = ops.op_ws_send_binary(rid, payload.binary);
+      }
+      Promise.resolve(reply).catch((error) => {
+        if (socket.readyState >= 2) return;
+        const message = String(error && error.message || error);
+        socket._emitError(message);
+        socket._finishClose(1006, message, false);
+      });
+    }
+
+    close(code, reason) {
+      if (this.readyState >= 2) return;
+      const closeCode = code === undefined ? 1000 : Number(code);
+      const validCode = Number.isInteger(closeCode)
+        && ((closeCode >= 1000 && closeCode <= 1004)
+          || (closeCode >= 1007 && closeCode <= 1014)
+          || (closeCode >= 3000 && closeCode <= 4999));
+      if (!validCode) {
+        throw new DOMException('Invalid WebSocket close code.', 'InvalidAccessError');
+      }
+      const ops = __obscuraCore.ops;
+      if (this._rid < 0 || !ops || typeof ops.op_ws_send_close !== 'function') {
+        const message = 'WebSocket close transport is unavailable';
+        this._emitError(message);
+        this._finishClose(1006, message, false);
+        return;
+      }
+      const socket = this;
+      const rid = this._rid;
+      this.readyState = 2; // CLOSING
+      this._closeTimer = setTimeout(() => {
+        const message = 'WebSocket close handshake timed out';
+        socket._emitError(message);
+        socket._finishClose(1006, message, false);
+      }, 2000);
+      Promise.resolve(ops.op_ws_send_close(rid, closeCode, String(reason || '')))
+        .catch((error) => {
+          const message = String(error && error.message || error);
+          socket._emitError(message);
+          socket._finishClose(1006, message, false);
+        });
     }
     static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
   };
