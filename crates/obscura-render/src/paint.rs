@@ -4684,7 +4684,7 @@ fn paint_laid_dom_scrolled(
             .then(|| stacking_z_index(tree, laid, nid))
             .flatten();
         let is_float_root = paint_root != Some(nid) && is_effective_float(tree, laid, nid);
-        if is_opacity_root || is_transform_root {
+        if (is_opacity_root || is_transform_root) && laid.rects.contains_key(&nid) {
             let mut sub = vec![nid];
             sub.extend(crate::dom::rendered_descendants(tree, nid));
             for &member in &sub {
@@ -4719,6 +4719,9 @@ fn paint_laid_dom_scrolled(
     }
     neg_layers.sort_by_key(|(z, _)| *z);
     pos_layers.sort_by_key(|(z, _)| *z);
+    let normal_start: usize = neg_layers.iter().map(|(_, sub)| sub.len()).sum();
+    let normal_end = normal_start + normal.len();
+    let pos_layers_start = normal_end + float_layers.len();
     let paint_order: Vec<obscura_dom::tree::NodeId> = neg_layers
         .into_iter()
         .flat_map(|(_, sub)| sub)
@@ -4748,8 +4751,7 @@ fn paint_laid_dom_scrolled(
                 .collect();
         let mut last_index: std::collections::HashMap<obscura_dom::tree::NodeId, usize> =
             paint_indices.clone();
-        let dom_preorder = paint_nodes.clone();
-        for nid in dom_preorder.into_iter().rev() {
+        for nid in paint_nodes.into_iter().rev() {
             let Some(index) = last_index.get(&nid).copied() else {
                 continue;
             };
@@ -4781,13 +4783,11 @@ fn paint_laid_dom_scrolled(
         }
     }
 
-    for (paint_index, nid) in paint_order.into_iter().enumerate() {
+    for (paint_index, &nid) in paint_order[..pos_layers_start].iter().enumerate() {
         if svg_subtree_skip.contains(&nid) {
             continue;
         }
         if suppress_stacking_for != Some(nid) && stacking_z_index(tree, laid, nid).is_some() {
-            opacity_subtree_skip.insert(nid);
-            opacity_subtree_skip.extend(crate::dom::rendered_descendants(tree, nid));
             // A stacking context is one structural paint item in its parent.
             // Re-enter the same display-list builder with this root suppressed
             // so all of its decorations, descendants, and shaped inline text
@@ -4825,8 +4825,6 @@ fn paint_laid_dom_scrolled(
             continue;
         }
         if paint_root != Some(nid) && is_effective_float(tree, laid, nid) {
-            opacity_subtree_skip.insert(nid);
-            opacity_subtree_skip.extend(crate::dom::rendered_descendants(tree, nid));
             // CSS paints each float as an atomic unit in the float band. The
             // recursive display-list build preserves the float's own stacking,
             // opacity, transforms, generated boxes, replaced content, and
@@ -6040,10 +6038,14 @@ fn paint_laid_dom_scrolled(
     }
 
     // Inline formatting contexts shaped by cosmic-text (paragraphs, headings,
-    // cells, labels) draw last, in tree order, so their glyphs sit above the
-    // box backgrounds/borders painted in the loop above. Each item already
-    // carries its final origin and clip from `TextEngine::finalize`.
-    for nid in paint_nodes {
+    // cells, labels) draw after normal-flow block backgrounds and floats
+    // (CSS 2.1 Appendix E step 6), and before positioned/positive stacking
+    // layers (steps 7-8) so sticky headers, modals, and z-index >= 0 overlays
+    // occlude normal-flow text underneath them. Restricting this pass to the
+    // `normal` band keeps `pos_layers` subtrees from painting before their
+    // own recursive pass below. Each item already carries its final origin
+    // and clip from `TextEngine::finalize`.
+    for &nid in &paint_order[normal_start..normal_end] {
         if svg_subtree_skip.contains(&nid) || opacity_subtree_skip.contains(&nid) {
             continue;
         }
@@ -6103,6 +6105,43 @@ fn paint_laid_dom_scrolled(
                 );
             }
         }
+    }
+
+    // Stacking contexts with z-index >= 0 (including position: fixed and
+    // position: sticky) paint after normal-flow shaped text (CSS 2.1
+    // Appendix E steps 7-8).
+    for &nid in &paint_order[pos_layers_start..] {
+        if svg_subtree_skip.contains(&nid) {
+            continue;
+        }
+        pixmap = paint_laid_dom_scrolled(
+            tree,
+            viewport,
+            base_url,
+            scroll,
+            resolved_scroll,
+            Some(&scroll_state),
+            pixmap,
+            image_cache,
+            selected_images,
+            canvas_surfaces,
+            svg_fonts,
+            content_size,
+            viewport_fixed,
+            sticky,
+            scroll_tree,
+            laid,
+            Some(nid),
+            suppress_opacity_for,
+            Some(nid),
+            suppress_transform_for,
+            clip_scope_root,
+            surface_extent,
+            surface_offset,
+            raster_scale,
+            print_economy,
+            canvas_background,
+        )?;
     }
 
     Some(pixmap)
@@ -17346,6 +17385,269 @@ mod tests {
             })),
             "a higher-z sibling must cover the lower item's background, border, and shaped text as one unit"
         );
+    }
+
+    #[test]
+    fn normal_flow_ifc_text_paints_below_sticky_and_positive_z_layers() {
+        let tree = parse_html(
+            r#"<html><head><style>
+                body { margin: 0; background: #fff; font: 16px/24px sans-serif; }
+                .scroll-wrap { width: 400px; overflow-x: auto; }
+                table { width: 800px; table-layout: fixed; border-collapse: separate; border-spacing: 0; }
+                th, td {
+                    height: 40px; padding: 8px 10px; box-sizing: border-box;
+                    text-align: left; white-space: nowrap; color: #000;
+                }
+                th { position: relative; background: #f2f3f5; }
+                td { background: #ffffff; }
+                th.sticky-right { position: sticky; right: 0; z-index: 1; background: #ffff00; }
+                td.sticky-right { position: sticky; right: 0; background: #00ffff; }
+            </style></head><body>
+                <div class="scroll-wrap">
+                    <table>
+                        <colgroup>
+                            <col style="width: 240px;" />
+                            <col style="width: 240px;" />
+                            <col style="width: 160px;" />
+                            <col style="width: 160px;" />
+                        </colgroup>
+                        <thead><tr>
+                            <th>First</th>
+                            <th>Update time header</th>
+                            <th>Create time</th>
+                            <th class="sticky-right">Act</th>
+                        </tr></thead>
+                        <tbody><tr>
+                            <td>Row 1</td>
+                            <td>2026-12-01 value</td>
+                            <td>2026-11-01</td>
+                            <td class="sticky-right"></td>
+                        </tr></tbody>
+                    </table>
+                </div>
+            </body></html>"#,
+        );
+        let pixmap = paint_dom(&tree, (440.0, 120.0), None).expect("pixmap");
+        let is_dark = |x, y| {
+            let p = pixmap.pixel(x, y).expect("pixel");
+            p.red() < 80 && p.green() < 80 && p.blue() < 80
+        };
+
+        // Uncovered normal-flow cells must still paint their IFC text.
+        let header_normal_ink = (10..120)
+            .flat_map(|x| (4..36).map(move |y| (x, y)))
+            .filter(|&(x, y)| is_dark(x, y))
+            .count();
+        assert!(
+            header_normal_ink > 20,
+            "uncovered normal <th> text must paint, found {header_normal_ink} dark pixels",
+        );
+        let cell_normal_ink = (10..120)
+            .flat_map(|x| (44..76).map(move |y| (x, y)))
+            .filter(|&(x, y)| is_dark(x, y))
+            .count();
+        assert!(
+            cell_normal_ink > 20,
+            "uncovered normal <td> text must paint, found {cell_normal_ink} dark pixels",
+        );
+
+        // Sticky z-index: 1 header paints its own text on the left and blocks
+        // underlying normal <th> text ("Update time header") on the right.
+        let sticky_header_own_ink = (242..300)
+            .flat_map(|x| (4..36).map(move |y| (x, y)))
+            .filter(|&(x, y)| is_dark(x, y))
+            .count();
+        assert!(
+            sticky_header_own_ink > 15,
+            "sticky <th> must still paint its own text, found {sticky_header_own_ink} dark pixels",
+        );
+        let sticky_header_bleed = (310..398)
+            .flat_map(|x| (4..36).map(move |y| (x, y)))
+            .filter(|&(x, y)| {
+                let p = pixmap.pixel(x, y).expect("header pixel");
+                !(p.red() > 240 && p.green() > 240 && p.blue() < 20)
+            })
+            .count();
+        assert_eq!(
+            sticky_header_bleed, 0,
+            "normal-flow <th> IFC text must not paint on top of sticky z-index: 1 header",
+        );
+
+        // Sticky z-index: auto cell blocks underlying normal <td> text.
+        let sticky_cell_bleed = (242..398)
+            .flat_map(|x| (44..76).map(move |y| (x, y)))
+            .filter(|&(x, y)| {
+                let p = pixmap.pixel(x, y).expect("cell pixel");
+                !(p.red() < 20 && p.green() > 240 && p.blue() > 240)
+            })
+            .count();
+        assert_eq!(
+            sticky_cell_bleed, 0,
+            "normal-flow <td> IFC text must not paint on top of sticky z-index: auto cell",
+        );
+    }
+
+    #[test]
+    fn mixed_block_nested_stacking_and_translucent_pos_layers_respect_ifc_order() {
+        let tree = parse_html(
+            r#"<html><head><style>
+                html, body { margin: 0; background: #fff; font: 20px/28px sans-serif; color: #000; }
+                .section { position: relative; width: 260px; height: 40px; white-space: nowrap; }
+                .cover-zero {
+                    position: absolute; left: 90px; top: 0; width: 170px; height: 40px;
+                    z-index: 0; background: #00ff00;
+                }
+                .nested-parent {
+                    position: relative; z-index: 1; width: 260px; height: 40px;
+                    background: #fff; white-space: nowrap;
+                }
+                .nested-cover {
+                    position: absolute; left: 90px; top: 0; width: 170px; height: 40px;
+                    z-index: 1; background: #0000ff;
+                }
+                .translucent {
+                    position: absolute; left: 0; top: 0; width: 260px; height: 40px;
+                    z-index: 1; opacity: 0.5; background: transparent; color: #000;
+                }
+            </style></head><body>
+                <div class="section">
+                    <div>Mixed <span style="display:inline-block;width:12px;height:12px;background:#f00"></span> IFC text here</div>
+                    <div class="cover-zero"></div>
+                </div>
+                <div class="nested-parent">
+                    Nested stacking IFC text
+                    <div class="nested-cover"></div>
+                </div>
+                <div class="section">
+                    <div class="translucent">HALF ALPHA</div>
+                </div>
+            </body></html>"#,
+        );
+        let pixmap = paint_dom(&tree, (280.0, 140.0), None).expect("pixmap");
+        let is_dark = |x, y| {
+            let p = pixmap.pixel(x, y).expect("pixel");
+            p.red() < 80 && p.green() < 80 && p.blue() < 80
+        };
+
+        let mixed_uncovered_ink = (2..86)
+            .flat_map(|x| (2..38).map(move |y| (x, y)))
+            .filter(|&(x, y)| is_dark(x, y))
+            .count();
+        assert!(
+            mixed_uncovered_ink > 20,
+            "uncovered mixed-block run_ifc_items must paint, found {mixed_uncovered_ink} dark pixels",
+        );
+        let mixed_bleed = (92..258)
+            .flat_map(|x| (2..38).map(move |y| (x, y)))
+            .filter(|&(x, y)| {
+                let p = pixmap.pixel(x, y).expect("mixed pixel");
+                !(p.red() < 20 && p.green() > 240 && p.blue() < 20)
+            })
+            .count();
+        assert_eq!(
+            mixed_bleed, 0,
+            "mixed-block run_ifc_items must not bleed over a z-index: 0 overlay",
+        );
+
+        let nested_uncovered_ink = (2..86)
+            .flat_map(|x| (42..78).map(move |y| (x, y)))
+            .filter(|&(x, y)| is_dark(x, y))
+            .count();
+        assert!(
+            nested_uncovered_ink > 20,
+            "uncovered stacking-context root IFC text must paint, found {nested_uncovered_ink} dark pixels",
+        );
+        let nested_bleed = (92..258)
+            .flat_map(|x| (42..78).map(move |y| (x, y)))
+            .filter(|&(x, y)| {
+                let p = pixmap.pixel(x, y).expect("nested pixel");
+                !(p.red() < 20 && p.green() < 20 && p.blue() > 240)
+            })
+            .count();
+        assert_eq!(
+            nested_bleed, 0,
+            "stacking-context root IFC text must not bleed over its own z-index: 1 child",
+        );
+
+        let mut min_channel = 255u8;
+        let mut tinted_pixels = 0usize;
+        for y in 82..118 {
+            for x in 2..200 {
+                let p = pixmap.pixel(x, y).expect("translucent pixel");
+                let c = p.red().min(p.green()).min(p.blue());
+                if c < 245 {
+                    tinted_pixels += 1;
+                    min_channel = min_channel.min(c);
+                }
+            }
+        }
+        assert!(
+            tinted_pixels > 20,
+            "translucent pos_layer text should still paint, found {tinted_pixels} pixels",
+        );
+        assert!(
+            min_channel >= 110,
+            "translucent z-index: 1 text painted too dark (min_channel={min_channel}), indicating double painting before pos_layers",
+        );
+    }
+
+    #[test]
+    fn inline_stacking_span_and_boxless_opacity_wrappers_preserve_text() {
+        let tree = parse_html(
+            r#"<html><head><style>
+                html, body, p { margin: 0; }
+                body { background: #fff; font: 20px/32px sans-serif; color: #000; }
+                .badge { position: relative; z-index: 1; background: #ffff00; color: #000; padding: 2px 6px; }
+            </style></head><body>
+                <p style="height: 40px;">Hello <span class="badge">WORLD</span></p>
+                <div style="display: contents; opacity: 0.8;"><p style="height: 40px;">Contents text</p></div>
+                <a href="/card" style="opacity: 0.8; color: #000;"><div style="height: 40px; color: #000;">Card title</div></a>
+            </body></html>"#,
+        );
+        let pixmap = paint_dom(&tree, (260.0, 140.0), None).expect("pixmap");
+
+        // Inline stacking span must paint both its yellow background and its dark text.
+        let mut yellow_min_x = u32::MAX;
+        let mut yellow_max_x = 0u32;
+        for y in 0..40 {
+            for x in 0..260 {
+                let p = pixmap.pixel(x, y).expect("badge pixel");
+                if p.red() > 240 && p.green() > 240 && p.blue() < 40 {
+                    yellow_min_x = yellow_min_x.min(x);
+                    yellow_max_x = yellow_max_x.max(x);
+                }
+            }
+        }
+        assert!(
+            yellow_min_x < yellow_max_x,
+            "inline z-index: 1 span must paint its yellow background",
+        );
+        let badge_ink = (yellow_min_x..=yellow_max_x)
+            .flat_map(|x| (0..40).map(move |y| (x, y)))
+            .filter(|&(x, y)| {
+                let p = pixmap.pixel(x, y).expect("badge ink pixel");
+                p.red() < 80 && p.green() < 80 && p.blue() < 80
+            })
+            .count();
+        assert!(
+            badge_ink > 20,
+            "inline z-index: 1 span background must not erase its own text, found {badge_ink} dark pixels",
+        );
+
+        // Boxless opacity wrappers (display: contents and block-in-inline) must keep descendant IFC text.
+        for (label, y_range) in [("display:contents", 40..80), ("block-in-inline", 80..120)] {
+            let ink = (0..220)
+                .flat_map(|x| y_range.clone().map(move |y| (x, y)))
+                .filter(|&(x, y)| {
+                    let p = pixmap.pixel(x, y).expect("wrapper text pixel");
+                    p.red() < 120 && p.green() < 120 && p.blue() < 120
+                })
+                .count();
+            assert!(
+                ink > 20,
+                "{label} opacity wrapper must not drop descendant IFC text, found {ink} dark pixels",
+            );
+        }
     }
 
     #[test]

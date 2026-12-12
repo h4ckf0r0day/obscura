@@ -3752,11 +3752,17 @@ pub(crate) fn inline_child_ok(
                 return false;
             }
             // Only genuinely inline-level, in-flow boxes fold. A block-level
-            // child, a float, or an out-of-flow positioned box each needs the
-            // general path; so does an element with generated ::before/::after
-            // content (lost if folded) or an overflow clip of its own.
+            // child, a float, an out-of-flow positioned box, or a stacking
+            // context (position: fixed/sticky or positioned with numeric
+            // z-index) each needs the general path so its background and text
+            // paint together in its stacking layer; so does an element with
+            // generated ::before/::after content (lost if folded) or an
+            // overflow clip of its own.
             let foldable_inline = style.display == Display::Inline
                 && !matches!(style.position, Some(taffy::Position::Absolute))
+                && !style.position_fixed
+                && !style.position_sticky
+                && !(style.position.is_some() && style.z_index.is_some())
                 && style.float.is_none()
                 && !style.overflow_hidden
                 && style.before_pseudo.is_none()

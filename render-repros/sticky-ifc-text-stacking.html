@@ -1,0 +1,36 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>sticky-ifc-text-stacking</title><style>
+body { margin: 20px; font-family: sans-serif; background: #fff; color: #000; }
+.scroll-wrap { width: 800px; overflow-x: auto; border: 1px solid #e5e6eb; }
+table { width: 1600px; table-layout: fixed; border-collapse: separate; border-spacing: 0; }
+th, td { padding: 10px 12px; border-bottom: 1px solid #e5e6eb; text-align: left; font-size: 14px; box-sizing: border-box; }
+th { position: relative; background: #f2f3f5; font-weight: 600; }
+td { background: #ffffff; }
+th.sticky-right { position: sticky; right: 0; z-index: 1; background: #ffeb3b; }
+td.sticky-right { position: sticky; right: 0; z-index: 1; background: #fff59d; }
+.badge { position: relative; z-index: 1; background: #ffeb3b; padding: 2px 6px; }
+</style></head><body>
+  <div class="scroll-wrap">
+    <table>
+      <colgroup>
+        <col style="width: 240px;" />
+        <col style="width: 240px;" />
+        <col style="width: 240px;" />
+        <col style="width: 240px;" />
+        <col style="width: 240px;" />
+        <col style="width: 240px;" />
+        <col style="width: 160px;" />
+      </colgroup>
+      <thead><tr>
+        <th>Name and ID</th><th>Execution mode</th><th>Updater</th>
+        <th>Update time</th><th>Creator</th><th>Create time</th>
+        <th class="sticky-right">Action</th>
+      </tr></thead>
+      <tbody><tr>
+        <td>Rule_001</td><td>Online</td><td>alice</td>
+        <td>2026-12-01</td><td>bob</td><td>2026-11-01</td>
+        <td class="sticky-right">View Edit Delete</td>
+      </tr></tbody>
+    </table>
+  </div>
+  <p style="margin-top: 16px; font-size: 16px;">Inline <span class="badge">stacked badge</span> text stays visible.</p>
+</body></html>
