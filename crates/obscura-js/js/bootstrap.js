@@ -5951,10 +5951,14 @@ class Element extends Node {
   get offsetTop() {
     if (!this.isConnected || this === document.body) return 0;
     const parent = this.offsetParent;
-    if (parent && parent.tagName === 'BODY' && __obscuraCore.ops.op_layout_body_offset) {
-      return Math.round(__obscuraCore.ops.op_layout_body_offset(this._nid, parent._nid, false, _realmFrameId));
+    if (parent && parent.tagName === 'BODY' && __obscuraCore.ops.op_layout_offset) {
+      return Math.round(__obscuraCore.ops.op_layout_offset(this._nid, parent._nid, false, _realmFrameId));
     }
-    if (this._renderBoxGeometry() === null) return 0;
+    const geometry = this._renderBoxGeometry();
+    if (geometry === null) return 0;
+    if (!parent && geometry?.viewportFixed) {
+      return Math.round(__obscuraCore.ops.op_layout_offset(this._nid, 0, false, _realmFrameId));
+    }
     const rect = this.getBoundingClientRect();
     const value = parent
       ? rect.top - parent.getBoundingClientRect().top - parent.clientTop
@@ -5964,10 +5968,14 @@ class Element extends Node {
   get offsetLeft() {
     if (!this.isConnected || this === document.body) return 0;
     const parent = this.offsetParent;
-    if (parent && parent.tagName === 'BODY' && __obscuraCore.ops.op_layout_body_offset) {
-      return Math.round(__obscuraCore.ops.op_layout_body_offset(this._nid, parent._nid, true, _realmFrameId));
+    if (parent && parent.tagName === 'BODY' && __obscuraCore.ops.op_layout_offset) {
+      return Math.round(__obscuraCore.ops.op_layout_offset(this._nid, parent._nid, true, _realmFrameId));
     }
-    if (this._renderBoxGeometry() === null) return 0;
+    const geometry = this._renderBoxGeometry();
+    if (geometry === null) return 0;
+    if (!parent && geometry?.viewportFixed) {
+      return Math.round(__obscuraCore.ops.op_layout_offset(this._nid, 0, true, _realmFrameId));
+    }
     const rect = this.getBoundingClientRect();
     const value = parent
       ? rect.left - parent.getBoundingClientRect().left - parent.clientLeft

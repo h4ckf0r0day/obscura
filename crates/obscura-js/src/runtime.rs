@@ -27426,6 +27426,17 @@ mod tests {
         assert_eq!(result, serde_json::json!([150, 150]));
     }
 
+    #[cfg(feature = "render")]
+    #[test]
+    fn viewport_fixed_offsets_ignore_scroll_and_transform() {
+        let mut rt = setup_runtime(r#"<body style="height:3000px;width:3000px">
+            <div id="child" style="position:fixed;left:11px;top:29px;transform:translate(13px,17px)"></div>
+            </body>"#);
+        rt.evaluate("window.scrollTo(150, 150)").unwrap();
+        let values = rt.evaluate("[scrollX, scrollY, child.offsetParent, child.offsetLeft, child.offsetTop, child.getBoundingClientRect().top]").unwrap();
+        assert_eq!(values, serde_json::json!([150, 150, null, 11, 29, 46]));
+    }
+
     // body.offsetParent returned body itself, so walking offsetParent to
     // the top (how pages compute an element's page position) looped forever.
     #[test]
