@@ -10516,21 +10516,22 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
   // width/height from the synthesized bounding rect makes those libraries
   // actually render content.
   const dimensionFor = (name) => {
+    let axis;
+    switch (name) {
+      case 'width': case 'inline-size': case 'client-width': case 'offset-width':
+        axis = 'width';
+        break;
+      case 'height': case 'block-size': case 'client-height': case 'offset-height':
+        axis = 'height';
+        break;
+      default:
+        return null;
+    }
     try {
-      const r = el.getBoundingClientRect && el.getBoundingClientRect();
-      if (!r) return null;
-      switch (name) {
-        case 'width': case 'inline-size':
-          return r.width != null ? `${r.width}px` : null;
-        case 'height': case 'block-size':
-          return r.height != null ? `${r.height}px` : null;
-        case 'client-width': case 'offset-width':
-          return r.width != null ? `${r.width}px` : null;
-        case 'client-height': case 'offset-height':
-          return r.height != null ? `${r.height}px` : null;
-      }
-    } catch (e) {}
-    return null;
+      const rect = el.getBoundingClientRect?.();
+      const value = rect?.[axis];
+      return value != null ? `${value}px` : null;
+    } catch (e) { return null; }
   };
 
   const defaultsKebab = {
