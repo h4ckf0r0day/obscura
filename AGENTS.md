@@ -48,16 +48,10 @@ cargo nextest run --release --features render --no-fail-fast
 single V8 isolate per process, so the runtime tests fail under it. `nextest`
 runs each test in its own process, which is the only supported way.
 
-The authoritative behavioral gate is the **obstacle course** in the companion
-repo `obscura-benchmark` (33 capability + speed stages, must stay 33/33):
-
-```bash
-OBSCURA_BIN=./target/release/obscura python3 obstacle-course/run.py --runs 1 --warmup 0
-```
-
-It serves local fixtures, so it is deterministic and offline. WPT conformance
-and the real-world render corpus also live in that repo; report WPT as subtest
-pass %, not whole-file pass.
+Run the [obstacle course](CONTRIBUTING.md#obstacle-course) against the render
+release. All 33 stages in the companion `obscura-benchmark` repo must pass.
+WPT conformance and the real-world render corpus also live in that repo.
+Report WPT as subtest pass %, not whole-file pass.
 
 ## Before you finish
 
