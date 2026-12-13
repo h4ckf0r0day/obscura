@@ -10854,6 +10854,10 @@ fn op_intersection_observer_measurements(state: &OpState, #[string] nids_json: S
                 "borderLeftWidth": style_value(&snapshot, "border-left-width"),
                 "overflowX": style_value(&snapshot, "overflow-x"),
                 "overflowY": style_value(&snapshot, "overflow-y"),
+                "position": style_value(&snapshot, "position"),
+                "containsPositioned": prepared
+                    .establishes_positioning_containing_block(nid)
+                    .unwrap_or(false),
             }))
         })
         .collect::<Vec<_>>();

@@ -1822,6 +1822,20 @@ impl PreparedRender {
         )
     }
 
+    /// Whether this element establishes the containing block for an
+    /// absolutely or fixed positioned descendant. `IntersectionObserver` reads
+    /// it to decide which ancestors' overflow actually clips a positioned
+    /// target; it is the same bitset layout uses to place the box.
+    pub fn establishes_positioning_containing_block(
+        &self,
+        id: obscura_dom::tree::NodeId,
+    ) -> Option<bool> {
+        self.layout
+            .styles
+            .get(&id)
+            .map(|style| style.establishes_positioning_containing_block())
+    }
+
     /// Unscaled padding-box size used by CSSOM View's `clientWidth` and
     /// `clientHeight`. Layout rects are border boxes, so remove the resolved
     /// borders but retain padding. This deliberately ignores visual

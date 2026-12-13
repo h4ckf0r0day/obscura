@@ -11897,6 +11897,21 @@ function _ioMargins(value) {
 function _ioClipsOverflow(value) {
   return /^(?:auto|clip|hidden|overlay|scroll)$/.test(String(value || ""));
 }
+// Overflow clips only the boxes an ancestor contains. A fixed target is
+// contained by an ancestor that establishes a fixed containing block, an
+// absolute target by a positioned ancestor, and an in-flow target by every
+// ancestor. `containsPositioned` comes from layout's own trigger bitset so the
+// observer cannot disagree with where layout placed the box.
+function _ioEstablishesContainingBlock(style) {
+  if (style.containsPositioned != null) return !!style.containsPositioned;
+  const value = (name) => String(style[name] || "none");
+  return value("transform") !== "none"
+    || value("perspective") !== "none"
+    || value("filter") !== "none"
+    || value("backdropFilter") !== "none"
+    || /(?:paint|layout|strict|content)/.test(value("contain"))
+    || /(?:transform|perspective|filter|contain)/.test(value("willChange"));
+}
 function _ioMeasurements(elements) {
   const measurements = new Map();
   if (!elements.length) return measurements;
@@ -12048,21 +12063,30 @@ globalThis.IntersectionObserver = class IntersectionObserver {
     // exposes offscreen children of nested carousels, virtual lists, and lazy
     // loading viewports. Use each ancestor's padding box, independently by
     // axis, matching Chromium's rectangular overflow clip chain.
+    const targetPosition = String(_ioElementStyle(target, measurements).position || "static");
+    let clipsAtAncestors = targetPosition !== "fixed" && targetPosition !== "absolute";
     let ancestor = target.parentNode || target.host || null;
     while (inRootTree && ancestor && ancestor !== this._root && ancestor.nodeType !== 9) {
       if (ancestor instanceof Element) {
         const style = _ioElementStyle(ancestor, measurements);
-        const clipX = _ioClipsOverflow(style.overflowX);
-        const clipY = _ioClipsOverflow(style.overflowY);
-        if (clipX || clipY) {
-          const clip = _ioElementPaddingBox(ancestor, style, measurements);
-          if (clipX) {
-            left = Math.max(left, clip.left);
-            right = Math.min(right, clip.right);
-          }
-          if (clipY) {
-            top = Math.max(top, clip.top);
-            bottom = Math.min(bottom, clip.bottom);
+        if (!clipsAtAncestors &&
+            (_ioEstablishesContainingBlock(style) ||
+             (targetPosition === "absolute" && String(style.position || "static") !== "static"))) {
+          clipsAtAncestors = true;
+        }
+        if (clipsAtAncestors) {
+          const clipX = _ioClipsOverflow(style.overflowX);
+          const clipY = _ioClipsOverflow(style.overflowY);
+          if (clipX || clipY) {
+            const clip = _ioElementPaddingBox(ancestor, style, measurements);
+            if (clipX) {
+              left = Math.max(left, clip.left);
+              right = Math.min(right, clip.right);
+            }
+            if (clipY) {
+              top = Math.max(top, clip.top);
+              bottom = Math.min(bottom, clip.bottom);
+            }
           }
         }
       }

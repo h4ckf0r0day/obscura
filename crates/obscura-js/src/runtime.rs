@@ -18011,6 +18011,50 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
+    async fn intersection_observer_clips_fixed_target_only_through_its_containing_block() {
+        let dom = parse_html(
+            r#"<html style="margin:0"><body style="margin:0">
+                <div style="width:10px;height:10px;overflow:hidden">
+                    <button id="fixed" style="position:fixed;left:20px;top:20px;width:40px;height:40px"></button>
+                </div>
+                <div style="width:10px;height:10px;overflow:hidden;transform:translateZ(0)">
+                    <button id="fixed-transformed" style="position:fixed;left:20px;top:20px;width:40px;height:40px"></button>
+                </div>
+            </body></html>"#,
+        );
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(dom);
+        rt.set_viewport(800.0, 640.0);
+        rt.run_page_init();
+
+        let result = rt
+            .evaluate_for_cdp(
+                r#"
+                new Promise(resolve => {
+                    const ratios = {};
+                    const observer = new IntersectionObserver(entries => {
+                        for (const entry of entries) {
+                            ratios[entry.target.id] = entry.intersectionRatio;
+                        }
+                    }, { threshold: [0, 1] });
+                    observer.observe(document.getElementById("fixed"));
+                    observer.observe(document.getElementById("fixed-transformed"));
+                    setTimeout(() => resolve(ratios), 60);
+                })
+                "#,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.value.unwrap(),
+            serde_json::json!({"fixed": 1, "fixed-transformed": 0})
+        );
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
     async fn intersection_observer_batches_unique_clip_graph_into_one_native_layout_read() {
         let dom = parse_html(
             r#"<html style="margin:0"><body style="margin:0">
