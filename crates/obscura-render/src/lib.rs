@@ -1790,7 +1790,36 @@ impl LayoutStyle {
         self.display == Display::Inline && !self.is_inline_block && !self.is_replaced_box
     }
 
-    pub(crate) fn establishes_positioning_containing_block(&self) -> bool {
+    /// Computed CSS position, including the fixed and sticky positioning flags.
+    pub fn computed_position_name(&self) -> &'static str {
+        if self.position_fixed {
+            "fixed"
+        } else if self.position_sticky {
+            "sticky"
+        } else {
+            match self.position {
+                Some(taffy::Position::Absolute) => "absolute",
+                Some(taffy::Position::Relative) => "relative",
+                _ => "static",
+            }
+        }
+    }
+
+    /// Computed CSS overflow keywords after the two axes are resolved together.
+    pub fn computed_overflow_names(&self) -> (&'static str, &'static str) {
+        let name = |axis| match axis {
+            1 => "clip",
+            2 => "hidden",
+            3 => "scroll",
+            4 => "auto",
+            _ => "visible",
+        };
+        let (x, y) = style::computed_overflow_axes(self);
+        (name(x), name(y))
+    }
+
+    /// Whether fixed and absolute descendants use this element as a containing block.
+    pub fn establishes_positioning_containing_block(&self) -> bool {
         self.containing_block_triggers != 0
     }
 

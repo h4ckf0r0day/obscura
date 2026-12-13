@@ -1822,20 +1822,6 @@ impl PreparedRender {
         )
     }
 
-    /// Whether this element establishes the containing block for an
-    /// absolutely or fixed positioned descendant. `IntersectionObserver` reads
-    /// it to decide which ancestors' overflow actually clips a positioned
-    /// target; it is the same bitset layout uses to place the box.
-    pub fn establishes_positioning_containing_block(
-        &self,
-        id: obscura_dom::tree::NodeId,
-    ) -> Option<bool> {
-        self.layout
-            .styles
-            .get(&id)
-            .map(|style| style.establishes_positioning_containing_block())
-    }
-
     /// Unscaled padding-box size used by CSSOM View's `clientWidth` and
     /// `clientHeight`. Layout rects are border boxes, so remove the resolved
     /// borders but retain padding. This deliberately ignores visual
@@ -2453,16 +2439,9 @@ impl PreparedRender {
             .to_string(),
         );
 
-        let overflow_axis = |computed: u8| match computed {
-            1 => "clip",
-            2 => "hidden",
-            3 => "scroll",
-            4 => "auto",
-            _ => "visible",
-        };
-        let (overflow_x, overflow_y) = crate::style::computed_overflow_axes(style);
-        out.insert("overflow-x", overflow_axis(overflow_x).to_string());
-        out.insert("overflow-y", overflow_axis(overflow_y).to_string());
+        let (overflow_x, overflow_y) = style.computed_overflow_names();
+        out.insert("overflow-x", overflow_x.to_string());
+        out.insert("overflow-y", overflow_y.to_string());
 
         for (name, value, auto) in [
             ("margin-top", style.margin.top, style.margin_auto[0]),
@@ -2899,21 +2878,7 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
         }
         .to_string(),
     );
-    out.insert(
-        "position",
-        if style.position_fixed {
-            "fixed"
-        } else if style.position_sticky {
-            "sticky"
-        } else {
-            match style.position {
-                Some(taffy::Position::Absolute) => "absolute",
-                Some(taffy::Position::Relative) => "relative",
-                _ => "static",
-            }
-        }
-        .to_string(),
-    );
+    out.insert("position", style.computed_position_name().to_string());
     out.insert(
         "z-index",
         style

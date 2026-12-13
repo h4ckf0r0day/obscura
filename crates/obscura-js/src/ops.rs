@@ -10832,33 +10832,43 @@ fn op_intersection_observer_measurements(state: &OpState, #[string] nids_json: S
             .unwrap_or_else(|_| "[]".to_string());
     };
 
-    let style_value = |snapshot: &std::collections::HashMap<&'static str, String>,
-                       name: &'static str| {
-            snapshot.get(name).cloned().unwrap_or_default()
-        };
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Measurement {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        client_width: f64,
+        client_height: f64,
+        border_top_width: f32,
+        border_left_width: f32,
+        overflow_x: &'static str,
+        overflow_y: &'static str,
+        position: &'static str,
+        contains_positioned: bool,
+    }
     let measurements = nids
         .into_iter()
         .map(|nid| {
             let nid = obscura_dom::tree::NodeId::new(nid);
             let rect = prepared.viewport_rect_with_scroll(nid, scroll)?;
             let (client_width, client_height) = prepared.client_size(nid)?;
-            let snapshot = prepared.computed_style(nid)?;
-            Some(serde_json::json!({
-                "x": rect.x,
-                "y": rect.y,
-                "width": rect.width,
-                "height": rect.height,
-                "clientWidth": client_width,
-                "clientHeight": client_height,
-                "borderTopWidth": style_value(&snapshot, "border-top-width"),
-                "borderLeftWidth": style_value(&snapshot, "border-left-width"),
-                "overflowX": style_value(&snapshot, "overflow-x"),
-                "overflowY": style_value(&snapshot, "overflow-y"),
-                "position": style_value(&snapshot, "position"),
-                "containsPositioned": prepared
-                    .establishes_positioning_containing_block(nid)
-                    .unwrap_or(false),
-            }))
+            let style = prepared.layout().styles.get(&nid)?;
+            let (overflow_x, overflow_y) = style.computed_overflow_names();
+            Some(Measurement {
+                x: rect.x.into(),
+                y: rect.y.into(),
+                width: rect.width.into(),
+                height: rect.height.into(),
+                client_width: client_width.into(),
+                client_height: client_height.into(),
+                border_top_width: style.border.top,
+                border_left_width: style.border.left,
+                overflow_x, overflow_y,
+                position: style.computed_position_name(),
+                contains_positioned: style.establishes_positioning_containing_block(),
+            })
         })
         .collect::<Vec<_>>();
     serde_json::to_string(&measurements).unwrap_or_else(|_| "[]".to_string())
