@@ -12063,18 +12063,21 @@ globalThis.IntersectionObserver = class IntersectionObserver {
     // exposes offscreen children of nested carousels, virtual lists, and lazy
     // loading viewports. Use each ancestor's padding box, independently by
     // axis, matching Chromium's rectangular overflow clip chain.
-    const targetPosition = String(_ioElementStyle(target, measurements).position || "static");
-    let clipsAtAncestors = targetPosition !== "fixed" && targetPosition !== "absolute";
+    let position = _ioElementStyle(target, measurements).position;
     let ancestor = target.parentNode || target.host || null;
-    while (inRootTree && ancestor && ancestor !== this._root && ancestor.nodeType !== 9) {
+    while (inRootTree && ancestor && ancestor.nodeType !== 9) {
       if (ancestor instanceof Element) {
         const style = _ioElementStyle(ancestor, measurements);
-        if (!clipsAtAncestors &&
-            (_ioEstablishesContainingBlock(style) ||
-             (targetPosition === "absolute" && String(style.position || "static") !== "static"))) {
-          clipsAtAncestors = true;
+        const escapes = (position === "fixed" || position === "absolute") &&
+          !_ioEstablishesContainingBlock(style) &&
+          !(position === "absolute" && style.position && style.position !== "static");
+        if (ancestor === this._root) {
+          // The root must be on the containing-block chain. Its padding box
+          // and rootMargin have already been applied in _rootBounds.
+          if (escapes) inRootTree = false;
+          break;
         }
-        if (clipsAtAncestors) {
+        if (!escapes) {
           const clipX = _ioClipsOverflow(style.overflowX);
           const clipY = _ioClipsOverflow(style.overflowY);
           if (clipX || clipY) {
@@ -12088,6 +12091,8 @@ globalThis.IntersectionObserver = class IntersectionObserver {
               bottom = Math.min(bottom, clip.bottom);
             }
           }
+          // This ancestor can itself be positioned outside an outer clip.
+          position = style.position;
         }
       }
       ancestor = ancestor.parentNode || ancestor.host || null;
