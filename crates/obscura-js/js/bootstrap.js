@@ -5958,8 +5958,8 @@ class Element extends Node {
     if (!this.isConnected || this === document.body) return 0;
     const parent = _offsetReference(this, false);
     if (typeof parent === "number") return parent;
-    if (parent && parent.tagName === 'BODY' && __obscuraCore.ops.op_layout_offset) {
-      return Math.round(__obscuraCore.ops.op_layout_offset(this._nid, parent._nid, false, _realmFrameId));
+    if (parent && __obscuraCore.ops.op_layout_offset) {
+      return Math.round(__obscuraCore.ops.op_layout_offset(this._nid, parent._nid, parent.tagName === 'BODY', false, _realmFrameId));
     }
     if (this._renderBoxGeometry() === null) return 0;
     const rect = this.getBoundingClientRect();
@@ -5972,8 +5972,8 @@ class Element extends Node {
     if (!this.isConnected || this === document.body) return 0;
     const parent = _offsetReference(this, true);
     if (typeof parent === "number") return parent;
-    if (parent && parent.tagName === 'BODY' && __obscuraCore.ops.op_layout_offset) {
-      return Math.round(__obscuraCore.ops.op_layout_offset(this._nid, parent._nid, true, _realmFrameId));
+    if (parent && __obscuraCore.ops.op_layout_offset) {
+      return Math.round(__obscuraCore.ops.op_layout_offset(this._nid, parent._nid, parent.tagName === 'BODY', true, _realmFrameId));
     }
     if (this._renderBoxGeometry() === null) return 0;
     const rect = this.getBoundingClientRect();

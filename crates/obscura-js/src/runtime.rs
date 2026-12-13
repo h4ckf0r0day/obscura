@@ -27439,6 +27439,32 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[test]
+    fn positioned_offsets_use_layout_edges_across_transforms_and_scrolling() {
+        let mut rt = setup_runtime(r#"<div id="box" style="position:relative;height:50px;overflow:scroll;border:4px solid">
+          <div style="height:150px"></div><div id="child" style="height:80px;transform:translateY(19px)"></div>
+        </div>"#);
+        rt.evaluate("box.scrollTop = 70").unwrap();
+        assert_eq!(rt.evaluate("[box.scrollTop, child.offsetParent === box, child.offsetTop]").unwrap(),
+            serde_json::json!([70, true, 150]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn positioned_inline_offsets_use_the_first_border_box() {
+        let mut rt = setup_runtime(r#"<div style="width:90px;font:16px monospace">XX
+          <span id="box" style="position:relative;border:6px solid">XX<br><i id="child">text</i> YY</span></div>"#);
+        let result = rt.evaluate(r#"(() => {
+            const pieces = box.getClientRects();
+            const rect = child.getClientRects()[0];
+            return [pieces.length > 1, child.offsetParent === box,
+                child.offsetLeft === Math.round(rect.left - pieces[0].left),
+                child.offsetTop === Math.round(rect.top - pieces[0].top)];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([true, true, true, true]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
     fn fixed_offsets_follow_the_nearest_containing_block() {
         let mut rt = setup_runtime(r#"<body style="height:3000px">
             <div id="outer" style="transform:translate(19px,23px);margin:24px;border:5px solid">

@@ -10729,12 +10729,12 @@ fn op_fixed_offset_reference(state: &OpState, nid: u32, want_parent: bool, horiz
     if want_parent { -1.0 } else { f64::from(offset) }
 }
 
-/// Body-relative offsets use the body border edge when the body positions
-/// the child, and the initial containing block otherwise. Layout coordinates
-/// exclude scrolling and transforms, both of which affect viewport rects.
+/// Offset coordinates use the first untransformed fragment. Inline parents
+/// use the border edge, block containers the padding edge, and a static body
+/// that does not position the child the initial containing block.
 #[cfg(feature = "render")]
 #[op2(fast)]
-fn op_layout_offset(state: &OpState, nid: u32, body: u32, horizontal: bool, frame_id: u32) -> f64 {
+fn op_layout_offset(state: &OpState, nid: u32, parent: u32, body: bool, horizontal: bool, frame_id: u32) -> f64 {
     let shared = frame_state(state, frame_id);
     let mut gs = shared.borrow_mut();
     sample_live_document_animations(&mut gs);
@@ -10745,16 +10745,20 @@ fn op_layout_offset(state: &OpState, nid: u32, body: u32, horizontal: bool, fram
         .or_else(|| layout.rects.get(&id));
     let Some(rect) = first_rect(id) else { return 0.0 };
     let coordinate = |r: &obscura_render::Rect| if horizontal { r.x } else { r.y };
-    let body = NodeId::new(body);
-    let body_positions_child = layout.styles.get(&body).is_some_and(|style| {
-        style.computed_position_name() != "static"
-            || (style.establishes_positioning_containing_block()
-                && layout.styles.get(&id).is_some_and(|child| child.computed_position_name() == "absolute"))
-    });
-    let origin = if body_positions_child {
-        first_rect(body).map_or(0.0, coordinate)
-    } else {
-        0.0
+    let parent = NodeId::new(parent);
+    let origin = match (layout.styles.get(&parent), first_rect(parent)) {
+        (Some(style), Some(rect)) if body => {
+            let positions_child = style.computed_position_name() != "static"
+                || (style.establishes_positioning_containing_block()
+                    && layout.styles.get(&id).is_some_and(|child| child.computed_position_name() == "absolute"));
+            if positions_child { coordinate(rect) } else { 0.0 }
+        }
+        (Some(style), Some(rect)) => {
+            let inline = style.display == obscura_render::Display::Inline && !style.is_inline_block;
+            let border = if inline { 0.0 } else if horizontal { style.border.left } else { style.border.top };
+            coordinate(rect) + border
+        }
+        _ => 0.0,
     };
     let mut offset = coordinate(rect) - origin;
     if layout.styles.get(&id).is_some_and(|style| style.position_sticky)
@@ -10762,7 +10766,7 @@ fn op_layout_offset(state: &OpState, nid: u32, body: u32, horizontal: bool, fram
     {
         if let (Some(prepared), Some((_, scroll))) = (&gs.prepared_render, &gs.resolved_scroll) {
             let (x, y) = prepared.sticky_displacement(id, scroll);
-            let (px, py) = prepared.sticky_displacement(body, scroll);
+            let (px, py) = prepared.sticky_displacement(parent, scroll);
             offset += if horizontal { x - px } else { y - py };
         }
     }
