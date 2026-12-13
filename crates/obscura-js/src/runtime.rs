@@ -27437,6 +27437,40 @@ mod tests {
         assert_eq!(values, serde_json::json!([150, 150, null, 11, 29, 46]));
     }
 
+    #[cfg(feature = "render")]
+    #[test]
+    fn fixed_offsets_follow_the_nearest_containing_block() {
+        let mut rt = setup_runtime(r#"<body style="height:3000px">
+            <div id="outer" style="transform:translate(19px,23px);margin:24px;border:5px solid">
+              <div id="inner" style="position:relative">
+                <div id="target" style="position:fixed;left:11px;top:29px;transform:translate(13px,17px)"></div>
+              </div>
+            </div></body>"#);
+        let read = "[target.offsetParent && target.offsetParent.id, target.offsetLeft, target.offsetTop]";
+        rt.evaluate("window.scrollTo(0, 150)").unwrap();
+        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!(["outer", 11, 29]));
+        rt.evaluate("inner.style.contain = 'layout'").unwrap();
+        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!(["inner", 11, 29]));
+        rt.evaluate("inner.style.contain = 'none'").unwrap();
+        rt.evaluate("outer.style.transform = 'none'").unwrap();
+        assert_eq!(rt.evaluate(read).unwrap(), serde_json::json!([null, 11, 29]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn slotted_fixed_offsets_skip_hidden_offset_parents() {
+        let mut rt = setup_runtime(r#"<body style="margin:8px;border:3px solid">
+            <div id="host" style="position:relative;border:11px solid">
+                <div id="child" style="position:fixed;left:10px"></div>
+            </div></body>"#);
+        let result = rt.evaluate(r#"(() => {
+            const root = host.attachShadow({mode:'closed'});
+            root.innerHTML = '<div style="position:relative;border:7px solid;padding:1px"><div style="transform:translate(0);margin:20px;border:2px solid"><slot></slot></div></div>';
+            return [child.offsetParent === host, child.offsetLeft];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([true, 31]));
+    }
+
     // body.offsetParent returned body itself, so walking offsetParent to
     // the top (how pages compute an element's page position) looped forever.
     #[test]
