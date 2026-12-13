@@ -9500,7 +9500,7 @@ pub fn build_extension() -> Extension {
         ops.push(op_load_image_metadata());
         ops.push(op_layout_geometry());
         ops.push(op_layout_box_metrics());
-        ops.push(op_layout_body_offset());
+        ops.push(op_layout_offset());
         ops.push(op_layout_hit_test());
         ops.push(op_layout_caret());
         ops.push(op_layout_caret_rect());
@@ -10674,23 +10674,27 @@ fn op_layout_box_metrics(state: &OpState, #[string] nid_str: String, frame_id: u
     .to_string()
 }
 
+/// A zero parent requests an offset within the initial containing block.
 /// Body-relative offsets use the body border edge when the body positions
 /// the child, and the initial containing block otherwise. Layout coordinates
 /// exclude scrolling and transforms, both of which affect viewport rects.
 #[cfg(feature = "render")]
 #[op2(fast)]
-fn op_layout_body_offset(state: &OpState, nid: u32, body: u32, horizontal: bool, frame_id: u32) -> f64 {
+fn op_layout_offset(state: &OpState, nid: u32, body: u32, horizontal: bool, frame_id: u32) -> f64 {
     let shared = frame_state(state, frame_id);
     let mut gs = shared.borrow_mut();
     sample_live_document_animations(&mut gs);
     let id = NodeId::new(nid);
-    let body = NodeId::new(body);
     let Some(prepared) = ensure_prepared_box_metrics(&mut gs, id) else { return 0.0 };
     let layout = prepared.layout();
     let first_rect = |id| layout.inline_fragments.get(&id).and_then(|r| r.first())
         .or_else(|| layout.rects.get(&id));
     let Some(rect) = first_rect(id) else { return 0.0 };
     let coordinate = |r: &obscura_render::Rect| if horizontal { r.x } else { r.y };
+    if body == 0 {
+        return f64::from(coordinate(rect));
+    }
+    let body = NodeId::new(body);
     let body_positions_child = layout.styles.get(&body).is_some_and(|style| {
         style.computed_position_name() != "static"
             || (style.establishes_positioning_containing_block()
