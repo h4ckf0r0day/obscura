@@ -220,7 +220,7 @@ impl BrowserState {
     /// which an agent does, wins that race every time. The reply is also
     /// written before any pump turn could run, so the tool would answer
     /// "Clicked" while the request has not left the process.
-    async fn settle_synthetic_navigation(&mut self) -> Result<(), String> {
+    async fn settle_synthetic_navigation(&mut self) -> Result<PendingNavigationOutcome, String> {
         let navigation = self
             .page_mut()
             .process_pending_navigation_outcome()
@@ -239,7 +239,7 @@ impl BrowserState {
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        Ok(())
+        Ok(navigation)
     }
 
     /// Resolve `ref=eN` to a CSS selector that uniquely targets the
@@ -1114,6 +1114,40 @@ fn refresh_document_identity(page: &mut Page) {
     }
 }
 
+/// The page's live URL and title.
+fn page_identity(page: &mut Page) -> (String, String) {
+    refresh_document_identity(page);
+    (page.url_string(), page.title.clone())
+}
+
+/// What an interaction did to the page, for the tool's reply: empty when
+/// nothing changed, so that reply reads as it always did.
+///
+/// "Clicked" alone leaves the agent to find out with another call whether it
+/// is still on the same page. This says where it is now when that changed,
+/// and says when requests are still running, since the page it reads next
+/// may not be the finished one.
+fn interaction_outcome(state: &mut BrowserState, before: &(String, String), navigation: PendingNavigationOutcome) -> String {
+    let page = state.page_mut();
+    let (url, title) = page_identity(page);
+    let mut notes = Vec::new();
+    if navigation == PendingNavigationOutcome::Document {
+        notes.push(format!("Navigated to {} \u{2014} \"{}\". Earlier element references are no longer valid.",
+            truncate(&url, 256), truncate(&title, 256)));
+    } else if url != before.0 {
+        notes.push(format!("The page is now at {} \u{2014} \"{}\" (same document).",
+            truncate(&url, 256), truncate(&title, 256)));
+    }
+    let active = page.http_client.active_requests();
+    #[cfg(feature = "stealth")]
+    let active = active + page.stealth_client.as_ref().map_or(0, |client| client.active_requests());
+    if active > 0 {
+        notes.push(format!("{active} network request{} still in flight; the page may still change.",
+            if active == 1 { "" } else { "s" }));
+    }
+    if notes.is_empty() { String::new() } else { format!(". {}", notes.join(" ")) }
+}
+
 fn tool_snapshot(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let max_chars = args.get("max_chars").and_then(Value::as_u64).map(|n| n as usize)
         .unwrap_or(DEFAULT_TEXT_LIMIT);
@@ -1164,12 +1198,13 @@ async fn tool_click(args: &Value, state: &mut BrowserState) -> Result<String, St
         sel = serde_json::to_string(&selector).unwrap()
     );
 
+    let before = page_identity(state.page_mut());
     let result = evaluate_tool_script(state.page_mut(), &js)?;
     if result.as_str() == Some("error:element not found") {
         Err(format!("Element not found: {selector}"))
     } else {
-        state.settle_synthetic_navigation().await?;
-        Ok(format!("Clicked '{selector}'"))
+        let navigation = state.settle_synthetic_navigation().await?;
+        Ok(format!("Clicked '{selector}'{}", interaction_outcome(state, &before, navigation)))
     }
 }
 
@@ -1248,12 +1283,13 @@ async fn tool_press_key(args: &Value, state: &mut BrowserState) -> Result<String
         key = serde_json::to_string(key).unwrap()
     );
 
+    let before = page_identity(state.page_mut());
     let result = evaluate_tool_script(state.page_mut(), &js)?;
     if result.as_str() == Some("error:element not found") {
         return Err("Element not found for key press".into());
     }
-    state.settle_synthetic_navigation().await?;
-    Ok(format!("Pressed key '{key}'"))
+    let navigation = state.settle_synthetic_navigation().await?;
+    Ok(format!("Pressed key '{key}'{}", interaction_outcome(state, &before, navigation)))
 }
 
 fn tool_select_option(args: &Value, state: &mut BrowserState) -> Result<String, String> {
@@ -2656,6 +2692,53 @@ mod tests {
         let title = state.page_mut().evaluate("document.title");
         assert_eq!(title, json!("Named later"));
         assert!(tool_snapshot(&json!({"max_chars":0}), &mut state).unwrap().ends_with("\nTitle: Named later"));
+    }
+
+    // A click's reply says where the page is afterwards, so the agent does
+    // not need another call to learn whether it navigated.
+    #[tokio::test(flavor = "current_thread")]
+    async fn click_reports_where_the_page_ended_up() {
+        use std::io::{Read as _, Write as _};
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap();
+                let body = if String::from_utf8_lossy(&request[..read]).starts_with("GET /next ") {
+                    "<title>Next page</title><p>landed</p>".to_string()
+                } else {
+                    "<title>Start</title><button id=plain>Plain</button>\
+                     <a id=route href='/routed'>Routed</a><a id=next href='/next'>Next</a><script>\
+                     document.getElementById('route').addEventListener('click', event => {\
+                         event.preventDefault(); history.pushState({}, '', '/routed'); document.title = 'Routed';\
+                     });</script>".to_string()
+                };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate(&format!("{origin}/start")).await.unwrap();
+
+        // Nothing moved: the reply is the bare confirmation.
+        assert_eq!(tool_click(&json!({"selector":"#plain"}), &mut state).await.unwrap(), "Clicked '#plain'");
+        // A client-side route: same document, new URL and title.
+        assert_eq!(tool_click(&json!({"selector":"#route"}), &mut state).await.unwrap(),
+            format!("Clicked '#route'. The page is now at {origin}/routed \u{2014} \"Routed\" (same document)."));
+        // A real navigation: new document, and the old references are gone.
+        tool_snapshot(&json!({}), &mut state).unwrap();
+        assert!(!state.interactive_refs.is_empty());
+        assert_eq!(tool_click(&json!({"selector":"#next"}), &mut state).await.unwrap(),
+            format!("Clicked '#next'. Navigated to {origin}/next \u{2014} \"Next page\". Earlier element references are no longer valid."));
+        assert!(state.interactive_refs.is_empty());
+        // A key press reports the same way.
+        assert_eq!(tool_press_key(&json!({"key":"a"}), &mut state).await.unwrap(), "Pressed key 'a'");
+        state.page_mut().evaluate("document.addEventListener('keydown', () => history.pushState({}, '', '/by-key'))");
+        assert_eq!(tool_press_key(&json!({"key":"a"}), &mut state).await.unwrap(),
+            format!("Pressed key 'a'. The page is now at {origin}/by-key \u{2014} \"Next page\" (same document)."));
     }
 
     #[tokio::test(flavor = "current_thread")]
