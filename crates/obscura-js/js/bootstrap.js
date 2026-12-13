@@ -4408,6 +4408,31 @@ function _elementStyle(element) {
   return style;
 }
 
+function _offsetReference(element, horizontal) {
+  if (!element.isConnected || element._renderBoxGeometry() === null) return null;
+  // CSSOM View: null for the root element and the body element. Returning
+  // document.body here made body.offsetParent === body, so the common
+  // `while (el) { x += el.offsetLeft; el = el.offsetParent; }` never ended.
+  if (element === document.documentElement || element === document.body) return null;
+  const ownStyle = globalThis.getComputedStyle(element);
+  if (ownStyle.position === 'fixed') {
+    if (!__obscuraCore.ops.op_fixed_offset_reference) return null;
+    const value = __obscuraCore.ops.op_fixed_offset_reference(element._nid, horizontal === null, horizontal === true, _realmFrameId);
+    return horizontal === null ? _wrap(value) : Math.round(value);
+  }
+
+  for (let ancestor = element.parentElement; ancestor; ancestor = ancestor.parentElement) {
+    if (ancestor.tagName === 'HTML') break;
+    const style = globalThis.getComputedStyle(ancestor);
+    if (style.display === 'none') return null;
+    if (ancestor.tagName === 'BODY' || style.position !== 'static'
+        || style.display === 'table-cell' || style.display === 'table') {
+      return ancestor;
+    }
+  }
+  return document.body || null;
+}
+
 class Element extends Node {
   get assignedSlot() { return _assignedSlot(this, 'element', 'elementAssignedSlot'); }
   constructor(nid) {
@@ -5928,37 +5953,15 @@ class Element extends Node {
     const metrics = this._renderBoxMetrics();
     return metrics ? metrics.offsetHeight : this.getBoundingClientRect().height;
   }
-  get offsetParent() {
-    if (!this.isConnected || this._renderBoxGeometry() === null) return null;
-    // CSSOM View: null for the root element and the body element. Returning
-    // document.body here made body.offsetParent === body, so the common
-    // `while (el) { x += el.offsetLeft; el = el.offsetParent; }` never ended.
-    if (this === document.documentElement || this === document.body) return null;
-    const ownStyle = globalThis.getComputedStyle(this);
-    if (ownStyle.position === 'fixed') return null;
-
-    for (let ancestor = this.parentElement; ancestor; ancestor = ancestor.parentElement) {
-      if (ancestor.tagName === 'HTML') break;
-      const style = globalThis.getComputedStyle(ancestor);
-      if (style.display === 'none') return null;
-      if (ancestor.tagName === 'BODY' || style.position !== 'static'
-          || style.display === 'table-cell' || style.display === 'table') {
-        return ancestor;
-      }
-    }
-    return document.body || null;
-  }
+  get offsetParent() { return _offsetReference(this, null); }
   get offsetTop() {
     if (!this.isConnected || this === document.body) return 0;
-    const parent = this.offsetParent;
+    const parent = _offsetReference(this, false);
+    if (typeof parent === "number") return parent;
     if (parent && parent.tagName === 'BODY' && __obscuraCore.ops.op_layout_offset) {
       return Math.round(__obscuraCore.ops.op_layout_offset(this._nid, parent._nid, false, _realmFrameId));
     }
-    const geometry = this._renderBoxGeometry();
-    if (geometry === null) return 0;
-    if (!parent && geometry?.viewportFixed) {
-      return Math.round(__obscuraCore.ops.op_layout_offset(this._nid, 0, false, _realmFrameId));
-    }
+    if (this._renderBoxGeometry() === null) return 0;
     const rect = this.getBoundingClientRect();
     const value = parent
       ? rect.top - parent.getBoundingClientRect().top - parent.clientTop
@@ -5967,15 +5970,12 @@ class Element extends Node {
   }
   get offsetLeft() {
     if (!this.isConnected || this === document.body) return 0;
-    const parent = this.offsetParent;
+    const parent = _offsetReference(this, true);
+    if (typeof parent === "number") return parent;
     if (parent && parent.tagName === 'BODY' && __obscuraCore.ops.op_layout_offset) {
       return Math.round(__obscuraCore.ops.op_layout_offset(this._nid, parent._nid, true, _realmFrameId));
     }
-    const geometry = this._renderBoxGeometry();
-    if (geometry === null) return 0;
-    if (!parent && geometry?.viewportFixed) {
-      return Math.round(__obscuraCore.ops.op_layout_offset(this._nid, 0, true, _realmFrameId));
-    }
+    if (this._renderBoxGeometry() === null) return 0;
     const rect = this.getBoundingClientRect();
     const value = parent
       ? rect.left - parent.getBoundingClientRect().left - parent.clientLeft

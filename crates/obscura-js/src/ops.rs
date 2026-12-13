@@ -9501,6 +9501,7 @@ pub fn build_extension() -> Extension {
         ops.push(op_layout_geometry());
         ops.push(op_layout_box_metrics());
         ops.push(op_layout_offset());
+        ops.push(op_fixed_offset_reference());
         ops.push(op_layout_hit_test());
         ops.push(op_layout_caret());
         ops.push(op_layout_caret_rect());
@@ -10674,7 +10675,60 @@ fn op_layout_box_metrics(state: &OpState, #[string] nid_str: String, frame_id: u
     .to_string()
 }
 
-/// A zero parent requests an offset within the initial containing block.
+// Called after the box and its computed fixed position have been resolved.
+#[cfg(feature = "render")]
+#[op2(fast)]
+fn op_fixed_offset_reference(state: &OpState, nid: u32, want_parent: bool, horizontal: bool, frame_id: u32) -> f64 {
+    let shared = frame_state(state, frame_id);
+    let gs = shared.borrow();
+    let absent = if want_parent { -1.0 } else { 0.0 };
+    let (Some(prepared), Some(dom)) = (&gs.prepared_render, &gs.dom) else { return absent };
+    let id = NodeId::new(nid);
+    let layout = prepared.layout();
+    let Some(rect) = layout.rects.get(&id) else { return absent };
+    let coordinate = |r: &obscura_render::Rect| if horizontal { r.x } else { r.y };
+    let viewport_value = if want_parent { -1.0 } else { f64::from(coordinate(rect)) };
+
+    let mut parent = obscura_render::dom::rendered_parent(dom, id);
+    let fixed = prepared.viewport_fixed_nodes();
+    if fixed.contains(&id) && parent.is_none_or(|p| !fixed.contains(&p)) {
+        return viewport_value;
+    }
+
+    let mut position = "fixed";
+    let mut offset = coordinate(rect);
+    for _ in 0..dom.len() {
+        let Some(ancestor) = parent else { break };
+        parent = obscura_render::dom::rendered_parent(dom, ancestor);
+        let (Some(style), Some(reference)) = (layout.styles.get(&ancestor), layout.rects.get(&ancestor)) else { continue };
+        let captures = style.establishes_positioning_containing_block();
+        if position == "fixed" && !captures { continue }
+        let body = dom.with_node(ancestor, |n| n.as_element().is_some_and(|name| tag_name_is(name, "BODY"))).unwrap_or(false);
+        let positioned = style.computed_position_name() != "static";
+        let table_parent = position == "static" && dom.with_node(ancestor, |n| n.as_element()
+            .is_some_and(|name| matches!(name.local.as_ref(), "table" | "td" | "th"))).unwrap_or(false);
+        if !captures && !body && !positioned && !table_parent { continue }
+        let border = if horizontal { style.border.left } else { style.border.top };
+        // When a slot introduces an offset parent outside the child's tree
+        // scope, accumulate that hop in padding-edge coordinates.
+        if dom.has_shadow_roots() && !dom.is_host_including_inclusive_ancestor(ancestor, id) {
+            offset -= border;
+            position = style.computed_position_name();
+            continue;
+        }
+        if want_parent { return f64::from(ancestor.raw()) }
+        let origin = if body && !captures && !positioned {
+            0.0
+        } else if body {
+            coordinate(reference)
+        } else {
+            coordinate(reference) + border
+        };
+        return f64::from(offset - origin);
+    }
+    if want_parent { -1.0 } else { f64::from(offset) }
+}
+
 /// Body-relative offsets use the body border edge when the body positions
 /// the child, and the initial containing block otherwise. Layout coordinates
 /// exclude scrolling and transforms, both of which affect viewport rects.
@@ -10691,9 +10745,6 @@ fn op_layout_offset(state: &OpState, nid: u32, body: u32, horizontal: bool, fram
         .or_else(|| layout.rects.get(&id));
     let Some(rect) = first_rect(id) else { return 0.0 };
     let coordinate = |r: &obscura_render::Rect| if horizontal { r.x } else { r.y };
-    if body == 0 {
-        return f64::from(coordinate(rect));
-    }
     let body = NodeId::new(body);
     let body_positions_child = layout.styles.get(&body).is_some_and(|style| {
         style.computed_position_name() != "static"
