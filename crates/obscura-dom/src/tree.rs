@@ -1448,15 +1448,24 @@ impl DomTree {
     }
 
     /// Find an immediate child without allocating a child-list snapshot.
-    pub fn find_child(&self, parent: NodeId, mut matches: impl FnMut(&Node) -> bool) -> Option<NodeId> {
+    pub fn find_child(&self, parent: NodeId, matches: impl FnMut(&Node) -> bool) -> Option<NodeId> {
+        self.find_child_from_edge(parent, false, matches)
+    }
+
+    pub fn element_child_from_edge(&self, parent: NodeId, last: bool) -> Option<NodeId> {
+        self.find_child_from_edge(parent, last, Node::is_element)
+    }
+
+    fn find_child_from_edge(&self, parent: NodeId, last: bool, mut matches: impl FnMut(&Node) -> bool) -> Option<NodeId> {
         let inner = self.inner.borrow();
-        let mut child = inner.nodes.get(parent.index())?.as_ref()?.first_child;
+        let parent = inner.nodes.get(parent.index())?.as_ref()?;
+        let mut child = if last { parent.last_child } else { parent.first_child };
         // Keep the same corrupt-sibling backstop as children().
         for _ in 0..inner.nodes.len() {
             let id = child?;
             let node = inner.nodes.get(id.index())?.as_ref()?;
             if matches(node) { return Some(id); }
-            child = node.next_sibling;
+            child = if last { node.prev_sibling } else { node.next_sibling };
         }
         None
     }
@@ -2120,7 +2129,25 @@ impl DomTree {
         // document.getElementById; recover the first matching light-tree
         // element in document order instead. Detached and template-content
         // nodes retain the legacy best-effort lookup behavior used internally.
-        self.descendants(self.document()).into_iter().find(|node_id| {
+        self.find_document_id(id)
+    }
+
+    /// Document lookup must reject detached and shadow-tree index entries.
+    pub fn document_element_by_id(&self, id: &str) -> Option<NodeId> {
+        let doc = self.document();
+        let indexed = self.inner.borrow().id_index.get(id).copied();
+        if let Some(node) = indexed {
+            if node != doc && self.is_inclusive_ancestor(doc, node)
+                && self.with_node(node, |n| n.get_attribute("id") == Some(id)) == Some(true)
+            {
+                return Some(node);
+            }
+        }
+        self.find_document_id(id)
+    }
+
+    fn find_document_id(&self, id: &str) -> Option<NodeId> {
+        self.descendants_iter(self.document()).find(|node_id| {
             self.with_node(*node_id, |node| node.get_attribute("id") == Some(id))
                 .unwrap_or(false)
         })
@@ -2558,6 +2585,10 @@ mod tests {
         tree.with_node_mut(child, |node| node.next_sibling = Some(child));
         let mut visited = 0;
         assert_eq!(tree.find_child(tree.document(), |_| { visited += 1; false }), None);
+        assert_eq!(visited, tree.node_slot_count());
+        tree.with_node_mut(child, |node| node.prev_sibling = Some(child));
+        visited = 0;
+        assert_eq!(tree.find_child_from_edge(tree.document(), true, |_| { visited += 1; false }), None);
         assert_eq!(visited, tree.node_slot_count());
     }
 

@@ -2855,6 +2855,15 @@ fn op_form_cache_buffer<'s, 'i>(
     }
 }
 
+#[op2(fast)]
+fn op_dom_mutation_generation(state: &OpState, frame_id: u32) -> f64 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        frame_state(state, frame_id).try_borrow().ok()
+            .and_then(|gs| gs.dom.as_ref().map(|dom| dom.mutation_generation() as f64))
+            .unwrap_or(f64::NAN)
+    })).unwrap_or(f64::NAN)
+}
+
 /// `op_dom`'s "parent_node", "first_child", "last_child", "next_sibling" and
 /// "prev_sibling", in that order, for a caller that holds a node index. Tree
 /// walks read these links per node; the generic command path converts three
@@ -3310,29 +3319,9 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             }
             "null".into()
         }
-        "get_element_by_id" => {
-            // Verify the indexed node is in the live document. The id_index is best-effort:
-            // it only registers nodes at creation time and doesn't update on reparent, so
-            // it can point to a detached clone while the live node is elsewhere in the tree.
-            let doc = dom.document();
-            let nid = dom.get_element_by_id(&arg1);
-            let live = nid.filter(|&n| n != doc && dom.is_inclusive_ancestor(doc, n));
-            match live {
-                Some(n) => n.index().to_string(),
-                None => {
-                    // Fall back to full scan for the live document.
-                    let sel = format!(
-                        "[id=\"{}\"]",
-                        arg1.replace('\\', "\\\\").replace('"', "\\\"")
-                    );
-                    dom.query_selector(&sel)
-                        .ok()
-                        .flatten()
-                        .map(|id| id.index().to_string())
-                        .unwrap_or("-1".into())
-                }
-            }
-        }
+        "get_element_by_id" => dom.document_element_by_id(&arg1)
+            .map(|id| id.index().to_string())
+            .unwrap_or("-1".into()),
         "query_selector" => dom
             .query_selector(&arg1)
             .ok()
@@ -4036,6 +4025,11 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 .flatten()
                 .unwrap_or_default();
             serde_json::to_string(&val).unwrap_or("\"\"".into())
+        }
+        "first_element_child" | "last_element_child" => {
+            arg1.parse::<u32>().ok()
+                .and_then(|nid| dom.element_child_from_edge(NodeId::new(nid), cmd == "last_element_child"))
+                .map_or_else(|| "-1".into(), |id| id.index().to_string())
         }
         "element_children" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
@@ -9399,6 +9393,7 @@ fn op_frame_name(state: &OpState, context_id: u32, #[string] value: Option<Strin
 pub fn build_extension() -> Extension {
     let mut ops = vec![
         op_dom(),
+        op_dom_mutation_generation(),
         op_dom_link(),
         op_dom_text_content(),
         op_dom_contains(),
