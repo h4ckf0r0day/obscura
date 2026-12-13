@@ -829,6 +829,14 @@ const _LINK_COMMANDS = ["parent_node", "first_child", "last_child", "next_siblin
 const _domLink = (nid, link) => _isNodeIndex(nid)
   ? __obscuraCore.ops.op_dom_link(nid, link, _realmFrameId)
   : +_dom(_LINK_COMMANDS[link], nid);
+function _elementChildFromEdge(parent, last) {
+  const nid = parent._nid;
+  if (_isNodeIndex(nid) && _nodeCacheGet(nid) === parent)
+    return _wrapEl(+_dom(last ? "last_element_child" : "first_element_child", nid));
+  // Borrowed getters must resolve children in the receiver's realm.
+  const children = parent.children;
+  return children[last ? children.length - 1 : 0] || null;
+}
 const _domTextContent = (nid) => _isNodeIndex(nid)
   ? __obscuraCore.ops.op_dom_text_content(nid, _realmFrameId)
   : (_domParse("text_content", nid) ?? "");
@@ -3066,6 +3074,7 @@ class Node {
   static DOCUMENT_POSITION_CONTAINED_BY = 16;
   static DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32;
 
+  #childList;
   constructor(nid) { this._nid = nid; }
   get nodeType() { return +_dom("node_type", this._nid); }
   get nodeName() { return _domParse("node_name", this._nid) || ""; }
@@ -3140,8 +3149,19 @@ class Node {
   }
   get parentElement() { const p = this.parentNode; return p && p.nodeType === 1 ? p : null; }
   get childNodes() {
-    const ids = _domParse("child_nodes", this._nid) || [];
-    return _nodeList(ids.map(_wrap).filter(Boolean));
+    if (#childList in this && this.#childList) return this.#childList;
+    const nid = this._nid;
+    if (_nodeCacheGet(nid) !== this) {
+      const member = _documentRealmMember(this, 'childNodes');
+      if (member) return Reflect.apply(member, this, []);
+    }
+    if (#childList in this) return this.#childList = _newChildNodes(nid);
+    // Indexed platform objects such as selects expose a proxy around the Node.
+    const existing = _childListGet(_proxyChildLists, this);
+    if (existing) return existing;
+    const list = _newChildNodes(nid);
+    _childListSet(_proxyChildLists, this, list);
+    return list;
   }
   get firstChild() { return _wrap(_domLink(this._nid, 1)); }
   get lastChild() { return _wrap(_domLink(this._nid, 2)); }
@@ -4540,8 +4560,8 @@ class Element extends Node {
     }
   }
   get childElementCount() { return this.children.length; }
-  get firstElementChild() { return this.children[0] || null; }
-  get lastElementChild() { const ch = this.children; return ch[ch.length-1] || null; }
+  get firstElementChild() { return _elementChildFromEdge(this, false); }
+  get lastElementChild() { return _elementChildFromEdge(this, true); }
   get nextElementSibling() { let s = this.nextSibling; while(s && s.nodeType !== 1) s = s.nextSibling; return s; }
   get previousElementSibling() { let s = this.previousSibling; while(s && s.nodeType !== 1) s = s.previousSibling; return s; }
   get classList() {
@@ -7512,8 +7532,8 @@ class DocumentFragment extends Node {
     const ids = _domParse("element_children", this._nid) || [];
     return HTMLCollection._from(ids.map(_wrapEl).filter(Boolean));
   }
-  get firstElementChild() { return this.children[0] || null; }
-  get lastElementChild() { const ch = this.children; return ch[ch.length - 1] || null; }
+  get firstElementChild() { return _elementChildFromEdge(this, false); }
+  get lastElementChild() { return _elementChildFromEdge(this, true); }
   getElementById(id) {
     const needle = String(id);
     const stack = Array.from(this.childNodes || []).reverse();
@@ -16175,6 +16195,67 @@ function _nodeList(els) {
   return nl;
 }
 
+// childNodes has stable identity and stays live across native and script edits.
+const _proxyChildLists = new WeakMap();
+const _childListOwner = new WeakMap();
+const _childListGet = Function.prototype.call.bind(WeakMap.prototype.get);
+const _childListSet = Function.prototype.call.bind(WeakMap.prototype.set);
+const _childListIndex = key => typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key) && +key < 4294967295;
+const _emptyChildIds = [];
+// Keep recently traversed sibling lists across recursive walks. The list object
+// retains its owner ID, so an evicted entry can always be read from the tree.
+const _childListSlots = Object.create(null);
+function _childListIds(nid) {
+  if (nid == null) return _emptyChildIds;
+  const generation = __obscuraCore.ops.op_dom_mutation_generation(_realmFrameId);
+  const slot = nid & 63;
+  const entry = _childListSlots[slot];
+  if (entry && entry.nid === nid && entry.generation === generation) return entry.ids;
+  const ids = _domParse("child_nodes", nid) || _emptyChildIds;
+  _childListSlots[slot] = {nid, generation, ids};
+  return ids;
+}
+const _constructChildList = Reflect.construct;
+class _ChildListTarget {
+  #owner;
+  constructor(owner) { this.#owner = owner; }
+  static owner(target) { return target.#owner; }
+}
+const _childListHandler = {
+  get(t, key, receiver) {
+    if (!_childListIndex(key)) return Reflect.get(t, key, receiver);
+    const id = _childListIds(_ChildListTarget.owner(t))[key];
+    return id === undefined ? undefined : _wrap(id);
+  },
+  has(t, key) {
+    return _childListIndex(key) ? +key < _childListIds(_ChildListTarget.owner(t)).length : Reflect.has(t, key);
+  },
+  ownKeys(t) { return _childListIds(_ChildListTarget.owner(t)).map((_, i) => String(i)).concat(Reflect.ownKeys(t)); },
+  getOwnPropertyDescriptor(t, key) {
+    if (!_childListIndex(key)) return Reflect.getOwnPropertyDescriptor(t, key);
+    const id = _childListIds(_ChildListTarget.owner(t))[key];
+    return id === undefined ? undefined :
+      {value: _wrap(id), enumerable: true, configurable: true, writable: false};
+  },
+  set(t, key, value, receiver) {
+    return !_childListIndex(key) && Reflect.set(t, key, value, receiver);
+  },
+  defineProperty(t, key, desc) {
+    return !_childListIndex(key) && Reflect.defineProperty(t, key, desc);
+  },
+  deleteProperty(t, key) {
+    return _childListIndex(key) ? +key >= _childListIds(_ChildListTarget.owner(t)).length : Reflect.deleteProperty(t, key);
+  },
+  preventExtensions() { return false; },
+};
+function _newChildNodes(nid) {
+  const owner = nid ?? null;
+  const target = _constructChildList(_ChildListTarget, [owner], _nativeNodeList);
+  const list = new Proxy(target, _childListHandler);
+  _childListSet(_childListOwner, list, owner);
+  return list;
+}
+
 // Window named access. HTML exposes every element id, plus the name of a
 // small legacy set of HTML elements, as properties of the WindowProxy. V8's
 // global object cannot be replaced with a WindowProxy after snapshot startup,
@@ -16276,10 +16357,17 @@ globalThis.DOMTokenList = DOMTokenList;
 // item(), forEach(), entries/keys/values, and iteration (so spread and for..of
 // work).
 globalThis.NodeList = class NodeList {
-  constructor() { this.length = 0; }
+  length = 0;
+  get length() {
+    const owner = _childListGet(_childListOwner, this);
+    if (owner !== undefined) return _childListIds(owner).length;
+    const own = Object.getOwnPropertyDescriptor(this, 'length');
+    if (own && typeof own.value === 'number') return own.value;
+    throw new TypeError('Illegal invocation');
+  }
   item(i) { i = i >>> 0; return this[i] != null ? this[i] : null; }
   forEach(cb, thisArg) {
-    for (let i = 0; i < this.length; i++) cb.call(thisArg, this[i], i, this);
+    Array.prototype.forEach.call(this, cb, thisArg);
   }
   *[Symbol.iterator]() { for (let i = 0; i < this.length; i++) yield this[i]; }
   *entries() { for (let i = 0; i < this.length; i++) yield [i, this[i]]; }
@@ -16287,6 +16375,7 @@ globalThis.NodeList = class NodeList {
   *values() { for (let i = 0; i < this.length; i++) yield this[i]; }
   get [Symbol.toStringTag]() { return 'NodeList'; }
 };
+const _nativeNodeList = NodeList;
 _markNative(NodeList);
 _markNative(NodeList.prototype.item);
 _markNative(NodeList.prototype.forEach);
@@ -20743,6 +20832,7 @@ const _documentMembers = Object.freeze(Object.fromEntries([
   }],
   ['dispatchDomEvent', function(event, authorDispatch) { return _domEventDispatch(this, event, authorDispatch); }],
   ['checkVisibility', Element.prototype.checkVisibility],
+  ['childNodes', Object.getOwnPropertyDescriptor(Node.prototype, 'childNodes').get],
   ['elementStyle', function() { return _elementStyle(this); }],
   ['selectOptions', _selectOptionsMember],
   ['formOwner', _formOwnerMember],
@@ -21063,7 +21153,7 @@ if (!globalThis.Attr) {
     // Attributes have no arena node or tree children.
     get parentNode() { return null; }
     get parentElement() { return null; }
-    get childNodes() { return _nodeList([]); }
+    get childNodes() { return super.childNodes; }
     get firstChild() { return null; }
     get lastChild() { return null; }
     get nextSibling() { return null; }
