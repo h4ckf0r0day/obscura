@@ -2,6 +2,12 @@ use crate::runtime::ObscuraJsRuntime;
 use serde_json::{json, Value};
 
 async fn probe(script: &str) -> Value {
+    probe_runtime(script).await.1
+}
+
+/// Runs `script` like `probe`, and hands back the runtime too so a test can
+/// look at what the page left behind.
+async fn probe_runtime(script: &str) -> (ObscuraJsRuntime, Value) {
     let mut rt = ObscuraJsRuntime::new();
     rt.set_dom(obscura_dom::parse_html("<!doctype html><body></body>"));
     rt.set_url("https://compression.test/");
@@ -59,7 +65,8 @@ async fn probe(script: &str) -> Value {
     )
     .unwrap();
     rt.run_event_loop_bounded(1000).await.unwrap();
-    rt.evaluate("compressionResult").unwrap()
+    let result = rt.evaluate("compressionResult").unwrap();
+    (rt, result)
 }
 
 #[tokio::test]
@@ -173,4 +180,58 @@ async fn the_classes_have_the_generic_transform_stream_shape() {
             "TypeError",
         ])
     );
+}
+
+#[tokio::test]
+async fn streams_ended_early_release_their_codecs() {
+    // Each stream is torn down partway: the writable side aborted, the
+    // readable side cancelled, or both. None may keep its codec open.
+    let (rt, out) = probe_runtime(r#"
+        const input = bytes('obscura '.repeat(5000));
+        const results = [];
+        for (const Stream of [CompressionStream, DecompressionStream]) {
+            const format = 'gzip';
+            const first = Stream === CompressionStream
+                ? input.subarray(0, 100)
+                : (await pump(new CompressionStream(format), [input])).out.subarray(0, 40);
+
+            const aborted = new Stream(format);
+            const abortWriter = aborted.writable.getWriter();
+            await abortWriter.write(first);
+            await abortWriter.abort(new Error('stop'));
+            const abortRead = await aborted.readable.getReader().read().then(
+                () => 'read', e => e.message);
+
+            const cancelled = new Stream(format);
+            const cancelWriter = cancelled.writable.getWriter();
+            await cancelWriter.write(first);
+            await cancelled.readable.cancel('done');
+
+            const both = new Stream(format);
+            const bothWriter = both.writable.getWriter();
+            await bothWriter.write(first);
+            await both.readable.cancel('done');
+            await bothWriter.abort(new Error('stop'));
+
+            results.push([Stream.name, abortRead]);
+        }
+        return results;
+    "#).await;
+    assert_eq!(
+        out,
+        json!([["CompressionStream", "stop"], ["DecompressionStream", "stop"]])
+    );
+    assert_eq!(rt.open_compression_codecs(), 0);
+}
+
+#[tokio::test]
+async fn finished_and_failed_streams_hold_no_codec() {
+    let (rt, out) = probe_runtime(r#"
+        const packed = await pump(new CompressionStream('deflate'), [bytes('hello')]);
+        const unpacked = await pump(new DecompressionStream('deflate'), [packed.out]);
+        const failed = await failure(new DecompressionStream('gzip'), [bytes('not gzip')]);
+        return [text(unpacked.out), failed[0]];
+    "#).await;
+    assert_eq!(out, json!(["hello", "TypeError"]));
+    assert_eq!(rt.open_compression_codecs(), 0);
 }

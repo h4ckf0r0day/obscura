@@ -19229,8 +19229,17 @@ if (typeof TransformStream === 'undefined') {
   globalThis.TransformStream = class TransformStream {
     constructor(transformer = {}) {
       let controller;
+      // The transformer's cancel() runs once, when either side is torn down
+      // before the stream finishes, so it can release what it holds.
+      let cancelled = false;
+      const cancel = (reason) => {
+        if (cancelled) return undefined;
+        cancelled = true;
+        return transformer.cancel?.(reason);
+      };
       this.readable = new ReadableStream({
         start(readableController) { controller = readableController; },
+        cancel,
       });
       this.writable = new WritableStream({
         async write(chunk) {
@@ -19238,10 +19247,14 @@ if (typeof TransformStream === 'undefined') {
           else controller.enqueue(chunk);
         },
         async close() {
+          cancelled = true;
           if (transformer.flush) await transformer.flush(controller);
           controller.close();
         },
-        abort(reason) { controller.error(reason); },
+        async abort(reason) {
+          try { await cancel(reason); }
+          finally { controller.error(reason); }
+        },
       });
       try { transformer.start?.(controller); }
       catch (error) { controller.error(error); }
@@ -19328,11 +19341,15 @@ if (typeof TextDecoderStream === 'undefined') {
           }
           if (output.byteLength) controller.enqueue(output);
         };
+        // Releases the codec when the stream ends early: an error, an abort
+        // of the writable side or a cancel of the readable side.
+        const release = () => {
+          if (!open) return;
+          open = false;
+          try { __obscuraCore.ops.op_compression_write(rid, empty, true); } catch (e) {}
+        };
         const fail = (controller, error) => {
-          if (open) {
-            open = false;
-            try { __obscuraCore.ops.op_compression_write(rid, empty, true); } catch (e) {}
-          }
+          release();
           controller.error(error);
           throw error;
         };
@@ -19345,6 +19362,7 @@ if (typeof TextDecoderStream === 'undefined') {
             try { run(controller, empty, true); }
             catch (error) { fail(controller, error); }
           },
+          cancel() { release(); },
         });
         this.#readable = transform.readable;
         this.#writable = transform.writable;
