@@ -4653,23 +4653,77 @@ pub fn computed_style_without_layout(
 /// Ancestor cascade shared by non-geometric reads while document, style,
 /// viewport and media state remain unchanged.
 #[cfg(feature = "paint")]
+#[derive(Clone, Copy)]
+struct CachedAncestorState {
+    cell_padding: Option<f32>,
+    color_scheme_dark: bool,
+    ancestor_display_none: bool,
+    parent_is_item_container: bool,
+    overflow_x: u8,
+    overflow_y: u8,
+    box_sizing: crate::BoxSizing,
+    table_vertical_align: Option<crate::VerticalAlign>,
+    direction: taffy::Direction,
+}
+
+#[cfg(feature = "paint")]
 pub struct NonGeometricStyleCache {
     sheet: std::sync::Arc<crate::css::Stylesheet>,
     viewport: (f32, f32),
     quirks: bool,
     has_container_queries: bool,
+    has_style_container_queries: bool,
     styles: HashMap<NodeId, crate::LayoutStyle>,
     custom_properties: HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
-    ancestors: HashMap<NodeId, (Option<f32>, bool, bool, bool)>,
+    ancestors: HashMap<NodeId, CachedAncestorState>,
     path: Vec<NodeId>,
 }
 
 #[cfg(feature = "paint")]
 impl NonGeometricStyleCache {
     pub fn supports(property: &str) -> bool {
-        matches!(property, "display" | "float" | "clear" | "position" | "z-index"
-            | "visibility" | "pointer-events" | "opacity" | "background-color"
-            | "background-origin" | "background-clip" | "color")
+        property.starts_with("--")
+            || matches!(
+                property,
+                "display"
+                    | "float"
+                    | "clear"
+                    | "position"
+                    | "z-index"
+                    | "visibility"
+                    | "pointer-events"
+                    | "opacity"
+                    | "background-color"
+                    | "background-origin"
+                    | "background-clip"
+                    | "color"
+                    | "vertical-align"
+                    | "table-layout"
+                    | "text-overflow"
+                    | "-webkit-line-clamp"
+                    | "-webkit-box-orient"
+                    | "box-sizing"
+                    | "overflow"
+                    | "overflow-x"
+                    | "overflow-y"
+                    | "border-top-color"
+                    | "border-right-color"
+                    | "border-bottom-color"
+                    | "border-left-color"
+                    | "border-top-style"
+                    | "border-right-style"
+                    | "border-bottom-style"
+                    | "border-left-style"
+                    | "outline-style"
+                    | "outline-color"
+                    | "flex-direction"
+                    | "flex-wrap"
+                    | "align-items"
+                    | "justify-items"
+                    | "justify-content"
+                    | "align-content"
+                    | "grid-auto-flow"
+            )
     }
 
     pub fn new(
@@ -4697,7 +4751,9 @@ impl NonGeometricStyleCache {
     fn from_sheet(tree: &DomTree, viewport: (f32, f32), sheet: std::sync::Arc<crate::css::Stylesheet>) -> Self {
         let quirks = tree.is_quirks();
         Self {
-            has_container_queries: sheet.has_container_queries(), sheet, viewport, quirks,
+            has_container_queries: sheet.has_container_queries(),
+            has_style_container_queries: sheet.has_style_container_queries(),
+            sheet, viewport, quirks,
             styles: HashMap::new(), custom_properties: HashMap::new(), ancestors: HashMap::new(),
             path: Vec::new(),
         }
@@ -4707,6 +4763,60 @@ impl NonGeometricStyleCache {
         &mut self, tree: &DomTree, id: NodeId, property: &str,
     ) -> Option<HashMap<&'static str, String>> {
         self.resolve_style(tree, id, property).map(crate::paint::non_geometric_computed_style)
+    }
+
+    pub fn resolve_custom_property(
+        &mut self, tree: &DomTree, id: NodeId, property: &str,
+    ) -> Option<String> {
+        if !property.starts_with("--") {
+            return None;
+        }
+        self.resolve_style(tree, id, property)?;
+        Some(
+            self.custom_properties
+                .get(&id)
+                .and_then(|props| props.get(property))
+                .cloned()
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Answer `Element.checkVisibility()` from the ancestor cascade alone when
+    /// no layout-dependent container query or animated opacity/visibility blocks it.
+    pub fn check_visibility(
+        &mut self,
+        tree: &DomTree,
+        id: NodeId,
+        check_opacity: bool,
+        check_visibility_css: bool,
+    ) -> Option<bool> {
+        if !tree.is_connected(id) {
+            return Some(false);
+        }
+        let style = self.resolve_style(tree, id, "visibility")?;
+        if style.display_contents || (check_visibility_css && style.computed_visibility_hidden) {
+            return Some(false);
+        }
+        let document = tree.document();
+        let mut current = Some(id);
+        while let Some(node) = current.filter(|&node| node != document) {
+            let Some(node_style) = self.styles.get(&node) else {
+                return Some(false);
+            };
+            if node_style.display == crate::Display::None
+                || (check_opacity && node_style.opacity.is_some_and(|value| value <= 0.0))
+            {
+                return Some(false);
+            }
+            let Some(parent) = rendered_parent(tree, node) else {
+                return Some(false);
+            };
+            if !rendered_children(tree, parent).contains(&node) {
+                return Some(false);
+            }
+            current = Some(parent);
+        }
+        Some(current == Some(document))
     }
 
     /// The `display` and `visibility` entries `resolve` would report, without
@@ -4721,10 +4831,13 @@ impl NonGeometricStyleCache {
     fn resolve_style(
         &mut self, tree: &DomTree, id: NodeId, property: &str,
     ) -> Option<&crate::LayoutStyle> {
-        if !Self::supports(property) || !tree.is_connected(id) {
+        if !Self::supports(property) || self.has_style_container_queries || !tree.is_connected(id) {
             return None;
         }
-        if self.ancestors.contains_key(&id) {
+        let need_custom_props = property.starts_with("--");
+        if self.ancestors.contains_key(&id)
+            && (!need_custom_props || self.custom_properties.contains_key(&id))
+        {
             return self.styles.get(&id);
         }
         let mut path = tree.ancestors(id);
@@ -4747,20 +4860,30 @@ impl NonGeometricStyleCache {
         let mut color = None;
         let mut pointer_events = false;
         let mut visibility_hidden = false;
+        let mut overflow_x = 0u8;
+        let mut overflow_y = 0u8;
+        let mut box_sizing = crate::BoxSizing::ContentBox;
+        let mut table_vertical_align = None;
+        let mut direction = taffy::Direction::Ltr;
         let shadow_sheets = HashMap::new();
         let mut timeline = crate::AnimationTimelineState::default();
         let mut ancestor_display_none = false;
         let mut parent_is_item_container = false;
         let mut root = true;
         for &node in &path {
-            if let Some(&(padding, scheme, hidden, item_container)) = self.ancestors.get(&node)
+            if let Some(&cached) = self.ancestors.get(&node)
                 .filter(|_| self.custom_properties.contains_key(&node))
             {
                 props = self.custom_properties.get(&node)?.clone();
-                cell_padding = padding;
-                dark = scheme;
-                ancestor_display_none = hidden;
-                parent_is_item_container = item_container;
+                cell_padding = cached.cell_padding;
+                dark = cached.color_scheme_dark;
+                ancestor_display_none = cached.ancestor_display_none;
+                parent_is_item_container = cached.parent_is_item_container;
+                overflow_x = cached.overflow_x;
+                overflow_y = cached.overflow_y;
+                box_sizing = cached.box_sizing;
+                table_vertical_align = cached.table_vertical_align;
+                direction = cached.direction;
                 let style = self.styles.get(&node)?;
                 color = style.color;
                 pointer_events = style.pointer_events_none.unwrap_or(false);
@@ -4808,6 +4931,39 @@ impl NonGeometricStyleCache {
             style.pointer_events_none = Some(pointer_events);
             visibility_hidden = style.visibility_hidden.unwrap_or(visibility_hidden);
             style.computed_visibility_hidden = visibility_hidden;
+            match style.direction {
+                Some(dir) => direction = dir,
+                None => style.direction = Some(direction),
+            }
+            crate::style::resolve_logical_borders(style);
+            if style.box_sizing == crate::BoxSizing::Inherit {
+                style.box_sizing = box_sizing;
+            }
+            box_sizing = style.box_sizing;
+            let is_table_part = tree.with_node(node, |n| {
+                n.as_element().is_some_and(|name| {
+                    matches!(
+                        name.local.as_ref(),
+                        "tbody" | "thead" | "tfoot" | "tr" | "td" | "th"
+                    )
+                })
+            }).unwrap_or(false);
+            if is_table_part {
+                match style.vertical_align {
+                    Some(value) => table_vertical_align = Some(value),
+                    None => style.vertical_align = table_vertical_align,
+                }
+            }
+            if style.overflow_inherit_x {
+                style.overflow_specified_x = overflow_x;
+                style.overflow_inherit_x = false;
+            }
+            if style.overflow_inherit_y {
+                style.overflow_specified_y = overflow_y;
+                style.overflow_inherit_y = false;
+            }
+            crate::style::recompute_overflow(style);
+            (overflow_x, overflow_y) = crate::style::computed_overflow_axes(style);
             // Layout blockifies the children that generate boxes. A closed
             // <details> renders only its first <summary>: its other children
             // are not items even when it is a flex or grid container.
@@ -4824,7 +4980,20 @@ impl NonGeometricStyleCache {
                 parent_is_item_container = style.display == crate::Display::Grid
                     || (style.display == crate::Display::Flex && !style.internal_flex_container);
             }
-            self.ancestors.insert(node, (cell_padding, dark, ancestor_display_none, parent_is_item_container));
+            self.ancestors.insert(
+                node,
+                CachedAncestorState {
+                    cell_padding,
+                    color_scheme_dark: dark,
+                    ancestor_display_none,
+                    parent_is_item_container,
+                    overflow_x,
+                    overflow_y,
+                    box_sizing,
+                    table_vertical_align,
+                    direction,
+                },
+            );
         }
         self.styles.get(&id)
     }
@@ -4858,7 +5027,7 @@ pub fn accessibility_visibility_without_layout(
     if cascade.styles.values().any(|style| style.animation_name.is_some()) {
         return None;
     }
-    let display_none = cascade.ancestors.get(&id)?.2;
+    let display_none = cascade.ancestors.get(&id)?.ancestor_display_none;
     Some(!display_none && !hidden)
 }
 

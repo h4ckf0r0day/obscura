@@ -2796,7 +2796,10 @@ impl Stylesheet {
         self.keyframes.get(name).is_some_and(|keyframes| {
             keyframes.tracks.keys().any(|property| matches!(property,
                 AnimatedProperty::Opacity | AnimatedProperty::Color
-                    | AnimatedProperty::BackgroundColor | AnimatedProperty::Visibility
+                    | AnimatedProperty::BackgroundColor
+                    | AnimatedProperty::BorderTopColor | AnimatedProperty::BorderRightColor
+                    | AnimatedProperty::BorderBottomColor | AnimatedProperty::BorderLeftColor
+                    | AnimatedProperty::Visibility
             ))
         })
     }
