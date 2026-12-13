@@ -9500,6 +9500,7 @@ pub fn build_extension() -> Extension {
         ops.push(op_load_image_metadata());
         ops.push(op_layout_geometry());
         ops.push(op_layout_box_metrics());
+        ops.push(op_layout_body_offset());
         ops.push(op_layout_hit_test());
         ops.push(op_layout_caret());
         ops.push(op_layout_caret_rect());
@@ -10671,6 +10672,46 @@ fn op_layout_box_metrics(state: &OpState, #[string] nid_str: String, frame_id: u
         "offsetHeight": offset_height,
     })
     .to_string()
+}
+
+/// Body-relative offsets use the body border edge when the body positions
+/// the child, and the initial containing block otherwise. Layout coordinates
+/// exclude scrolling and transforms, both of which affect viewport rects.
+#[cfg(feature = "render")]
+#[op2(fast)]
+fn op_layout_body_offset(state: &OpState, nid: u32, body: u32, horizontal: bool, frame_id: u32) -> f64 {
+    let shared = frame_state(state, frame_id);
+    let mut gs = shared.borrow_mut();
+    sample_live_document_animations(&mut gs);
+    let id = NodeId::new(nid);
+    let body = NodeId::new(body);
+    let Some(prepared) = ensure_prepared_box_metrics(&mut gs, id) else { return 0.0 };
+    let layout = prepared.layout();
+    let first_rect = |id| layout.inline_fragments.get(&id).and_then(|r| r.first())
+        .or_else(|| layout.rects.get(&id));
+    let Some(rect) = first_rect(id) else { return 0.0 };
+    let coordinate = |r: &obscura_render::Rect| if horizontal { r.x } else { r.y };
+    let body_positions_child = layout.styles.get(&body).is_some_and(|style| {
+        style.computed_position_name() != "static"
+            || (style.establishes_positioning_containing_block()
+                && layout.styles.get(&id).is_some_and(|child| child.computed_position_name() == "absolute"))
+    });
+    let origin = if body_positions_child {
+        first_rect(body).map_or(0.0, coordinate)
+    } else {
+        0.0
+    };
+    let mut offset = coordinate(rect) - origin;
+    if layout.styles.get(&id).is_some_and(|style| style.position_sticky)
+        && ensure_resolved_scroll_for_geometry(&mut gs).is_some()
+    {
+        if let (Some(prepared), Some((_, scroll))) = (&gs.prepared_render, &gs.resolved_scroll) {
+            let (x, y) = prepared.sticky_displacement(id, scroll);
+            let (px, py) = prepared.sticky_displacement(body, scroll);
+            offset += if horizontal { x - px } else { y - py };
+        }
+    }
+    f64::from(offset)
 }
 
 /// Renderer-backed CSSOM hit test. Returns the native node id or -1 when the

@@ -1769,6 +1769,20 @@ impl PreparedRender {
         }
     }
 
+    /// The displacement from sticky positioning alone, in layout coordinates.
+    pub fn sticky_displacement(&self, id: obscura_dom::tree::NodeId, state: &ResolvedScrollState) -> (f32, f32) {
+        let mut delta = state.movement_for(id);
+        let mut owner = self.scroll_tree.movement_owner.get(id.index()).copied().flatten();
+        while let Some(container) = owner {
+            let index = container.index();
+            let (x, y) = state.container_offsets.get(index).copied().unwrap_or_default();
+            delta.0 += x;
+            delta.1 += y;
+            owner = self.scroll_tree.containers[index].parent;
+        }
+        delta
+    }
+
     pub fn element_scroll_metrics(
         &self,
         id: obscura_dom::tree::NodeId,
