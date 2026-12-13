@@ -3438,6 +3438,22 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 .collect();
             serde_json::to_string(&ids).unwrap_or("[]".into())
         }
+        "assigned_slot" => {
+            let node = NodeId::new(arg1.parse::<u32>().unwrap_or(u32::MAX));
+            let valid = dom.with_node(node, |n| match arg2.as_str() {
+                "element" => n.is_element(),
+                "text" => matches!(n.data, NodeData::Text { .. }),
+                _ => false,
+            }).unwrap_or(false);
+            if !valid {
+                return "-2".into();
+            }
+            dom.assigned_slot(node)
+                .filter(|slot| dom.containing_shadow_root(*slot)
+                    .and_then(|root| dom.shadow_root_info(root))
+                    .is_some_and(|info| info.mode == ShadowRootMode::Open))
+                .map_or_else(|| "-1".into(), |slot| slot.index().to_string())
+        }
         // Nodes directly assigned to an HTML <slot> (named slot assignment; the
         // first same-name slot in the shadow tree wins). `null` when the node is
         // not an HTML slot inside a shadow tree, so JS can tell "no slot" from

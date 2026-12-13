@@ -213,3 +213,34 @@ fn retained_child_nodes_track_replacement_moves_and_native_mutation() {
     rt.with_dom(|dom| dom.append_text(dom.get_element_by_id("a").unwrap(), "native")).unwrap();
     assert_eq!(rt.evaluate("retainedChildren[0].textContent").unwrap(), serde_json::json!("native"));
 }
+
+#[test]
+fn assigned_slot_getters_use_the_receivers_shadow_tree() {
+    let mut rt = ObscuraJsRuntime::new();
+    rt.set_dom(obscura_dom::parse_html("<body><iframe id=f></iframe></body>"));
+    rt.run_page_init();
+    let result = rt.evaluate(r#"(() => {
+        const eg = Object.getOwnPropertyDescriptor(Element.prototype, 'assignedSlot').get;
+        const tg = Object.getOwnPropertyDescriptor(Text.prototype, 'assignedSlot').get;
+        const fresh = new Text('fresh');
+        if (fresh.data !== 'fresh' || tg.call(fresh) !== null) return false;
+        const xml = new DOMParser().parseFromString('<r/>','application/xml');
+        const cdata = xml.createCDATASection('x');
+        if (tg.call(cdata) !== null || tg.call(cdata.cloneNode()) !== null) return false;
+        const frame = document.getElementById('f').contentDocument;
+        for (const doc of [document, frame]) {
+            for (const opts of [{mode:'open'}, {mode:'closed'}, {mode:'open',slotAssignment:'manual'}]) {
+                const host = doc.createElement('div'), child = doc.createElement('b'), text = doc.createTextNode('x');
+                const root = host.attachShadow(opts), slot = doc.createElement('slot');
+                root.appendChild(slot); host.appendChild(child); host.appendChild(text);
+                const expected = opts.mode === 'open' && !opts.slotAssignment ? slot : null;
+                if (eg.call(child) !== expected || tg.call(text) !== expected) return false;
+                for (const [get, receiver] of [[eg, text], [tg, child], [eg, {_nid: child._nid}]]) {
+                    try { get.call(receiver); return false; } catch (e) { if (e.name !== 'TypeError') return false; }
+                }
+            }
+        }
+        return true;
+    })()"#).unwrap();
+    assert_eq!(result, serde_json::json!(true));
+}

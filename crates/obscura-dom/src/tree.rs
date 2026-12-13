@@ -270,6 +270,7 @@ impl FormOwnershipKey {
 pub struct DomTree {
     inner: RefCell<DomTreeInner>,
     mutation_generation: Cell<u64>,
+    last_named_slot: Cell<Option<(u64, NodeId, NodeId)>>,
     form_id_cache: RefCell<HashMap<NodeId, HashMap<String, NodeId>>>,
     form_controls_cache: RefCell<HashMap<NodeId, Vec<NodeId>>>,
     form_cache_generation: Arc<AtomicU64>,
@@ -354,6 +355,7 @@ impl DomTree {
         DomTree {
             parser_depth_cache: Cell::new(None),
             mutation_generation: Cell::new(0),
+            last_named_slot: Cell::new(None),
             form_id_cache: RefCell::new(HashMap::new()),
             form_controls_cache: RefCell::new(HashMap::new()),
             form_cache_generation: Arc::new(AtomicU64::new(0)),
@@ -1896,6 +1898,27 @@ impl DomTree {
         }).unwrap_or(false)
     }
 
+    fn first_slot_named(&self, root: NodeId, name: &str) -> Option<NodeId> {
+        let generation = self.mutation_generation();
+        let matches = |id| self.with_node(id, |node| {
+            node.as_element().is_some_and(|tag| tag.ns == ns!(html) && tag.local == local_name!("slot"))
+                && node.get_attribute("name").unwrap_or("") == name
+        }).unwrap_or(false);
+        // The first child can settle a common default-slot lookup without an iterator.
+        let first = self.with_node(root, |node| node.first_child).flatten()?;
+        if matches(first) {
+            return Some(first);
+        }
+        if let Some((at, scope, slot)) = self.last_named_slot.get() {
+            if at == generation && scope == root && matches(slot) {
+                return Some(slot);
+            }
+        }
+        let slot = self.descendants_iter(root).skip(1).find(|id| matches(*id))?;
+        self.last_named_slot.set(Some((generation, root, slot)));
+        Some(slot)
+    }
+
     /// Return the first slot to which `node` is assigned.
     ///
     /// The node must be a direct light child of a shadow host. Element slot
@@ -1913,12 +1936,7 @@ impl DomTree {
             } else {
                 return None;
             };
-            self.descendants_iter(root).find(|candidate| {
-                self.is_html_slot_element(*candidate)
-                    && self.with_node(*candidate, |slot| {
-                        slot.get_attribute("name").unwrap_or("") == name
-                    }).unwrap_or(false)
-            })
+            self.first_slot_named(root, name)
         }).flatten()
     }
 
@@ -1932,19 +1950,8 @@ impl DomTree {
         let root = self.containing_shadow_root(slot)?;
         let host = self.shadow_root_info(root)?.host;
         let name = self
-            .with_node(slot, |slot| slot.get_attribute("name").unwrap_or("").to_owned())
-            .unwrap_or_default();
-        let is_same_name_slot = |candidate: NodeId| {
-            self.is_html_slot_element(candidate)
-                && self
-                    .with_node(candidate, |slot| slot.get_attribute("name").unwrap_or("") == name)
-                    .unwrap_or(false)
-        };
-        if self
-            .descendants_iter(root)
-            .take_while(|candidate| *candidate != slot)
-            .any(is_same_name_slot)
-        {
+            .with_node(slot, |slot| slot.get_attribute("name").unwrap_or("").to_owned())?;
+        if self.first_slot_named(root, &name) != Some(slot) {
             return Some(Vec::new());
         }
         Some(
@@ -2998,6 +3005,25 @@ mod tests {
             tree.slot_rendered_children(default_slot),
             Some(vec![default_text])
         );
+    }
+
+    #[test]
+    fn identical_slot_names_stay_scoped_to_each_shadow_root() {
+        let tree = crate::parse_html(
+            "<x-a id=a><template shadowrootmode=open><i></i><slot></slot></template>one</x-a>\
+             <x-b id=b><template shadowrootmode=open><i></i><slot></slot></template>two</x-b>"
+        );
+        let parts = |id| {
+            let host = tree.get_element_by_id(id).unwrap();
+            let slot = tree.children(tree.shadow_root(host).unwrap())[1];
+            (tree.children(host)[0], slot)
+        };
+        let (one, first) = parts("a");
+        let (two, second) = parts("b");
+        for (light, slot) in [(one, first), (two, second), (one, first)] {
+            assert_eq!(tree.assigned_slot(light), Some(slot));
+            assert_eq!(tree.assigned_nodes(slot), Some(vec![light]));
+        }
     }
 
     #[test]

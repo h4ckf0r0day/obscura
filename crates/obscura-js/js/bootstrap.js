@@ -3422,7 +3422,18 @@ class CharacterData extends Node {
   }
 }
 
+const _textNodeKey = Symbol();
 class Text extends CharacterData {
+  constructor(data = '', key = undefined) {
+    if (key === _textNodeKey) {
+      super(data);
+      return;
+    }
+    super(+_dom("create_text_node", `${data}`));
+    _seedDetachedTreeState(this);
+    _cache.set(this._nid, this);
+  }
+  get assignedSlot() { return _assignedSlot(this, 'text', 'textAssignedSlot'); }
   get nodeName() { return "#text"; }
   get nodeType() { return 3; }
   get wholeText() { return this.data; }
@@ -3567,11 +3578,17 @@ class DOMStringMap {
 // Extends Text so data/length/textContent/childNodes reuse the working text
 // node machinery; only the type-identifying getters differ.
 class CDATASection extends Text {
+  constructor(nid, key) {
+    if (key !== _textNodeKey) throw new TypeError('Illegal constructor');
+    super(nid, key);
+    _seedDetachedTreeState(this);
+    _cache.set(nid, this);
+  }
   get nodeName() { return "#cdata-section"; }
   get nodeType() { return 4; }
   get nodeValue() { return this.data; }
   set nodeValue(v) { this.data = v; }
-  cloneNode() { return new CDATASection(+_dom("create_text_node", this.data)); }
+  cloneNode() { return _stampNodeDocument(new CDATASection(+_dom("create_text_node", this.data), _textNodeKey), this.ownerDocument); }
 }
 
 // ProcessingInstruction: nodeType 7, nodeName === target. Extends CharacterData
@@ -4392,6 +4409,7 @@ function _elementStyle(element) {
 }
 
 class Element extends Node {
+  get assignedSlot() { return _assignedSlot(this, 'element', 'elementAssignedSlot'); }
   constructor(nid) {
     const entry = _customElementConstructionStack[_customElementConstructionStack.length - 1];
     const matchesUpgrade = entry && new.target === entry.constructor;
@@ -7031,7 +7049,7 @@ class Document extends Node {
   }
   createTextNode(t) {
     const nid = +_dom("create_text_node", String(t));
-    const n = new Text(nid);
+    const n = new Text(nid, _textNodeKey);
     _seedDetachedTreeState(n);
     _cache.set(nid, n);
     return _stampNodeDocument(n, this);
@@ -7054,9 +7072,7 @@ class Document extends Node {
       throw new DOMException("CDATA section data must not contain ']]>'", "InvalidCharacterError");
     }
     const nid = +_dom("create_text_node", str);
-    const n = new CDATASection(nid);
-    _seedDetachedTreeState(n);
-    _cache.set(nid, n);
+    const n = new CDATASection(nid, _textNodeKey);
     return _stampNodeDocument(n, this);
   }
   createProcessingInstruction(target, data) {
@@ -8202,7 +8218,7 @@ const _wrap = (function _wrap(nid) {
   const t = +_dom("node_type", nid);
   let n;
   if (t === 1) { const C = _elementClassFor(nid); n = new C(nid, _htmlInterfaceToken); }
-  else if (t === 3) n = new Text(nid);
+  else if (t === 3) n = new Text(nid, _textNodeKey);
   else if (t === 8) n = new Comment(nid);
   else if (t === 9) n = new Document(nid);
   else if (t === 10) {
@@ -13271,7 +13287,7 @@ globalThis.DOMParser = class DOMParser {
         if (mimeType === "text/html") throw new DOMException("createCDATASection is not supported in HTML documents", "NotSupportedError");
         const s = String(data);
         if (s.indexOf("]]>") !== -1) throw new DOMException("CDATA section data must not contain ']]>'", "InvalidCharacterError");
-        return _stampNodeDocument(new CDATASection(+_dom("create_text_node", s)), docNode);
+        return _stampNodeDocument(new CDATASection(+_dom("create_text_node", s), _textNodeKey), docNode);
       },
       createProcessingInstruction: (target, data) => {
         const t = String(target), s = String(data);
@@ -15076,6 +15092,25 @@ globalThis.HTMLTemplateElement = Element;
 // nested slots with a work list and falls back to a slot's own slottable
 // children. Limits: manual slot assignment (`slotAssignment: "manual"`,
 // `slot.assign()`) assigns nothing (fallback only); no `slotchange` events.
+let _manualSlotHosts;
+function _assignedSlot(receiver, kind, memberName) {
+  if (!receiver || typeof receiver !== 'object') throw new TypeError('Illegal invocation');
+  const nid = receiver._nid;
+  if (_nodeCacheGet(nid) !== receiver) {
+    const member = _documentRealmMember(receiver, memberName);
+    if (member) return Reflect.apply(member, receiver, []);
+    throw new TypeError('Illegal invocation');
+  }
+  const slot = +_dom("assigned_slot", nid, kind);
+  if (slot === -2) throw new TypeError('Illegal invocation');
+  if (slot < 0) return null;
+  if (_manualSlotHosts && _manualSlotHosts.has(_nodeCacheGet(_domLink(nid, 0)))) return null;
+  return _wrap(slot);
+}
+for (const proto of [Element.prototype, Text.prototype]) {
+  Object.defineProperty(proto, 'assignedSlot', {enumerable: true});
+}
+
 function _slotDirectAssigned(slot) {
   const ids = _domParse("assigned_nodes", slot._nid);
   if (ids === null || ids === undefined) return null; // not an HTML slot in a shadow tree
@@ -18520,6 +18555,7 @@ Element.prototype.attachShadow = function attachShadow(opts) {
     throw new DOMException('Failed to execute attachShadow on Element: this element does not support attachShadow', 'NotSupportedError');
   }
   const shadow = new ShadowRoot(rootNid, this, opts);
+  if (shadow._slotAssignment === 'manual') (_manualSlotHosts ??= new WeakSet()).add(this);
   _treeMutationEpoch++;
   shadow._treeDetachedExact = false;
   shadow._treeParent = null;
@@ -20832,6 +20868,8 @@ const _documentMembers = Object.freeze(Object.fromEntries([
   }],
   ['dispatchDomEvent', function(event, authorDispatch) { return _domEventDispatch(this, event, authorDispatch); }],
   ['checkVisibility', Element.prototype.checkVisibility],
+  ['elementAssignedSlot', Object.getOwnPropertyDescriptor(Element.prototype, 'assignedSlot').get],
+  ['textAssignedSlot', Object.getOwnPropertyDescriptor(Text.prototype, 'assignedSlot').get],
   ['childNodes', Object.getOwnPropertyDescriptor(Node.prototype, 'childNodes').get],
   ['elementStyle', function() { return _elementStyle(this); }],
   ['selectOptions', _selectOptionsMember],
