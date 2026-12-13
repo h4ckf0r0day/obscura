@@ -4634,6 +4634,7 @@ fn paint_laid_dom_scrolled(
     // inline svg on the page rather than re-parsing the sprite per icon.
     let mut sprite_cache: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
+    let mut local_symbols = std::collections::HashMap::new();
     // An overflow clip is inherited by every descendant until another clip
     // joins the chain. Rasterizing the same full-surface alpha mask per child
     // made clipped long pages scale as surface area times descendant count.
@@ -5646,6 +5647,7 @@ fn paint_laid_dom_scrolled(
                     &mut markup,
                     image_cache,
                     &mut sprite_cache,
+                    &mut local_symbols,
                 );
                 // resvg parses the serialized subtree as a standalone SVG
                 // document, outside the page's author stylesheet. Preserve the
@@ -12043,6 +12045,7 @@ fn inject_external_sprites(
     markup: &mut String,
     cache: &mut RenderResourceCache,
     sprite_cache: &mut std::collections::HashMap<String, Option<String>>,
+    local_symbols: &mut std::collections::HashMap<String, Option<obscura_dom::tree::NodeId>>,
 ) {
     // Distinct external references (full href, url, fragment id), in first-seen
     // order. Dedupe so one symbol referenced by several `<use>` is fetched and
@@ -12050,8 +12053,8 @@ fn inject_external_sprites(
     let root_descendants = tree.descendants(root);
     let mut refs: Vec<(String, String, String)> = Vec::new();
     let mut local_fragments = Vec::new();
-    for nid in tree.descendants(root) {
-        let Some(node) = tree.get_node(nid) else {
+    for &nid in &root_descendants {
+        let Some(node) = tree.borrow_node(nid) else {
             continue;
         };
         let Some(el) = node.as_element() else {
@@ -12087,24 +12090,25 @@ fn inject_external_sprites(
     }
     let mut defs = String::new();
     let mut rewrites: Vec<(String, String)> = Vec::new();
-    let wanted_local: std::collections::HashSet<&str> =
-        local_fragments.iter().map(String::as_str).collect();
-    let mut local_nodes = std::collections::HashMap::new();
-    if !wanted_local.is_empty() {
+    // The light tree is fixed for this paint. Cache both hits and misses,
+    // preserving the first match in document order when IDs are duplicated.
+    let mut missing: std::collections::HashSet<&str> = local_fragments.iter()
+        .map(String::as_str).filter(|id| !local_symbols.contains_key(*id)).collect();
+    if !missing.is_empty() {
         for nid in tree.descendants(tree.document()) {
-            let Some(node) = tree.get_node(nid) else {
-                continue;
-            };
-            let Some(id) = node.get_attribute("id") else {
-                continue;
-            };
-            if wanted_local.contains(id) {
-                local_nodes.entry(id.to_string()).or_insert(nid);
+            let Some(node) = tree.borrow_node(nid) else { continue };
+            let Some(id) = node.get_attribute("id") else { continue };
+            if missing.remove(id) {
+                local_symbols.insert(id.to_owned(), Some(nid));
+                if missing.is_empty() {
+                    break;
+                }
             }
         }
+        local_symbols.extend(missing.drain().map(|id| (id.to_owned(), None)));
     }
     for frag in local_fragments {
-        let Some(&symbol_id) = local_nodes.get(&frag) else {
+        let Some(&Some(symbol_id)) = local_symbols.get(&frag) else {
             continue;
         };
         if symbol_id == root || root_descendants.contains(&symbol_id) {
@@ -18764,6 +18768,7 @@ mod tests {
             &mut markup,
             &mut cache,
             &mut sprite_cache,
+            &mut std::collections::HashMap::new(),
         );
         assert_eq!(markup, before, "same-document use must be untouched");
     }
@@ -18791,6 +18796,7 @@ mod tests {
             &mut markup,
             &mut cache,
             &mut sprite_cache,
+            &mut std::collections::HashMap::new(),
         );
         assert!(
             markup.contains(r#"<defs><symbol id="arrow""#),
@@ -18828,6 +18834,7 @@ mod tests {
             &mut markup,
             &mut cache,
             &mut sprite_cache,
+            &mut std::collections::HashMap::new(),
         );
         assert!(
             !markup.contains("var("),
@@ -18871,6 +18878,7 @@ mod tests {
             &mut markup,
             &mut cache,
             &mut sprite_cache,
+            &mut std::collections::HashMap::new(),
         );
         assert!(
             markup.contains(r##"href="#badge""##),
@@ -18907,6 +18915,7 @@ mod tests {
             &mut markup,
             &mut cache,
             &mut sprite_cache,
+            &mut std::collections::HashMap::new(),
         );
         inject_svg_current_color(&mut markup, [220, 20, 60, 255]);
         let pixmap = render_svg(markup.as_bytes(), 20, 20).expect("injected svg renders");
