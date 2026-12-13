@@ -2439,16 +2439,9 @@ impl PreparedRender {
             .to_string(),
         );
 
-        let overflow_axis = |computed: u8| match computed {
-            1 => "clip",
-            2 => "hidden",
-            3 => "scroll",
-            4 => "auto",
-            _ => "visible",
-        };
-        let (overflow_x, overflow_y) = crate::style::computed_overflow_axes(style);
-        out.insert("overflow-x", overflow_axis(overflow_x).to_string());
-        out.insert("overflow-y", overflow_axis(overflow_y).to_string());
+        let (overflow_x, overflow_y) = style.computed_overflow_names();
+        out.insert("overflow-x", overflow_x.to_string());
+        out.insert("overflow-y", overflow_y.to_string());
 
         for (name, value, auto) in [
             ("margin-top", style.margin.top, style.margin_auto[0]),
@@ -2885,21 +2878,7 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
         }
         .to_string(),
     );
-    out.insert(
-        "position",
-        if style.position_fixed {
-            "fixed"
-        } else if style.position_sticky {
-            "sticky"
-        } else {
-            match style.position {
-                Some(taffy::Position::Absolute) => "absolute",
-                Some(taffy::Position::Relative) => "relative",
-                _ => "static",
-            }
-        }
-        .to_string(),
-    );
+    out.insert("position", style.computed_position_name().to_string());
     out.insert(
         "z-index",
         style

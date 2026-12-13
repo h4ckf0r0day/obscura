@@ -18011,6 +18011,95 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
+    async fn intersection_observer_clips_fixed_target_only_through_its_containing_block() {
+        let dom = parse_html(
+            r#"<html style="margin:0"><body style="margin:0">
+                <div style="width:10px;height:10px;overflow:hidden">
+                    <button id="fixed" style="position:fixed;left:20px;top:20px;width:40px;height:40px"></button>
+                </div>
+                <div style="width:10px;height:10px;overflow:hidden;transform:translateZ(0)">
+                    <button id="fixed-transformed" style="position:fixed;left:20px;top:20px;width:40px;height:40px"></button>
+                </div>
+            </body></html>"#,
+        );
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(dom);
+        rt.set_viewport(800.0, 640.0);
+        rt.run_page_init();
+
+        let result = rt
+            .evaluate_for_cdp(
+                r#"
+                new Promise(resolve => {
+                    const ratios = {};
+                    const observer = new IntersectionObserver(entries => {
+                        for (const entry of entries) {
+                            ratios[entry.target.id] = entry.intersectionRatio;
+                        }
+                    }, { threshold: [0, 1] });
+                    observer.observe(document.getElementById("fixed"));
+                    observer.observe(document.getElementById("fixed-transformed"));
+                    setTimeout(() => resolve(ratios), 60);
+                })
+                "#,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.value.unwrap(),
+            serde_json::json!({"fixed": 1, "fixed-transformed": 0})
+        );
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn intersection_observer_requires_the_root_to_contain_positioned_boxes() {
+        let dom = parse_html(
+            r#"<style>
+              html,body { margin:0 }
+              #root { width:120px; height:120px; overflow:hidden }
+              #clip { width:5px; height:5px; overflow:hidden }
+              .fixed,.absolute { left:20px; top:20px; width:20px; height:20px }
+              .fixed { position:fixed } .absolute { position:absolute }
+              #child { width:20px; height:20px }
+            </style><div id="root"><div id="clip">
+              <div id="fixed" class="fixed"><div id="child"></div></div>
+              <div id="absolute" class="absolute"></div>
+            </div></div>"#,
+        );
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(dom);
+        rt.set_viewport(800.0, 640.0);
+        rt.run_page_init();
+        let result = rt.evaluate_for_cdp(
+            r#"(async () => {
+              const root = document.getElementById('root');
+              function ratios(observerRoot) {
+                return new Promise(resolve => {
+                  const observer = new IntersectionObserver(entries => {
+                    observer.disconnect();
+                    resolve(Object.fromEntries(entries.map(e => [e.target.id, e.intersectionRatio])));
+                  }, {root: observerRoot});
+                  for (const id of ['absolute','fixed','child']) observer.observe(document.getElementById(id));
+                });
+              }
+              const viewport = await ratios(null);
+              const escaped = await ratios(root);
+              root.style.transform = 'translate(0)';
+              return [viewport, escaped, await ratios(root)];
+            })()"#, true, true,
+        ).await.unwrap();
+        assert_eq!(result.value.unwrap(), serde_json::json!([
+            {"absolute":1, "fixed":1, "child":1},
+            {"absolute":0, "fixed":0, "child":0},
+            {"absolute":1, "fixed":1, "child":1},
+        ]));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
     async fn intersection_observer_batches_unique_clip_graph_into_one_native_layout_read() {
         let dom = parse_html(
             r#"<html style="margin:0"><body style="margin:0">
