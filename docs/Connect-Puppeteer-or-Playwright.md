@@ -122,6 +122,29 @@ DOM-agent frameworks such as browser-use also connect: obscura implements `DOMSn
 calling the page's `eval`. Global lexical bindings survive subsequent evaluations
 in that context; navigation creates a fresh context.
 
+## Can I use Chrome extensions?
+
+Obscura supports CDP automation but cannot load unpacked Chrome extensions
+or install them from the Chrome Web Store. Connecting with Puppeteer or
+Playwright does not start Chromium.
+
+For common tasks, use the automation client directly.
+
+- To read or change the DOM, run your own script with `page.evaluate()`.
+- To block specific requests, use [request interception](Intercept-and-modify-requests.md).
+- To keep site data across runs, [persist cookies and local storage](Persist-cookies-and-storage.md).
+
+For example, you can use `page.evaluate()` to count words in an article and
+insert a reading-time badge. To run a Chrome extension that does the same
+thing, Obscura would need to read its manifest, match page URLs, enforce
+permissions, and run its content script at the specified time, usually in
+an isolated JavaScript environment.
+
+Obscura also lacks extension service workers and APIs such as
+`chrome.storage` and `chrome.declarativeNetRequest`.
+See [#863](https://github.com/h4ckf0r0day/obscura/issues/863)
+for the feature request.
+
 ## Capture example
 
 ```js
