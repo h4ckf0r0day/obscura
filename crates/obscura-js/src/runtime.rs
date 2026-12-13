@@ -27403,6 +27403,29 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "render")]
+    #[test]
+    fn offsets_distinguish_static_and_positioned_body() {
+        let mut rt = setup_runtime(r#"<html><body style="margin:11px 13px">
+            <div id="child" style="position:absolute;width:5px;height:6px"></div>
+            </body></html>"#);
+        let offsets = "[child.offsetLeft, child.offsetTop, document.body.offsetLeft, document.body.offsetTop]";
+        assert_eq!(rt.evaluate(offsets).unwrap(), serde_json::json!([13, 11, 0, 0]));
+        rt.evaluate("document.body.style.position = 'relative'").unwrap();
+        assert_eq!(rt.evaluate(offsets).unwrap(), serde_json::json!([0, 0, 0, 0]));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn sticky_body_child_offset_follows_scroll_constraint() {
+        let mut rt = setup_runtime(r#"<html><body style="margin:8px;height:2000px">
+            <div id="child" style="position:sticky;top:0;margin-top:30px;height:20px"></div>
+            </body></html>"#);
+        rt.evaluate("window.scrollTo(0, 150)").unwrap();
+        let result = rt.evaluate("[child.offsetTop, scrollY]").unwrap();
+        assert_eq!(result, serde_json::json!([150, 150]));
+    }
+
     // body.offsetParent returned body itself, so walking offsetParent to
     // the top (how pages compute an element's page position) looped forever.
     #[test]

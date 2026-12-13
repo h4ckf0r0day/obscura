@@ -5949,18 +5949,26 @@ class Element extends Node {
     return document.body || null;
   }
   get offsetTop() {
-    if (!this.isConnected || this._renderBoxGeometry() === null) return 0;
-    const rect = this.getBoundingClientRect();
+    if (!this.isConnected || this === document.body) return 0;
     const parent = this.offsetParent;
+    if (parent && parent.tagName === 'BODY' && __obscuraCore.ops.op_layout_body_offset) {
+      return Math.round(__obscuraCore.ops.op_layout_body_offset(this._nid, parent._nid, false, _realmFrameId));
+    }
+    if (this._renderBoxGeometry() === null) return 0;
+    const rect = this.getBoundingClientRect();
     const value = parent
       ? rect.top - parent.getBoundingClientRect().top - parent.clientTop
       : rect.top + (globalThis.scrollY || 0);
     return Math.round(value);
   }
   get offsetLeft() {
-    if (!this.isConnected || this._renderBoxGeometry() === null) return 0;
-    const rect = this.getBoundingClientRect();
+    if (!this.isConnected || this === document.body) return 0;
     const parent = this.offsetParent;
+    if (parent && parent.tagName === 'BODY' && __obscuraCore.ops.op_layout_body_offset) {
+      return Math.round(__obscuraCore.ops.op_layout_body_offset(this._nid, parent._nid, true, _realmFrameId));
+    }
+    if (this._renderBoxGeometry() === null) return 0;
+    const rect = this.getBoundingClientRect();
     const value = parent
       ? rect.left - parent.getBoundingClientRect().left - parent.clientLeft
       : rect.left + (globalThis.scrollX || 0);
