@@ -191,9 +191,31 @@ pub async fn handle(
             page.set_locale_override((!locale.is_empty()).then(|| locale.to_string()));
             Ok(json!({}))
         }
-        // Touch emulation does not affect layout yet, but acknowledging it is
-        // compatible with clients that pair it with a metrics override.
-        "setTouchEmulationEnabled" => Ok(json!({})),
+        "setTouchEmulationEnabled" => {
+            let enabled = params
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or("Emulation.setTouchEmulationEnabled requires boolean enabled")?;
+            let max_touch_points = match params.get("maxTouchPoints") {
+                None => 1,
+                Some(value) => {
+                    let points = value.as_i64().ok_or(
+                        "Emulation.setTouchEmulationEnabled maxTouchPoints must be an integer",
+                    )?;
+                    if !(0..=u32::MAX as i64).contains(&points) {
+                        return Err(
+                            "Emulation.setTouchEmulationEnabled maxTouchPoints must be between 0 and 4294967295"
+                                .into(),
+                        );
+                    }
+                    points as u32
+                }
+            };
+            ctx.get_session_page_mut_without_js(session_id)
+                .ok_or("No page for session")?
+                .set_touch_emulation(enabled, if enabled { max_touch_points } else { 0 });
+            Ok(json!({}))
+        }
         _ => Ok(json!({})),
     }
 }
@@ -256,6 +278,55 @@ mod tests {
         assert_eq!(ctx.get_session_page_mut(&session).unwrap().evaluate(script), json!([false, false]));
     }
 
+    #[tokio::test]
+    async fn touch_emulation_reaches_media_queries_and_survives_navigation() {
+        let mut ctx = CdpContext::new();
+        let id = ctx.create_page();
+        let session = Some("touch-session".to_string());
+        ctx.sessions.insert(session.clone().unwrap(), id);
+        handle(
+            "setTouchEmulationEnabled",
+            &json!({"enabled": true, "maxTouchPoints": 5}),
+            &mut ctx,
+            &session,
+        )
+        .await
+        .unwrap();
+        let script = "return [matchMedia('(pointer:coarse)').matches,\
+            matchMedia('(any-pointer:coarse)').matches,\
+            matchMedia('(hover:none)').matches,\
+            matchMedia('(any-hover:none)').matches,\
+            navigator.maxTouchPoints];";
+        // Persisted on the page, applied when navigation builds the runtime.
+        for _ in 0..2 {
+            let page = ctx.get_session_page_mut(&session).unwrap();
+            page.navigate("data:text/html,<body>probe</body>").await.unwrap();
+            assert_eq!(page.evaluate(script), json!([true, true, true, true, 5]));
+        }
+        for invalid in [
+            json!({}),
+            json!({"enabled": true, "maxTouchPoints": -1}),
+            json!({"enabled": true, "maxTouchPoints": "5"}),
+        ] {
+            assert!(handle("setTouchEmulationEnabled", &invalid, &mut ctx, &session).await.is_err());
+            assert_eq!(
+                ctx.get_session_page_mut(&session).unwrap().evaluate(script),
+                json!([true, true, true, true, 5])
+            );
+        }
+        handle(
+            "setTouchEmulationEnabled",
+            &json!({"enabled": false}),
+            &mut ctx,
+            &session,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ctx.get_session_page_mut(&session).unwrap().evaluate(script),
+            json!([false, false, false, false, 0])
+        );
+    }
 
     #[tokio::test]
     async fn device_metrics_override_updates_page_and_window_viewport() {
