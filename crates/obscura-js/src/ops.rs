@@ -1325,6 +1325,79 @@ struct FetchBodyResource {
     opaque: bool,
 }
 
+/// A response body that is still arriving. `op_fetch_url` hands one of these
+/// back for streaming requests (EventSource), and `op_fetch_stream_chunk`
+/// pulls it one network chunk at a time.
+struct FetchStreamResource {
+    response: RefCell<Option<reqwest::Response>>,
+    cancel: Rc<CancelHandle>,
+    completion: RefCell<Option<StreamCompletion>>,
+}
+
+/// The terminal Network event a streaming response still owes its client.
+/// `FetchNetworkGuard` reports a failure if this is dropped first, so an
+/// aborted or cancelled stream never leaves a request open in CDP.
+struct StreamCompletion {
+    state: std::rc::Weak<RefCell<OpState>>,
+    network_guard: FetchNetworkGuard,
+    _page_in_flight: PageInFlightGuard,
+    request_id: String,
+    intercepted: bool,
+    url: String,
+    method: String,
+    status: u16,
+    headers: HashMap<String, String>,
+    resource_type: String,
+    body_size: usize,
+}
+
+impl FetchStreamResource {
+    fn record_chunk(&self, len: usize) {
+        if let Some(completion) = self.completion.borrow_mut().as_mut() {
+            completion.body_size += len;
+        }
+    }
+
+    /// Record the successful terminal event once the body ends.
+    fn finish(&self) {
+        let Some(mut completion) = self.completion.borrow_mut().take() else { return; };
+        if let Some(state) = completion.state.upgrade() {
+            if let Ok(state_borrow) = state.try_borrow() {
+                if let Some(shared) = state_borrow.try_borrow::<SharedState>() {
+                    if let Ok(mut gs) = shared.try_borrow_mut() {
+                        record_network_completion(&mut gs, JsNetworkEvent {
+                            request_id: completion.request_id.clone(),
+                            intercepted: completion.intercepted,
+                            error_text: None,
+                            url: completion.url.clone(),
+                            method: completion.method.clone(),
+                            status: completion.status,
+                            resource_type: completion.resource_type.clone(),
+                            response_headers: completion.headers.clone(),
+                            body_size: completion.body_size,
+                            timestamp: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default().as_secs_f64(),
+                        }, |_| CachedNetworkResponseBody::raw(&[], None));
+                    }
+                }
+            }
+        }
+        // When the state was already torn down the guard still must not emit
+        // into it; a missing completion is not worth a panic.
+        completion.network_guard.event = None;
+    }
+}
+
+impl Resource for FetchStreamResource {
+    fn close(self: Rc<Self>) {
+        self.cancel.cancel();
+        self.response.borrow_mut().take();
+        // Dropping the completion lets FetchNetworkGuard report the abort.
+        self.completion.borrow_mut().take();
+    }
+}
+
 impl Resource for FetchBodyResource {
     fn close(self: Rc<Self>) {
         self.cancel.cancel();
@@ -1349,6 +1422,42 @@ async fn op_fetch_body(
         resource.close();
     }
     result?.map(|bytes| if resource.opaque { Vec::new() } else { bytes })
+}
+
+/// Next chunk of a streaming response body. An empty buffer means EOF, which
+/// cannot be confused with data because reqwest never yields an empty chunk.
+#[op2]
+#[buffer]
+async fn op_fetch_stream_chunk(
+    state: Rc<RefCell<OpState>>,
+    rid: u32,
+) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+    let resource = state.borrow().resource_table.get::<FetchStreamResource>(rid)
+        .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?;
+    let mut response = resource.response.borrow_mut().take()
+        .ok_or_else(|| deno_error::JsErrorBox::generic("Response stream is already consumed"))?;
+    let result = response.chunk().or_cancel(resource.cancel.clone()).await;
+    match result {
+        Ok(Ok(Some(chunk))) => {
+            *resource.response.borrow_mut() = Some(response);
+            resource.record_chunk(chunk.len());
+            Ok(chunk.to_vec())
+        }
+        Ok(Ok(None)) => {
+            resource.finish();
+            Ok(Vec::new())
+        }
+        Ok(Err(error)) => {
+            // Dropping the completion records the failure event.
+            resource.completion.borrow_mut().take();
+            Err(deno_error::JsErrorBox::generic(error.to_string()))
+        }
+        Err(canceled) => {
+            // The abort handle fired: report it as a cancelled read.
+            resource.completion.borrow_mut().take();
+            Err(deno_error::JsErrorBox::generic(canceled.to_string()))
+        }
+    }
 }
 
 async fn fetch_body_result(
@@ -4809,15 +4918,15 @@ async fn op_fetch_url(
 ) -> Result<String, deno_error::JsErrorBox> {
     // Keep the existing op arity rather than exceeding deno_core's
     // async-op code-generation limit with another positional argument.
-    let (destination, cancel_rid) = match options {
-        FetchOptions::Destination(destination) => (destination, None),
-        FetchOptions::Cancelable { cancel_rid, destination } => (destination, Some(cancel_rid)),
+    let (destination, cancel_rid, stream) = match options {
+        FetchOptions::Destination(destination) => (destination, None, false),
+        FetchOptions::Options { cancel_rid, destination, stream } => (destination, cancel_rid, stream),
     };
     let cancel = cancel_rid.map(|rid| state.borrow().resource_table.get::<FetchCancelResource>(rid)
         .map(|resource| resource.0.clone())
         .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))).transpose()?;
     let future = fetch_url_inner(state, url, method, headers_json, body, origin, mode, credentials,
-        destination, cancel.clone());
+        destination, stream, cancel.clone());
     match cancel {
         Some(cancel) => future.or_cancel(cancel).await
             .map_err(|_| deno_error::JsErrorBox::generic("Fetch was cancelled"))?,
@@ -4829,13 +4938,21 @@ async fn op_fetch_url(
 #[serde(untagged)]
 enum FetchOptions {
     Destination(String),
-    Cancelable { cancel_rid: u32, destination: String },
+    Options {
+        #[serde(default)]
+        cancel_rid: Option<u32>,
+        destination: String,
+        /// Return a resource that yields the body incrementally instead of
+        /// buffering it. Used by EventSource; a normal fetch never sets it.
+        #[serde(default)]
+        stream: bool,
+    },
 }
 
 async fn fetch_url_inner(
     state: Rc<RefCell<OpState>>, url: String, method: String, headers_json: String,
     body: JsBuffer, origin: String, mode: String, credentials: String,
-    destination: String, cancel: Option<Rc<CancelHandle>>,
+    destination: String, stream: bool, cancel: Option<Rc<CancelHandle>>,
 ) -> Result<String, deno_error::JsErrorBox> {
     let (resource_type, resource_type_name) = match destination.as_str() {
         "Script" => (ResourceType::Script, "Script"),
@@ -5486,15 +5603,38 @@ async fn fetch_url_inner(
         visible_response_headers(&resp_headers, final_is_cross_origin, credentials)
     };
 
-    let metadata = serde_json::json!({
+    let mut metadata = serde_json::json!({
         "status": if opaque { 0 } else { status },
-        "requestId": request_id,
-        "url": current_url,
+        "requestId": request_id.clone(),
+        "url": current_url.clone(),
         "redirected": redirected,
         "opaque": opaque,
         "cors": mode == "cors" && crossed_origin,
         "headers": script_headers,
     });
+    // EventSource needs the body as it arrives. An opaque response has no
+    // readable body by construction, so it keeps the buffered path below.
+    if stream && !internal_load && !opaque {
+        let rid = state.borrow_mut().resource_table.add(FetchStreamResource {
+            response: RefCell::new(Some(response)),
+            cancel: cancel.clone().unwrap_or_else(CancelHandle::new_rc),
+            completion: RefCell::new(Some(StreamCompletion {
+                state: Rc::downgrade(&state),
+                network_guard,
+                _page_in_flight,
+                request_id,
+                intercepted: was_intercepted,
+                url: current_url,
+                method: current_method.as_str().to_string(),
+                status,
+                headers: resp_headers,
+                resource_type: resource_type_name.to_string(),
+                body_size: 0,
+            })),
+        });
+        metadata["streamRid"] = serde_json::json!(rid);
+        return Ok(metadata.to_string());
+    }
     // A resource must not form an ownership cycle with its OpState table.
     let body_state = Rc::downgrade(&state);
     let body = Box::pin(async move {
@@ -9436,6 +9576,7 @@ pub fn build_extension() -> Extension {
         op_fetch_cancel_handle(),
         op_abort_signal_state(),
         op_fetch_body(),
+        op_fetch_stream_chunk(),
         op_get_cookies(),
         op_set_cookie(),
         op_storage_access(),
