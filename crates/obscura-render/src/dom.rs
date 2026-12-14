@@ -4948,16 +4948,21 @@ fn layout_dom_with_web_fonts_pass_limit_at_animation_time(
     animation_timeline: &mut crate::AnimationTimelineState,
 ) -> (DomLayout, ContainerLayoutTelemetry) {
     layout_dom_with_web_fonts_pass_limit_and_query_seed(
-        tree, viewport, intrinsic, fonts, pass_limit, stylesheet_cache, retained,
+        tree, viewport, intrinsic,
+        &mut |_, emoji| crate::inline::TextEngine::new_with_web_fonts_and_emoji(fonts, emoji),
+        pass_limit, stylesheet_cache, retained,
         mutations, media_type, animation_sample, animation_timeline, None,
     )
 }
+
+pub(crate) type LayoutTextEngine<'a> = dyn FnMut(&HashMap<NodeId, crate::LayoutStyle>, bool)
+    -> crate::inline::TextEngine + 'a;
 
 pub(crate) fn layout_dom_with_query_seed(
     tree: &DomTree,
     viewport: (f32, f32),
     intrinsic: &ReplacedIntrinsicMap,
-    fonts: &[crate::inline::WebFont],
+    make_text_engine: &mut LayoutTextEngine<'_>,
     stylesheet_cache: &mut crate::css::StylesheetCache,
     retained: Option<RetainedStyleMaps>,
     mutations: &[RetainedStyleMutation],
@@ -4967,7 +4972,7 @@ pub(crate) fn layout_dom_with_query_seed(
     query_seed: &mut Option<RetainedStyleMaps>,
 ) -> DomLayout {
     layout_dom_with_web_fonts_pass_limit_and_query_seed(
-        tree, viewport, intrinsic, fonts, None, Some(stylesheet_cache), retained,
+        tree, viewport, intrinsic, make_text_engine, None, Some(stylesheet_cache), retained,
         mutations, media_type, animation_sample, animation_timeline, Some(query_seed),
     ).0
 }
@@ -4976,7 +4981,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
     tree: &DomTree,
     viewport: (f32, f32),
     intrinsic: &ReplacedIntrinsicMap,
-    fonts: &[crate::inline::WebFont],
+    make_text_engine: &mut LayoutTextEngine<'_>,
     pass_limit: Option<usize>,
     mut stylesheet_cache: Option<&mut crate::css::StylesheetCache>,
     retained: Option<RetainedStyleMaps>,
@@ -5111,7 +5116,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
             tree,
             viewport,
             intrinsic,
-            fonts,
+            make_text_engine,
             &sheet,
             &shadow_sheets,
             None,
@@ -5241,7 +5246,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
                 tree,
                 viewport,
                 intrinsic,
-                fonts,
+                make_text_engine,
                 &sheet,
                 &shadow_sheets,
                 Some(&snapshot),
@@ -5315,7 +5320,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
                 tree,
                 viewport,
                 intrinsic,
-                fonts,
+                make_text_engine,
                 &sheet,
                 &shadow_sheets,
                 None,
@@ -5371,7 +5376,7 @@ fn layout_dom_once(
     tree: &DomTree,
     viewport: (f32, f32),
     intrinsic: &ReplacedIntrinsicMap,
-    fonts: &[crate::inline::WebFont],
+    make_text_engine: &mut LayoutTextEngine<'_>,
     sheet: &crate::css::Stylesheet,
     shadow_sheets: &HashMap<NodeId, std::sync::Arc<crate::css::Stylesheet>>,
     snapshot: Option<&crate::css::ContainerSnapshot>,
@@ -5461,8 +5466,7 @@ fn layout_dom_once(
     let mut taffy_tree: TaffyTree<usize> = crate::new_taffy_tree();
     let mut id_map: HashMap<taffy::NodeId, NodeId> = HashMap::new();
     let mut words: HashMap<taffy::NodeId, (NodeId, String)> = HashMap::new();
-    let mut engine =
-        crate::inline::TextEngine::new_with_web_fonts_and_emoji(fonts, needs_emoji_font);
+    let mut engine = make_text_engine(&styles, needs_emoji_font);
     let mut ifc_items = IfcRegistry::default();
 
     // The document node itself is not an element; lay out from the first

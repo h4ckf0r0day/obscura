@@ -12871,6 +12871,24 @@ mod tests {
     }
 
     #[test]
+    fn readable_linked_faces_follow_stylesheet_lifetime_in_document_fonts() {
+        let mut rt = obscura_js::runtime::ObscuraJsRuntime::new();
+        rt.set_dom(parse_html(r#"<link id=first rel=stylesheet href="face.css">
+            <style>@font-face{font-family:Inline;src:url(i.ttf)}</style>
+            <link id=other rel=stylesheet href="other.css">"#));
+        rt.set_url("https://example.test/");
+        rt.run_page_init();
+        install_linked_stylesheet(&mut rt, 0, "@font-face{font-family:Linked;src:url(a.ttf)}",
+            true, "https://example.test/face.css");
+        install_linked_stylesheet(&mut rt, 1, "@font-face{font-family:Other;src:url(b.ttf)}",
+            false, "https://other.test/other.css");
+        let names = "Array.from(document.fonts, f => f.family)";
+        assert_eq!(rt.evaluate(names).unwrap(), serde_json::json!(["Linked", "Inline"]));
+        rt.evaluate("first.sheet.deleteRule(0)").unwrap();
+        assert_eq!(rt.evaluate(names).unwrap(), serde_json::json!(["Inline"]));
+    }
+
+    #[test]
     fn materialized_linked_stylesheets_expose_link_owned_cssom_with_origin_security() {
         let dom = parse_html(
             r#"<html><head>

@@ -293,6 +293,15 @@ pub struct ExternalStylesheet {
     pub cssom_rules: Option<Vec<Arc<str>>>,
 }
 
+impl ExternalStylesheet {
+    pub fn may_have_font_face(css: &str) -> bool {
+        css.match_indices('@').any(|(at, _)| {
+            css.as_bytes()[at + 1..].get(..9)
+                .is_some_and(|name| name.eq_ignore_ascii_case(b"font-face"))
+        })
+    }
+}
+
 /// Live control state is separate from content attributes and serialization.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FormControlState {
@@ -324,6 +333,7 @@ pub(crate) struct DomTreeInner {
     // Only parser-associated controls outside their form subtree need records.
     parser_form_owners: HashMap<NodeId, NodeId>,
     external_stylesheets: HashMap<NodeId, ExternalStylesheet>,
+    external_font_owners: HashSet<NodeId>,
     external_stylesheet_generation: u64,
     hovered: Option<NodeId>,
     focused: Option<NodeId>,
@@ -370,6 +380,7 @@ impl DomTree {
                 form_controls: HashMap::new(),
                 parser_form_owners: HashMap::new(),
                 external_stylesheets: HashMap::new(),
+                external_font_owners: HashSet::new(),
                 external_stylesheet_generation: 0,
                 hovered: None,
                 focused: None,
@@ -411,6 +422,11 @@ impl DomTree {
         {
             return false;
         }
+        if ExternalStylesheet::may_have_font_face(&source) {
+            inner.external_font_owners.insert(owner);
+        } else {
+            inner.external_font_owners.remove(&owner);
+        }
         inner.external_stylesheets.insert(
             owner,
             ExternalStylesheet {
@@ -438,6 +454,9 @@ impl DomTree {
         {
             return false;
         }
+        if ExternalStylesheet::may_have_font_face(&source) {
+            inner.external_font_owners.insert(owner);
+        }
         let sheet = inner
             .external_stylesheets
             .entry(owner)
@@ -456,6 +475,7 @@ impl DomTree {
         let mut inner = self.borrow_inner_mut();
         let removed = inner.external_stylesheets.remove(&owner).is_some();
         if removed {
+            inner.external_font_owners.remove(&owner);
             inner.external_stylesheet_generation = inner.external_stylesheet_generation.wrapping_add(1);
         }
         removed
@@ -525,6 +545,21 @@ impl DomTree {
             .external_stylesheets
             .get(&owner)
             .cloned()
+    }
+
+    /// Skip scanning and copying ordinary linked sheets on each layout. CSSOM
+    /// edits replace the inline rules but may coexist with host-fetched imports.
+    pub fn external_font_stylesheet(&self, owner: NodeId) -> Option<ExternalStylesheet> {
+        let inner = self.inner.borrow();
+        let sheet = inner.external_stylesheets.get(&owner)?;
+        if inner.external_font_owners.contains(&owner) {
+            return Some(sheet.clone());
+        }
+        Some(ExternalStylesheet {
+            sources: Vec::new(),
+            origin_clean: sheet.origin_clean,
+            cssom_rules: Some(sheet.cssom_rules.as_ref()?.clone()),
+        })
     }
 
     pub fn external_stylesheets(&self) -> HashMap<NodeId, ExternalStylesheet> {
