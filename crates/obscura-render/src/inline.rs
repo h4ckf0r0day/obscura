@@ -475,6 +475,21 @@ fn cache_web_font_database(
     database
 }
 
+/// The loaded family entry for one CSS family token. Declared names win over
+/// the bundled family a generic token maps to, matching `resolve_loaded_font`.
+fn loaded_family_entry<'a>(
+    token: &str,
+    loaded: &'a HashMap<String, LoadedFamily>,
+) -> Option<(&'a str, &'a LoadedFamily)> {
+    let name = token.trim().trim_matches(|ch| ch == '"' || ch == '\'').trim();
+    if let Some((key, family)) = loaded.get_key_value(&name.to_ascii_lowercase()) {
+        return Some((key.as_str(), family));
+    }
+    bundled_family_for_css_token(name)
+        .and_then(|family| loaded.get_key_value(&family.to_ascii_lowercase()))
+        .map(|(key, family)| (key.as_str(), family))
+}
+
 fn resolve_loaded_font(
     fam: Option<&str>,
     requested_weight: u16,
@@ -483,11 +498,7 @@ fn resolve_loaded_font(
 ) -> ResolvedFont {
     if let Some(stack) = fam {
         for token in stack.split(',') {
-            let name = token.trim().trim_matches(|c| c == '"' || c == '\'').trim();
-            let family = loaded.get(&name.to_ascii_lowercase()).or_else(|| {
-                bundled_family_for_css_token(name)
-                    .and_then(|family| loaded.get(&family.to_ascii_lowercase()))
-            });
+            let family = loaded_family_entry(token, loaded).map(|(_, family)| family);
             if let Some(resolved) = family
                 .and_then(|family| select_loaded_face(family, requested_weight, requested_italic))
             {
@@ -941,6 +952,10 @@ struct MarkerPlacement {
 pub struct TextEngine {
     font_system: FontSystem,
     loaded_families: HashMap<String, LoadedFamily>,
+    /// Lowercased CSS family names the document registered through web fonts.
+    /// `loaded_families` also holds bundled families, so this set is what tells
+    /// `document.fonts` which entries came from an author `@font-face`.
+    web_families: std::collections::HashSet<String>,
     swash: SwashCache,
     variable_swash: VariableSwashCache,
     shape_templates: HashMap<String, Vec<ShapeTemplate>>,
@@ -1393,10 +1408,23 @@ impl TextEngine {
             }
             cache_web_font_database(fonts, load_emoji, (db, loaded_families))
         };
+        let web_families = fonts
+            .iter()
+            .filter_map(|font| font.family.as_deref())
+            .map(|family| {
+                family
+                    .trim()
+                    .trim_matches(|ch| ch == '"' || ch == '\'')
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .filter(|family| !family.is_empty())
+            .collect();
         let font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
         TextEngine {
             font_system,
             loaded_families,
+            web_families,
             swash: SwashCache::new(),
             variable_swash: VariableSwashCache::new(),
             shape_templates: HashMap::new(),
@@ -1406,6 +1434,34 @@ impl TextEngine {
             items: Vec::new(),
             replaced: Vec::new(),
         }
+    }
+
+    /// CSS family names selected by at least one computed style and backed by
+    /// a loaded web font. A declared but unused `@font-face` is not reported,
+    /// matching how a browser only loads CSS-connected faces on demand.
+    pub(crate) fn web_families_used_by_styles(
+        &self,
+        styles: &HashMap<NodeId, LayoutStyle>,
+    ) -> std::collections::BTreeSet<String> {
+        let mut used = std::collections::BTreeSet::new();
+        if self.web_families.is_empty() {
+            return used;
+        }
+        for style in styles.values() {
+            let Some(stack) = style.font_family.as_deref() else {
+                continue;
+            };
+            for token in stack.split(',') {
+                let Some((key, _)) = loaded_family_entry(token, &self.loaded_families) else {
+                    continue;
+                };
+                if self.web_families.contains(key) {
+                    used.insert(key.to_string());
+                }
+                break;
+            }
+        }
+        used
     }
 
     /// Number of inline formatting contexts collected (for debug/stats).

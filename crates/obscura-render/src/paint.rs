@@ -1387,6 +1387,7 @@ pub struct PreparedRender {
     root_font_size: f32,
     base_url: Option<String>,
     has_dynamic_fonts: bool,
+    web_font_families: std::collections::BTreeSet<String>,
     content_size: (f32, f32),
     viewport_fixed: std::collections::HashSet<obscura_dom::tree::NodeId>,
     sticky: crate::StickyLayout,
@@ -1410,6 +1411,12 @@ impl PreparedRender {
 
     pub fn animation_sample(&self) -> crate::AnimationSample {
         self.animation_sample
+    }
+
+    /// CSS family names this layout selected from loaded web fonts. The JS
+    /// `document.fonts` bridge marks the matching CSS-connected faces loaded.
+    pub fn web_font_families(&self) -> &std::collections::BTreeSet<String> {
+        &self.web_font_families
     }
 
     /// Whether advancing the document timeline can still change a sampled CSS
@@ -3777,6 +3784,7 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         .and_then(|root| laid.styles.get(&root))
         .and_then(|style| style.font_size)
         .unwrap_or(16.0);
+    let web_font_families = laid.text_engine.web_families_used_by_styles(&laid.styles);
     Some(PreparedRender {
         viewport,
         animation_sample,
@@ -3794,6 +3802,7 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         root_font_size,
         base_url: base_url.map(str::to_string),
         has_dynamic_fonts: !dynamic_fonts.is_empty(),
+        web_font_families,
         content_size: derived.content_size,
         viewport_fixed: derived.viewport_fixed,
         sticky: derived.sticky,
