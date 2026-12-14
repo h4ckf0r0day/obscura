@@ -17645,19 +17645,72 @@ Object.defineProperty(globalThis, 'name', {
   enumerable:true, configurable:true,
 });
 
+// The real window of a same-origin context, wrapped so `postMessage` still
+// resolves its sender in this frame's realm: the function runs where it was
+// defined, so the parent realm would otherwise report itself as the sender.
+// Every other property is forwarded to the real global, which keeps V8's own
+// access checks in charge: same-origin reads succeed, cross-origin ones throw.
+const _sameOriginWindowReals = new Map();
+const _sameOriginWindows = new Map();
+function _sameOriginWindowFor(frameId) {
+  if (frameId === _realmFrameId) return globalThis;
+  const cached = _sameOriginWindows.get(frameId);
+  if (cached) return cached;
+  const real = _sameOriginWindowReals.get(frameId);
+  if (!real) return _remoteWindow(frameId);
+  const contextId = __obscuraCore.ops.op_frame_context(frameId);
+  const post = _markNative(function postMessage(data, targetOrigin, transfer) {
+    _sendContextMessage(contextId, data, targetOrigin, transfer);
+  });
+  let proxy;
+  proxy = new Proxy(real, {
+    get(target, prop) {
+      if (prop === 'postMessage') return post;
+      if (prop === 'parent') {
+        const id = __obscuraCore.ops.op_frame_relation(contextId, 1, 0, '');
+        return id < 0 ? proxy : _sameOriginWindowFor(id);
+      }
+      if (prop === 'top') return _sameOriginWindowFor(0);
+      return Reflect.get(target, prop);
+    },
+    set(target, prop, value) { return Reflect.set(target, prop, value); },
+    has(target, prop) { return Reflect.has(target, prop); },
+  });
+  _sameOriginWindows.set(frameId, proxy);
+  return proxy;
+}
+
 // Installs `parent` and `top` for a framed document. Called from
 // __obscura_init, before any of the document's own scripts run: `parent ===
 // window` is how a document decides it is top-level, and one script taking
 // that branch wrongly is enough to change everything after it.
 function _installFramingRelationships() {
   if (!globalThis.__obscura_frameId) return; // the page really is the top
+  const parentId = globalThis.__obscura_parentFrameId;
+  // The host publishes a same-origin frame's parent and top globals after
+  // init (#1714). Without them the cross-origin proxy below is all the frame
+  // sees, even for its own parent.
+  if (globalThis.__obscura_parentWindow) {
+    _sameOriginWindowReals.set(parentId, globalThis.__obscura_parentWindow);
+    if (globalThis.__obscura_topWindow) _sameOriginWindowReals.set(0, globalThis.__obscura_topWindow);
+    if (globalThis.__obscura_frameElement) {
+      Object.defineProperty(globalThis, 'frameElement', {
+        value: globalThis.__obscura_frameElement, configurable: true,
+      });
+    }
+    delete globalThis.__obscura_parentWindow;
+    delete globalThis.__obscura_topWindow;
+    delete globalThis.__obscura_frameElement;
+  }
   for (const [name, frameId] of [
-    ['parent', globalThis.__obscura_parentFrameId],
+    ['parent', parentId],
     ['top', 0], // the top browsing context is always the page's realm
   ]) {
     try {
       Object.defineProperty(globalThis, name, {
-        value: _remoteWindow(frameId),
+        value: _sameOriginWindowReals.has(frameId)
+          ? _sameOriginWindowFor(frameId)
+          : _remoteWindow(frameId),
         writable: false,
         enumerable: true,
         configurable: true,
@@ -20968,6 +21021,10 @@ globalThis.__obscura_init_frames = function() {
   }
 
 };
+
+// Host hook: called again after the host publishes the real same-origin
+// parent and top window objects on this realm.
+globalThis.__obscura_installFramingRelationships = _installFramingRelationships;
 
 globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   // The host sets __obscura_frameId on a frame realm before calling this.
