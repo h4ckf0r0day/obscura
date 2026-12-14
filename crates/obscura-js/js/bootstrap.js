@@ -20326,8 +20326,21 @@ if (typeof FontFace === 'undefined') {
   };
   const _fontFaceAuthoredRules = doc => {
     const out = [];
-    for (const style of doc.querySelectorAll('style')) {
-      const css = style.textContent || '';
+    for (const owner of doc.querySelectorAll('style, link[rel]')) {
+      const media = owner.getAttribute('media');
+      if (media && !globalThis.matchMedia(media).matches) continue;
+      let css;
+      if (owner.localName === 'link') {
+        if (owner.disabled) continue;
+        const sheet = _sheetForLinkElement(owner);
+        if (!sheet) continue;
+        sheet._refreshFromOwner();
+        const state = _cssStyleSheetPrivate.get(sheet);
+        if (!state.originClean) continue;
+        css = state.sourceText;
+      } else {
+        css = owner.textContent || '';
+      }
       const pattern = /@font-face\s*\{([\s\S]*?)\}/gi;
       let match;
       while ((match = pattern.exec(css))) {
