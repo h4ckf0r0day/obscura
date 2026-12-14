@@ -15949,7 +15949,8 @@ function _tableRowsGetter() {
   if (!this || _cache.get(this._nid) !== this) {
     return _tableMemberReceiver(this, 'HTMLTableElement', 'rows', 'get').call(this);
   }
-  if (_tableRowCollections.has(this)) return _tableRowCollections.get(this);
+  const cached = _tableRowCollections.get(this);
+  if (cached !== undefined) return cached;
   const collection = _createLiveCollection(this, 'table_rows');
   _tableRowCollections.set(this, collection);
   return collection;
@@ -15966,21 +15967,26 @@ function _createLiveCollection(owner, source) {
     }
     return elements;
   };
-  const index = key => typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key)
-    && Number(key) < 4294967295;
+  const arrayIndex = key => {
+    if (typeof key !== 'string') return -1;
+    const index = key >>> 0;
+    return index !== 4294967295 && `${index}` === key ? index : -1;
+  };
   const target = Object.create(HTMLCollection.prototype);
   const collection = new Proxy(target, {
     get(t, key, receiver) {
       const rows = refresh();
       if (key === 'length') return rows.length;
       if (key === Symbol.toStringTag && !Reflect.has(t, key)) return 'HTMLCollection';
-      if (index(key)) return rows[Number(key)];
+      const index = arrayIndex(key);
+      if (index >= 0) return rows[index];
       const value = Reflect.get(t, key, receiver);
       if (value !== undefined || typeof key !== 'string') return value;
       return HTMLCollection.prototype.namedItem.call(receiver, key) || undefined;
     },
     has(t, key) {
-      if (index(key)) return Number(key) < refresh().length;
+      const index = arrayIndex(key);
+      if (index >= 0) return index < refresh().length;
       return Reflect.has(t, key) || (typeof key === 'string'
         && !!HTMLCollection.prototype.namedItem.call(collection, key));
     },
@@ -15997,8 +16003,9 @@ function _createLiveCollection(owner, source) {
       return [...keys];
     },
     getOwnPropertyDescriptor(t, key) {
-      if (index(key)) {
-        const row = refresh()[Number(key)];
+      const index = arrayIndex(key);
+      if (index >= 0) {
+        const row = refresh()[index];
         return row ? {value: row, writable: false, enumerable: true, configurable: true} : undefined;
       }
       const descriptor = Reflect.getOwnPropertyDescriptor(t, key);
@@ -16007,19 +16014,20 @@ function _createLiveCollection(owner, source) {
       return row ? {value: row, writable: false, enumerable: false, configurable: true} : undefined;
     },
     set(t, key, value, receiver) {
-      if (key === 'length' || index(key)
+      if (key === 'length' || arrayIndex(key) >= 0
           || (typeof key === 'string' && !Reflect.has(t, key)
             && HTMLCollection.prototype.namedItem.call(collection, key))) return false;
       return Reflect.set(t, key, value, receiver);
     },
     defineProperty(t, key, descriptor) {
-      if (key === 'length' || index(key)
+      if (key === 'length' || arrayIndex(key) >= 0
           || (typeof key === 'string' && !Reflect.has(t, key)
             && HTMLCollection.prototype.namedItem.call(collection, key))) return false;
       return Reflect.defineProperty(t, key, descriptor);
     },
     deleteProperty(t, key) {
-      if (index(key)) return Number(key) >= refresh().length;
+      const index = arrayIndex(key);
+      if (index >= 0) return index >= refresh().length;
       if (typeof key === 'string' && !Reflect.has(t, key)
           && HTMLCollection.prototype.namedItem.call(collection, key)) return false;
       return Reflect.deleteProperty(t, key);

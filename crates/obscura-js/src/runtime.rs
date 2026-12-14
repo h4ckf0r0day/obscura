@@ -6137,8 +6137,19 @@ mod tests {
             const numericName = [Object.getOwnPropertyNames(rows).includes('99'),
                 rows[99] === undefined, rows.namedItem('99') === direct,
                 Reflect.deleteProperty(rows, '99')];
+            const namedKeys = ['00', '-0', '1e0', '4294967295', '4294967296'].every(name => {
+                direct.id = name;
+                return rows[name] === direct && name in rows &&
+                    Object.getOwnPropertyDescriptor(rows, name).value === direct &&
+                    !Reflect.set(rows, name, null) && !Reflect.defineProperty(rows, name, {value:null}) &&
+                    !Reflect.deleteProperty(rows, name);
+            });
+            direct.id = '4294967294';
+            const maxIndex = rows[direct.id] === undefined && !(direct.id in rows) &&
+                Object.getOwnPropertyDescriptor(rows, direct.id) === undefined &&
+                rows.namedItem(direct.id) === direct;
             table.textContent = '';
-            return {initial, collection, writes, reflection, changed, numericName, empty:rows.length};
+            return {initial, collection, writes, reflection, changed, numericName, namedKeys, maxIndex, empty:rows.length};
         })()"#).unwrap(), serde_json::json!({
             "initial":["head","body","direct","foot"],
             "collection":[true,true,false,"[object HTMLCollection]","body","head","head",
@@ -6146,7 +6157,8 @@ mod tests {
             "writes":[false,false,false,false],
             "reflection":[["0","1","2","3","custom"],
                 ["0","1","2","3","head","body","direct","foot","custom"],true,"[object CustomCollection]"],
-            "changed":[3,"body",true,true,false,true], "numericName":[true,true,true,true], "empty":0,
+            "changed":[3,"body",true,true,false,true], "numericName":[true,true,true,true],
+            "namedKeys":true, "maxIndex":true, "empty":0,
         }));
     }
 
