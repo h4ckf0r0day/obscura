@@ -20573,10 +20573,12 @@ if (typeof FontFace === 'undefined') {
     _finishLoading() {
       if (this._status !== 'loading' || this._loadingFaces.size) return;
       this._status = 'loaded';
-      const loaded = this._loadedFaces.splice(0), failed = this._failedFaces.splice(0);
       this._resolveReady(this);
-      this._dispatch('loadingdone', loaded);
-      if (failed.length) this._dispatch('loadingerror', failed);
+      _scheduleAfter(0, () => {
+        const loaded = this._loadedFaces.splice(0), failed = this._failedFaces.splice(0);
+        this._dispatch('loadingdone', loaded.filter(face => this._faces.has(face)));
+        if (failed.length) this._dispatch('loadingerror', failed.filter(face => this._faces.has(face)));
+      });
     }
     add(face) {
       if (!(face instanceof FontFace)) throw new TypeError('FontFaceSet.add requires a FontFace');

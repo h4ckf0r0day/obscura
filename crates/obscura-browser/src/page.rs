@@ -11845,19 +11845,22 @@ mod tests {
             r#"<style>@font-face{font-family:Broken;src:url('/bad')}</style>"#);
         page.set_blocked_urls(vec!["*/denied?".to_string()]);
         let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
-            let errors = 0;
-            document.fonts.onloadingerror = event => { errors = event.fontfaces.length; };
             const face = Array.from(document.fonts)[0];
             const load = document.fonts.load('16px Broken');
             const failed = await load.then(() => 'unexpected', e => e.name);
+            const errors = new Promise(resolve => {
+                document.fonts.addEventListener('loadingerror', event => {
+                    resolve(event.fontfaces.length === 1 && event.fontfaces[0] === face);
+                }, {once:true});
+            });
             const ready = await document.fonts.ready;
             const binary = new FontFace('BadBinary', new Uint8Array([0,1,0,0]));
             const binaryError = await binary.loaded.then(() => 'unexpected', e => e.name);
             const blocked = new FontFace('Denied', 'url(/denied1)');
             const denied = await blocked.load().then(() => 'unexpected', e => e.name);
-            return [failed, face.status, ready === document.fonts, errors, binaryError, binary.status, denied];
+            return [failed, face.status, ready === document.fonts, await errors, binaryError, binary.status, denied];
         })()"#, true, true, 3_000).await.unwrap().value;
-        assert_eq!(value, Some(serde_json::json!(["NetworkError", "error", true, 1, "SyntaxError", "error", "NetworkError"])));
+        assert_eq!(value, Some(serde_json::json!(["NetworkError", "error", true, true, "SyntaxError", "error", "NetworkError"])));
         let requests = bad_wire.try_iter().collect::<Vec<_>>();
         assert_eq!(requests.len(), 1);
         assert!(requests[0].starts_with("GET /bad "));
