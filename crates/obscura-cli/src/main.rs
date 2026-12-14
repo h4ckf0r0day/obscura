@@ -153,6 +153,22 @@ enum Command {
         #[arg(long)]
         storage_dir: Option<std::path::PathBuf>,
 
+        /// Persist first-party scripts for a single client with --storage-dir.
+        #[arg(long)]
+        cache_scripts: bool,
+
+        /// Limit freshness for unversioned scripts (default 3600 seconds).
+        #[arg(long, requires = "cache_scripts", value_name = "SECONDS")]
+        script_cache_max_age: Option<u64>,
+
+        /// Limit freshness for versioned scripts (default 172800 seconds).
+        #[arg(long, requires = "cache_scripts", value_name = "SECONDS")]
+        script_cache_versioned_max_age: Option<u64>,
+
+        /// Restrict cached scripts to this URL path prefix. Repeat for more paths.
+        #[arg(long, requires = "cache_scripts", value_name = "PATH")]
+        script_cache_prefix: Vec<String>,
+
         /// Recursively load TTF, TTC, OTF, and OTC files from this directory.
         /// Repeat for multiple directories. Requires a render-enabled build.
         #[arg(long = "font-dir", value_name = "DIR")]
@@ -745,11 +761,32 @@ async fn run_cli() -> anyhow::Result<()> {
             ready_file,
             allow_file_access,
             storage_dir,
+            cache_scripts,
+            script_cache_max_age,
+            script_cache_versioned_max_age,
+            script_cache_prefix,
             font_dirs,
             quiet: _,
         }) => {
             let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
             let storage_dir = merge_storage_dir(global_storage_dir.clone(), storage_dir);
+            if cache_scripts && workers != 1 {
+                anyhow::bail!("--cache-scripts requires --workers 1");
+            }
+            if script_cache_prefix.iter().any(|p| !p.starts_with('/') || p.contains(['?', '#'])) {
+                anyhow::bail!("--script-cache-prefix expects an absolute URL path without a query or fragment");
+            }
+            let script_cache = cache_scripts.then(|| {
+                let mut config = obscura_net::ScriptCacheConfig::default();
+                if let Some(seconds) = script_cache_max_age {
+                    config.max_age = Duration::from_secs(seconds);
+                }
+                if let Some(seconds) = script_cache_versioned_max_age {
+                    config.versioned_max_age = Duration::from_secs(seconds);
+                }
+                config.path_prefixes = script_cache_prefix;
+                config
+            });
             let policy = pool::RecyclePolicy {
                 max_connections: worker_max_connections,
                 max_rss_mb: worker_max_rss,
@@ -820,7 +857,7 @@ async fn run_cli() -> anyhow::Result<()> {
                 )
                 .await?;
             } else {
-                obscura_cdp::start_with_serve_options_and_platform(
+                obscura_cdp::start_with_profile_options(
                     port,
                     &host,
                     proxy,
@@ -832,6 +869,7 @@ async fn run_cli() -> anyhow::Result<()> {
                     max_connections,
                     stealth_platform,
                     ready_file.as_deref(),
+                    script_cache,
                 )
                 .await?;
             }

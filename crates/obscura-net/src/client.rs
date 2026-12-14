@@ -14,6 +14,7 @@ use url::Url;
 
 use crate::cookies::{same_site, CookieJar, SameSiteContext};
 use crate::interceptor::{InterceptAction, RequestInterceptor};
+use crate::script_cache::{ProfileScripts, ScriptCacheConfig, ScriptKey, ScriptLookup};
 
 fn configured_root_paths() -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
@@ -961,6 +962,7 @@ pub struct ObscuraHttpClient {
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
     pub block_trackers: bool,
     resource_loader: Mutex<ResourceLoaderState>,
+    profile_scripts: OnceLock<Box<Mutex<ProfileScripts>>>,
     /// When true, `validate_url` lets localhost / RFC1918 / link-local addresses
     /// through in addition to the `OBSCURA_ALLOW_PRIVATE_NETWORK` env var.
     /// Set via `--allow-private-network` on the CLI (issue #33).
@@ -1101,7 +1103,7 @@ impl ResourceCache {
     }
 }
 
-fn response_cache_lifetime(response: &Response, response_delay: Duration) -> Option<Duration> {
+pub(crate) fn response_cache_lifetime(response: &Response, response_delay: Duration) -> Option<Duration> {
     response_cache_lifetime_with_clock(response, response_delay, || {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1257,6 +1259,7 @@ impl ObscuraHttpClient {
             timeout: Duration::from_secs(30),
             block_trackers: false,
             resource_loader: Mutex::new(ResourceLoaderState::default()),
+            profile_scripts: OnceLock::new(),
             allow_private_network,
             allow_file_access: AtomicBool::new(false),
         }
@@ -1388,7 +1391,30 @@ impl ObscuraHttpClient {
     ) -> Result<Response, ObscuraNetError> {
         let method = Method::from_bytes(method.as_bytes())
             .map_err(|error| ObscuraNetError::Network(error.to_string()))?;
-        self.fetch_request_uncached(method, url, body, callbacks, request, headers).await
+        self.execute_request(method, url, body, callbacks, request, headers, None).await
+    }
+
+    /// Enable persistence once, before issuing requests on the profile's client.
+    pub fn enable_profile_script_cache(
+        &self, dir: &std::path::Path, config: ScriptCacheConfig,
+    ) -> std::io::Result<()> {
+        let scripts = ProfileScripts::load(dir, config)?;
+        self.profile_scripts.set(Box::new(Mutex::new(scripts)))
+            .map_err(|_| std::io::Error::other("script cache already configured"))
+    }
+
+    /// Save a changed snapshot at a profile persistence boundary.
+    pub fn save_profile_script_cache(&self) -> std::io::Result<()> {
+        if let Some(cache) = self.profile_scripts.get() {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).save()?;
+        }
+        Ok(())
+    }
+
+    pub fn set_script_cache_disabled(&self, disabled: bool) {
+        if let Some(cache) = self.profile_scripts.get() {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).disabled = disabled;
+        }
     }
 
     async fn resource_cache_key(
@@ -1452,6 +1478,24 @@ impl ObscuraHttpClient {
         callbacks: Option<&CallbackRegistry>,
         request: ResourceRequest,
     ) -> Result<Response, ObscuraNetError> {
+        // The ordinary coalescing key has no cookie context. Eligible
+        // requests need the effective headers assembled by execute_request.
+        if let Some(cache) = self.profile_scripts.get().filter(|_| request.resource_type == ResourceType::Script) {
+            let (disabled, matches_path) = {
+                let store = cache.lock().unwrap_or_else(|e| e.into_inner());
+                (store.disabled, store.matches_path(url))
+            };
+            if disabled {
+                return self.fetch_with_profile_uncached(initial_method, url, initial_body, callbacks, request).await;
+            }
+            if matches_path && initial_method == Method::GET && initial_body.is_none() && !self.block_trackers {
+                if let Some(key) = ScriptKey::for_request(url, &request) {
+                    return self.execute_request(
+                        initial_method, url, initial_body, callbacks, request, None, Some((cache, key)),
+                    ).await;
+                }
+            }
+        }
         let Some(cache_key) = self
             .resource_cache_key(&initial_method, url, &initial_body, &request)
             .await
@@ -1598,7 +1642,7 @@ impl ObscuraHttpClient {
         callbacks: Option<&CallbackRegistry>,
         request: ResourceRequest,
     ) -> Result<Response, ObscuraNetError> {
-        self.fetch_request_uncached(initial_method, url, initial_body, callbacks, request, None).await
+        self.execute_request(initial_method, url, initial_body, callbacks, request, None, None).await
     }
 
     /// A navigation continued by an interceptor uses request-local overrides.
@@ -1619,13 +1663,15 @@ impl ObscuraHttpClient {
             .map_err(|error| ObscuraNetError::Network(error.to_string()))?;
         let request = initiator.map(ResourceRequest::navigation_from_document)
             .unwrap_or_else(ResourceRequest::navigation);
-        self.fetch_request_uncached(method, url, body, callbacks, request, headers).await
+        self.execute_request(method, url, body, callbacks, request, headers, None).await
     }
 
-    async fn fetch_request_uncached(
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_request(
         &self, initial_method: Method, url: &Url, initial_body: Option<Vec<u8>>,
         callbacks: Option<&CallbackRegistry>, request: ResourceRequest,
         mut request_headers: Option<HashMap<String, String>>,
+        mut script_cache: Option<(&Mutex<ProfileScripts>, ScriptKey)>,
     ) -> Result<Response, ObscuraNetError> {
         validate_url(url, self.allow_private_network)?;
         validate_request_mode(&request, url)?;
@@ -1674,6 +1720,7 @@ impl ObscuraHttpClient {
             };
 
             if let Some(interceptor) = self.interceptor.read().await.as_ref() {
+                script_cache = None;
                 match interceptor.intercept(&request_info).await {
                     InterceptAction::Continue => {}
                     InterceptAction::Block => {
@@ -1814,7 +1861,28 @@ impl ObscuraHttpClient {
                 headers.remove(reqwest::header::ORIGIN);
             }
 
+            if !extra_headers.is_empty() || supplied.is_some() {
+                script_cache = None;
+            }
             drop(extra_headers);
+
+            // Only the first hop is eligible. Always run the validation,
+            // interception and request callbacks above, including on hits.
+            let pending = if let Some((cache, key)) = script_cache.take() {
+                let key = key.with_context(&mut headers, self.proxy_url());
+                match ProfileScripts::lookup(cache, &key, &current_url, request.max_response_bytes).await {
+                    ScriptLookup::Hit(response) => {
+                        if let Some(cbs) = callbacks {
+                            cbs.fire_response(&request_info, &response).await;
+                        }
+                        return Ok(response);
+                    }
+                    ScriptLookup::Fetch(sender) => Some((cache, key, sender, Instant::now())),
+                    ScriptLookup::Bypass => None,
+                }
+            } else {
+                None
+            };
             let default_form_type = method == Method::POST && !headers.contains_key(reqwest::header::CONTENT_TYPE);
             let mut req_builder = self.get_client().await?.request(method.clone(), current_url.as_str())
                 .headers(headers);
@@ -1912,6 +1980,10 @@ impl ObscuraHttpClient {
             }
             captured.complete();
             drop(in_flight);
+            if let Some((cache, key, _sender, started)) = pending {
+                let mut store = cache.lock().unwrap_or_else(|e| e.into_inner());
+                store.insert(&key, captured.get(), started.elapsed());
+            }
 
             if let Some(cbs) = callbacks {
                 cbs.fire_response(&request_info, captured.get()).await;

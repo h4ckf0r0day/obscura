@@ -2168,6 +2168,7 @@ name = "obscura-net"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64",
  "compression-codecs",
  "encoding_rs",
  "futures-util",
@@ -2178,6 +2179,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "socket2",
  "tempfile",
  "thiserror 2.0.18",

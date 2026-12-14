@@ -504,6 +504,38 @@ connections it already has until they close (or the drain timeout passes), then
 exits. Each recycle is logged with its reason.
 Worker errors remain visible on stderr.
 
+### Persistent script cache
+
+A single CDP client can reuse static scripts across navigations and restarts.
+
+```sh
+obscura serve --storage-dir PROFILE --max-connections 1 --cache-scripts
+```
+
+This opt-in mode requires one worker and the default transport. Use a private
+storage directory per profile. Only the default context participates. Incognito
+contexts and requests with extra headers or interception bypass the store.
+`Network.setCacheDisabled` suspends reads and writes for the profile.
+
+Only same-origin classic `.js` scripts with a complete UTF-8 JavaScript response,
+`Cache-Control: public, max-age=...` and no `Set-Cookie` qualify. Changes to the
+script URL, cookies, user agent, language or configured proxy cause a miss.
+For these requests, the client sorts cookies by name and keeps the relative
+order of duplicate names. A hit still executes the script in the new document.
+
+- `--script-cache-prefix /assets/` limits eligible URL paths. Repeat to allow
+  additional prefixes. By default any eligible path can be cached.
+- `--script-cache-max-age SECONDS` caps freshness at one hour by default.
+- `--script-cache-versioned-max-age SECONDS` defaults to 48 hours for version
+  queries such as `?v=2` and fingerprinted paths. A shorter HTTP lifetime wins.
+
+On disconnect the server saves up to 40 scripts of 384 KiB each in
+`classic-scripts-v1.json`. The file contains script bodies, their JavaScript
+content type, digests and deadlines. Hits return the cached content type and
+body without replaying other headers. The file contains no request headers
+or document bodies. Treat the cache as executable content and only load
+profiles you trust. To clear it, remove the file while the server is stopped.
+
 ### `obscura fetch <URL>`
 
 Fetch and render a single page.

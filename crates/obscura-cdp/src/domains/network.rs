@@ -99,7 +99,13 @@ pub async fn handle(
             cookie_jar_for(ctx, session_id).clear();
             Ok(json!({}))
         }
-        "setCacheDisabled" => Ok(json!({})),
+        "setCacheDisabled" => {
+            let client = ctx.get_session_page(session_id)
+                .map(|page| &page.http_client)
+                .unwrap_or(&ctx.default_context.http_client);
+            client.set_script_cache_disabled(params["cacheDisabled"].as_bool().unwrap_or(false));
+            Ok(json!({}))
+        }
         "setRequestInterception" => Ok(json!({})),
         "setBlockedURLs" => {
             let patterns = params

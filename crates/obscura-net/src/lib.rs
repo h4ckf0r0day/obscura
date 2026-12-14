@@ -1,4 +1,6 @@
 pub mod client;
+mod script_cache;
+pub use script_cache::ScriptCacheConfig;
 mod document_progress;
 pub use document_progress::{DocumentInterruption, DocumentProgress, DocumentRequest, DocumentResponse, InterruptedDocument};
 pub mod cookies;
