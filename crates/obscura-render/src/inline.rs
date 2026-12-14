@@ -54,6 +54,52 @@ static MONO_BO: &[u8] = include_bytes!("../assets/liberation-mono-boldoblique.tt
 static SYSTEM_R: &[u8] = include_bytes!("../assets/dejavu-sans.ttf");
 static SYSTEM_B: &[u8] = include_bytes!("../assets/dejavu-sans-bold.ttf");
 static EMOJI_R: &[u8] = include_bytes!("../assets/noto-color-emoji.ttf");
+const BUNDLED_TEXT_FONTS: [&[u8]; 14] = [
+    SANS_R, SANS_B, SANS_O, SANS_BO, SERIF_R, SERIF_B, SERIF_O, SERIF_BO,
+    MONO_R, MONO_B, MONO_O, MONO_BO, SYSTEM_R, SYSTEM_B,
+];
+
+/// A face compiled into the renderer, identified by its OpenType full or
+/// PostScript name. CSS family aliases and host-installed fonts do not enter
+/// local() lookup.
+#[cfg(feature = "paint")]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct BundledFont(usize);
+
+#[cfg(feature = "paint")]
+impl BundledFont {
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        use cosmic_text::ttf_parser::{Face, name_id};
+        static NAMES: OnceLock<HashMap<String, BundledFont>> = OnceLock::new();
+        NAMES.get_or_init(|| {
+            let mut names = HashMap::new();
+            for (index, bytes) in BUNDLED_TEXT_FONTS.into_iter().chain([EMOJI_R]).enumerate() {
+                let Ok(face) = Face::parse(bytes, 0) else { continue };
+                for name in face.names() {
+                    if matches!(name.name_id, name_id::FULL_NAME | name_id::POST_SCRIPT_NAME) {
+                        if let Some(value) = name.to_string() {
+                            names.entry(value.to_lowercase()).or_insert(Self(index));
+                        }
+                    }
+                }
+            }
+            names
+        }).get(&name.to_lowercase()).copied()
+    }
+
+    pub(crate) fn data(self) -> Arc<Vec<u8>> {
+        // WebFont owns shared bytes. Keep one copy while an alias/database
+        // uses it and release its allocation with the last such owner.
+        use std::sync::Weak;
+        static DATA: [Mutex<Weak<Vec<u8>>>; BUNDLED_TEXT_FONTS.len() + 1] =
+            [const { Mutex::new(Weak::new()) }; BUNDLED_TEXT_FONTS.len() + 1];
+        let mut slot = DATA[self.0].lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(data) = slot.upgrade() { return data; }
+        let data = Arc::new(BUNDLED_TEXT_FONTS.get(self.0).copied().unwrap_or(EMOJI_R).to_vec());
+        *slot = Arc::downgrade(&data);
+        data
+    }
+}
 #[cfg(test)]
 static FALLBACK: &[u8] = SYSTEM_R;
 
@@ -353,10 +399,7 @@ fn base_font_database(load_emoji: bool) -> &'static FontDatabase {
 
         let mut database = cosmic_text::fontdb::Database::new();
         let mut declarations = Vec::new();
-        for bytes in [
-            SANS_R, SANS_B, SANS_O, SANS_BO, SERIF_R, SERIF_B, SERIF_O, SERIF_BO, MONO_R, MONO_B,
-            MONO_O, MONO_BO, SYSTEM_R, SYSTEM_B,
-        ] {
+        for bytes in BUNDLED_TEXT_FONTS {
             for id in database
                 .load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)))
             {

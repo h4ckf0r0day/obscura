@@ -11811,6 +11811,75 @@ mod tests {
     #[cfg(feature = "render")]
     static LATE_FONT: &[u8] = include_bytes!("../../obscura-render/assets/dejavu-sans.ttf");
 
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn explicit_font_load_joins_requests_and_validates_bytes_before_resolving() {
+        let (address, wire) = spawn_delayed_bytes_server(30, 5, "font/ttf", LATE_FONT);
+        let (bad_address, bad_wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", b"broken");
+        let mut page = page_with_transport_and_body("explicit-font", &format!("http://{address}/page"),
+            r#"<link rel="stylesheet" href="/theme/font.css"><p>Other family</p>"#);
+        assert_eq!(page.prepare_screenshot_resources(1_000).await, 0);
+        // The page has completed its ordinary warmup before this stylesheet is
+        // installed. Only the explicit FontFace calls can start the fetch.
+        install_linked_stylesheet(page.js.as_mut().unwrap(), 0,
+            "@font-face{font-family:Unmatched;src:url(font)}", true, &format!("http://{address}/theme/font.css"));
+        assert!(!page.has_pending_render_resources());
+        assert!(wire.try_recv().is_err());
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const detached = new FontFace('Detached', 'url(data:font/ttf;base64,AA==), url(/theme/font)');
+            const [faces, face] = await Promise.all([document.fonts.load('16px Unmatched'), detached.load()]);
+            return [faces[0].family, faces[0].status, face === detached, await detached.loaded === face,
+                    document.fonts.check('16px Unmatched')];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["Unmatched", "loaded", true, true, true])));
+        let requests = wire.try_iter().collect::<Vec<_>>();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /theme/font "));
+        page.drain_render_resource_results();
+        let event = page.network_events.iter().find(|event| event.url.ends_with("/theme/font")).unwrap();
+        assert_eq!(event.resource_type, "Font");
+        assert_eq!(event.body_size, LATE_FONT.len());
+        assert_eq!(event.response_headers.get("content-type").map(String::as_str), Some("font/ttf"));
+
+        let mut page = page_with_transport_and_body("invalid-font", &format!("http://{bad_address}/page"),
+            r#"<style>@font-face{font-family:Broken;src:url('/bad')}</style>"#);
+        page.set_blocked_urls(vec!["*/denied?".to_string()]);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            let errors = 0;
+            document.fonts.onloadingerror = event => { errors = event.fontfaces.length; };
+            const face = Array.from(document.fonts)[0];
+            const load = document.fonts.load('16px Broken');
+            const failed = await load.then(() => 'unexpected', e => e.name);
+            const ready = await document.fonts.ready;
+            const binary = new FontFace('BadBinary', new Uint8Array([0,1,0,0]));
+            const binaryError = await binary.loaded.then(() => 'unexpected', e => e.name);
+            const blocked = new FontFace('Denied', 'url(/denied1)');
+            const denied = await blocked.load().then(() => 'unexpected', e => e.name);
+            return [failed, face.status, ready === document.fonts, errors, binaryError, binary.status, denied];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["NetworkError", "error", true, 1, "SyntaxError", "error", "NetworkError"])));
+        let requests = bad_wire.try_iter().collect::<Vec<_>>();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /bad "));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stopping_explicit_font_requests_settles_waiters_without_navigation() {
+        let (address, wire) = spawn_delayed_bytes_server(1_200, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("stop-font", &format!("http://{address}/page"), "<body/>");
+        assert_eq!(page.evaluate_script(r#"globalThis.outcome = new FontFace('Slow', 'url(/slow)').load()
+            .then(() => 'loaded', e => e.name); true"#).unwrap(), serde_json::json!(true));
+        let js = page.js.as_mut().unwrap();
+        js.run_event_loop_bounded(100).await.unwrap();
+        assert!(js.has_pending_render_resources());
+        js.stop_render_resource_loading();
+        let value = page.evaluate_for_cdp_with_timeout("outcome", true, true, 500).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!("NetworkError")));
+        assert!(!page.has_pending_render_resources());
+        assert!(wire.try_iter().count() <= 1);
+    }
+
     /// A single awaited CDP expression creates the miss (a script-added
     /// `@font-face`), and nothing but the runtime's own promise wait runs
     /// until it resolves: the load must be started and its bytes applied
