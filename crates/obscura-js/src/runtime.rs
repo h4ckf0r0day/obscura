@@ -19299,6 +19299,20 @@ mod tests {
             "an advertised cache must retain bytes, otherwise callers must be able to fall back");
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn unimplemented_credential_management_allows_password_fallback() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate_for_cdp_with_timeout(r#"
+            (async () => {
+                const supportsPasskeys = navigator.credentials
+                    && typeof navigator.credentials.get === 'function'
+                    && await PublicKeyCredential.isConditionalMediationAvailable();
+                return supportsPasskeys ? 'passkey' : 'password';
+            })()
+        "#, true, true, 1000).await.unwrap();
+        assert_eq!(result.value, Some(serde_json::json!("password")));
+    }
+
     #[test]
     fn linked_stylesheet_reads_are_bounded_and_host_updates_invalidate() {
         let mut rt = setup_runtime("<html><head><link id='sheet' rel='stylesheet' href='/rules.css'></head><body></body></html>");
