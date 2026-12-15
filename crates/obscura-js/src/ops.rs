@@ -1401,6 +1401,10 @@ pub type SharedState = Rc<RefCell<ObscuraState>>;
 #[derive(Default)]
 pub struct RealmStates {
     entries: Vec<(v8::Global<v8::Context>, u32, SharedState)>,
+    /// Realms created for CDP isolated worlds. Each shares its frame's
+    /// document state but has its own global object and intrinsics, so an op
+    /// called from one must still resolve to the frame's document.
+    isolated_worlds: Vec<(v8::Global<v8::Context>, u32, SharedState)>,
     frame_timers: HashMap<u32, FrameTimers>,
     frame_contexts: HashMap<u32, FrameContext>,
     frame_context_owners: HashMap<(*const RefCell<ObscuraState>, NodeId, u64), u32>,
@@ -1458,9 +1462,32 @@ impl RealmStates {
             .map(|(context, _, _)| context.clone())
     }
 
+    /// Registers the V8 realm backing a CDP isolated world against the frame
+    /// whose document it shares.
+    pub(crate) fn register_isolated_world(
+        &mut self,
+        context: v8::Global<v8::Context>,
+        frame_id: u32,
+        state: SharedState,
+    ) {
+        self.isolated_worlds.push((context, frame_id, state));
+    }
+
+    pub(crate) fn forget_isolated_world(&mut self, context: &v8::Global<v8::Context>) {
+        self.isolated_worlds.retain(|(known, _, _)| known != context);
+    }
+
+    /// Whether `context` is a live realm of this runtime, either a frame's or
+    /// an isolated world's.
+    pub(crate) fn has_context(&self, context: &v8::Global<v8::Context>) -> bool {
+        self.entries.iter().any(|(known, _, _)| known == context)
+            || self.isolated_worlds.iter().any(|(known, _, _)| known == context)
+    }
+
     pub(crate) fn forget_frame(&mut self, frame_id: u32) {
         self.retire_frame(frame_id);
         self.entries.retain(|(_, id, _)| *id != frame_id);
+        self.isolated_worlds.retain(|(_, id, _)| *id != frame_id);
         self.frame_timers.remove(&frame_id);
         self.prune_frame_contexts();
     }
@@ -1803,7 +1830,7 @@ pub fn realm_state(scope: &mut v8::PinScope, op_state: &OpState) -> SharedState 
         None => return page(),
     };
     let registry = registry.borrow();
-    if registry.entries.is_empty() {
+    if registry.entries.is_empty() && registry.isolated_worlds.is_empty() {
         return page();
     }
     // Not `get_current_context`: an op is a native function bound in the page
@@ -1813,6 +1840,7 @@ pub fn realm_state(scope: &mut v8::PinScope, op_state: &OpState) -> SharedState 
     registry
         .entries
         .iter()
+        .chain(registry.isolated_worlds.iter())
         .find(|(context, _, _)| *context == current)
         .map(|(_, _, state)| state.clone())
         .unwrap_or_else(page)

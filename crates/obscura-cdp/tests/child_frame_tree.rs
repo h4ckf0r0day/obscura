@@ -871,3 +871,49 @@ async fn isolated_worlds_are_owned_by_their_exact_frame() {
     assert_eq!(recreated[0].params["context"]["auxData"]["frameId"], main_id);
 
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn isolated_world_of_a_child_frame_shares_its_document_but_not_its_globals() {
+    // #1934: an isolated world belongs to a frame. It must see that frame's
+    // document (not the parent's) while keeping its own global object.
+    std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+    let url = serve().await;
+    let mut ctx = CdpContext::new();
+    let session = attached_session(&mut ctx).await;
+    cdp(&mut ctx, 1, "Runtime.enable", json!({}), &session).await;
+    cdp(&mut ctx, 2, "Page.navigate", json!({"url":url}), &session).await;
+    let tree = cdp(&mut ctx, 3, "Page.getFrameTree", json!({}), &session).await;
+    let child = &tree["frameTree"]["childFrames"][0]["frame"];
+    let child_frame_id = child["id"].as_str().unwrap().to_string();
+    let child_context = ctx.pending_events.iter().find(|event| {
+        event.method == "Runtime.executionContextCreated"
+            && event.session_id.as_deref() == Some(session.as_str())
+            && event.params["context"]["auxData"]["frameId"] == child["id"]
+            && event.params["context"]["auxData"]["isDefault"] == true
+    }).unwrap().params["context"]["id"].as_i64().unwrap();
+    cdp(&mut ctx, 4, "Runtime.evaluate", json!({
+        "expression": "window.__childMarker = 'CHILD'; 'installed'",
+        "contextId": child_context,
+        "returnByValue": true,
+    }), &session).await;
+
+    let isolated = cdp(&mut ctx, 5, "Page.createIsolatedWorld", json!({
+        "frameId": child_frame_id, "worldName": "child-probe",
+    }), &session).await["executionContextId"].as_i64().unwrap();
+
+    let marker = cdp(&mut ctx, 6, "Runtime.evaluate", json!({
+        "expression": "typeof window.__childMarker",
+        "contextId": isolated, "returnByValue": true,
+    }), &session).await;
+    assert_eq!(marker["result"]["value"], "undefined",
+        "the child isolated world must not see the child page world's globals");
+
+    let probe = cdp(&mut ctx, 7, "Runtime.evaluate", json!({
+        "expression": "JSON.stringify({url: document.URL, h2: document.querySelector('h2') !== null})",
+        "contextId": isolated, "returnByValue": true,
+    }), &session).await;
+    let probe: Value = serde_json::from_str(probe["result"]["value"].as_str().unwrap()).unwrap();
+    assert!(probe["url"].as_str().unwrap().ends_with("/child.html"), "{probe}");
+    assert_eq!(probe["h2"], true,
+        "the child isolated world must resolve the child document, not the parent's");
+}

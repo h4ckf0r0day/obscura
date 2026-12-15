@@ -324,6 +324,9 @@ pub struct ObscuraJsRuntime {
     evaluation_recipes: HashMap<String, String>,
     object_namespace: u128,
     cdp_context_id: i64,
+    /// Realms backing CDP isolated worlds, keyed by the protocol's execution
+    /// context id. They are torn down with the runtime on navigation.
+    isolated_worlds: std::collections::HashMap<i64, v8::Global<v8::Context>>,
     import_map: Rc<RefCell<ImportMap>>,
     /// Loader-owned signal for pending dynamic-import graph fetches. This is
     /// intentionally separate from page fetch/XHR activity so analytics does
@@ -819,6 +822,7 @@ impl ObscuraJsRuntime {
             object_namespace: (u128::from(std::process::id()) << 64)
                 | u128::from(NEXT_CDP_OBJECT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
             cdp_context_id: 1,
+            isolated_worlds: std::collections::HashMap::new(),
             import_map,
             module_load_activity,
             isolate_handle,
@@ -1162,7 +1166,11 @@ impl ObscuraJsRuntime {
     }
 
     pub fn forget_frame_state(&mut self, frame_id: u32) {
-        self.realm_states().borrow_mut().forget_frame(frame_id);
+        let realms = self.realm_states();
+        realms.borrow_mut().forget_frame(frame_id);
+        // Isolated worlds of the removed frame are dead with it. Their CDP
+        // ids live in this map, which the realm registry cannot prune itself.
+        self.isolated_worlds.retain(|_, context| realms.borrow().has_context(context));
     }
 
     /// Pending initial realms can already own children before Page adopts them.
@@ -3064,11 +3072,76 @@ impl ObscuraJsRuntime {
     }
 
     fn cdp_context(&mut self, frame_id: Option<u32>) -> Result<v8::Global<v8::Context>, String> {
+        // An isolated world is a realm of the same frame, so it is not the
+        // context the frame registry returns.
+        if let Some(context) = self.isolated_worlds.get(&self.cdp_context_id) {
+            return Ok(context.clone());
+        }
         match frame_id {
             Some(id) => self.realm_states().borrow().context(id)
                 .ok_or_else(|| "Execution context was destroyed".to_string()),
             None => Ok(self.runtime().main_context()),
         }
+    }
+
+    /// Creates, once, the V8 realm backing the CDP isolated world
+    /// `cdp_context_id`. The realm shares the frame's document state and op
+    /// table but has its own global object and intrinsics, which is what keeps
+    /// page-world globals and prototype patches out of it.
+    pub fn ensure_isolated_world(&mut self, cdp_context_id: i64, frame_id: u32) -> Result<(), String> {
+        if self.isolated_worlds.contains_key(&cdp_context_id) {
+            return Ok(());
+        }
+        let state = if frame_id == 0 {
+            self.state.clone()
+        } else {
+            self.realm_states().borrow().by_frame_id(frame_id)
+                .ok_or_else(|| "Execution context was destroyed".to_string())?
+        };
+        let context = self.create_realm_context()
+            .ok_or("Could not create isolated world realm")?;
+        if !self.share_ops_with_realm(&context) {
+            return Err("Could not initialize isolated world realm".into());
+        }
+        self.copy_identity_to_realm(&context);
+        // A snapshot-created realm has null deno_core per-context state slots,
+        // so a promise rejection or dynamic import() in it would dereference
+        // null (#850, #841).
+        self.share_deno_context_state_with_realm(&context);
+        // The isolated world is trusted CDP code injected into the frame, and
+        // it shares the frame's origin. Aliasing the page token also lets the
+        // protocol machinery move result objects between the two realms.
+        self.share_security_token_with_realm(&context);
+        self.realm_states().borrow_mut()
+            .register_isolated_world(context.clone(), frame_id, state);
+        let frame_setup = if frame_id == 0 {
+            String::new()
+        } else {
+            format!("globalThis.__obscura_frameId = {frame_id};")
+        };
+        if let Err(error) = self.eval_in_realm(
+            &context,
+            &format!("{frame_setup}globalThis.__obscura_init();"),
+            false,
+        ) {
+            self.realm_states().borrow_mut().forget_isolated_world(&context);
+            return Err(error);
+        }
+        self.isolated_worlds.insert(cdp_context_id, context);
+        Ok(())
+    }
+
+    /// The realm a pending CDP evaluation belongs to. Isolated worlds are not
+    /// in the frame registry, so their context has to be carried explicitly.
+    fn pending_realm(
+        &self,
+        frame_id: Option<u32>,
+        context: &v8::Global<v8::Context>,
+    ) -> Option<(u32, v8::Global<v8::Context>)> {
+        if self.isolated_worlds.values().any(|known| known == context) {
+            return Some((frame_id.unwrap_or(0), context.clone()));
+        }
+        frame_id.map(|id| (id, context.clone()))
     }
 
     #[doc(hidden)]
@@ -3106,10 +3179,11 @@ impl ObscuraJsRuntime {
         })();
         let record = self.finish_heap_checked(record)?;
         self.pending_cdp_evaluations.insert(oid.clone(), record);
+        let realm = self.pending_realm(frame_id, &context);
         let pending = PendingCdpEvaluation {
             object_id: oid,
-            recipe: if return_by_value || frame_id.is_some() { None } else { Some(expression.to_string()) },
-            frame: frame_id.map(|id| (id, context)),
+            recipe: if return_by_value || realm.is_some() { None } else { Some(expression.to_string()) },
+            frame: realm,
         };
         if await_promise {
             Ok(CdpEvaluation::Pending(pending))
@@ -3187,7 +3261,15 @@ impl ObscuraJsRuntime {
             Some(id) => self.cdp_object_context_id(id),
             None => Some(self.cdp_context_id),
         };
-        let context = self.cdp_context(frame_id)?;
+        // A handle remembers the realm that created it, isolated worlds
+        // included, and that realm wins over the frame's main context.
+        let object_realm = object_id.and_then(|id| self.object_store.get(id))
+            .and_then(|record| record.frame.as_ref())
+            .map(|(_, context)| context.clone());
+        let context = match object_realm {
+            Some(context) => context,
+            None => self.cdp_context(frame_id)?,
+        };
         self.begin_javascript_task();
         let receiver = if object_id.is_some() {
             let this_expr = self.resolve_this(object_id)?;
@@ -3238,7 +3320,7 @@ impl ObscuraJsRuntime {
         let record = self.finish_heap_checked(record)?;
         self.pending_cdp_evaluations.insert(oid.clone(), record);
         let pending = PendingCdpEvaluation {
-            object_id: oid, recipe: None, frame: frame_id.map(|id| (id, context)),
+            object_id: oid, recipe: None, frame: self.pending_realm(frame_id, &context),
         };
         if await_promise {
             Ok(CdpEvaluation::Pending(pending))
@@ -3250,8 +3332,8 @@ impl ObscuraJsRuntime {
     #[doc(hidden)]
     pub fn has_cdp_evaluation(&self, pending: &PendingCdpEvaluation) -> bool {
         self.pending_cdp_evaluations.contains_key(&pending.object_id)
-            && pending.frame.as_ref().is_none_or(|(id, context)| {
-                self.realm_states().borrow().context(*id).as_ref() == Some(context)
+            && pending.frame.as_ref().is_none_or(|(_, context)| {
+                self.realm_states().borrow().has_context(context)
             })
     }
 
@@ -3293,8 +3375,8 @@ impl ObscuraJsRuntime {
         let oid = pending.object_id;
         let record = self.pending_cdp_evaluations.remove(&oid)
             .ok_or("Evaluation result unavailable")?;
-        if pending.frame.as_ref().is_some_and(|(id, context)| {
-            self.realm_states().borrow().context(*id).as_ref() != Some(context)
+        if pending.frame.as_ref().is_some_and(|(_, context)| {
+            !self.realm_states().borrow().has_context(context)
         }) {
             return Err("Execution context was destroyed".into());
         }
@@ -3460,7 +3542,7 @@ impl ObscuraJsRuntime {
             return Err("Could not find object with given id".into());
         }
         if record.and_then(|record| record.frame.as_ref())
-            .is_some_and(|(id, context)| self.realm_states().borrow().context(*id).as_ref() != Some(context))
+            .is_some_and(|(_, context)| !self.realm_states().borrow().has_context(context))
         {
             return Err("Execution context was destroyed".into());
         }
