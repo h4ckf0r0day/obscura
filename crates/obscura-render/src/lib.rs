@@ -252,6 +252,23 @@ pub mod inline {
             style.font_size.unwrap_or(16.0)
         }
 
+        /// Layout-only ascent/descent split: the deterministic word metrics
+        /// use the font size as ascent and the rest of the used line height as
+        /// descent, matching the 1.2em normal line box.
+        pub(crate) fn inline_font_box_metrics(
+            &self, style: &crate::LayoutStyle,
+        ) -> (f32, f32) {
+            let font_size = style.font_size.unwrap_or(16.0);
+            let line_height = self.selected_line_height(style);
+            (font_size.min(line_height), (line_height - font_size).max(0.0))
+        }
+
+        pub(crate) fn baseline_metrics(&self, _idx: usize) -> Option<(f32, f32)> {
+            None
+        }
+
+        pub(crate) fn set_baseline_ascent(&mut self, _idx: usize, _ascent: f32) {}
+
         pub(crate) fn selected_line_height(&self, style: &crate::LayoutStyle) -> f32 {
             match style.line_height.unwrap_or(crate::LineHeight::Normal) {
                 crate::LineHeight::Normal => style.font_size.unwrap_or(16.0) * 1.2,

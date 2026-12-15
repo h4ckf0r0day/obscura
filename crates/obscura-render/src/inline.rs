@@ -842,6 +842,12 @@ pub struct InlineItem {
     caret_run: Option<(NodeId, NodeId)>,
     /// Exact measurement results retained across repeated Taffy probes.
     measured: Vec<(Option<u32>, Wrap, (f32, f32))>,
+    /// For a text leaf in the flex-row inline stand-in: distance from the
+    /// border-box top to the first line baseline. The measure function reports
+    /// it as the leaf height so Taffy baseline alignment can place the glyphs
+    /// on the shared line baseline; the caller carries the descent as a bottom
+    /// margin to keep the line box tall enough.
+    baseline_ascent: Option<f32>,
 }
 
 pub(crate) struct TextMeasure<'a>(pub &'a mut TextEngine);
@@ -2080,6 +2086,7 @@ impl TextEngine {
             owner_boxes,
             boundary_events,
             relative_owner_ranges: Vec::new(),
+            baseline_ascent: None,
             caret_run: None,
             measured: Vec::new(),
         });
@@ -2130,6 +2137,28 @@ impl TextEngine {
         }
         item.measured.push((key, wrap, size));
         size
+    }
+
+    /// First-line baseline metrics for one shaped item: .
+    /// The ascent is the distance from the item top edge to the first line
+    /// alphabetic baseline, which is what Taffy baseline alignment consumes.
+    pub(crate) fn baseline_metrics(&self, idx: usize) -> Option<(f32, f32)> {
+        let item = self.items.get(idx)?;
+        let mut first_ascent = None;
+        let mut height = 0.0f32;
+        for run in item.buffer.layout_runs() {
+            if first_ascent.is_none() {
+                first_ascent = Some((run.line_y - run.line_top).max(0.0));
+            }
+            height = height.max(run.line_top + run.line_height);
+        }
+        Some((first_ascent?, height.max(item.forced_min_height)))
+    }
+
+    pub(crate) fn set_baseline_ascent(&mut self, idx: usize, ascent: f32) {
+        if let Some(item) = self.items.get_mut(idx) {
+            item.baseline_ascent = Some(ascent);
+        }
     }
 
     /// Exact max-content size for one fallback word item. Paragraph IFCs keep
@@ -2246,6 +2275,9 @@ impl TextEngine {
             self.items[idx].layout_wrap
         };
         let (width, height) = self.measure_text_with_wrap(idx, width, wrap);
+        let height = self.items[idx]
+            .baseline_ascent
+            .map_or(height, |ascent| ascent.min(height));
         taffy::Size { width, height }
     }
 
