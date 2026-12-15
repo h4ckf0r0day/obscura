@@ -738,6 +738,13 @@ pub(crate) fn used_line_height(style: &LayoutStyle) -> f32 {
     used_line_height_with_metrics(style, bundled_face_metrics(family))
 }
 
+/// The font's normal single-line height, ignoring an authored CSS
+/// `line-height`. Native text controls use it as an intrinsic height floor.
+pub(crate) fn font_normal_line_height(style: &LayoutStyle) -> f32 {
+    let family = resolve_font_family(style.font_family.as_deref());
+    normal_line_height(style.font_size.unwrap_or(16.0), bundled_face_metrics(family))
+}
+
 type ClipTextFill = (f32, Vec<([u8; 4], Option<f32>)>);
 
 /// Per-glyph flags carried through cosmic-text's metadata. The common
