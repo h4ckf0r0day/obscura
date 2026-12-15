@@ -543,11 +543,12 @@ fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
             },
             {
                 "name": "browser_markdown",
-                "description": "Extract the current page as Markdown (headings, paragraphs, lists, links, code blocks). Use this instead of browser_snapshot when you want token-dense structured content rather than plain text.",
+                "description": "Extract the current page as Markdown (headings, paragraphs, lists, links, code blocks). Excludes hidden content. Pass `selector` to extract a specific element instead of the whole page.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "max_chars": { "type": "number", "description": "Truncate to this many characters (default 4000)" }
+                        "max_chars": { "type": "number", "description": "Truncate to this many characters (default 4000)" },
+                        "selector": { "type": "string", "description": "Optional CSS selector to scope extraction (e.g. 'main', 'article')" }
                     }
                 }
             },
@@ -1417,16 +1418,30 @@ fn tool_close(state: &mut BrowserState) -> Result<String, String> {
 
 // ===== Tier 1 agent-UX additions =====
 
-/// Convert the rendered page to Markdown by running the JS-side converter
-/// already used by `obscura fetch --dump markdown`. More token-dense than
-/// browser_snapshot for content-heavy pages (article bodies, docs sites).
+/// Convert the visible rendered page (or a selector-scoped subtree) to Markdown
+/// directly from the native DOM tree using the page's accessibility visibility.
 fn tool_markdown(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let max_chars = args.get("max_chars").and_then(Value::as_u64).map(|n| n as usize)
         .unwrap_or(DEFAULT_TEXT_LIMIT);
+    let selector = args.get("selector").and_then(Value::as_str);
     let page = state.page_mut();
-    let result = evaluate_tool_script(page, obscura_browser::HTML_TO_MARKDOWN_JS)?;
-    let md = result.as_str().unwrap_or_default();
-    Ok(truncate(md, max_chars))
+    let context = accessibility_context(page);
+    let md = page.with_dom(|dom| -> Result<String, String> {
+        let root = match selector {
+            Some(sel) => dom
+                .query_selector(sel)
+                .map_err(|err| format!("Invalid selector '{sel}': {err}"))?
+                .ok_or_else(|| format!("Element not found: {sel}"))?,
+            None => dom
+                .query_selector("body")
+                .ok()
+                .flatten()
+                .or_else(|| dom.query_selector("html").ok().flatten())
+                .unwrap_or_else(|| dom.document()),
+        };
+        Ok(extract_markdown(dom, root, context.as_ref()))
+    }).unwrap_or_else(|| Ok(String::new()))?;
+    Ok(truncate(&md, max_chars))
 }
 
 /// Enumerate every `<a href>` on the page. One JSON object per line so
@@ -2148,6 +2163,308 @@ fn extract_text(dom: &obscura_dom::DomTree, node_id: obscura_dom::NodeId, contex
     }
 
     result
+}
+
+fn collapse_triple_newlines(input: &str) -> String {
+    if !input.contains("\n\n\n") {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut run = 0usize;
+    for ch in input.chars() {
+        if ch == '\n' {
+            run += 1;
+            if run <= 2 {
+                out.push('\n');
+            }
+        } else {
+            run = 0;
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_subtree_unconditionally_hidden(node: &obscura_dom::Node, tag: &str) -> bool {
+    if matches!(
+        tag,
+        "head" | "script" | "style" | "noscript" | "link" | "meta" | "template"
+    ) {
+        return true;
+    }
+    if node.get_attribute("hidden").is_some() {
+        return true;
+    }
+    if node
+        .get_attribute("aria-hidden")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    if tag == "dialog" && node.get_attribute("open").is_none() {
+        return true;
+    }
+    if tag == "input"
+        && node
+            .get_attribute("type")
+            .is_some_and(|v| v.eq_ignore_ascii_case("hidden"))
+    {
+        return true;
+    }
+    false
+}
+
+fn extract_markdown(
+    dom: &obscura_dom::DomTree,
+    root: obscura_dom::NodeId,
+    context: Option<&obscura_browser::accessibility::AccessibilityContext>,
+) -> String {
+    use obscura_dom::NodeData;
+
+    const MAX_NODES: usize = 5_000_000;
+
+    struct MdFrame {
+        node_id: obscura_dom::NodeId,
+        next_child: Option<obscura_dom::NodeId>,
+        children: String,
+        cells: Option<Vec<String>>,
+        is_element: bool,
+        parent_is_ol: bool,
+        closed_details_summary_seen: Option<bool>,
+    }
+
+    fn node_is_ol(dom: &obscura_dom::DomTree, id: obscura_dom::NodeId) -> bool {
+        dom.get_node(id).is_some_and(|n| {
+            n.as_element()
+                .is_some_and(|name| name.local.as_ref().eq_ignore_ascii_case("ol"))
+        })
+    }
+
+    fn format_frame(
+        dom: &obscura_dom::DomTree,
+        frame: MdFrame,
+        context: Option<&obscura_browser::accessibility::AccessibilityContext>,
+    ) -> (String, bool) {
+        let Some(node) = dom.get_node(frame.node_id) else {
+            return (String::new(), true);
+        };
+        if !frame.is_element {
+            return (frame.children, false);
+        }
+        let Some(qual) = node.as_element() else {
+            return (frame.children, false);
+        };
+        let tag = qual.local.as_ref().to_ascii_lowercase();
+        let node_hidden = context.is_some_and(|ctx| ctx.is_hidden(frame.node_id));
+
+        if matches!(tag.as_str(), "img" | "br" | "hr") && node_hidden {
+            return (String::new(), true);
+        }
+
+        let children = collapse_triple_newlines(&frame.children);
+        if node_hidden && children.trim().is_empty() && frame.cells.as_ref().is_none_or(Vec::is_empty) {
+            return (String::new(), true);
+        }
+
+        let formatted = match tag.as_str() {
+            "h1" => format!("\n# {}\n\n", children.trim()),
+            "h2" => format!("\n## {}\n\n", children.trim()),
+            "h3" => format!("\n### {}\n\n", children.trim()),
+            "h4" => format!("\n#### {}\n\n", children.trim()),
+            "h5" => format!("\n##### {}\n\n", children.trim()),
+            "h6" => format!("\n###### {}\n\n", children.trim()),
+            "p" => format!("\n{}\n\n", children.trim()),
+            "br" => "\n".to_string(),
+            "hr" => "\n---\n\n".to_string(),
+            "strong" | "b" => format!("**{children}**"),
+            "em" | "i" => format!("*{children}*"),
+            "code" => format!("`{children}`"),
+            "pre" => format!("\n```\n{children}\n```\n\n"),
+            "blockquote" => {
+                let quoted = children.trim().replace('\n', "\n> ");
+                format!("\n> {quoted}\n\n")
+            }
+            "a" => {
+                let href = node.get_attribute("href").unwrap_or("");
+                let trimmed = children.trim();
+                if !href.is_empty() && !trimmed.is_empty() {
+                    format!("[{trimmed}]({href})")
+                } else {
+                    children
+                }
+            }
+            "img" => {
+                let src = node.get_attribute("src").unwrap_or("");
+                let alt = node.get_attribute("alt").unwrap_or("");
+                format!("![{alt}]({src})")
+            }
+            "ul" | "ol" | "table" => format!("\n{children}\n"),
+            "li" => {
+                let bullet = if frame.parent_is_ol { "1. " } else { "- " };
+                format!("{bullet}{}\n", children.trim())
+            }
+            "tr" => {
+                let cells = frame.cells.unwrap_or_default();
+                if node_hidden && cells.iter().all(|c| c.trim().is_empty()) {
+                    return (String::new(), true);
+                }
+                let joined = cells
+                    .iter()
+                    .map(|c| c.trim())
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                format!("| {joined} |\n")
+            }
+            "div" | "section" | "article" | "main" | "aside" | "nav" | "header" | "footer"
+            | "summary" => format!("\n{children}"),
+            _ => children,
+        };
+        (formatted, false)
+    }
+
+    let Some(root_node) = dom.get_node(root) else {
+        return String::new();
+    };
+
+    let initial = match &root_node.data {
+        NodeData::Text { contents } => {
+            if context.is_some_and(|ctx| ctx.is_hidden(root)) {
+                return String::new();
+            }
+            return collapse_triple_newlines(contents).trim().to_string();
+        }
+        NodeData::Element { name, .. } => {
+            let tag = name.local.as_ref().to_ascii_lowercase();
+            if is_subtree_unconditionally_hidden(&root_node, &tag) {
+                return String::new();
+            }
+            let parent_is_ol = tag == "li" && root_node.parent.is_some_and(|p| node_is_ol(dom, p));
+            let closed_details =
+                (tag == "details" && root_node.get_attribute("open").is_none()).then_some(false);
+            MdFrame {
+                node_id: root,
+                next_child: root_node.first_child,
+                children: String::new(),
+                cells: (tag == "tr").then(Vec::new),
+                is_element: true,
+                parent_is_ol,
+                closed_details_summary_seen: closed_details,
+            }
+        }
+        NodeData::Document => MdFrame {
+            node_id: root,
+            next_child: root_node.first_child,
+            children: String::new(),
+            cells: None,
+            is_element: false,
+            parent_is_ol: false,
+            closed_details_summary_seen: None,
+        },
+        _ => return String::new(),
+    };
+
+    let mut stack = vec![initial];
+    let mut visited = 1usize;
+
+    while let Some(frame) = stack.last_mut() {
+        if let Some(child_id) = frame.next_child {
+            let Some(child_node) = dom.get_node(child_id) else {
+                frame.next_child = None;
+                continue;
+            };
+            frame.next_child = child_node.next_sibling;
+
+            visited += 1;
+            if visited > MAX_NODES {
+                break;
+            }
+
+            if let Some(summary_seen) = frame.closed_details_summary_seen.as_mut() {
+                let is_first_summary = !*summary_seen
+                    && child_node
+                        .as_element()
+                        .is_some_and(|n| n.local.as_ref().eq_ignore_ascii_case("summary"));
+                if is_first_summary {
+                    *summary_seen = true;
+                } else {
+                    continue;
+                }
+            }
+
+            match &child_node.data {
+                NodeData::Text { contents } => {
+                    if frame.cells.is_none() && context.is_none_or(|ctx| !ctx.is_hidden(child_id)) {
+                        frame.children.push_str(contents);
+                    }
+                }
+                NodeData::Element { name, .. } => {
+                    let tag = name.local.as_ref().to_ascii_lowercase();
+                    if is_subtree_unconditionally_hidden(&child_node, &tag) {
+                        continue;
+                    }
+                    let parent_is_ol = tag == "li" && node_is_ol(dom, frame.node_id);
+                    let closed_details = (tag == "details"
+                        && child_node.get_attribute("open").is_none())
+                    .then_some(false);
+                    stack.push(MdFrame {
+                        node_id: child_id,
+                        next_child: child_node.first_child,
+                        children: String::new(),
+                        cells: (tag == "tr").then(Vec::new),
+                        is_element: true,
+                        parent_is_ol,
+                        closed_details_summary_seen: closed_details,
+                    });
+                }
+                NodeData::Document => {
+                    stack.push(MdFrame {
+                        node_id: child_id,
+                        next_child: child_node.first_child,
+                        children: String::new(),
+                        cells: None,
+                        is_element: false,
+                        parent_is_ol: false,
+                        closed_details_summary_seen: None,
+                    });
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        let finished = stack.pop().unwrap();
+        let child_is_element = finished.is_element;
+        let (out, was_hidden_empty) = format_frame(dom, finished, context);
+        if let Some(parent) = stack.last_mut() {
+            if let Some(ref mut cells) = parent.cells {
+                if child_is_element && !was_hidden_empty {
+                    cells.push(out);
+                }
+            } else {
+                parent.children.push_str(&out);
+            }
+        } else {
+            return collapse_triple_newlines(&out).trim().to_string();
+        }
+    }
+
+    while let Some(finished) = stack.pop() {
+        let child_is_element = finished.is_element;
+        let (out, was_hidden_empty) = format_frame(dom, finished, context);
+        if let Some(parent) = stack.last_mut() {
+            if let Some(ref mut cells) = parent.cells {
+                if child_is_element && !was_hidden_empty {
+                    cells.push(out);
+                }
+            } else {
+                parent.children.push_str(&out);
+            }
+        } else {
+            return collapse_triple_newlines(&out).trim().to_string();
+        }
+    }
+
+    String::new()
 }
 
 // ===== Tier 3 agent-UX additions =====
@@ -3801,5 +4118,76 @@ mod tests {
             actual,
             json!(r#"{"domChecked":true,"checkedCommitted":true,"checkTrusted":true,"selValue":"b","selectTrusted":true}"#),
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn browser_markdown_excludes_hidden_content_and_scopes_to_selector() {
+        let mut state = BrowserState::new(None, None, false);
+        let html = concat!(
+            "data:text/html,",
+            "<header><nav><a href='/home'>Home</a>",
+            "<div hidden><a href='/secret'>Hidden Dropdown</a><h2>Sorry, something went wrong.</h2></div>",
+            "</nav></header>",
+            "<main id='content'>",
+            "<h1>Release v5</h1>",
+            "<p>Visible <strong>notes</strong>.</p>",
+            "<div aria-hidden='true'>Decorative Noise</div>",
+            "<template><p>Template Fallback</p></template>",
+            "<dialog><p>Closed Modal</p></dialog>",
+            "<details><summary>Assets</summary><p>Collapsed Asset List</p></details>",
+            "<details open><summary>Changelog</summary><p>Expanded Entry</p></details>",
+            "<div style='display:none'><h2>Uh oh! There was an error while loading.</h2></div>",
+            "</main>",
+            "<footer><p>Footer links</p></footer>"
+        );
+        state.page_mut().navigate(html).await.unwrap();
+
+        let full = dispatch(
+            "tools/call",
+            json!(1),
+            &json!({"name": "browser_markdown", "arguments": {}}),
+            &mut state,
+        )
+        .await;
+        let full_md = full.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(full_md.contains("# Release v5"), "{full_md}");
+        assert!(full_md.contains("Visible **notes**."), "{full_md}");
+        assert!(full_md.contains("Assets"), "{full_md}");
+        assert!(full_md.contains("Expanded Entry"), "{full_md}");
+        assert!(!full_md.contains("Hidden Dropdown"), "{full_md}");
+        assert!(!full_md.contains("Sorry, something went wrong"), "{full_md}");
+        assert!(!full_md.contains("Decorative Noise"), "{full_md}");
+        assert!(!full_md.contains("Template Fallback"), "{full_md}");
+        assert!(!full_md.contains("Closed Modal"), "{full_md}");
+        assert!(!full_md.contains("Collapsed Asset List"), "{full_md}");
+        #[cfg(feature = "render")]
+        assert!(!full_md.contains("There was an error while loading"), "{full_md}");
+
+        let scoped = dispatch(
+            "tools/call",
+            json!(2),
+            &json!({"name": "browser_markdown", "arguments": {"selector": "main#content"}}),
+            &mut state,
+        )
+        .await;
+        let scoped_md = scoped.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(scoped_md.contains("# Release v5"), "{scoped_md}");
+        assert!(!scoped_md.contains("Home"), "selector scope must omit header nav: {scoped_md}");
+        assert!(!scoped_md.contains("Footer links"), "selector scope must omit footer: {scoped_md}");
+
+        let missing = dispatch(
+            "tools/call",
+            json!(3),
+            &json!({"name": "browser_markdown", "arguments": {"selector": "#does-not-exist"}}),
+            &mut state,
+        )
+        .await;
+        assert_eq!(missing.result.unwrap()["isError"], json!(true));
     }
 }
