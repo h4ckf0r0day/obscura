@@ -17941,6 +17941,33 @@ function _canvasPathSpans(shape, row, left, right) {
   }
   return spans;
 }
+// CSS <number>, deliberately narrower than JavaScript's numeric literals so
+// 0x/0b/0o forms stay invalid where a color component is expected.
+const _CSS_NUMBER = /^[+\-]?(?:\d+\.?\d*|\.\d+)(?:e[+\-]?\d+)?$/i;
+const _CSS_PERCENTAGE = /^([+\-]?(?:\d+\.?\d*|\.\d+)(?:e[+\-]?\d+)?)%$/i;
+const _canvasHue = value => {
+  const m = value.match(/^([+\-]?(?:\d+\.?\d*|\.\d+)(?:e[+\-]?\d+)?)(deg|grad|rad|turn)?$/i);
+  if (!m) return NaN;
+  const n = +m[1];
+  switch ((m[2] || 'deg').toLowerCase()) {
+    case 'grad': return n * 0.9;
+    case 'rad': return n * 180 / Math.PI;
+    case 'turn': return n * 360;
+    default: return n;
+  }
+};
+const _canvasHslToRgba = (h, s, l, a) => {
+  h = ((h % 360) + 360) % 360;
+  s = Math.min(100, Math.max(0, s)) / 100;
+  l = Math.min(100, Math.max(0, l)) / 100;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs((h / 60) % 2 - 1));
+  const m = l - c / 2;
+  const [r, g, b] = h < 60 ? [c, x, 0] : h < 120 ? [x, c, 0] : h < 180 ? [0, c, x]
+    : h < 240 ? [0, x, c] : h < 300 ? [x, 0, c] : [c, 0, x];
+  return [Math.round((r + m) * 255), Math.round((g + m) * 255),
+    Math.round((b + m) * 255), Math.round(a * 255)];
+};
 function _canvasIntersectSpans(a, b) {
   const result = [];
   for (let i = 0, j = 0; i < a.length && j < b.length;) {
@@ -18027,6 +18054,33 @@ class _Canvas2D {
         rgba[i] = Math.round(Math.min(255, Math.max(0, number)));
       }
       return rgba;
+    }
+    const hsl = css.match(/^\s*hsla?\(\s*(.*?)\s*\)\s*$/i);
+    if (hsl) {
+      let body = hsl[1], alphaText;
+      const slash = body.indexOf('/');
+      if (slash >= 0) {
+        alphaText = body.slice(slash + 1).trim();
+        body = body.slice(0, slash).trim();
+      }
+      const commaForm = body.includes(',');
+      const parts = (commaForm ? body.split(',') : body.split(/\s+/)).map(part => part.trim());
+      if (alphaText === undefined && commaForm && parts.length === 4) alphaText = parts.pop();
+      if (parts.length === 3) {
+        const hue = _canvasHue(parts[0]);
+        const saturation = _CSS_PERCENTAGE.test(parts[1]) ? +parts[1].slice(0, -1) : NaN;
+        const lightness = _CSS_PERCENTAGE.test(parts[2]) ? +parts[2].slice(0, -1) : NaN;
+        let alpha = 1;
+        if (alphaText !== undefined) {
+          alpha = alphaText.endsWith('%')
+            ? (_CSS_PERCENTAGE.test(alphaText) ? +alphaText.slice(0, -1) / 100 : NaN)
+            : (_CSS_NUMBER.test(alphaText) ? +alphaText : NaN);
+          alpha = Math.min(1, Math.max(0, alpha));
+        }
+        if (hue === hue && saturation === saturation && lightness === lightness && alpha === alpha) {
+          return _canvasHslToRgba(hue, saturation, lightness, alpha);
+        }
+      }
     }
     const named = {red:[255,0,0,255],green:[0,128,0,255],blue:[0,0,255,255],white:[255,255,255,255],black:[0,0,0,255],yellow:[255,255,0,255],orange:[255,165,0,255],gray:[128,128,128,255],transparent:[0,0,0,0]};
     return named[css] || [0,0,0,255];
