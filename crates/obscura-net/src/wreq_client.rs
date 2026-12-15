@@ -195,8 +195,6 @@ pub struct StealthHttpClient {
     allow_private_network: bool,
     /// When set, wins over `OBSCURA_ALLOW_PRIVATE_NETWORK` for this client.
     private_network_override: Option<bool>,
-    /// Extra trust anchors added to the bundled roots when the client is built.
-    root_certificates: Vec<RootCertificate>,
     /// Lets `fetch_file_url` read local files. Off by default.
     pub allow_file_access: bool,
     pub block_trackers: bool,
@@ -274,7 +272,6 @@ impl StealthHttpClient {
             ),
             allow_private_network,
             private_network_override,
-            root_certificates,
             allow_file_access: false,
             block_trackers: tracker_blocking_enabled(
                 std::env::var("OBSCURA_BLOCK_TRACKERS").ok().as_deref(),
@@ -1192,7 +1189,6 @@ mod tests {
             client: Ok(wreq::Client::builder().no_proxy().build().unwrap()),
             allow_private_network: true,
             private_network_override: None,
-            root_certificates: Vec::new(),
             allow_file_access: false,
             block_trackers: true,
             cookie_jar: Arc::new(CookieJar::new()),
