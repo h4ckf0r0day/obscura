@@ -2968,6 +2968,26 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
         .to_string(),
     );
     out.insert("color", css_color(style.color.unwrap_or([0, 0, 0, 255])));
+    out.insert(
+        "box-shadow",
+        style.box_shadow.map_or_else(
+            || "none".to_string(),
+            |shadow| {
+                let mut value = format!(
+                    "{} {} {} {} {}",
+                    css_color(shadow.color),
+                    css_px(shadow.offset_x),
+                    css_px(shadow.offset_y),
+                    css_px(shadow.blur),
+                    css_px(shadow.spread)
+                );
+                if shadow.inset {
+                    value.push_str(" inset");
+                }
+                value
+            },
+        ),
+    );
     out
 }
 
@@ -18751,6 +18771,33 @@ mod tests {
         assert_eq!(computed("right")["clear"], "both");
         assert_eq!(computed("plain")["float"], "none");
         assert_eq!(computed("plain")["clear"], "none");
+    }
+
+    #[test]
+    fn computed_style_exposes_box_shadow() {
+        // Computed style reports the cascade result, including parsed inset
+        // values that paint_box_shadow deliberately skips. Feature queries
+        // remain conservative for those (see supports_reports_painted_box_shadow_values).
+        let tree = parse_html(
+            r#"<style>#shadow{box-shadow:2px 3px 4px 5px rgb(10, 20, 30)}
+                 #inset{box-shadow:inset 0 0 0 1px #ccc}</style>
+               <div id="shadow"></div><div id="inset"></div><div id="plain"></div>"#,
+        );
+        let mut resources = RenderResourceCache::default();
+        let prepared =
+            prepare_dom(&tree, (320.0, 200.0), None, &mut resources).expect("prepared render");
+        let computed = |id| {
+            prepared
+                .computed_style(tree.get_element_by_id(id).unwrap())
+                .expect("computed style")
+        };
+
+        assert_eq!(
+            computed("shadow")["box-shadow"],
+            "rgb(10, 20, 30) 2px 3px 4px 5px"
+        );
+        assert_eq!(computed("inset")["box-shadow"], "rgb(204, 204, 204) 0px 0px 0px 1px inset");
+        assert_eq!(computed("plain")["box-shadow"], "none");
     }
 
     /// `vertical-align`, `text-transform`, `list-style-type`, `border-collapse`

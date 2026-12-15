@@ -3174,10 +3174,54 @@ fn supports_conservative_known_value(name: &str, value: &str) -> bool {
             .split_whitespace()
             .any(|token| list_style_keyword(token).is_some()),
         "animation" | "animation-name" => !value.trim().is_empty(),
-        "background" | "font" | "grid-template" | "grid" | "box-shadow" | "-webkit-box-shadow"
-        | "fill" | "stroke" | "stroke-width" | "letter-spacing" | "will-change" => false,
+        "box-shadow" | "-webkit-box-shadow" => supports_box_shadow_value(value),
+        "background" | "font" | "grid-template" | "grid" | "fill" | "stroke" | "stroke-width"
+        | "letter-spacing" | "will-change" => false,
         _ => false,
     }
+}
+
+/// Advertise only the box-shadow value subsets the renderer actually paints:
+/// outset, single layer, no unknown tokens. `inset` is parsed into the style
+/// but `paint_box_shadow` explicitly skips it, so it is not advertised.
+fn supports_box_shadow_value(value: &str) -> bool {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("none") {
+        return true;
+    }
+    // Only one layer is modeled; later layers would be silently dropped.
+    if split_top_level(value, ',').len() > 1 {
+        return false;
+    }
+    let mut lengths: Vec<f32> = Vec::new();
+    let mut colors = 0usize;
+    for token in split_ws_paren(value) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if token.eq_ignore_ascii_case("inset") {
+            return false;
+        }
+        if lengths.len() < 4 {
+            if let Some(px) = px_value(token) {
+                lengths.push(px);
+                continue;
+            }
+        }
+        if token.eq_ignore_ascii_case("currentcolor")
+            || parse_color_for_scheme(token, false).is_some()
+        {
+            colors += 1;
+            continue;
+        }
+        return false;
+    }
+    if !(2..=4).contains(&lengths.len()) || colors > 1 {
+        return false;
+    }
+    // Blur and spread are distances; negative values are invalid CSS.
+    !lengths.iter().skip(2).any(|length| *length < 0.0)
 }
 
 fn supports_flex_value(value: &str) -> bool {
@@ -9046,6 +9090,34 @@ mod tests {
         assert!(!supports_declaration("display", "grid;"));
         assert!(!supports_declaration("color", "red !important"));
         assert!(!supports_declaration("display", "banana"));
+    }
+
+    #[test]
+    fn supports_reports_painted_box_shadow_values() {
+        for value in [
+            "none",
+            "0 0 2px #000",
+            "2px 3px 4px 5px rgba(0, 0, 0, .25)",
+            "0 0 2px currentColor",
+        ] {
+            assert!(supports_declaration("box-shadow", value), "{value}");
+            assert!(supports_declaration("-webkit-box-shadow", value), "{value}");
+        }
+        // inset is parsed but skipped by paint_box_shadow; junk tokens,
+        // negative blur, and extra layers must not be advertised either.
+        for value in [
+            "",
+            "banana",
+            "banana 0 0",
+            "0 0 2px #000 junk",
+            "0 0 -2px 0 red",
+            "inset 0 0 0 1px #ccc",
+            "0 0 2px black inset",
+            "0 0 2px #000, 0 0 4px #fff",
+            "blur(2px)",
+        ] {
+            assert!(!supports_declaration("box-shadow", value), "{value}");
+        }
     }
 
     #[test]
