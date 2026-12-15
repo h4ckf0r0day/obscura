@@ -4961,6 +4961,7 @@ impl ObscuraJsRuntime {
             r#"(function(v) {{
                 var t = typeof v;
                 var st = null, cn = '', desc = '';
+                var ccn = (v && v.constructor && v.constructor.name) || '';
                 if (v === null) {{ t = 'object'; st = 'null'; }}
                 else if (v === undefined) {{ t = 'undefined'; }}
                 else if (Array.isArray(v)) {{
@@ -4984,8 +4985,17 @@ impl ObscuraJsRuntime {
                     desc = (typeof v.stack === 'string' && v.stack) ? v.stack
                          : (cn + (v.message ? ': ' + v.message : ''));
                 }}
+                else if (t === 'object' &&
+                    (ccn === 'NodeList' || ccn === 'HTMLCollection' ||
+                     ccn === 'DOMTokenList' || ccn === 'HTMLAllCollection') &&
+                    (v.length | 0) === v.length) {{
+                    // Chrome gives these DOM collections the array subtype.
+                    // go-rod gates element listing on it (#1539).
+                    st = 'array'; cn = ccn;
+                    desc = ccn + '(' + v.length + ')';
+                }}
                 else if (t === 'object') {{
-                    cn = (v.constructor && v.constructor.name) || 'Object';
+                    cn = ccn || 'Object';
                     desc = cn;
                 }}
                 else {{ desc = String(v); }}
@@ -22915,6 +22925,28 @@ mod tests {
         let result = rt.evaluate_for_cdp("document", false, false).await.unwrap();
         assert_eq!(result.subtype.as_deref(), Some("node"));
         assert_eq!(result.class_name, "HTMLDocument");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_evaluate_for_cdp_describes_dom_collections_as_arrays() {
+        let mut rt = setup_runtime(
+            "<html><body><a href=\"/f\">one</a><a href=\"/g\">two</a></body></html>",
+        );
+        let node_list = rt
+            .evaluate_for_cdp("document.querySelectorAll('a')", false, false)
+            .await
+            .unwrap();
+        assert_eq!(node_list.subtype.as_deref(), Some("array"));
+        assert_eq!(node_list.class_name, "NodeList");
+        assert_eq!(node_list.description, "NodeList(2)");
+        assert!(node_list.object_id.is_some());
+
+        let tokens = rt
+            .evaluate_for_cdp("document.body.classList", false, false)
+            .await
+            .unwrap();
+        assert_eq!(tokens.subtype.as_deref(), Some("array"));
+        assert_eq!(tokens.class_name, "DOMTokenList");
     }
 
     #[tokio::test(flavor = "current_thread")]

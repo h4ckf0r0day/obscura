@@ -957,6 +957,11 @@ const _consoleRemoteObject = (value) => {
   } else if (type === "object" && typeof value._nid === "number") {
     remote.subtype = "node";
     remote.description = value.tagName ? value.tagName.toLowerCase() : (value.nodeName || "node");
+  } else if (type === "object" && value &&
+      (className === "NodeList" || className === "HTMLCollection" ||
+       className === "DOMTokenList" || className === "HTMLAllCollection")) {
+    remote.subtype = "array";
+    remote.description = className + "(" + value.length + ")";
   }
   remote.objectId = _consoleObjectId(value);
   return remote;
