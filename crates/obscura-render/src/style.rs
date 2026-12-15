@@ -1023,6 +1023,7 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         }
         "height" | "block-size" => {
             style.height = dimension_value(value);
+            style.height_fit_content = value.trim().eq_ignore_ascii_case("fit-content");
             style.size_expressions[1] = deferred_length_expression(value);
             style.height_set = true;
         }
@@ -3025,9 +3026,9 @@ fn supports_conservative_known_value(name: &str, value: &str) -> bool {
             && tokens.iter().all(|token| dimension(token, auto))
     };
     match name {
-        "width" | "inline-size" => lower == "fit-content" || dimension(value, true),
+        "width" | "inline-size" | "height" | "block-size" => lower == "fit-content" || dimension(value, true),
         "word-spacing" => lower == "normal" || parse_word_spacing_length(value).is_some(),
-        "height" | "block-size" | "min-width" | "min-inline-size" | "min-height"
+        "min-width" | "min-inline-size" | "min-height"
         | "min-block-size" | "max-width" | "max-inline-size" | "max-height" | "max-block-size"
         => dimension(value, true),
         "flex-basis" => parse_flex_basis(value).is_some(),

@@ -5756,3 +5756,17 @@ fn a_functional_zero_basis_preserves_intrinsic_column_content() {
         assert_eq!(rect.height, 100.0, "{basis}: {rect:?}");
     }
 }
+
+#[test]
+fn fit_content_height_caps_an_inset_stretched_absolute_box() {
+    let tree = parse_html(r#"<div id="t" style="position:absolute;inset:0;margin:auto;width:fit-content;height:fit-content"><div style="width:50px;height:40px"></div></div>"#);
+    let layout = layout_dom(&tree, (800.0, 600.0));
+    let rect = layout.rects[&tree.get_element_by_id("t").unwrap()];
+    assert_eq!((rect.width, rect.height), (50.0, 40.0));
+    assert_eq!((rect.x, rect.y), (375.0, 280.0));
+
+    let tree = parse_html(r#"<div id="t" style="position:absolute;top:0;bottom:0;width:fit-content;height:fit-content"><div style="width:50px;height:40px"></div></div>"#);
+    let layout = layout_dom(&tree, (800.0, 600.0));
+    let rect = layout.rects[&tree.get_element_by_id("t").unwrap()];
+    assert_eq!((rect.width, rect.height), (50.0, 40.0));
+}
