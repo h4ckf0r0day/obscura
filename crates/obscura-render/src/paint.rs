@@ -78,6 +78,7 @@ impl RenderResourceLoader for HttpResourceLoader {
 enum CachedResource {
     Bytes {
         bytes: Arc<[u8]>,
+        font_response: bool,
         decoded_font: Option<Arc<Vec<u8>>>,
         intrinsic: std::sync::OnceLock<Option<crate::ReplacedIntrinsic>>,
         static_raster: std::sync::OnceLock<bool>,
@@ -630,6 +631,39 @@ impl RenderResourceCache {
         self.insert_bytes(url, bytes);
     }
 
+    /// Remember that these bytes passed the owning document's font transport policy.
+    pub fn seed_font_shared(&mut self, url: String, bytes: Arc<[u8]>) {
+        let key = network_resource_url(&url);
+        self.seed_shared(url, bytes);
+        if let Some(CachedResource::Bytes { font_response, .. }) = self.entries.get_mut(&key) {
+            *font_response = true;
+        }
+    }
+
+    /// Ordered, supported alternatives for FontFace.load(). A local candidate
+    /// has already matched an embedded full or PostScript name.
+    pub fn explicit_font_sources(source: &str, base: Option<&str>) -> Vec<ExplicitFontSource> {
+        resolved_font_sources(source, base).into_iter().map(|source| match source {
+            FontSource::Local(_) => ExplicitFontSource::Local,
+            FontSource::Url(url) => ExplicitFontSource::Url(url),
+        }).collect()
+    }
+
+    /// Only font-transport bytes can satisfy FontFace.load(), even if an image
+    /// request with different CORS or credentials already fetched the same URL.
+    pub fn explicit_font_status(&mut self, url: &str) -> Option<bool> {
+        if !url.starts_with("data:") {
+            if self.stopped.contains(url) { return Some(false); }
+            match self.entries.get(url) {
+                Some(CachedResource::Bytes { font_response: true, .. }) => {}
+                // An image failure at this URL may have used different credentials.
+                // An explicit waiter observes its own failed transport attempt.
+                _ => return None,
+            }
+        }
+        Some(fetch_and_decode_font(url, None, self).is_some())
+    }
+
     /// Keep a canceled request stopped until this document's cache is replaced.
     pub fn stop_resource(&mut self, url: &str, profile: Option<ImageRequestProfile>) {
         let key = match profile {
@@ -958,6 +992,7 @@ impl RenderResourceCache {
         self.order.push_back(url.clone());
         self.entries.insert(url, CachedResource::Bytes {
             bytes,
+            font_response: false,
             decoded_font: None,
             intrinsic: std::sync::OnceLock::new(),
             static_raster: std::sync::OnceLock::new(),
@@ -8079,8 +8114,20 @@ fn resolve_resource_url(src: &str, base_url: Option<&str>) -> Option<String> {
 
 const MAX_WEB_FONTS: usize = 16;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExplicitFontSource {
+    Local,
+    Url(String),
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum FontSource {
+    Local(crate::inline::BundledFont),
+    Url(String),
+}
+
 struct FontRule {
-    sources: Vec<(String, String)>,
+    sources: Vec<FontSource>,
     family: Option<String>,
     weight: Option<(u16, u16)>,
     italic: Option<bool>,
@@ -8113,14 +8160,8 @@ fn collect_font_sources(
             if !font_face_covers_ascii(face) {
                 continue;
             }
-            let sources: Vec<_> = font_face_urls(face)
-                .into_iter()
-                .filter(|src| font_source_may_be_supported(src))
-                .map(|src| {
-                    let resolved = font_resource_key(&src, sheet_base);
-                    (resolved.clone(), resolved)
-                })
-                .collect();
+            let Some(src) = font_face_declaration(face, "src") else { continue };
+            let sources = resolved_font_sources(src, sheet_base);
             if sources.is_empty() {
                 continue;
             }
@@ -8199,11 +8240,7 @@ fn collect_font_sources(
         if !font_face_covers_ascii(&descriptor_block) {
             continue;
         }
-        let sources: Vec<_> = font_face_urls(&descriptor_block)
-            .into_iter()
-            .filter(|src| font_source_may_be_supported(src))
-            .map(|src| (font_resource_key(&src, base_url), src))
-            .collect();
+        let sources = resolved_font_sources(&face.source, base_url);
         if sources.is_empty() {
             continue;
         }
@@ -8260,7 +8297,8 @@ fn load_font_sources(
         rule.family.as_ref().is_some_and(|family| used.contains(&family.to_ascii_lowercase()))
     });
     for src in sources.preloads.iter().take(MAX_WEB_FONTS) {
-        let key = font_resource_key(src, base_url);
+        let Some(resolved) = resolve_resource_url(src, base_url) else { continue };
+        let key = network_resource_url(&resolved);
         if !seen.insert(key.clone()) {
             continue;
         }
@@ -8268,7 +8306,7 @@ fn load_font_sources(
             let metadata = rules.iter().find(|rule| {
                 rule.sources
                     .iter()
-                    .any(|(source_key, _)| *source_key == key)
+                    .any(|source| matches!(source, FontSource::Url(url) if url == &key))
             });
             fonts.push(crate::inline::WebFont {
                 data: decoded,
@@ -8286,11 +8324,15 @@ fn load_font_sources(
         if fonts.len() >= MAX_WEB_FONTS {
             break;
         }
-        for (key, src) in &rule.sources {
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-            if let Some(decoded) = fetch_and_decode_font(src, base_url, cache) {
+        for source in &rule.sources {
+            let decoded = match source {
+                FontSource::Local(font) => Some(font.data()),
+                FontSource::Url(url) => {
+                    if !seen.insert(url.clone()) { continue; }
+                    fetch_and_decode_font(url, None, cache)
+                }
+            };
+            if let Some(decoded) = decoded {
                 fonts.push(crate::inline::WebFont {
                     data: decoded,
                     family: rule.family.clone(),
@@ -8336,18 +8378,6 @@ fn font_base_url(document_base: Option<&str>, href: &str) -> String {
         .unwrap_or_else(|| href.to_string())
 }
 
-fn font_resource_key(src: &str, base_url: Option<&str>) -> String {
-    url::Url::parse(src)
-        .ok()
-        .or_else(|| {
-            base_url
-                .and_then(|base| url::Url::parse(base).ok())
-                .and_then(|base| base.join(src).ok())
-        })
-        .map(|url| url.to_string())
-        .unwrap_or_else(|| src.to_string())
-}
-
 fn fetch_and_decode_font(
     src: &str,
     base_url: Option<&str>,
@@ -8384,6 +8414,7 @@ fn fetch_and_decode_font(
         _ => None,
     }?;
     if decoded.len() > 32 * 1024 * 1024 { return None; }
+    cosmic_text::ttf_parser::Face::parse(&decoded, 0).ok()?;
     if let Some(slot) = cached {
         if decoded.len() <= cache.max_bytes.saturating_sub(cache.retained_bytes) {
             cache.retained_bytes += decoded.len();
@@ -8529,29 +8560,52 @@ fn font_face_covers_ascii(face: &str) -> bool {
     })
 }
 
-fn font_face_urls(face: &str) -> Vec<String> {
-    let Some(src) = font_face_declaration(face, "src") else {
-        return Vec::new();
-    };
-    let lower = src.to_ascii_lowercase();
-    let mut out = Vec::new();
-    let mut cursor = 0;
-    while let Some(relative) = lower[cursor..].find("url(") {
-        let start = cursor + relative + 4;
-        let Some(end_relative) = src[start..].find(')') else {
-            break;
-        };
-        let end = start + end_relative;
-        let value = src[start..end]
-            .trim()
-            .trim_matches(|ch| ch == '"' || ch == '\'')
-            .trim();
-        if !value.is_empty() {
-            out.push(value.to_string());
-        }
-        cursor = end + 1;
+fn parse_font_source(item: &str) -> Option<FontSource> {
+    let mut input = cssparser::ParserInput::new(item);
+    let mut parser = cssparser::Parser::new(&mut input);
+    if let Ok(url) = parser.try_parse(|p| p.expect_url()) {
+        return (!url.is_empty()).then(|| FontSource::Url(url.to_string()));
     }
-    out
+    parser.expect_function_matching("local").ok()?;
+    let name = parser.parse_nested_block::<_, _, ()>(|p| {
+        if let Ok(name) = p.try_parse(|p| p.expect_string_cloned()) { return Ok(name.to_string()); }
+        let mut name = p.expect_ident_cloned()?.to_string();
+        while !p.is_exhausted() {
+            name.push(' ');
+            name.push_str(p.expect_ident()?);
+        }
+        Ok(name)
+    }).ok()?;
+    crate::inline::BundledFont::named(&name).map(FontSource::Local)
+}
+
+fn resolved_font_sources(src: &str, base: Option<&str>) -> Vec<FontSource> {
+    let mut sources = Vec::new();
+    for source in split_css_top_level(src, ',').into_iter().filter_map(parse_font_source) {
+        match source {
+            FontSource::Url(url) => {
+                if font_source_may_be_supported(&url) {
+                    if let Some(resolved) = resolve_resource_url(&url, base) {
+                        sources.push(FontSource::Url(network_resource_url(&resolved)));
+                    }
+                }
+            }
+            FontSource::Local(_) => {
+                sources.push(source);
+                break;
+            }
+        }
+    }
+    sources
+}
+
+#[cfg(test)]
+fn font_face_urls(face: &str) -> Vec<String> {
+    split_css_top_level(font_face_declaration(face, "src").unwrap_or(""), ',').into_iter()
+        .filter_map(parse_font_source).filter_map(|source| match source {
+            FontSource::Url(url) => Some(url),
+            FontSource::Local(_) => None,
+        }).collect()
 }
 
 fn split_css_top_level(value: &str, separator: char) -> Vec<&str> {
@@ -19363,6 +19417,49 @@ mod tests {
             ],
             "CSS keeps the final duplicate @font-face descriptor"
         );
+    }
+
+    #[test]
+    fn local_font_sources_preserve_css_order_and_shape_aliases() {
+        let base = Some("https://example.test/page");
+        let url = "https://example.test/fixture.ttf";
+        for (source, first, expect_request, expect_mono) in [
+            ("local('Liberation Mono'), url(fixture.ttf)", ExplicitFontSource::Local, false, true),
+            ("local(not-a-bundled-font), url(fixture.ttf), local(Liberation Mono)", ExplicitFontSource::Url(url.into()), true, false),
+            ("url(corrupt.ttf), local(LiberationMono), url(fixture.ttf)", ExplicitFontSource::Url("https://example.test/corrupt.ttf".into()), true, true),
+        ] {
+            let candidates = RenderResourceCache::explicit_font_sources(source, base);
+            assert_eq!(candidates.first(), Some(&first));
+            let tree = parse_html(&format!(r#"<style>
+                @font-face {{ font-family: Alias; src: {source} }}
+                span {{ display:inline-block; width:max-content; white-space:nowrap; font-size:40px }}
+                </style><span id=used style="font-family:Alias">WWWWiiii</span>
+                <span id=mono style="font-family:monospace">WWWWiiii</span>
+                <span id=serif style="font-family:serif">WWWWiiii</span>"#));
+            let mut resources = RenderResourceCache::with_loader(move |request: &str| {
+                match request {
+                    "https://example.test/fixture.ttf" => Some(SERIF_FONT_BYTES.to_vec()),
+                    "https://example.test/corrupt.ttf" => Some(b"OTTOinvalid".to_vec()),
+                    _ => panic!("unexpected font request: {request}"),
+                }
+            });
+            let prepared = prepare_dom(&tree, (600.0, 120.0), base, &mut resources).unwrap();
+            let width = |id| prepared.document_rect(tree.get_element_by_id(id).unwrap()).unwrap().width;
+            assert_ne!(width("mono"), width("serif"));
+            assert_eq!(width("used"), width(if expect_mono { "mono" } else { "serif" }), "{source}");
+            assert_eq!(resources.retained_entry_count(), usize::from(expect_request), "{source}");
+        }
+    }
+
+    #[test]
+    fn local_font_lookup_requires_an_embedded_full_or_postscript_name() {
+        for name in ["Liberation Serif Bold", "liberationserif-bold"] {
+            let candidates = RenderResourceCache::explicit_font_sources(&format!("local('{name}')"), None);
+            assert_eq!(candidates, vec![ExplicitFontSource::Local]);
+        }
+        for name in ["Arial", "system-ui", "Unknown Liberation Serif Bold"] {
+            assert!(RenderResourceCache::explicit_font_sources(&format!("local('{name}')"), None).is_empty());
+        }
     }
 
     #[test]

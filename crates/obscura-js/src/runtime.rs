@@ -1460,6 +1460,7 @@ impl ObscuraJsRuntime {
             // finishing (abort is not a join) delivers into a dropped
             // receiver, never into this document's results.
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            gs.render_resource_notify.notify_waiters();
             gs.render_resource_tx = tx;
             gs.render_resource_rx = rx;
             gs.stylesheet_cache = obscura_render::StylesheetCache::default();
@@ -2368,16 +2369,15 @@ impl ObscuraJsRuntime {
     /// retained layout/scroll.
     #[cfg(feature = "render")]
     pub fn seed_render_resource(&mut self, url: String, bytes: Option<Vec<u8>>) {
-        self.seed_shared_render_resource(url, bytes.map(std::sync::Arc::from));
+        Self::seed_shared_render_resource(&mut self.state.borrow_mut(), url, bytes.map(std::sync::Arc::from));
     }
 
     #[cfg(feature = "render")]
-    fn seed_shared_render_resource(&mut self, url: String, bytes: Option<std::sync::Arc<[u8]>>) {
-        let mut state = self.state.borrow_mut();
+    fn seed_shared_render_resource(state: &mut ObscuraState, url: String, bytes: Option<std::sync::Arc<[u8]>>) {
         match bytes {
             Some(bytes) => {
                 state.render_resources.seed_shared(url, bytes);
-                crate::ops::invalidate_render_resource_geometry(&mut state);
+                crate::ops::invalidate_render_resource_geometry(state);
             }
             None => state.render_resources.seed_missing(url),
         }
@@ -2401,15 +2401,14 @@ impl ObscuraJsRuntime {
         bytes: Option<std::sync::Arc<[u8]>>,
     ) {
         let generation = self.state.borrow().render_resources.html_image_request_generation(&url, profile);
-        self.seed_shared_render_image_resource_for_request(url, profile, bytes, generation);
+        Self::seed_shared_render_image_resource_for_request(&mut self.state.borrow_mut(), url, profile, bytes, generation);
     }
 
     #[cfg(feature = "render")]
     fn seed_shared_render_image_resource_for_request(
-        &mut self, url: String, profile: crate::ops::ImageRequestProfile,
+        state: &mut ObscuraState, url: String, profile: crate::ops::ImageRequestProfile,
         bytes: Option<std::sync::Arc<[u8]>>, generation: Option<u64>,
     ) {
-        let mut state = self.state.borrow_mut();
         match bytes {
             Some(bytes) if obscura_render::image_intrinsic_dimensions(&bytes).is_some() => {
                 let needs_geometry = match (&state.prepared_render, &state.dom) {
@@ -2423,7 +2422,7 @@ impl ObscuraJsRuntime {
                     .seed_image_shared_for_request(url, profile, bytes, generation);
                 state.activity_generation = state.activity_generation.wrapping_add(1);
                 if needs_geometry {
-                    crate::ops::invalidate_render_resource_geometry(&mut state);
+                    crate::ops::invalidate_render_resource_geometry(state);
                 }
             }
             _ => state.render_resources.seed_image_missing_for_request(url, profile, generation),
@@ -2519,7 +2518,11 @@ impl ObscuraJsRuntime {
     /// dropped channel.
     #[cfg(feature = "render")]
     pub fn abandon_render_resources(&self) {
-        let mut state = self.state.borrow_mut();
+        Self::abandon_shared_render_resources(&mut self.state.borrow_mut());
+    }
+
+    #[cfg(feature = "render")]
+    pub(crate) fn abandon_shared_render_resources(state: &mut ObscuraState) {
         for task in state.render_resource_tasks.drain(..) {
             task.abort();
         }
@@ -2530,6 +2533,7 @@ impl ObscuraJsRuntime {
         // is not a join) even when this runtime survives, as after a failed
         // navigation.
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        state.render_resource_notify.notify_waiters();
         state.render_resource_tx = tx;
         state.render_resource_rx = rx;
     }
@@ -2555,6 +2559,83 @@ impl ObscuraJsRuntime {
             state.render_resources.stop_resource(&url, Some(profile));
             let _ = cancel.send(());
         }
+    }
+
+    /// Join or start an explicit font load without requiring another geometry read
+    /// or protocol command to drive the page's transport.
+    #[cfg(feature = "render")]
+    pub(crate) async fn load_font_face(
+        shared: &crate::ops::SharedState, parent: Option<&crate::ops::SharedState>, source: &str, base: &str,
+    ) -> bool {
+        if source.len() > 12 * 1024 * 1024 { return false; }
+        let (sources, document, notify) = {
+            let state = shared.borrow();
+            let base = if base.is_empty() { document_base_url(&state) } else { Some(base.to_owned()) };
+            let sources = obscura_render::RenderResourceCache::explicit_font_sources(source, base.as_deref());
+            (sources, state.render_resource_tx.clone(), state.render_resource_notify.clone())
+        };
+        let owner_loading = parent.map(|p| {
+            let owner = p.borrow();
+            (owner.render_resource_tx.clone(), owner.render_resource_notify.clone())
+        });
+        for source in sources {
+            let url = match source {
+                obscura_render::ExplicitFontSource::Local => return true,
+                obscura_render::ExplicitFontSource::Url(url) => url,
+            };
+            let request = (url.clone(), None, true);
+            let mut joined = false;
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let owner_wake = owner_loading.as_ref().map(|(_, notify)| notify.notified());
+                tokio::pin!(owner_wake);
+                if let Some(wake) = owner_wake.as_mut().as_pin_mut() { wake.enable(); }
+                let start = {
+                    let mut state = shared.borrow_mut();
+                    if !state.render_resource_tx.same_channel(&document) { return false; }
+                    if let Some((owner, (generation, _))) = parent.zip(owner_loading.as_ref()) {
+                        if !owner.borrow().render_resource_tx.same_channel(generation) {
+                            Self::abandon_shared_render_resources(&mut state);
+                            return false;
+                        }
+                    }
+                    if !url.starts_with("data:") {
+                        let owner = parent.map(|p| p.borrow());
+                        let policy = owner.as_deref().unwrap_or(&state);
+                        if !page_render_resource_url_allowed(&state.url, &url)
+                            || policy.blocked_urls.iter().any(|p| crate::ops::url_matches_cdp_pattern(p, &url)) { break; }
+                    }
+                    Self::apply_shared_render_results(&mut state, parent);
+                    if let Some(valid) = state.render_resources.explicit_font_status(&url) {
+                        if valid { return true; }
+                        break;
+                    }
+                    if !crate::ops::has_page_transport(&state) { break; }
+                    if state.render_resource_in_flight.contains(&request) {
+                        joined = true;
+                        false
+                    } else if joined {
+                        // The completed result exceeded the cache budget or was evicted.
+                        break;
+                    } else if state.render_resource_in_flight.len() < MAX_PENDING_RENDER_RESOURCES {
+                        state.render_resource_in_flight.insert(request.clone());
+                        joined = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if start && Self::start_shared_render_loads(shared, parent, vec![request.clone()]) == 0 { break; }
+                if let Some(owner_wake) = owner_wake.as_mut().as_pin_mut() {
+                    tokio::select! { _ = notified => {}, _ = owner_wake => {} }
+                } else {
+                    notified.await;
+                }
+            }
+        }
+        false
     }
 
     /// Whether a page transport (plain or stealth client) is installed.
@@ -2584,17 +2665,30 @@ impl ObscuraJsRuntime {
         &self,
         requests: Vec<(String, Option<crate::ops::ImageRequestProfile>, bool)>,
     ) -> usize {
+        Self::start_shared_render_loads(&self.state, None, requests)
+    }
+
+    #[cfg(feature = "render")]
+    fn start_shared_render_loads(
+        shared: &crate::ops::SharedState,
+        parent: Option<&crate::ops::SharedState>,
+        requests: Vec<(String, Option<crate::ops::ImageRequestProfile>, bool)>,
+    ) -> usize {
         if requests.is_empty() {
             return 0;
         }
-        let mut state = self.state.borrow_mut();
+        let mut state = shared.borrow_mut();
         if tokio::runtime::Handle::try_current().is_err() {
             state.render_resource_backlog.extend(requests);
             return 0;
         }
         // The page transport is the plain client or, when installed, the
         // stealth client; either one on its own is enough (`has_page_transport`).
-        let fetcher = crate::ops::RenderResourceFetcher::from_state(&state);
+        let (fetcher, limiter) = {
+            let owner = parent.map(|p| p.borrow());
+            let policy = owner.as_deref().unwrap_or(&state);
+            (crate::ops::RenderResourceFetcher::from_state(policy), policy.render_resource_limiter.clone())
+        };
         let initiator = url::Url::parse(&state.url).ok();
         if !crate::ops::has_page_transport(&state) || initiator.is_none() {
             // No transport or no document URL: nothing can be loaded; forget
@@ -2607,7 +2701,6 @@ impl ObscuraJsRuntime {
         let initiator = initiator.expect("checked above");
         let generation = state.document_generation;
         let tx = state.render_resource_tx.clone();
-        let limiter = state.render_resource_limiter.clone();
         let notify = state.render_resource_notify.clone();
         let started = requests.len();
         let requests: Vec<_> = requests.into_iter().map(|(url, profile, is_font)| {
@@ -2755,8 +2848,12 @@ impl ObscuraJsRuntime {
     /// number of loads that stored usable bytes.
     #[cfg(feature = "render")]
     pub fn apply_render_resource_results(&mut self) -> usize {
+        Self::apply_shared_render_results(&mut self.state.borrow_mut(), None)
+    }
+
+    #[cfg(feature = "render")]
+    fn apply_shared_render_results(state: &mut ObscuraState, parent: Option<&crate::ops::SharedState>) -> usize {
         let loads = {
-            let mut state = self.state.borrow_mut();
             let mut loads = Vec::new();
             while let Ok(load) = state.render_resource_rx.try_recv() {
                 loads.push(load);
@@ -2765,21 +2862,22 @@ impl ObscuraJsRuntime {
         };
         let mut loaded = 0;
         for load in loads {
-            let generation = self.state.borrow().document_generation;
+            let generation = state.document_generation;
             if load.generation != generation {
                 // A previous document's response: no seed, no event, and it
                 // must not clear a same-URL request of the current document.
                 tracing::debug!(url = %load.url, "discarded render resource load of a retired document");
                 continue;
             }
-            self.state.borrow_mut().render_resource_in_flight.remove(&(
+            state.render_resource_in_flight.remove(&(
                 load.url.clone(),
                 load.profile,
                 load.is_font,
             ));
             let intercepted = load.network_event.is_some();
             if let Some(event) = load.network_event {
-                crate::ops::record_network_completion(&mut self.state.borrow_mut(), *event, |_| {
+                let mut owner = parent.map(|p| p.borrow_mut());
+                crate::ops::record_network_completion(owner.as_deref_mut().unwrap_or(state), *event, |_| {
                     match &load.response {
                         Some(response) => crate::ops::CachedNetworkResponseBody::raw(&response.body, response.headers.get("content-type").map(String::as_str)),
                         None => crate::ops::CachedNetworkResponseBody::raw(&[], None),
@@ -2795,14 +2893,17 @@ impl ObscuraJsRuntime {
                 _ => None,
             };
             tracing::debug!(url = %load.url, loaded = bytes.is_some(), "applied render resource load");
-            match load.profile {
-                Some(profile) => self.seed_shared_render_image_resource_for_request(load.url, profile, bytes, load.image_request_generation),
-                None => self.seed_shared_render_resource(load.url, bytes),
+            match (load.profile, bytes) {
+                (None, Some(bytes)) if is_font => {
+                    state.render_resources.seed_font_shared(load.url, bytes);
+                    crate::ops::invalidate_render_resource_geometry(state);
+                }
+                (Some(profile), bytes) => Self::seed_shared_render_image_resource_for_request(state, load.url, profile, bytes, load.image_request_generation),
+                (None, bytes) => Self::seed_shared_render_resource(state, load.url, bytes),
             }
             if let Some(response) = load.response.filter(|_| !intercepted) {
-                self.state
-                    .borrow_mut()
-                    .render_resource_events
+                let mut owner = parent.map(|p| p.borrow_mut());
+                owner.as_deref_mut().unwrap_or(state).render_resource_events
                     .push(crate::ops::RenderResourceEvent { is_font, response });
             }
         }
@@ -4487,6 +4588,7 @@ impl ObscuraJsRuntime {
             state.render_resource_backlog.clear();
             state.render_resource_events.clear();
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            state.render_resource_notify.notify_waiters();
             state.render_resource_tx = tx;
             state.render_resource_rx = rx;
             state.stylesheet_cache = obscura_render::StylesheetCache::default();
@@ -6035,8 +6137,19 @@ mod tests {
             const numericName = [Object.getOwnPropertyNames(rows).includes('99'),
                 rows[99] === undefined, rows.namedItem('99') === direct,
                 Reflect.deleteProperty(rows, '99')];
+            const namedKeys = ['00', '-0', '1e0', '4294967295', '4294967296'].every(name => {
+                direct.id = name;
+                return rows[name] === direct && name in rows &&
+                    Object.getOwnPropertyDescriptor(rows, name).value === direct &&
+                    !Reflect.set(rows, name, null) && !Reflect.defineProperty(rows, name, {value:null}) &&
+                    !Reflect.deleteProperty(rows, name);
+            });
+            direct.id = '4294967294';
+            const maxIndex = rows[direct.id] === undefined && !(direct.id in rows) &&
+                Object.getOwnPropertyDescriptor(rows, direct.id) === undefined &&
+                rows.namedItem(direct.id) === direct;
             table.textContent = '';
-            return {initial, collection, writes, reflection, changed, numericName, empty:rows.length};
+            return {initial, collection, writes, reflection, changed, numericName, namedKeys, maxIndex, empty:rows.length};
         })()"#).unwrap(), serde_json::json!({
             "initial":["head","body","direct","foot"],
             "collection":[true,true,false,"[object HTMLCollection]","body","head","head",
@@ -6044,7 +6157,8 @@ mod tests {
             "writes":[false,false,false,false],
             "reflection":[["0","1","2","3","custom"],
                 ["0","1","2","3","head","body","direct","foot","custom"],true,"[object CustomCollection]"],
-            "changed":[3,"body",true,true,false,true], "numericName":[true,true,true,true], "empty":0,
+            "changed":[3,"body",true,true,false,true], "numericName":[true,true,true,true],
+            "namedKeys":true, "maxIndex":true, "empty":0,
         }));
     }
 
@@ -13721,7 +13835,7 @@ mod tests {
                 ],
                 true,
                 2,
-                "loaded",
+                if cfg!(feature = "render") { "loading" } else { "loaded" },
                 true
             ])
         );
@@ -13730,6 +13844,11 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn font_face_load_updates_status_set_readiness_and_matching() {
         let mut rt = setup_runtime("<html><body></body></html>");
+        #[cfg(feature = "render")]
+        rt.state.borrow_mut().render_resources.seed_font_shared(
+            "http://example.com/lifecycle.woff2".into(),
+            std::sync::Arc::from(&include_bytes!("../../obscura-render/assets/dejavu-sans.ttf")[..]),
+        );
         rt.execute_script(
             "font-face-lifecycle",
             r#"

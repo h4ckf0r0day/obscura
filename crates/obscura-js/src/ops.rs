@@ -9146,12 +9146,45 @@ struct DynamicFontFaceInput {
     unicode_range: String,
 }
 
+/// Explicit CSS Font Loading API request, including faces outside document.fonts.
+#[cfg(feature = "render")]
+#[op2]
+async fn op_load_font_face(state: Rc<RefCell<OpState>>, #[string] source: String, #[string] base: String, frame_id: u32) -> bool {
+    let (shared, parent, cancel) = {
+        let state = state.borrow();
+        if frame_id == 0 {
+            (state.borrow::<SharedState>().clone(), None, None)
+        } else {
+            let registry = state.borrow::<Rc<RefCell<RealmStates>>>().borrow();
+            if registry.frame_timers_active(frame_id) != Some(true) { return false; }
+            let Some(shared) = registry.by_frame_id(frame_id) else { return false };
+            let Some(timers) = registry.frame_timers.get(&frame_id) else { return false };
+            (shared, Some(state.borrow::<SharedState>().clone()), Some(timers.cancel.clone()))
+        }
+    };
+    let document = shared.borrow().render_resource_tx.clone();
+    let load = crate::runtime::ObscuraJsRuntime::load_font_face(&shared, parent.as_ref(), &source, &base);
+    match cancel {
+        Some(cancel) => match load.or_cancel(cancel).await {
+            Ok(loaded) => loaded,
+            Err(_) => {
+                let mut state = shared.borrow_mut();
+                if state.render_resource_tx.same_channel(&document) {
+                    crate::runtime::ObscuraJsRuntime::abandon_shared_render_resources(&mut state);
+                }
+                false
+            }
+        },
+        None => load.await,
+    }
+}
+
 /// Replace the native snapshot of `document.fonts`. The JS implementation
 /// remains the source of truth for set semantics; this narrow bridge only
 /// supplies resource descriptors to the render preparation path.
 #[cfg(feature = "render")]
 #[op2(fast)]
-fn op_set_dynamic_fonts(state: &OpState, #[string] registrations: &str) -> bool {
+fn op_set_dynamic_fonts(state: &OpState, #[string] registrations: &str, frame_id: u32) -> bool {
     let Ok(inputs) = serde_json::from_str::<Vec<DynamicFontFaceInput>>(registrations) else {
         return false;
     };
@@ -9185,7 +9218,14 @@ fn op_set_dynamic_fonts(state: &OpState, #[string] registrations: &str) -> bool 
             unicode_range: face.unicode_range,
         })
         .collect::<Vec<_>>();
-    let shared = state.borrow::<SharedState>().clone();
+    let shared = if frame_id == 0 {
+        state.borrow::<SharedState>().clone()
+    } else {
+        let registry = state.borrow::<Rc<RefCell<RealmStates>>>().borrow();
+        if registry.frame_timers_active(frame_id) != Some(true) { return false; }
+        let Some(shared) = registry.by_frame_id(frame_id) else { return false };
+        shared
+    };
     let mut state = shared.borrow_mut();
     if state.dynamic_fonts != fonts {
         state.dynamic_fonts = fonts;
@@ -9494,6 +9534,7 @@ pub fn build_extension() -> Extension {
     #[cfg(feature = "render")]
     {
         ops.push(op_set_dynamic_fonts());
+        ops.push(op_load_font_face());
         ops.push(op_canvas_register_surface());
         ops.push(op_canvas_paint_damage());
         ops.push(op_image_metadata());

@@ -15949,7 +15949,8 @@ function _tableRowsGetter() {
   if (!this || _cache.get(this._nid) !== this) {
     return _tableMemberReceiver(this, 'HTMLTableElement', 'rows', 'get').call(this);
   }
-  if (_tableRowCollections.has(this)) return _tableRowCollections.get(this);
+  const cached = _tableRowCollections.get(this);
+  if (cached !== undefined) return cached;
   const collection = _createLiveCollection(this, 'table_rows');
   _tableRowCollections.set(this, collection);
   return collection;
@@ -15966,21 +15967,26 @@ function _createLiveCollection(owner, source) {
     }
     return elements;
   };
-  const index = key => typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key)
-    && Number(key) < 4294967295;
+  const arrayIndex = key => {
+    if (typeof key !== 'string') return -1;
+    const index = key >>> 0;
+    return index !== 4294967295 && `${index}` === key ? index : -1;
+  };
   const target = Object.create(HTMLCollection.prototype);
   const collection = new Proxy(target, {
     get(t, key, receiver) {
       const rows = refresh();
       if (key === 'length') return rows.length;
       if (key === Symbol.toStringTag && !Reflect.has(t, key)) return 'HTMLCollection';
-      if (index(key)) return rows[Number(key)];
+      const index = arrayIndex(key);
+      if (index >= 0) return rows[index];
       const value = Reflect.get(t, key, receiver);
       if (value !== undefined || typeof key !== 'string') return value;
       return HTMLCollection.prototype.namedItem.call(receiver, key) || undefined;
     },
     has(t, key) {
-      if (index(key)) return Number(key) < refresh().length;
+      const index = arrayIndex(key);
+      if (index >= 0) return index < refresh().length;
       return Reflect.has(t, key) || (typeof key === 'string'
         && !!HTMLCollection.prototype.namedItem.call(collection, key));
     },
@@ -15997,8 +16003,9 @@ function _createLiveCollection(owner, source) {
       return [...keys];
     },
     getOwnPropertyDescriptor(t, key) {
-      if (index(key)) {
-        const row = refresh()[Number(key)];
+      const index = arrayIndex(key);
+      if (index >= 0) {
+        const row = refresh()[index];
         return row ? {value: row, writable: false, enumerable: true, configurable: true} : undefined;
       }
       const descriptor = Reflect.getOwnPropertyDescriptor(t, key);
@@ -16007,19 +16014,20 @@ function _createLiveCollection(owner, source) {
       return row ? {value: row, writable: false, enumerable: false, configurable: true} : undefined;
     },
     set(t, key, value, receiver) {
-      if (key === 'length' || index(key)
+      if (key === 'length' || arrayIndex(key) >= 0
           || (typeof key === 'string' && !Reflect.has(t, key)
             && HTMLCollection.prototype.namedItem.call(collection, key))) return false;
       return Reflect.set(t, key, value, receiver);
     },
     defineProperty(t, key, descriptor) {
-      if (key === 'length' || index(key)
+      if (key === 'length' || arrayIndex(key) >= 0
           || (typeof key === 'string' && !Reflect.has(t, key)
             && HTMLCollection.prototype.namedItem.call(collection, key))) return false;
       return Reflect.defineProperty(t, key, descriptor);
     },
     deleteProperty(t, key) {
-      if (index(key)) return Number(key) >= refresh().length;
+      const index = arrayIndex(key);
+      if (index >= 0) return index >= refresh().length;
       if (typeof key === 'string' && !Reflect.has(t, key)
           && HTMLCollection.prototype.namedItem.call(collection, key)) return false;
       return Reflect.deleteProperty(t, key);
@@ -20329,7 +20337,7 @@ if (typeof FontFace === 'undefined') {
     for (const owner of doc.querySelectorAll('style, link[rel]')) {
       const media = owner.getAttribute('media');
       if (media && !globalThis.matchMedia(media).matches) continue;
-      let css;
+      let css, base = _nativeNodeBaseUri(doc);
       if (owner.localName === 'link') {
         if (owner.disabled) continue;
         const sheet = _sheetForLinkElement(owner);
@@ -20338,8 +20346,11 @@ if (typeof FontFace === 'undefined') {
         const state = _cssStyleSheetPrivate.get(sheet);
         if (!state.originClean) continue;
         css = state.sourceText;
+        base = state.href || base;
       } else {
-        css = owner.textContent || '';
+        const sheet = _styleElementSheets.get(owner);
+        if (sheet) sheet._refreshFromOwner();
+        css = sheet && _cssStyleSheetPrivate.get(sheet).cssom ? sheet._serializeText() : owner.textContent || '';
       }
       const pattern = /@font-face\s*\{([\s\S]*?)\}/gi;
       let match;
@@ -20351,6 +20362,7 @@ if (typeof FontFace === 'undefined') {
         out.push({
           family,
           source,
+          base,
           descriptors: {
             style: declarations['font-style'] || 'normal',
             weight: declarations['font-weight'] || 'normal',
@@ -20378,6 +20390,7 @@ if (typeof FontFace === 'undefined') {
       if (!this._family.trim()) throw new DOMException('The font family is empty', 'SyntaxError');
       const normalizedSource = _fontFaceSource(source);
       this._source = normalizedSource.css;
+      this._sourceBase = _nativeNodeBaseUri(globalThis.document);
       this._style = _fontFaceDescriptor(descriptors, 'style', 'normal');
       this._weight = _fontFaceDescriptor(descriptors, 'weight', 'normal');
       this._stretch = _fontFaceDescriptor(descriptors, 'stretch', 'normal');
@@ -20389,8 +20402,16 @@ if (typeof FontFace === 'undefined') {
       this._ascentOverride = _fontFaceDescriptor(descriptors, 'ascentOverride', 'normal');
       this._descentOverride = _fontFaceDescriptor(descriptors, 'descentOverride', 'normal');
       this._lineGapOverride = _fontFaceDescriptor(descriptors, 'lineGapOverride', 'normal');
-      this._status = normalizedSource.binary ? 'loaded' : 'unloaded';
-      this._loadedPromise = normalizedSource.binary ? Promise.resolve(this) : null;
+      this._binary = normalizedSource.binary;
+      this._status = 'unloaded';
+      this._loadedPromise = null;
+      if (this._binary) {
+        if (typeof __obscuraCore.ops.op_load_font_face === 'function') this.load().catch(() => {});
+        else {
+          this._status = 'loaded';
+          this._loadedPromise = Promise.resolve(this);
+        }
+      }
     }
     _changed() { for (const set of this._sets) set._faceChanged(this); }
     _setDescriptor(slot, value) {
@@ -20432,17 +20453,20 @@ if (typeof FontFace === 'undefined') {
       return this._loadedPromise;
     }
     load() {
-      if (this._status === 'loaded') return this.loaded;
-      if (this._status === 'loading') return this.loaded;
+      if (this._status !== 'unloaded') return this.loaded;
+      const loaded = this.loaded;
       this._status = 'loading';
       this._changed();
-      const loaded = this.loaded;
-      Promise.resolve().then(() => {
-        if (this._status !== 'loading') return;
-        this._status = 'loaded';
-        this._resolveLoaded?.(this);
+      // Non-render builds keep their existing lightweight FontFaceSet behavior.
+      const op = __obscuraCore.ops.op_load_font_face;
+      const pending = typeof op === 'function' ? op(this._source, this._sourceBase, _realmFrameId) : Promise.resolve(true);
+      const finish = success => {
+        this._status = success ? 'loaded' : 'error';
+        if (success) this._resolveLoaded(this);
+        else this._rejectLoaded(new DOMException('The font could not be loaded', this._binary ? 'SyntaxError' : 'NetworkError'));
         this._changed();
-      });
+      };
+      pending.then(finish, () => finish(false));
       return loaded;
     }
   };
@@ -20473,6 +20497,9 @@ if (typeof FontFace === 'undefined') {
       this._cssFaces = new Map();
       this._status = 'loaded';
       this._readyPromise = Promise.resolve(this);
+      this._loadingFaces = new Set();
+      this._loadedFaces = [];
+      this._failedFaces = [];
       this.onloading = null;
       this.onloadingdone = null;
       this.onloadingerror = null;
@@ -20485,11 +20512,12 @@ if (typeof FontFace === 'undefined') {
       if (!this._ownerDocument) return;
       const retained = new Set();
       for (const rule of _fontFaceAuthoredRules(this._ownerDocument)) {
-        const key = JSON.stringify([rule.family, rule.source, rule.descriptors]);
+        const key = JSON.stringify([rule.family, rule.source, rule.base, rule.descriptors]);
         retained.add(key);
         if (this._cssFaces.has(key)) continue;
         try {
           const face = new FontFace(rule.family, rule.source, rule.descriptors);
+          face._sourceBase = rule.base || '';
           face._cssConnected = true;
           face._sets.add(this);
           this._cssFaces.set(key, face);
@@ -20501,7 +20529,9 @@ if (typeof FontFace === 'undefined') {
         face._sets.delete(this);
         this._faces.delete(face);
         this._cssFaces.delete(key);
+        this._loadingFaces.delete(face);
       }
+      this._finishLoading();
     }
     _dispatch(type, faces) {
       const event = new Event(type);
@@ -20523,21 +20553,32 @@ if (typeof FontFace === 'undefined') {
         weight: face.weight,
         unicodeRange: face.unicodeRange
       });
-      __obscuraCore.ops.op_set_dynamic_fonts(JSON.stringify(registrations.filter(face => !face.skip)));
+      __obscuraCore.ops.op_set_dynamic_fonts(JSON.stringify(registrations.filter(face => !face.skip)), _realmFrameId);
       _scheduleResizeRenderCheckpoint();
     }
     _faceChanged(face) {
       this._syncNative();
-      if (face.status === 'loading' && this._status !== 'loading') {
-        this._status = 'loading';
-        const pending = Array.from(this._faces).filter(candidate => candidate.status === 'loading');
-        this._readyPromise = Promise.all(pending.map(candidate => candidate.loaded)).then(() => {
-          this._status = 'loaded';
-          this._dispatch('loadingdone', Array.from(this._faces));
-          return this;
-        });
-        this._dispatch('loading', [face]);
+      if (face.status === 'loading') {
+        this._loadingFaces.add(face);
+        if (this._status === 'loaded') {
+          this._status = 'loading';
+          this._readyPromise = new Promise(resolve => { this._resolveReady = resolve; });
+          this._dispatch('loading', [face]);
+        }
+      } else if (this._loadingFaces.delete(face)) {
+        (face.status === 'loaded' ? this._loadedFaces : this._failedFaces).push(face);
+        this._finishLoading();
       }
+    }
+    _finishLoading() {
+      if (this._status !== 'loading' || this._loadingFaces.size) return;
+      this._status = 'loaded';
+      this._resolveReady(this);
+      _scheduleAfter(0, () => {
+        const loaded = this._loadedFaces.splice(0), failed = this._failedFaces.splice(0);
+        this._dispatch('loadingdone', loaded.filter(face => this._faces.has(face)));
+        if (failed.length) this._dispatch('loadingerror', failed.filter(face => this._faces.has(face)));
+      });
     }
     add(face) {
       if (!(face instanceof FontFace)) throw new TypeError('FontFaceSet.add requires a FontFace');
@@ -20545,7 +20586,7 @@ if (typeof FontFace === 'undefined') {
       if (!this._faces.has(face)) {
         this._faces.add(face);
         face._sets.add(this);
-        this._syncNative();
+        this._faceChanged(face);
       }
       return this;
     }
@@ -20561,13 +20602,17 @@ if (typeof FontFace === 'undefined') {
         if (face._cssConnected) continue;
         face._sets.delete(this);
         this._faces.delete(face);
+        this._loadingFaces.delete(face);
       }
+      this._finishLoading();
       this._syncNative();
     }
     delete(face) {
       this._discoverCssFaces();
       if (!(face instanceof FontFace) || face._cssConnected || !this._faces.delete(face)) return false;
       face._sets.delete(this);
+      this._loadingFaces.delete(face);
+      this._finishLoading();
       this._syncNative();
       return true;
     }
