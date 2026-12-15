@@ -4870,7 +4870,7 @@ pub fn accessibility_styles_without_layout(
     viewport: (f32, f32),
     media_type: crate::CssMediaType,
     cache: &crate::css::StylesheetCache,
-) -> Option<HashMap<NodeId, (bool, Option<bool>)>> {
+) -> Option<HashMap<NodeId, (bool, Option<bool>, bool, bool)>> {
     let sources = document_stylesheet_sources(tree, viewport, media_type);
     // This document-wide read checks every animation owner before returning.
     // Keep ordinary CSSOM cold-read behavior and retained-layout keys unchanged.
@@ -4883,7 +4883,12 @@ pub fn accessibility_styles_without_layout(
         if !tree.with_node(id, |node| node.is_element()).unwrap_or(false) { continue; }
         let style = cascade.resolve_style(tree, id, "visibility")?;
         if style.animation_name.is_some() { return None; }
-        result.insert(id, (style.display == crate::Display::None, style.visibility_hidden));
+        result.insert(id, (
+            style.display == crate::Display::None,
+            style.visibility_hidden,
+            crate::is_inline_level_box(style),
+            crate::is_row_flex_container(style),
+        ));
         let path = &cascade.path;
         cascade.styles.retain(|id, _| path.contains(id));
         cascade.ancestors.retain(|id, _| path.contains(id));

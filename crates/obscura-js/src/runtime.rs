@@ -250,6 +250,10 @@ fn with_sync_render_loading_disabled<R>(
 pub struct AccessibilityStyle {
     pub display_none: bool,
     pub visibility_hidden: Option<bool>,
+    /// Inline-level outer display: inline, inline-block, inline-flex or inline-grid.
+    pub inline: bool,
+    /// A flex container whose main axis is a row.
+    pub flex_row: bool,
 }
 
 #[doc(hidden)]
@@ -4848,8 +4852,8 @@ impl ObscuraJsRuntime {
                     dom, state.viewport, state.render_media, &state.stylesheet_cache,
                 )
             }) {
-                return styles.into_iter().map(|(id, (display_none, visibility_hidden))| {
-                    (id, AccessibilityStyle { display_none, visibility_hidden })
+                return styles.into_iter().map(|(id, (display_none, visibility_hidden, inline, flex_row))| {
+                    (id, AccessibilityStyle { display_none, visibility_hidden, inline, flex_row })
                 }).collect();
             }
         }
@@ -4866,6 +4870,8 @@ impl ObscuraJsRuntime {
                     AccessibilityStyle {
                         display_none: style.display == obscura_render::Display::None,
                         visibility_hidden: style.visibility_hidden,
+                        inline: style.display == obscura_render::Display::Inline || style.is_inline_block,
+                        flex_row: obscura_render::is_row_flex_container(style),
                     },
                 )
             })
@@ -6640,6 +6646,34 @@ mod tests {
         assert_eq!(styles[&ids[1]].visibility_hidden, Some(true));
         assert_eq!(styles[&ids[2]].visibility_hidden, Some(false));
         assert!(rt.state.borrow().prepared_render.is_none(), "a static visibility read must not retain layout/text geometry for an entire document");
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn accessibility_styles_expose_inline_and_flex_row() {
+        let rt = setup_runtime("<!doctype html><div id=block></div><span id=inline></span><span id=ib style='display:inline-block'></span><span id=iflex style='display:inline-flex'></span><div id=row style='display:flex'></div><div id=col style='display:flex;flex-direction:column'></div>");
+        let styles = rt.accessibility_styles();
+        let id = |name| rt.with_dom(|dom| dom.get_element_by_id(name).unwrap()).unwrap();
+        assert!(!styles[&id("block")].inline);
+        assert!(styles[&id("inline")].inline);
+        assert!(styles[&id("ib")].inline);
+        assert!(styles[&id("iflex")].inline);
+        assert!(styles[&id("iflex")].flex_row);
+        assert!(styles[&id("row")].flex_row);
+        assert!(!styles[&id("col")].flex_row);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn accessibility_styles_expose_inline_and_flex_row_from_prepared_layout() {
+        let rt = setup_runtime("<!doctype html><style>@keyframes fade{to{opacity:.5}}#row{animation:fade 1s infinite}</style><span id=iflex style='display:inline-flex'></span><div id=row style='display:flex'></div><div id=col style='display:flex;flex-direction:column'></div>");
+        let styles = rt.accessibility_styles();
+        assert!(rt.state.borrow().prepared_render.is_some(), "an animated document must use the prepared layout path");
+        let id = |name| rt.with_dom(|dom| dom.get_element_by_id(name).unwrap()).unwrap();
+        assert!(styles[&id("iflex")].inline);
+        assert!(styles[&id("iflex")].flex_row);
+        assert!(styles[&id("row")].flex_row);
+        assert!(!styles[&id("col")].flex_row);
     }
 
     #[test]

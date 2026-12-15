@@ -1745,6 +1745,13 @@ pub(crate) fn is_inline_level_box(style: &LayoutStyle) -> bool {
     style.display == Display::Inline || style.is_inline_block
 }
 
+/// A flex container laid out along a row. The initial `flex-direction` is
+/// `row`, so a missing computed value is a row too.
+pub fn is_row_flex_container(style: &LayoutStyle) -> bool {
+    style.display == Display::Flex
+        && matches!(style.flex_direction, None | Some(taffy::FlexDirection::Row | taffy::FlexDirection::RowReverse))
+}
+
 /// Apply CSS Display blockification while preserving the inner display mode.
 /// Thus inline-flex becomes flex and inline-grid becomes grid, while
 /// inline-block/plain inline become block.
