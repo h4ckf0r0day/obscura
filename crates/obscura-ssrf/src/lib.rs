@@ -25,6 +25,54 @@ pub fn env_allows_private_network() -> bool {
     )
 }
 
+/// Whether one client may reach loopback / RFC1918 / link-local addresses.
+///
+/// The historical opt-in was a plain `bool`, so a per-client setting could only
+/// widen access and the environment variable stayed in charge. `Deny` is the
+/// missing half: an embedder that refuses to run with
+/// `OBSCURA_ALLOW_PRIVATE_NETWORK` set can pin its own client to the SSRF guard
+/// regardless of the process environment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrivateNetworkAccess {
+    /// No per-client decision: honour `OBSCURA_ALLOW_PRIVATE_NETWORK`.
+    #[default]
+    Environment,
+    /// Allow private addresses for this client.
+    Allow,
+    /// Refuse private addresses for this client, whatever the environment says.
+    Deny,
+}
+
+impl PrivateNetworkAccess {
+    /// Resolve a client's opt-in flag and optional explicit override. `None`
+    /// leaves the decision to the environment; `Some(value)` wins.
+    pub fn resolve(allow: bool, override_with: Option<bool>) -> Self {
+        match override_with {
+            Some(true) => Self::Allow,
+            Some(false) => Self::Deny,
+            None if allow => Self::Allow,
+            None => Self::Environment,
+        }
+    }
+
+    /// True when a request to a private address may proceed.
+    pub fn allows(self) -> bool {
+        match self {
+            Self::Allow => true,
+            Self::Deny => false,
+            Self::Environment => env_allows_private_network(),
+        }
+    }
+}
+
+impl From<bool> for PrivateNetworkAccess {
+    /// `true` opts in for this client; `false` keeps the historical
+    /// "consult the environment" behaviour.
+    fn from(allow: bool) -> Self {
+        if allow { Self::Allow } else { Self::Environment }
+    }
+}
+
 /// True when `ip` must never be the target of an outbound request from the
 /// engine: loopback, RFC1918 private, link-local (incl. the 169.254.169.254
 /// cloud-metadata endpoint), broadcast, documentation, the unspecified address

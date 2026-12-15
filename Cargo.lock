@@ -2019,10 +2019,12 @@ dependencies = [
  "anyhow",
  "obscura-browser",
  "obscura-net",
+ "rcgen",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-rustls",
  "url",
 ]
 
@@ -2185,6 +2187,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "url",
+ "webpki-root-certs",
  "wreq",
  "wreq-util",
 ]

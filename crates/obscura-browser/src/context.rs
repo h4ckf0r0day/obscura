@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use obscura_js::ops::OriginStorage;
-use obscura_net::{CookieJar, ObscuraHttpClient, RobotsCache, StealthPlatform};
+use obscura_net::{CookieJar, ObscuraHttpClient, RobotsCache, RootCertificate, StealthPlatform};
 
 pub struct BrowserContext {
     pub id: String,
@@ -43,6 +43,12 @@ pub struct BrowserContext {
     /// models: file:// is a local file-system read, while private-network is
     /// the broader SSRF gate from issue #4.
     pub allow_private_network: bool,
+    /// When set, wins over `OBSCURA_ALLOW_PRIVATE_NETWORK` for every transport
+    /// this context creates. `Some(false)` pins the SSRF guard on.
+    pub private_network_override: Option<bool>,
+    /// Extra trust anchors added to the bundled roots by every transport this
+    /// context creates.
+    pub root_certificates: Vec<RootCertificate>,
 }
 
 /// One origin's persisted `localStorage`. The origin is inside the file, so the
@@ -160,6 +166,55 @@ impl BrowserContext {
         storage_dir: Option<PathBuf>,
         allow_private_network: bool,
     ) -> Self {
+        Self::_new_inner_with_network(
+            id,
+            proxy_url,
+            stealth,
+            user_agent,
+            storage_dir,
+            allow_private_network,
+            None,
+            Vec::new(),
+        )
+    }
+
+    /// The library entry point: `private_network_override` wins over
+    /// `OBSCURA_ALLOW_PRIVATE_NETWORK`, and `root_certificates` are extra trust
+    /// anchors on top of the bundled roots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_storage_network_and_roots(
+        id: String,
+        proxy_url: Option<String>,
+        stealth: bool,
+        user_agent: Option<String>,
+        storage_dir: Option<PathBuf>,
+        allow_private_network: bool,
+        private_network_override: Option<bool>,
+        root_certificates: Vec<RootCertificate>,
+    ) -> Self {
+        Self::_new_inner_with_network(
+            id,
+            proxy_url,
+            stealth,
+            user_agent,
+            storage_dir,
+            allow_private_network,
+            private_network_override,
+            root_certificates,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn _new_inner_with_network(
+        id: String,
+        proxy_url: Option<String>,
+        stealth: bool,
+        user_agent: Option<String>,
+        storage_dir: Option<PathBuf>,
+        allow_private_network: bool,
+        private_network_override: Option<bool>,
+        root_certificates: Vec<RootCertificate>,
+    ) -> Self {
         let cookie_jar = Arc::new(CookieJar::new());
 
         // Restore cookies from disk if storage_dir is configured
@@ -183,6 +238,8 @@ impl BrowserContext {
             proxy_url.as_deref(),
             allow_private_network,
         );
+        client.set_private_network_override(private_network_override);
+        client.set_root_certificates(root_certificates.clone());
         if stealth {
             client.block_trackers = true;
         }
@@ -223,6 +280,8 @@ impl BrowserContext {
             allow_file_access: false,
             storage_dir,
             allow_private_network,
+            private_network_override,
+            root_certificates,
         }
     }
 
@@ -275,6 +334,8 @@ impl BrowserContext {
             self.proxy_url.as_deref(),
             self.allow_private_network,
         );
+        client.set_private_network_override(self.private_network_override);
+        client.set_root_certificates(self.root_certificates.clone());
         if self.stealth {
             client.block_trackers = true;
         }
@@ -310,6 +371,8 @@ impl BrowserContext {
             allow_file_access: self.allow_file_access,
             storage_dir: persistent.then(|| self.storage_dir.clone()).flatten(),
             allow_private_network: self.allow_private_network,
+            private_network_override: self.private_network_override,
+            root_certificates: self.root_certificates.clone(),
         }
     }
 

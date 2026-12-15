@@ -25,7 +25,12 @@ serde = { version = "1", features = ["derive"] }
 url.workspace = true
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+# TLS fixtures for the BrowserBuilder network-settings tests: rcgen mints a
+# throwaway CA and leaf, tokio-rustls serves them. Pinned to the ring provider
+# so the test binary has a single rustls CryptoProvider.
+rcgen = "0.13"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 
 [[example]]
 name = "basic"

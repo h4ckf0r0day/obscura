@@ -23,11 +23,11 @@ pub const STEALTH_UA_PLATFORM: &str = StealthPlatform::Windows.ua_platform();
 pub const STEALTH_UA_PLATFORM_VERSION: &str = StealthPlatform::Windows.ua_platform_version();
 #[cfg(feature = "stealth")]
 use crate::client::{
-    chrome_client_hints, cors_required, env_allows_private_network, error_chain, request_error, fetch_file_url, is_forbidden_ip,
+    chrome_client_hints, cors_required, error_chain, request_error, fetch_file_url, is_forbidden_ip,
     redirect_taints_origin, request_fetch_site, request_origin_header, request_referrer, response_too_large,
     same_site_context, serialized_request_origin, validate_cors_response, validate_request_mode,
-    validate_url, CallbackRegistry, InFlightGuard, ObscuraNetError, RequestInfo, RequestMode,
-    BodyReadFailure, ResourceRequest, Response, SsrfGuardResolver,
+    validate_url, CallbackRegistry, InFlightGuard, ObscuraNetError, PrivateNetworkAccess, RequestInfo,
+    RequestMode, BodyReadFailure, ResourceRequest, Response, RootCertificate, SsrfGuardResolver,
 };
 #[cfg(feature = "stealth")]
 use crate::cookies::{CookieJar, SameSiteContext};
@@ -41,7 +41,7 @@ use crate::cookies::{CookieJar, SameSiteContext};
 #[cfg(feature = "stealth")]
 impl wreq::dns::Resolve for SsrfGuardResolver {
     fn resolve(&self, name: wreq::dns::Name) -> wreq::dns::Resolving {
-        let allow = self.allow_private || env_allows_private_network();
+        let allow = self.access.allows();
         let host = name.as_str().to_string();
         Box::pin(async move {
             let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
@@ -193,6 +193,10 @@ async fn send_get_with_connection_reset_retry(
 pub struct StealthHttpClient {
     client: Result<wreq::Client, ObscuraNetError>,
     allow_private_network: bool,
+    /// When set, wins over `OBSCURA_ALLOW_PRIVATE_NETWORK` for this client.
+    private_network_override: Option<bool>,
+    /// Extra trust anchors added to the bundled roots when the client is built.
+    root_certificates: Vec<RootCertificate>,
     /// Lets `fetch_file_url` read local files. Off by default.
     pub allow_file_access: bool,
     pub block_trackers: bool,
@@ -239,9 +243,38 @@ impl StealthHttpClient {
         allow_private_network: bool,
         platform: StealthPlatform,
     ) -> Self {
-        Self {
-            client: Self::build_client(proxy_url, allow_private_network, platform),
+        Self::with_proxy_platform_and_network(
+            cookie_jar,
+            proxy_url,
             allow_private_network,
+            platform,
+            None,
+            Vec::new(),
+        )
+    }
+
+    /// As [`Self::with_proxy_and_platform`], plus the library's SSRF override
+    /// (`Some(false)` refuses private addresses even when
+    /// `OBSCURA_ALLOW_PRIVATE_NETWORK` is set) and extra trust anchors.
+    pub fn with_proxy_platform_and_network(
+        cookie_jar: Arc<CookieJar>,
+        proxy_url: Option<&str>,
+        allow_private_network: bool,
+        platform: StealthPlatform,
+        private_network_override: Option<bool>,
+        root_certificates: Vec<RootCertificate>,
+    ) -> Self {
+        Self {
+            client: Self::build_client(
+                proxy_url,
+                allow_private_network,
+                platform,
+                private_network_override,
+                &root_certificates,
+            ),
+            allow_private_network,
+            private_network_override,
+            root_certificates,
             allow_file_access: false,
             block_trackers: tracker_blocking_enabled(
                 std::env::var("OBSCURA_BLOCK_TRACKERS").ok().as_deref(),
@@ -255,10 +288,17 @@ impl StealthHttpClient {
         }
     }
 
+    /// The effective SSRF policy for this client.
+    pub fn private_network_access(&self) -> PrivateNetworkAccess {
+        PrivateNetworkAccess::resolve(self.allow_private_network, self.private_network_override)
+    }
+
     fn build_client(
         proxy_url: Option<&str>,
         allow_private_network: bool,
         platform: StealthPlatform,
+        private_network_override: Option<bool>,
+        root_certificates: &[RootCertificate],
     ) -> Result<wreq::Client, ObscuraNetError> {
         let proxy = proxy_url.map(crate::client::stealth_proxy).transpose()?;
         let emulation_opts = wreq_util::Emulation::builder()
@@ -281,7 +321,9 @@ impl StealthHttpClient {
             // IP. Use the same opt-in as the `validate_url` calls below so
             // `--allow-private-network` reaches this transport (#793); the
             // resolver still honours OBSCURA_ALLOW_PRIVATE_NETWORK on its own.
-            .dns_resolver(Arc::new(SsrfGuardResolver::new(allow_private_network)))
+            .dns_resolver(Arc::new(SsrfGuardResolver::new(
+                PrivateNetworkAccess::resolve(allow_private_network, private_network_override),
+            )))
             .redirect(wreq::redirect::Policy::none());
 
         // Honor SSL_CERT_FILE / SSL_CERT_DIR in the stealth client too.
@@ -304,17 +346,39 @@ impl StealthHttpClient {
         //    `tls/conn/ext.rs`), it does not add to them. Applying it unconditionally would break
         //    every ordinary site whenever the bundle is incomplete. With neither variable set,
         //    behaviour is byte-for-byte what it was before.
-        if crate::client::custom_cert_store_requested(
+        let environment_store_requested = crate::client::custom_cert_store_requested(
             std::env::var_os("SSL_CERT_FILE").as_deref(),
             std::env::var_os("SSL_CERT_DIR").as_deref(),
-        ) {
-            match wreq::tls::trust::CertStore::builder().set_default_paths().build() {
+        );
+        if environment_store_requested || !root_certificates.is_empty() {
+            let mut store = wreq::tls::trust::CertStore::builder();
+            if environment_store_requested {
+                store = store.set_default_paths();
+            }
+            if !root_certificates.is_empty() {
+                // The library's roots are additions, not a replacement. A
+                // supplied CertStore drops the bundled webpki roots, so put
+                // them back before adding the caller's anchors.
+                store = store.add_der_certs(webpki_root_certs::TLS_SERVER_ROOT_CERTS);
+                for certificate in root_certificates {
+                    store = match certificate {
+                        RootCertificate::Pem(bytes) => store.add_stack_pem_certs(bytes),
+                        RootCertificate::Der(bytes) => store.add_der_cert(bytes.as_slice()),
+                    };
+                }
+            }
+            match store.build() {
                 Ok(store) => builder = builder.tls_cert_store(store),
-                Err(error) => tracing::warn!(
+                Err(error) if root_certificates.is_empty() => tracing::warn!(
                     %error,
                     "SSL_CERT_FILE/SSL_CERT_DIR set but the certificate store failed to build; \
                      continuing with the default roots"
                 ),
+                Err(error) => {
+                    return Err(ObscuraNetError::Network(format!(
+                        "failed to load the configured root certificates: {error}"
+                    )))
+                }
             }
         }
 
@@ -419,7 +483,7 @@ impl StealthHttpClient {
     ) -> Result<Response, ObscuraNetError> {
         let mut method = wreq::Method::from_bytes(method.as_bytes())
             .map_err(|error| ObscuraNetError::Network(error.to_string()))?;
-        validate_url(url, self.allow_private_network)?;
+        validate_url(url, self.private_network_access())?;
         validate_request_mode(&request, url)?;
         let document_request = crate::DocumentRequest::claim(request.resource_type);
         if url.scheme() == "file" {
@@ -571,7 +635,7 @@ impl StealthHttpClient {
                     let next_url = current_url.join(location_str).map_err(|e| {
                         ObscuraNetError::Network(format!("Invalid redirect URL: {}", e))
                     })?;
-                    validate_url(&next_url, self.allow_private_network)?;
+                    validate_url(&next_url, self.private_network_access())?;
                     validate_request_mode(&request, &next_url)?;
                     referrer = referer.as_deref().map(Url::parse).transpose()
                         .map_err(|error| ObscuraNetError::Network(format!("Invalid redirect referrer: {error}")))?;
@@ -1127,6 +1191,8 @@ mod tests {
         let client = StealthHttpClient {
             client: Ok(wreq::Client::builder().no_proxy().build().unwrap()),
             allow_private_network: true,
+            private_network_override: None,
+            root_certificates: Vec::new(),
             allow_file_access: false,
             block_trackers: true,
             cookie_jar: Arc::new(CookieJar::new()),
