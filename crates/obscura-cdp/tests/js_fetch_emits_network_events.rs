@@ -231,6 +231,65 @@ async fn js_fetch_emits_network_request_and_response() {
     assert_eq!(body.get("base64Encoded"), Some(&json!(false)));
 }
 
+// Regression for #1962: Fetch.getResponseBody was a stub that always answered
+// with an empty body, so a client holding a requestId could never read the
+// response it had already fetched. It must serve the same cached body as
+// Network.getResponseBody, and an unknown requestId must be an error rather
+// than a successful empty response.
+#[tokio::test(flavor = "current_thread")]
+async fn fetch_get_response_body_returns_the_cached_response() {
+    std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+    let base = serve().await;
+    let mut ctx = CdpContext::new();
+    let page_id = ctx.create_page();
+    let session_id = "session-1";
+    ctx.sessions.insert(session_id.to_string(), page_id);
+
+    cdp(
+        &mut ctx,
+        1,
+        "Page.navigate",
+        json!({"url": base, "waitUntil": "networkidle0"}),
+        session_id,
+    )
+    .await;
+    let request_id = response_request_id(&ctx, "/api/data.json")
+        .expect("fetch must emit Network.responseReceived with a requestId");
+
+    let body = cdp(
+        &mut ctx,
+        2,
+        "Fetch.getResponseBody",
+        json!({"requestId": &request_id}),
+        session_id,
+    )
+    .await;
+    assert_eq!(body, json!({"body": "{\"value\":42}", "base64Encoded": false}));
+
+    // Fetch and Network must read the same cache entry.
+    let network = cdp(
+        &mut ctx,
+        3,
+        "Network.getResponseBody",
+        json!({"requestId": &request_id}),
+        session_id,
+    )
+    .await;
+    assert_eq!(network, body);
+
+    let missing = dispatch(
+        &CdpRequest {
+            id: 4,
+            method: "Fetch.getResponseBody".into(),
+            params: json!({"requestId": "fetch-does-not-exist"}),
+            session_id: Some(session_id.to_string()),
+        },
+        &mut ctx,
+    )
+    .await;
+    assert!(missing.error.is_some(), "an unknown requestId must not read as an empty body");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn js_fetch_get_response_body_preserves_binary_bytes() {
     check_binary_fetch_response_body(false).await;
