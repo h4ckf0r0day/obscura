@@ -9324,6 +9324,29 @@ fn op_set_dynamic_fonts(state: &OpState, #[string] registrations: &str, frame_id
     true
 }
 
+/// CSS family names backed by loaded web fonts in the current layout. The JS
+/// `document.fonts` implementation uses this to report a CSS-connected
+/// `FontFace` as loaded once layout has consumed its font.
+#[cfg(feature = "render")]
+#[op2]
+#[string]
+fn op_loaded_font_families(state: &OpState, frame_id: u32) -> String {
+    let shared = frame_state(state, frame_id);
+    let state = shared.borrow();
+    let families: Vec<&str> = state
+        .prepared_render
+        .as_ref()
+        .map(|prepared| {
+            prepared
+                .web_font_families()
+                .iter()
+                .map(String::as_str)
+                .collect()
+        })
+        .unwrap_or_default();
+    serde_json::to_string(&families).unwrap_or_else(|_| "[]".to_string())
+}
+
 /// Retain the JavaScript-owned Canvas2D pixel buffer without copying it. A
 /// canvas resize supplies a new fixed backing store and atomically replaces
 /// the previous surface for the same DOM node.
@@ -9624,6 +9647,7 @@ pub fn build_extension() -> Extension {
     #[cfg(feature = "render")]
     {
         ops.push(op_set_dynamic_fonts());
+        ops.push(op_loaded_font_families());
         ops.push(op_load_font_face());
         ops.push(op_selected_font_faces());
         ops.push(op_canvas_register_surface());
