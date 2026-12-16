@@ -5045,6 +5045,12 @@ fn css_may_use_font_families(tree: &DomTree, css: &str, families: &[&[u8]]) -> b
             }
         }
         if families.iter().any(|family| css_family_matches_at(&bytes[at..], family)) {
+            // A matching identifier in a selector does not select a font.
+            // Continue scanning the declarations: they may still use it.
+            if css_family_match_is_in_selector(bytes, at, quote) {
+                at += 1;
+                continue;
+            }
             if absent_rule_checks == 8 { return true; }
             absent_rule_checks += 1;
             if !css_family_is_in_absent_simple_rule(tree, bytes, at) { return true; }
@@ -5052,6 +5058,32 @@ fn css_may_use_font_families(tree: &DomTree, css: &str, families: &[&[u8]]) -> b
         at += 1;
     }
     quote.is_some()
+}
+
+#[cfg(feature = "paint")]
+fn css_family_match_is_in_selector(css: &[u8], at: usize, mut quote: Option<u8>) -> bool {
+    let mut index = at;
+    while index < css.len() {
+        if quote.is_none() && css[index..].starts_with(b"/*") {
+            let Some(end) = css[index + 2..].windows(2).position(|part| part == b"*/") else {
+                return false;
+            };
+            index += end + 4;
+            continue;
+        }
+        if matches!(css[index], b'\'' | b'"') {
+            if quote == Some(css[index]) { quote = None; }
+            else if quote.is_none() { quote = Some(css[index]); }
+        } else if quote.is_none() {
+            match css[index] {
+                b'{' => return true,
+                b'}' | b';' => return false,
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    false
 }
 
 #[cfg(feature = "paint")]
@@ -16141,6 +16173,8 @@ mod tests {
         assert!(document_may_use_font_families(&tree, &family));
         let tree = parse_html("<!doctype html><style>@font-face{font-family:UnusedFace;src:url(/font.ttf)}p{font-family:Un\\75sedFace}</style><p>text</p>");
         assert!(document_may_use_font_families(&tree, &family));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:UnusedFace;src:url(/font.ttf)}.UnusedFace{background:url(/UnusedFace.png)}</style><p>text</p>");
+        assert!(!document_may_use_font_families(&tree, &family));
     }
 
     #[cfg(feature = "paint")]
