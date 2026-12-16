@@ -16892,7 +16892,7 @@ _markNative(globalThis.Selection);
   navigator.javaEnabled, navigator.geolocation?.getCurrentPosition,
   navigator.geolocation?.watchPosition,
   navigator.serviceWorker?.register,
-  navigator.permissions?.query, navigator.credentials?.get,
+  navigator.permissions?.query,
   navigator.storage?.estimate, navigator.storage?.persist, navigator.storage?.persisted,
   globalThis.fetch, globalThis.matchMedia, globalThis.getComputedStyle,
   globalThis.getSelection, globalThis.requestAnimationFrame,
@@ -18826,9 +18826,8 @@ if (typeof PointerEvent === 'undefined') {
   };
 }
 
-if (typeof navigator.credentials === 'undefined') {
-  navigator.credentials = { get(){return Promise.resolve(null);}, create(){return Promise.resolve(null);}, store(){return Promise.resolve();}, preventSilentAccess(){return Promise.resolve();} };
-}
+// Leave navigator.credentials absent without a credential backend so sites
+// can fall back when passkey and other Credential Management APIs are unavailable.
 
 navigator.mediaCapabilities = {
   decodingInfo(cfg) {
