@@ -283,6 +283,12 @@ pub mod inline {
         TextEngine::new().selected_line_height(style)
     }
 
+    /// The font's normal single-line height, ignoring an authored CSS
+    /// `line-height`. Native text controls use it as an intrinsic height floor.
+    pub(crate) fn font_normal_line_height(style: &crate::LayoutStyle) -> f32 {
+        style.font_size.unwrap_or(16.0) * 1.2
+    }
+
     pub(crate) fn is_replaced(local: &str) -> bool {
         matches!(
             local,

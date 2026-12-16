@@ -8,6 +8,28 @@ use obscura_render::{layout_dom, layout_dom_with_images};
 use std::collections::HashMap;
 
 #[test]
+fn single_line_text_input_keeps_its_normal_line_height() {
+    // An inherited `line-height: 0` (tag-input / multi-select wrappers) must
+    // not collapse a single-line text <input> to a 1px sliver. Chromium keeps
+    // the font's normal line box, still grows for a larger line-height, and
+    // keeps button-like inputs respecting line-height: 0.
+    let tree = parse_html(r#"<style>
+        input { display:block; line-height:inherit; border:0; padding:0; margin:0; font-size:14px; font-family:sans-serif }
+        </style>
+        <input id="normal">
+        <div style="line-height:0"><input id="zero"></div>
+        <div style="line-height:30px"><input id="big"></div>
+        <div style="line-height:0"><input id="button" type="button" value="B"></div>"#);
+    let layout = layout_dom(&tree, (600.0, 300.0));
+    let height = |id| layout.rects[&tree.get_element_by_id(id).unwrap()].height;
+    assert!(height("normal") > 1.0, "normal: {}", height("normal"));
+    assert_eq!(height("zero"), height("normal"),
+        "inherited line-height:0 shrank a text input to {}px", height("zero"));
+    assert_eq!(height("big"), 30.0, "big: {}", height("big"));
+    assert_eq!(height("button"), 1.0, "button: {}", height("button"));
+}
+
+#[test]
 fn word_spacing_changes_intrinsic_width() {
     let tree = parse_html(r#"<style>
         span { display:inline-block; font:40px/60px monospace; white-space:nowrap }
