@@ -676,7 +676,9 @@ impl Default for CallbackRegistry {
     }
 }
 
-pub use obscura_ssrf::{env_allows_private_network, is_forbidden_ip};
+pub use obscura_ssrf::{
+    env_allowed_networks, env_allows_private_network, is_forbidden_ip, is_forbidden_ip_allowing,
+};
 
 /// DNS resolver that performs the lookup and then rejects the whole request if
 /// ANY resolved address is in the SSRF deny-set. This closes the DNS-rebinding
@@ -702,6 +704,7 @@ impl SsrfGuardResolver {
 impl Resolve for SsrfGuardResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let allow = self.allow_private || env_allows_private_network();
+        let allowed = env_allowed_networks();
         let host = name.as_str().to_string();
         Box::pin(async move {
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
@@ -709,7 +712,10 @@ impl Resolve for SsrfGuardResolver {
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?
                 .collect();
             if !allow {
-                if let Some(bad) = addrs.iter().find(|sa| is_forbidden_ip(sa.ip())) {
+                if let Some(bad) = addrs
+                    .iter()
+                    .find(|sa| is_forbidden_ip_allowing(sa.ip(), &allowed))
+                {
                     return Err(ObscuraNetError::Blocked(format!(
                         "SSRF blocked: '{}' resolves to forbidden address {}",
                         host,
@@ -737,10 +743,11 @@ pub(crate) fn validate_url(url: &Url, allow_private_network: bool) -> Result<(),
         return Ok(());
     }
 
+    let allowed = env_allowed_networks();
     if let Some(host) = url.host() {
         match host {
             url::Host::Ipv4(ip) => {
-                if is_forbidden_ip(IpAddr::V4(ip)) {
+                if is_forbidden_ip_allowing(IpAddr::V4(ip), &allowed) {
                     return Err(ObscuraNetError::Blocked(format!(
                         "Access to private/internal IP address {} is not allowed",
                         ip
@@ -748,7 +755,7 @@ pub(crate) fn validate_url(url: &Url, allow_private_network: bool) -> Result<(),
                 }
             }
             url::Host::Ipv6(ip) => {
-                if is_forbidden_ip(IpAddr::V6(ip)) {
+                if is_forbidden_ip_allowing(IpAddr::V6(ip), &allowed) {
                     return Err(ObscuraNetError::Blocked(format!(
                         "Access to private/internal IPv6 address {} is not allowed",
                         ip
@@ -2518,6 +2525,36 @@ mod ssrf_tests {
         );
         // The allow flag bypasses the guard (local-dev escape hatch).
         assert!(validate_url(&Url::parse("http://127.0.0.1/").unwrap(), true).is_ok());
+    }
+
+    // #856: a scoped allowlist should open exactly the listed CIDR and nothing
+    // else, so a Clash fake-ip range is reachable without exposing metadata.
+    #[test]
+    fn scoped_allow_network_env_opens_only_the_listed_cidr() {
+        struct EnvGuard {
+            network: Option<std::ffi::OsString>,
+            private: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.network.take() {
+                    Some(value) => std::env::set_var("OBSCURA_ALLOW_NETWORK", value),
+                    None => std::env::remove_var("OBSCURA_ALLOW_NETWORK"),
+                }
+                match self.private.take() {
+                    Some(value) => std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", value),
+                    None => std::env::remove_var("OBSCURA_ALLOW_PRIVATE_NETWORK"),
+                }
+            }
+        }
+        let _guard = EnvGuard {
+            network: std::env::var_os("OBSCURA_ALLOW_NETWORK"),
+            private: std::env::var_os("OBSCURA_ALLOW_PRIVATE_NETWORK"),
+        };
+        std::env::remove_var("OBSCURA_ALLOW_PRIVATE_NETWORK");
+        std::env::set_var("OBSCURA_ALLOW_NETWORK", "198.18.0.0/15");
+        assert!(validate_url(&Url::parse("http://198.18.1.206/").unwrap(), false).is_ok());
+        assert!(validate_url(&Url::parse("http://169.254.169.254/").unwrap(), false).is_err());
     }
 
     #[test]

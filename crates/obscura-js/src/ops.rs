@@ -7331,10 +7331,11 @@ fn validate_fetch_url(url: &url::Url, allow_private_network: bool) -> Result<(),
         return Ok(());
     }
 
+    let allowed = obscura_net::env_allowed_networks();
     if let Some(host) = url.host() {
         match host {
             url::Host::Ipv4(ip) => {
-                if obscura_net::is_forbidden_ip(std::net::IpAddr::V4(ip)) {
+                if obscura_net::is_forbidden_ip_allowing(std::net::IpAddr::V4(ip), &allowed) {
                     return Err(format!(
                         "Access to private/internal IP address {} is not allowed",
                         ip
@@ -7342,7 +7343,7 @@ fn validate_fetch_url(url: &url::Url, allow_private_network: bool) -> Result<(),
                 }
             }
             url::Host::Ipv6(ip) => {
-                if obscura_net::is_forbidden_ip(std::net::IpAddr::V6(ip)) {
+                if obscura_net::is_forbidden_ip_allowing(std::net::IpAddr::V6(ip), &allowed) {
                     return Err(format!(
                         "Access to private/internal IPv6 address {} is not allowed",
                         ip
