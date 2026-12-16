@@ -9807,6 +9807,40 @@ mod tests {
     }
 
     #[test]
+    fn dom_parser_xml_preserves_root_name_case_namespace_and_cdata() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .evaluate(
+                r#"(() => {
+                    const doc = new DOMParser().parseFromString(
+                        '<edmx:Edmx xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx" Version="4.0">' +
+                        '<edmx:DataServices><Schema xmlns="http://schemas.microsoft.com/ado/2009/11/edm">' +
+                        '<EntityContainer Name="C"/></Schema></edmx:DataServices></edmx:Edmx>',
+                        'application/xml');
+                    const root = doc.documentElement;
+                    const schema = root.getElementsByTagName('Schema')[0];
+                    const cdata = new DOMParser().parseFromString(
+                        '<root><![CDATA[a<b&c]]></root>', 'text/xml');
+                    const entities = new DOMParser().parseFromString(
+                        '<root>a&amp;b</root>', 'text/xml');
+                    return [
+                        root.nodeName, root.localName, root.namespaceURI,
+                        root.getAttribute('Version'), schema.namespaceURI,
+                        cdata.documentElement.firstChild.nodeType,
+                        cdata.documentElement.firstChild.data,
+                        entities.documentElement.textContent,
+                        doc.contentType,
+                    ].join('|');
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!("edmx:Edmx|Edmx|http://docs.oasis-open.org/odata/ns/edmx|4.0|http://schemas.microsoft.com/ado/2009/11/edm|4|a<b&c|a&b|application/xml")
+        );
+    }
+
+    #[test]
     fn dom_parser_flags_malformed_xml_with_parsererror() {
         let mut rt = setup_runtime("<html><body></body></html>");
         let has_err = rt

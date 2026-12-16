@@ -13192,14 +13192,221 @@ function _xmlWellFormed(src) {
   return stack.length === 0 && rootsClosed === 1;
 }
 
-// The parsererror detail quotes tag names taken from the input, and it is
-// written through innerHTML, so `<` and `&` have to stop being markup.
-const _escapeXmlErrorText = (text) =>
-  String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+// XML parsing builds native nodes through captured prototypes, so a page's
+// XMLDocument/createElementNS/appendChild patches cannot observe or redirect it.
+const _xmlnsNamespace = "http://www.w3.org/2000/xmlns/";
+const _xmlNamespace = "http://www.w3.org/XML/1998/namespace";
 
 const _parserCreateElementNS = Function.prototype.call.bind(Document.prototype.createElementNS);
 const _parserCreateText = Function.prototype.call.bind(Document.prototype.createTextNode);
+const _parserCreateComment = Function.prototype.call.bind(Document.prototype.createComment);
+const _parserCreateCDATA = Function.prototype.call.bind(Document.prototype.createCDATASection);
+const _parserCreatePI = Function.prototype.call.bind(Document.prototype.createProcessingInstruction);
 const _parserAppend = Function.prototype.call.bind(Node.prototype.appendChild);
+const _parserSetAttributeNS = Function.prototype.call.bind(Element.prototype.setAttributeNS);
+
+const _xmlEntityPattern = /&(#x[0-9a-fA-F]+|#[0-9]+|[A-Za-z][\w.-]*);/g;
+const _xmlDecodeEntities = (value) => String(value).replace(_xmlEntityPattern, (match, entity) => {
+  if (entity[0] === '#') {
+    const hex = entity[1] === 'x' || entity[1] === 'X';
+    const code = parseInt(entity.slice(hex ? 2 : 1), hex ? 16 : 10);
+    if (!Number.isFinite(code) || code < 0 || code > 0x10FFFF
+        || (code >= 0xD800 && code <= 0xDFFF)) return match;
+    return String.fromCodePoint(code);
+  }
+  switch (entity) {
+    case 'amp': return '&';
+    case 'lt': return '<';
+    case 'gt': return '>';
+    case 'quot': return '"';
+    case 'apos': return "'";
+    default: return match;
+  }
+});
+
+function _xmlParserErrorDocument(mimeType, parserURL, message) {
+  const doc = _createDetachedDocument(mimeType, true);
+  doc._documentURL = parserURL;
+  const report = _parserCreateElementNS(doc, "http://www.mozilla.org/newlayout/xml/parsererror.xml", "parsererror");
+  _parserAppend(report, _parserCreateText(doc, "This page contains the following errors:"));
+  const detail = _parserCreateElementNS(doc, "http://www.w3.org/1999/xhtml", "div");
+  _parserAppend(detail, _parserCreateText(doc, message || "error while parsing XML"));
+  _parserAppend(report, detail);
+  _parserAppend(doc, report);
+  return doc;
+}
+
+function _xmlResolveName(qname, namespaces, element) {
+  const colon = qname.indexOf(':');
+  if (colon === -1) {
+    return { namespace: element ? (namespaces[''] || null) : null, localName: qname };
+  }
+  if (colon === 0 || colon === qname.length - 1 || qname.indexOf(':', colon + 1) !== -1) {
+    throw new Error('invalid qualified name: ' + qname);
+  }
+  const prefix = qname.slice(0, colon);
+  const namespace = namespaces[prefix];
+  if (!namespace) throw new Error('unbound namespace prefix: ' + prefix);
+  return { namespace, localName: qname.slice(colon + 1) };
+}
+
+function _xmlStartTag(source, start) {
+  let i = start;
+  let quote = null;
+  while (i < source.length) {
+    const c = source[i];
+    if (quote) { if (c === quote) quote = null; }
+    else if (c === '"' || c === "'") quote = c;
+    else if (c === '>') break;
+    i++;
+  }
+  if (i >= source.length) throw new Error('unterminated tag');
+  let inner = source.slice(start + 1, i);
+  const selfClosing = /\/\s*$/.test(inner);
+  if (selfClosing) inner = inner.replace(/\/\s*$/, '');
+
+  let p = 0;
+  while (p < inner.length && !/[\s/]/.test(inner[p])) p++;
+  const qname = inner.slice(0, p);
+  if (!qname) throw new Error('missing tag name');
+
+  const attributes = [];
+  while (p < inner.length) {
+    while (p < inner.length && /\s/.test(inner[p])) p++;
+    if (p >= inner.length) break;
+    const nameStart = p;
+    while (p < inner.length && !/[\s=]/.test(inner[p])) p++;
+    const name = inner.slice(nameStart, p);
+    while (p < inner.length && /\s/.test(inner[p])) p++;
+    if (inner[p] !== '=') throw new Error('attribute without value: ' + name);
+    p++;
+    while (p < inner.length && /\s/.test(inner[p])) p++;
+    const valueQuote = inner[p];
+    if (valueQuote !== '"' && valueQuote !== "'") throw new Error('unquoted attribute value: ' + name);
+    p++;
+    const valueStart = p;
+    while (p < inner.length && inner[p] !== valueQuote) p++;
+    if (p >= inner.length) throw new Error('unterminated attribute value: ' + name);
+    attributes.push([name, _xmlDecodeEntities(inner.slice(valueStart, p))]);
+    p++;
+  }
+  return { qname, attributes, selfClosing, end: i + 1 };
+}
+
+function _parseXmlDocument(source, mimeType, parserURL) {
+  const doc = _createDetachedDocument(mimeType, true);
+  doc._documentURL = parserURL;
+  const text = String(source);
+  const stack = [];
+  const namespaces = Object.create(null);
+  namespaces.xml = _xmlNamespace;
+  namespaces.xmlns = _xmlnsNamespace;
+  const namespaceStack = [namespaces];
+  let root = null;
+  let i = 0;
+
+  const top = () => stack.length ? stack[stack.length - 1] : null;
+  const append = (node) => {
+    const parent = top();
+    if (parent) { _parserAppend(parent.element, node); return; }
+    if (node.nodeType === 1) {
+      if (root) throw new Error('extra content after root element');
+      _parserAppend(doc, node);
+      root = node;
+    } else if (node.nodeType === 3) {
+      if (/[^\t\n\r ]/.test(node.data || '')) throw new Error('text outside root element');
+    } else {
+      _parserAppend(doc, node);
+    }
+  };
+  const appendText = (raw) => {
+    if (!raw) return;
+    const decoded = _xmlDecodeEntities(raw);
+    if (top()) _parserAppend(top().element, _parserCreateText(doc, decoded));
+    else if (/[^\t\n\r ]/.test(decoded)) throw new Error('text outside root element');
+  };
+
+  while (i < text.length) {
+    const lt = text.indexOf('<', i);
+    if (lt === -1) { appendText(text.slice(i)); break; }
+    if (lt > i) appendText(text.slice(i, lt));
+    i = lt;
+
+    if (_startsWithAt(text, '<!--', i)) {
+      const end = text.indexOf('-->', i + 4);
+      if (end === -1) throw new Error('unterminated comment');
+      append(_parserCreateComment(doc, text.slice(i + 4, end)));
+      i = end + 3;
+    } else if (_startsWithAt(text, '<![CDATA[', i)) {
+      const end = text.indexOf(']]>', i + 9);
+      if (end === -1) throw new Error('unterminated CDATA section');
+      if (!top()) throw new Error('CDATA outside root element');
+      _parserAppend(top().element, _parserCreateCDATA(doc, text.slice(i + 9, end)));
+      i = end + 3;
+    } else if (_startsWithAt(text, '<?', i)) {
+      const end = text.indexOf('?>', i + 2);
+      if (end === -1) throw new Error('unterminated processing instruction');
+      const content = text.slice(i + 2, end);
+      const match = /^([^\s]+)\s*([\s\S]*)$/.exec(content);
+      if (!match) throw new Error('invalid processing instruction');
+      if (match[1].toLowerCase() !== 'xml') {
+        append(_parserCreatePI(doc, match[1], match[2]));
+      }
+      i = end + 2;
+    } else if (_startsWithAt(text, '<!DOCTYPE', i)) {
+      let j = i + 9, quote = null, depth = 0;
+      while (j < text.length) {
+        const c = text[j];
+        if (quote) { if (c === quote) quote = null; }
+        else if (c === '"' || c === "'") quote = c;
+        else if (c === '[') depth++;
+        else if (c === ']') depth--;
+        else if (c === '>' && depth <= 0) break;
+        j++;
+      }
+      if (j >= text.length) throw new Error('unterminated doctype');
+      i = j + 1;
+    } else if (_startsWithAt(text, '</', i)) {
+      const end = text.indexOf('>', i + 2);
+      if (end === -1) throw new Error('unterminated closing tag');
+      const qname = text.slice(i + 2, end).trim();
+      const open = stack.pop();
+      if (!open || open.qname !== qname) {
+        throw new Error('mismatched closing tag </' + qname + '>');
+      }
+      namespaceStack.pop();
+      i = end + 1;
+    } else {
+      const tag = _xmlStartTag(text, i);
+      i = tag.end;
+      const inherited = namespaceStack[namespaceStack.length - 1];
+      const elementNamespaces = Object.create(inherited);
+      for (const [name, value] of tag.attributes) {
+        if (name === 'xmlns') elementNamespaces[''] = value;
+        else if (name.slice(0, 6) === 'xmlns:') elementNamespaces[name.slice(6)] = value;
+      }
+      const resolved = _xmlResolveName(tag.qname, elementNamespaces, true);
+      const element = _parserCreateElementNS(doc, resolved.namespace, tag.qname);
+      for (const [name, value] of tag.attributes) {
+        if (name === 'xmlns' || name.slice(0, 6) === 'xmlns:') {
+          _parserSetAttributeNS(element, _xmlnsNamespace, name, value);
+        } else {
+          const attribute = _xmlResolveName(name, elementNamespaces, false);
+          _parserSetAttributeNS(element, attribute.namespace, name, value);
+        }
+      }
+      append(element);
+      if (!tag.selfClosing) {
+        stack.push({ qname: tag.qname, element });
+        namespaceStack.push(elementNamespaces);
+      }
+    }
+  }
+
+  if (stack.length) throw new Error('unclosed tag <' + stack[stack.length - 1].qname + '>');
+  if (!root) throw new Error('no root element');
+  return doc;
+}
 
 globalThis.DOMParser = class DOMParser {
   parseFromString(source, mimeType) {
@@ -13213,158 +13420,22 @@ globalThis.DOMParser = class DOMParser {
       return doc;
     }
 
-    // For XML mime types, surface a <parsererror> on clearly-malformed input so
-    // error-detection code (doc.querySelector('parsererror')) works, matching
-    // Chrome. obscura has no XML parser, so the tree stays HTML-parsed.
-    //
-    // Two checks, one decision. `_xmlWellFormed` is the stricter of the pair --
-    // it also rejects input with no root element at all, and an unterminated
-    // comment/CDATA/PI -- so it decides whether this is an error. What it cannot
-    // do is say why: it returns a bool. `_checkXmlWellFormed` names the fault,
-    // so its message fills the <div> when it has one.
-    //
-    // These used to run as two independent blocks, the second overwriting the
-    // first. Since the stricter check flags everything the descriptive one
-    // flags, the description never reached a caller.
-    const xmlError = isXml ? _checkXmlWellFormed(html) : null;
-    const isParserError = isXml && (!_xmlWellFormed(html) || !xmlError.wellFormed);
-    if (isParserError) {
-      const doc = _createDetachedDocument(mimeType, true);
-      doc._documentURL = parserURL;
-      const report = _parserCreateElementNS(doc, "http://www.mozilla.org/newlayout/xml/parsererror.xml", "parsererror");
-      _parserAppend(report, _parserCreateText(doc, "This page contains the following errors:"));
-      const detail = _parserCreateElementNS(doc, "http://www.w3.org/1999/xhtml", "div");
-      _parserAppend(detail, _parserCreateText(doc, (xmlError && xmlError.error) || 'error while parsing XML'));
-      _parserAppend(report, detail);
-      _parserAppend(doc, report);
-      return doc;
+    // XML mime types keep source case, namespace scope, CDATA sections and
+    // comments instead of going through the HTML fragment parser.
+    const xmlError = _checkXmlWellFormed(html);
+    if (!_xmlWellFormed(html) || !xmlError.wellFormed) {
+      return _xmlParserErrorDocument(mimeType, parserURL,
+        (xmlError && xmlError.error) || "error while parsing XML");
     }
-    // shortcut: valid XML still uses HTML fragments; replace this with a native XML parser.
-    const root = document.createElement("html");
-    try { root.innerHTML = html; } catch (e) { /* leave empty on parse error */ }
-
-    // Helper: depth-first walk to find an element by predicate.
-    const walk = (node, pred) => {
-      if (!node) return null;
-      if (node.nodeType === 1 && pred(node)) return node;
-      const children = node.children || [];
-      for (let i = 0; i < children.length; i++) {
-        const r = walk(children[i], pred);
-        if (r) return r;
-      }
-      return null;
-    };
-
-    const findByTagName = (name) => walk(root, n => n.tagName === name);
-
-    const docNode = {
-      _root: root,
-      nodeName: "#document",
-      nodeType: 9,
-      queryCommandSupported: Document.prototype.queryCommandSupported,
-      contentType: isXml ? (mimeType || "application/xml") : "text/html",
-      get documentElement() { return _documentPart(this, 'documentElement', 'document_element'); },
-      get body() { return _documentPart(this, 'body', 'document_body'); },
-      get head() { return _documentPart(this, 'head', 'document_head'); },
-      get title() {
-        const t = findByTagName("TITLE");
-        return t ? (t.textContent || "").replace(/[\t\n\f\r ]+/g, " ").trim() : "";
-      },
-      set title(value) {
-        let t = findByTagName("TITLE");
-        if (!t) {
-          let head = findByTagName("HEAD");
-          if (!head) {
-            head = document.createElement("head");
-            root.insertBefore(head, findByTagName("BODY"));
-          }
-          t = document.createElement("title");
-          head.appendChild(t);
-        }
-        t.textContent = String(value);
-      },
-      get firstChild() { return root; },
-      get lastChild() { return root; },
-      get children() { return [root]; },
-      get childNodes() { return [root]; },
-      // Inert documents inherit the parser realm's URL, not its browsing context.
-      get URL() { return parserURL; },
-      get documentURI() { return parserURL; },
-      get domain() { return _incumbentDocumentDomain(); },
-      set domain(value) { String(value); _throwDocumentDomainSecurityError(); },
-      get referrer() { return ""; },
-      get baseURI() { return Node.prototype.__lookupGetter__('baseURI').call(this); },
-      get compatMode() { return "CSS1Compat"; },
-      get characterSet() { return "UTF-8"; },
-      get charset() { return "UTF-8"; },
-      get inputEncoding() { return "UTF-8"; },
-      get readyState() { return "complete"; },
-      get styleSheets() { return { length: 0, item() { return null; }, [Symbol.iterator]: function* () {} }; },
-      get defaultView() { return null; },
-      get ownerDocument() { return null; },
-      createTreeWalker(r, ws, f) { return document.createTreeWalker(r || root, ws, f); },
-      createNodeIterator(r, ws, f) { return document.createNodeIterator(r || root, ws, f); },
-      querySelector(s) {
-        // For XML parsererror docs, check the root element as well;
-        // the <parsererror> is the documentElement, not a descendant.
-        return root.querySelector(s) || (isParserError && root.matches(s) ? root : null);
-      },
-      querySelectorAll(s) { return root.querySelectorAll(s); },
-      getElementById(id) {
-        return walk(root, n => n.getAttribute && n.getAttribute("id") === id);
-      },
-      getElementsByTagName(t) {
-        return root.querySelectorAll(t);
-      },
-      getElementsByClassName(c) {
-        return _getElementsByClassName(root, c);
-      },
-      getElementsByName(n) {
-        return root.querySelectorAll(`[name="${n}"]`);
-      },
-      createElement: (t) => _stampNodeDocument(document.createElement(t), docNode),
-      createElementNS: (ns, t) => _stampNodeDocument(document.createElement(t), docNode),
-      createTextNode: (t) => _stampNodeDocument(document.createTextNode(t), docNode),
-      createComment: (t) => _stampNodeDocument(document.createComment(t), docNode),
-      createDocumentFragment: () => _stampNodeDocument(document.createDocumentFragment(), docNode),
-      createRange: () => new Range(),
-      createEvent: (type) => document.createEvent(type),
-      createCDATASection: (data) => {
-        if (mimeType === "text/html") throw new DOMException("createCDATASection is not supported in HTML documents", "NotSupportedError");
-        const s = String(data);
-        if (s.indexOf("]]>") !== -1) throw new DOMException("CDATA section data must not contain ']]>'", "InvalidCharacterError");
-        return _stampNodeDocument(new CDATASection(+_dom("create_text_node", s), _textNodeKey), docNode);
-      },
-      createProcessingInstruction: (target, data) => {
-        const t = String(target), s = String(data);
-        if (!_isValidPITarget(t)) throw new DOMException("Invalid processing instruction target", "InvalidCharacterError");
-        if (s.indexOf("?>") !== -1) throw new DOMException("Processing instruction data must not contain '?>'", "InvalidCharacterError");
-        return _stampNodeDocument(new ProcessingInstruction(+_dom("create_text_node", s), t), docNode);
-      },
-      adoptNode: (n) => n,
-      importNode: (n) => n,
-      // Document-level node insertion. Detached docs from createHTMLDocument /
-      // createDocument back onto the same tree, so appending lands under the
-      // documentElement; enough for dom/common.js to build its Range fixtures.
-      appendChild: function (n) { try { root.appendChild(n); } catch (e) {} return n; },
-      removeChild: function (n) { try { root.removeChild(n); } catch (e) {} return n; },
-      insertBefore: function (n, ref) { try { root.insertBefore(n, ref); } catch (e) {} return n; },
-      _docType: null,
-      _documentShim: true,
-      get doctype() { return this._docType; },
-      cloneNode: function (deep) {
-        return Node.prototype.cloneNode.call(this, deep);
-      },
-      contains(n) { return root.contains ? root.contains(n) : false; },
-      addEventListener() {}, removeEventListener() {}, dispatchEvent(event) { _demoteAuthorEvent(event); return true; },
-    };
-    // The parsed tree belongs to this document, not the main one.
-    _registerForeignDocument();
-    _stampNodeDocument(root, docNode);
-    _setDocumentRootState(_documentInstances, docNode, { nid:root._nid, element:true });
-    return docNode;
+    try {
+      return _parseXmlDocument(html, mimeType || "application/xml", parserURL);
+    } catch (error) {
+      return _xmlParserErrorDocument(mimeType, parserURL,
+        error && error.message ? error.message : "error while parsing XML");
+    }
   }
 };
+
 globalThis.XMLSerializer = class XMLSerializer {
   serializeToString(node) {
     if (!node) return "";
