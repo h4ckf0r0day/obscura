@@ -54,6 +54,24 @@ pub(crate) struct ExecutionContextRecord {
 
 pub(crate) type InterruptRoutes = Arc<std::sync::Mutex<HashMap<String, String>>>;
 
+/// Where downloads go and whether their events are reported, set by
+/// `Browser.setDownloadBehavior` / the deprecated `Page.setDownloadBehavior`.
+/// Chrome scopes this to a browser context; obscura has one CDP context per
+/// connection, which is the same scope in practice.
+#[derive(Clone, Debug)]
+pub struct DownloadBehavior {
+    /// "deny", "allow", or "allowAndName".
+    pub behavior: String,
+    pub download_path: Option<std::path::PathBuf>,
+    pub events_enabled: bool,
+}
+
+impl Default for DownloadBehavior {
+    fn default() -> Self {
+        Self { behavior: "deny".to_string(), download_path: None, events_enabled: false }
+    }
+}
+
 pub struct CdpContext {
     pub pages: Vec<Page>,
     pub sessions: HashMap<String, String>, // session_id -> page_id
@@ -126,6 +144,7 @@ pub struct CdpContext {
     page_contexts: HashMap<String, Vec<i64>>,
     page_isolated_worlds: HashMap<String, Vec<String>>,
     pub fetch_intercept: FetchInterceptState,
+    pub download_behavior: DownloadBehavior,
     pub intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
     // Open IO streams for Fetch.takeResponseBodyAsStream. Each holds a response
     // body taken out of the page cache so a large download is streamed
@@ -217,6 +236,7 @@ impl CdpContext {
             pending_load_sessions: HashMap::new(),
             preload_counter: 0,
             fetch_intercept: FetchInterceptState::new(),
+            download_behavior: DownloadBehavior::default(),
             intercept_tx: None,
             isolated_worlds: Vec::new(),
             valid_context_ids,
@@ -917,8 +937,10 @@ pub(crate) async fn dispatch_with_deferred(
 
     let result = match domain {
         "Target" => domains::target::handle(method, &req.params, ctx, &req.session_id).await,
-        "Browser" => domains::browser::handle(method, &req.params,
-            domains::browser::user_agent(&ctx.default_context)).await,
+        "Browser" => {
+            let user_agent = domains::browser::user_agent(&ctx.default_context).to_string();
+            domains::browser::handle(method, &req.params, ctx, &user_agent).await
+        }
         "Page" => domains::page::handle(method, &req.params, ctx, &req.session_id).await,
         "DOM" => domains::dom::handle(method, &req.params, ctx, &req.session_id).await,
         "DOMSnapshot" => {
