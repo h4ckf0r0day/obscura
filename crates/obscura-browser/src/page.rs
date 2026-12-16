@@ -4452,14 +4452,50 @@ impl Page {
                 let mut urls = Vec::new();
                 let filter_simple_rules = !dom.has_shadow_roots();
                 let filter_font_faces = filter_simple_rules && dom.len() <= 256;
+                let quirks = dom.is_quirks();
                 let mut font_use = std::collections::HashMap::new();
+                let mut simple_selector_index = None;
                 let mut scan = |css: &str, stylesheet: bool| {
                     if stylesheet && filter_simple_rules {
                         let mut checked = 0;
                         urls.extend(css_resource_urls_with_relevance(css, &base_url, |selector| {
-                            if checked == 8 { return false; }
-                            checked += 1;
-                            dom.query_selector(selector).is_ok_and(|found| found.is_none())
+                            if checked < 8 {
+                                checked += 1;
+                                return dom.query_selector(selector).is_ok_and(|found| found.is_none());
+                            }
+                            // Repeated full-tree selector queries are too costly
+                            // on long sheets. For bounded documents, one index
+                            // answers the remaining simple class and ID checks.
+                            if dom.len() > 4096 { return false; }
+                            let (classes, ids) = simple_selector_index.get_or_insert_with(|| {
+                                let mut classes = std::collections::HashSet::new();
+                                let mut ids = std::collections::HashSet::new();
+                                for node_id in dom.descendants(dom.document()) {
+                                    dom.with_node(node_id, |node| {
+                                        if let Some(value) = node.get_attribute("class") {
+                                            classes.extend(value.split_ascii_whitespace().map(|class| {
+                                                if quirks { class.to_ascii_lowercase() } else { class.to_string() }
+                                            }));
+                                        }
+                                        if let Some(value) = node.get_attribute("id") {
+                                            ids.insert(if quirks { value.to_ascii_lowercase() } else { value.to_string() });
+                                        }
+                                    });
+                                }
+                                (classes, ids)
+                            });
+                            let normalized;
+                            let name = if quirks {
+                                normalized = selector[1..].to_ascii_lowercase();
+                                normalized.as_str()
+                            } else {
+                                &selector[1..]
+                            };
+                            match selector.as_bytes()[0] {
+                                b'.' => !classes.contains(name),
+                                b'#' => !ids.contains(name),
+                                _ => false,
+                            }
                         }, |raw_family| {
                             if !filter_font_faces { return true; }
                             let family = raw_family.trim().trim_matches(['\'', '"']).trim().to_ascii_lowercase();
@@ -11378,6 +11414,41 @@ mod tests {
         let (loadable, _) = used.render_resource_candidates();
         assert_eq!(loadable.len(), 1);
         assert_eq!(loadable[0].0, "https://example.test/unused.png");
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_skips_late_absent_simple_rules() {
+        let mut css = String::from("<style>");
+        for index in 0..12 {
+            css.push_str(&format!(
+                ".absent{index}{{background-image:url('/absent{index}.png')}}"
+            ));
+        }
+        css.push_str(".used{background-image:url('/used.png')}</style><div class=used>Visible</div>");
+        let page = page_with_transport_and_body("many-unused-css-images", "https://example.test/page", &css);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_preserves_quirks_case_matching() {
+        let mut css = String::from("<style>");
+        for index in 0..8 {
+            css.push_str(&format!(
+                ".absent{index}{{background-image:url('/absent{index}.png')}}"
+            ));
+        }
+        css.push_str(".used{background-image:url('/class.png')}#target{background-image:url('/id.png')}</style><div class=USED id=TARGET>Visible</div>");
+        let page = page_with_transport_and_body("quirks-css-images", "https://example.test/page", &css);
+        assert!(page.with_dom(|dom| dom.is_quirks()).unwrap());
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/class.png", "https://example.test/id.png"]);
     }
 
     #[cfg(feature = "render")]
