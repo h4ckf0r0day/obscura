@@ -127,6 +127,22 @@ async fn wrong_page_does_not_unblock(ws: &mut Ws, other: &str, pending_id: u64) 
         "terminating another page must leave the active task running");
 }
 
+/// Like [`wrong_page_does_not_unblock`] for a busy parser script during a
+/// navigation. Page.navigate now answers at commit, before the script runs, so
+/// the pending probe must be a fresh command for the busy page instead.
+async fn wrong_page_does_not_unblock_busy_navigation(
+    ws: &mut Ws, other: &str, busy: &str, probe_id: u64,
+) {
+    send(ws, json!({"id": 80, "sessionId": other, "method": "Runtime.terminateExecution"})).await;
+    let reply = response(ws, 80, Duration::from_secs(2)).await;
+    assert_eq!(reply["result"], json!({}), "{reply}");
+    send(ws, json!({"id": probe_id, "sessionId": busy, "method": "Runtime.evaluate",
+        "params": {"expression": "1+1", "returnByValue": true}})).await;
+    assert!(tokio::time::timeout(Duration::from_millis(100),
+        response(ws, probe_id, Duration::from_secs(1))).await.is_err(),
+        "terminating another page must leave the active task running");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn terminate_execution_interrupts_a_busy_evaluate() { check_busy_evaluate().await; }
 
@@ -212,7 +228,7 @@ async fn terminate_execution_interrupts_a_busy_parser_script_during_navigation()
             send(&mut ws, json!({"id": 10, "sessionId": session, "method": "Page.navigate",
                 "params": {"url": format!("http://127.0.0.1:{site}/")}})).await;
             tokio::time::sleep(Duration::from_millis(800)).await;
-            wrong_page_does_not_unblock(&mut ws, &other, 10).await;
+            wrong_page_does_not_unblock_busy_navigation(&mut ws, &other, &session, 81).await;
             let started = Instant::now();
             send(&mut ws, json!({"id": 11, "sessionId": session, "method": "Runtime.terminateExecution"})).await;
             response(&mut ws, 11, Duration::from_secs(2)).await;
