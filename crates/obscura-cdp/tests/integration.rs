@@ -41,6 +41,7 @@ integration_tests!(
     document_write_lifecycle,
     dom_get_outer_html_object_id,
     dom_node_queries,
+    download_attachment,
     dynamic_script_onload_fires,
     dynamic_stylesheet_onload_fires,
     execution_context_ownership,

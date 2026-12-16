@@ -2743,7 +2743,7 @@ fn fast_path_response(
         "Browser.getVersion" => {
             Some(crate::domains::browser::version(user_agent))
         }
-        "Browser.setDownloadBehavior" | "Browser.getWindowBounds" => {
+        "Browser.getWindowBounds" => {
             Some(json!({}))
         }
         _ => None,

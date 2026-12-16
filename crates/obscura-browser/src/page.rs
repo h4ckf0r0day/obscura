@@ -148,6 +148,57 @@ fn subresource_allowed(page_url: Option<&Url>, resource: &str) -> bool {
     }
 }
 
+/// Parse a Content-Disposition header value, returning the download filename
+/// when the disposition is `attachment` (an empty string when it names none).
+/// `filename*` (RFC 5987) wins over `filename`, as browsers do.
+fn attachment_filename(value: &str) -> Option<String> {
+    let mut parts = value.split(';');
+    if !parts.next()?.trim().eq_ignore_ascii_case("attachment") {
+        return None;
+    }
+    let mut plain = None;
+    let mut extended = None;
+    for part in parts {
+        let Some((name, raw)) = part.trim().split_once('=') else { continue; };
+        let raw = raw.trim();
+        match name.trim().to_ascii_lowercase().as_str() {
+            "filename*" => extended = decode_extended_filename(raw),
+            "filename" => plain = Some(unquote_filename(raw)),
+            _ => {}
+        }
+    }
+    Some(extended.or(plain).unwrap_or_default())
+}
+
+fn unquote_filename(raw: &str) -> String {
+    let raw = raw.trim();
+    let raw = raw
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(raw);
+    let mut out = String::with_capacity(raw.len());
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped { out.push(ch); escaped = false; }
+        else if ch == '\\' { escaped = true; }
+        else { out.push(ch); }
+    }
+    out
+}
+
+fn decode_extended_filename(raw: &str) -> Option<String> {
+    let mut fields = raw.splitn(3, '\'');
+    let charset = fields.next()?.trim().to_ascii_lowercase();
+    let _language = fields.next()?;
+    let encoded = fields.next()?;
+    let bytes = percent_decode(encoded);
+    if charset == "utf-8" {
+        return String::from_utf8(bytes).ok();
+    }
+    // Latin-1 is the only other charset browsers commonly meet here.
+    Some(bytes.into_iter().map(char::from).collect())
+}
+
 /// Compute the default `strict-origin-when-cross-origin` referrer value used
 /// for a document-initiated navigation. Direct navigations bypass this helper
 /// and use an empty referrer. Referrer-Policy overrides are not yet plumbed
@@ -171,6 +222,17 @@ fn navigation_referrer(source: &Url, target: &Url) -> String {
     let mut origin = source.origin().ascii_serialization();
     origin.push('/');
     origin
+}
+
+/// A response the network layer identified as a download rather than a
+/// document (Content-Disposition: attachment). The current document is left
+/// in place; the CDP layer saves the bytes and reports the download.
+#[derive(Debug, Clone)]
+pub struct DownloadRecord {
+    pub url: String,
+    pub suggested_filename: String,
+    pub mime_type: String,
+    pub body: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -330,6 +392,9 @@ pub struct Page {
     /// to the entry instead of appending a new one.
     pending_history_traversal: std::sync::Mutex<Option<usize>>,
     pub network_events: Vec<NetworkEvent>,
+    /// Downloads received during navigation, drained by the CDP layer that
+    /// owns the download behavior. A download never replaces the document.
+    pub downloads: Vec<DownloadRecord>,
     response_bodies: std::collections::HashMap<String, CachedNetworkResponseBody>,
     response_body_order: std::collections::VecDeque<String>,
     network_event_counter: u32,
@@ -1165,6 +1230,7 @@ impl Page {
             document_history_start: 0,
             pending_history_traversal: std::sync::Mutex::new(None),
             network_events: Vec::new(),
+            downloads: Vec::new(),
             response_bodies: std::collections::HashMap::new(),
             response_body_order: std::collections::VecDeque::new(),
             network_event_counter: 0,
@@ -3368,7 +3434,9 @@ impl Page {
         // with `OBSCURA_NAV_TIMEOUT_MS=NN`, or set a page-scoped deadline when
         // the automation request already has an explicit timeout.
         let result = self.within_navigation_deadline(url_str, wait_until, method, body.as_bytes(), None, "", None).await;
-        if result.is_ok() {
+        // A download is not a navigation: the document did not change, so the
+        // current history entry must not be pushed again.
+        if result.is_ok() && self.downloads.is_empty() {
             self.push_history(self.url_string());
         }
         result
@@ -3785,6 +3853,7 @@ impl Page {
         progress: &DocumentProgress,
     ) -> Result<(), PageError> {
         self.sync_history_updates();
+        self.downloads.clear();
         // file:// is a local file read. Every client route (CLI, CDP's
         // Page.navigate/reload/history and Target.createTarget, the MCP
         // tools) ends up here, so the context's opt-in is enforced once
@@ -3884,6 +3953,7 @@ impl Page {
         // The previous document's background loads end with the document.
         self.retire_render_resources();
         self.pending_load_deadline = None;
+        let previous_lifecycle = self.lifecycle;
         self.lifecycle = LifecycleState::Loading;
         let page_id = self.id.as_str();
         self.network_events.retain(|event| event.intercepted && event.resource_type == "Document"
@@ -3995,7 +4065,7 @@ impl Page {
                 PageError::NetworkError(e.to_string())
             })
         }).await;
-        let (response, was_intercepted) = response?;
+        let (mut response, was_intercepted) = response?;
         self.navigation_timing.record("responseEnd");
 
         // Keep transport bytes for streams; DevTools decoding happens on read.
@@ -4013,6 +4083,33 @@ impl Page {
 
         if was_intercepted {
             if let Some(event) = self.network_events.last_mut() { event.intercepted = true; }
+        }
+
+        // An attachment is a download, not a document: Chrome keeps the
+        // current page and hands the bytes to the download manager. Record
+        // it and stop this navigation without touching the document.
+        if let Some(mut filename) = response
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-disposition"))
+            .and_then(|(_, value)| attachment_filename(value))
+        {
+            if filename.is_empty() {
+                filename = url
+                    .path_segments()
+                    .and_then(|mut segments| segments.next_back())
+                    .filter(|segment| !segment.is_empty())
+                    .unwrap_or("download")
+                    .to_string();
+            }
+            self.downloads.push(DownloadRecord {
+                url: response.url.to_string(),
+                suggested_filename: filename,
+                mime_type: base_content_type(response.content_type()).unwrap_or_default(),
+                body: std::mem::take(&mut response.body),
+            });
+            self.lifecycle = previous_lifecycle;
+            return Ok(());
         }
 
         // An HTTP error status with no body at all (a bare 429/403/503 from a

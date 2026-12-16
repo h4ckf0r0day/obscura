@@ -1,5 +1,7 @@
 use serde_json::{json, Value};
 
+use crate::dispatch::CdpContext;
+
 pub(crate) fn user_agent(context: &obscura_browser::BrowserContext) -> &str {
     #[cfg(feature = "stealth")]
     if context.stealth && context.user_agent_override.is_none() {
@@ -24,7 +26,41 @@ pub(crate) fn version(user_agent: &str) -> Value {
     })
 }
 
-pub async fn handle(method: &str, _params: &Value, user_agent: &str) -> Result<Value, String> {
+/// Apply `Browser.setDownloadBehavior` (and its deprecated `Page` alias).
+/// The behavior is validated here so a client typo fails on the wire like it
+/// does in Chrome instead of silently disabling downloads.
+pub(crate) fn configure_download_behavior(ctx: &mut CdpContext, params: &Value) -> Result<(), String> {
+    let behavior = params
+        .get("behavior")
+        .and_then(Value::as_str)
+        .ok_or("behavior required")?;
+    if !matches!(behavior, "deny" | "allow" | "allowAndName") {
+        return Err(format!("Invalid download behavior: {behavior}"));
+    }
+    if let Some(path) = params.get("downloadPath") {
+        if !path.is_string() && !path.is_null() {
+            return Err("downloadPath must be a string".to_string());
+        }
+    }
+    if let Some(events) = params.get("eventsEnabled") {
+        events.as_bool().ok_or("eventsEnabled must be a boolean")?;
+    }
+    ctx.download_behavior = crate::dispatch::DownloadBehavior {
+        behavior: behavior.to_string(),
+        download_path: params
+            .get("downloadPath")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from),
+        events_enabled: params
+            .get("eventsEnabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+    Ok(())
+}
+
+pub async fn handle(method: &str, params: &Value, ctx: &mut CdpContext, user_agent: &str) -> Result<Value, String> {
     match method {
         "getVersion" => Ok(version(user_agent)),
         "close" => {
@@ -40,7 +76,10 @@ pub async fn handle(method: &str, _params: &Value, user_agent: &str) -> Result<V
                 "windowState": "normal",
             }
         })),
-        "setDownloadBehavior" => Ok(json!({})),
+        "setDownloadBehavior" => {
+            configure_download_behavior(ctx, params)?;
+            Ok(json!({}))
+        }
         "getWindowBounds" => Ok(json!({
             "bounds": { "left": 0, "top": 0, "width": 1280, "height": 720, "windowState": "normal" }
         })),
