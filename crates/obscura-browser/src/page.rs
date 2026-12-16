@@ -615,8 +615,21 @@ fn rebase_css_urls(css: &str, base: &url::Url) -> String {
 /// inline declarations are resolved against the document base here.
 #[cfg(any(feature = "render", test))]
 fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
+    css_resource_urls_with_absent_selector(css, base, |_| false)
+}
+
+/// Omit a complete simple rule only when its selector is known not to match.
+/// The caller must use the current document and decline this shortcut for
+/// shadow trees. Complex and nested rules stay on the existing warmup path.
+#[cfg(any(feature = "render", test))]
+fn css_resource_urls_with_absent_selector(
+    css: &str,
+    base: &url::Url,
+    mut absent: impl FnMut(&str) -> bool,
+) -> Vec<String> {
     let mut urls = Vec::new();
     let mut index = 0usize;
+    let mut rule_start = true;
     while index < css.len() {
         let rest = &css[index..];
         if rest.starts_with("/*") {
@@ -633,6 +646,7 @@ fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
         // the wrong ResourceType::Image classification.
         if let Some(length) = css_import_rule_len(rest) {
             index += length;
+            rule_start = true;
             continue;
         }
         // A `@font-face` `src` list is a priority order, not a set of
@@ -643,11 +657,21 @@ fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
         if let Some((length, sources)) = css_font_face_rule(rest, base) {
             urls.extend(sources);
             index += length;
+            rule_start = true;
             continue;
         }
         let Some(first) = rest.chars().next() else {
             break;
         };
+        if rule_start && matches!(first, '.' | '#') {
+            if let Some((selector, length)) = css_simple_resource_rule(rest) {
+                if absent(selector) {
+                    index += length;
+                    rule_start = true;
+                    continue;
+                }
+            }
+        }
         if first == '"' || first == '\'' {
             let quote = first;
             let mut escaped = false;
@@ -663,6 +687,7 @@ fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
                 }
             }
             index += length;
+            rule_start = false;
             continue;
         }
         if !rest
@@ -670,6 +695,9 @@ fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("url("))
         {
             index += first.len_utf8();
+            if !first.is_whitespace() {
+                rule_start = matches!(first, '{' | '}' | ';');
+            }
             continue;
         }
         let mut quote = None;
@@ -698,8 +726,34 @@ fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
         let Some(end) = end else { break };
         push_css_url(&rest[4..end], base, &mut urls);
         index += end + 1;
+        rule_start = false;
     }
     urls
+}
+
+/// A single `.class` or `#id` declaration block containing a resource. A
+/// nested block, escaped selector, pseudo-class or malformed block is not
+/// enough evidence to skip a request.
+#[cfg(any(feature = "render", test))]
+fn css_simple_resource_rule(css: &str) -> Option<(&str, usize)> {
+    let bytes = css.as_bytes();
+    if !matches!(bytes.first(), Some(b'.' | b'#')) { return None; }
+    let mut end = 1;
+    while bytes.get(end).is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+        end += 1;
+    }
+    if end == 1 { return None; }
+    let selector = &css[..end];
+    let mut open = end;
+    while bytes.get(open).is_some_and(u8::is_ascii_whitespace) { open += 1; }
+    if bytes.get(open) != Some(&b'{') { return None; }
+    let close = open + css_block_end(&css[open..])?;
+    let body = &bytes[open + 1..close];
+    if body.contains(&b'{') || body.contains(&b'}')
+        || !body.windows(4).any(|part| part.eq_ignore_ascii_case(b"url(")) {
+        return None;
+    }
+    Some((selector, close + 1))
 }
 
 /// Record one `url(...)` value when it names a network resource.
@@ -4388,9 +4442,22 @@ impl Page {
                 candidates.insert((url.to_string(), Some(profile), false));
             }
         }
-        let css_sources = js
+        let css_urls = js
             .with_dom(|dom| {
-                let mut sources = Vec::new();
+                let mut urls = Vec::new();
+                let filter_simple_rules = !dom.has_shadow_roots();
+                let mut scan = |css: &str, stylesheet: bool| {
+                    if stylesheet && filter_simple_rules {
+                        let mut checked = 0;
+                        urls.extend(css_resource_urls_with_absent_selector(css, &base_url, |selector| {
+                            if checked == 8 { return false; }
+                            checked += 1;
+                            dom.query_selector(selector).is_ok_and(|found| found.is_none())
+                        }));
+                    } else {
+                        urls.extend(css_resource_urls(css, &base_url));
+                    }
+                };
                 for id in dom.descendants(dom.document()) {
                     // Read in place: `get_node` clones the node, and this
                     // scan visits every node of the document on each warmup.
@@ -4408,24 +4475,22 @@ impl Page {
                         continue;
                     };
                     if is_style {
-                        sources.push(dom.text_content(id));
+                        scan(&dom.text_content(id), true);
                     }
-                    sources.extend(inline_style);
-                    sources.extend(use_href);
+                    if let Some(inline_style) = inline_style { scan(&inline_style, false); }
+                    if let Some(use_href) = use_href { scan(&use_href, false); }
                 }
                 for sheet in dom.external_stylesheets().values() {
-                    sources.extend(sheet.sources.iter().map(ToString::to_string));
+                    for css in &sheet.sources { scan(css, true); }
                 }
-                sources
+                urls
             })
             .unwrap_or_default();
-        for css in css_sources {
-            for raw in css_resource_urls(&css, &base_url) {
-                if let Ok(mut url) = url::Url::parse(&raw) {
-                    url.set_fragment(None);
-                    let is_font = render_resource_is_font(&url);
-                    candidates.insert((url.to_string(), None, is_font));
-                }
+        for raw in css_urls {
+            if let Ok(mut url) = url::Url::parse(&raw) {
+                url.set_fragment(None);
+                let is_font = render_resource_is_font(&url);
+                candidates.insert((url.to_string(), None, is_font));
             }
         }
         candidates.retain(|(url, profile, _)| match profile {
@@ -11273,6 +11338,28 @@ mod tests {
         page.js = Some(runtime);
         page.url = Some(url::Url::parse(page_url).unwrap());
         page
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_skips_images_in_absent_simple_rules() {
+        let page = page_with_transport_and_body("unused-css-image", "https://example.test/page",
+            r#"<style>
+                .unused{background-image:url('/unused.png')}
+                @media screen{.also-unused{background-image:url('/nested-unused.png')}}
+                .used{background-image:url('/used.png')}
+            </style><div class=used>Visible</div>"#);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used.png"]);
+
+        let used = page_with_transport_and_body("now-used-css-image", "https://example.test/page",
+            r#"<style>.unused{background-image:url('/unused.png')}</style>
+                <div class=unused>Visible</div>"#);
+        let (loadable, _) = used.render_resource_candidates();
+        assert_eq!(loadable.len(), 1);
+        assert_eq!(loadable[0].0, "https://example.test/unused.png");
     }
 
     #[cfg(feature = "render")]
