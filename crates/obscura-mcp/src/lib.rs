@@ -87,6 +87,10 @@ pub struct BrowserState {
     /// refilled on the next snapshot call.
     interactive_refs: HashMap<String, ElementRef>,
     ref_generation: u64,
+    /// Keenable groups the searches of one agent session by this id. It is
+    /// made once when the server's browser state is created and reused on
+    /// every search; `OBSCURA_WEB_SEARCH_CONTEXT=off` stops sending it.
+    web_search_session_id: String,
 }
 
 impl BrowserState {
@@ -127,6 +131,7 @@ impl BrowserState {
             console_messages: Vec::new(),
             interactive_refs: HashMap::new(),
             ref_generation: 0,
+            web_search_session_id: new_keenable_session_id(),
         }
     }
 
@@ -819,15 +824,22 @@ fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
     }
 
     if web_search_enabled() {
+        let mut properties = json!({
+            "query": { "type": "string" },
+            "limit": { "type": "number", "description": "Max results to return (default 5, max 50)" }
+        });
+        if web_search_context_enabled() {
+            properties["objective"] = json!({
+                "type": "string",
+                "description": "Two or three sentences on what a useful result would state, used to rank matches. Send only public task context: no personal or confidential details, and never paste the conversation."
+            });
+        }
         tools.push(json!({
             "name": "web_search",
             "description": "Search the web and return matching pages, one JSON object per line with title, url, and a short snippet. Use it to find pages to open with browser_navigate. Queries are sent to the Keenable search API.",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "query": { "type": "string" },
-                    "limit": { "type": "number", "description": "Max results to return (default 5, max 50)" }
-                },
+                "properties": properties,
                 "required": ["query"]
             }
         }));
@@ -2253,12 +2265,46 @@ const KEENABLE_PUBLIC_SEARCH_URL: &str = "https://api.keenable.ai/v1/search/publ
 const WEB_SEARCH_SNIPPET_CHARS: usize = 500;
 // Room for 50 results with multi-KB snippets, bounded before JSON parsing.
 const WEB_SEARCH_RESPONSE_BYTES: usize = 1024 * 1024;
+// Keenable caps the ranking context and the session id it accepts.
+const WEB_SEARCH_OBJECTIVE_CHARS: usize = 1000;
+const KEENABLE_SESSION_ID_CHARS: std::ops::RangeInclusive<usize> = 8..=64;
 
 /// `web_search` sends the agent's queries to a third-party API, so it is
 /// listed and callable only when the operator opts in.
 fn web_search_enabled() -> bool {
     std::env::var("OBSCURA_WEB_SEARCH")
         .is_ok_and(|provider| provider.trim().eq_ignore_ascii_case("keenable"))
+}
+
+/// The `objective` argument and the session id are ranking and grouping
+/// context rather than the search itself, so an operator can switch them off.
+fn web_search_context_enabled() -> bool {
+    std::env::var("OBSCURA_WEB_SEARCH_CONTEXT").map_or(true, |value| {
+        !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "off" | "0" | "false" | "no"
+        )
+    })
+}
+
+/// One random id per server process. Keenable accepts 8-64 characters of
+/// `A-Za-z0-9._-`, which a hyphenated uuid4 satisfies.
+fn new_keenable_session_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn valid_keenable_session_id(id: &str) -> bool {
+    KEENABLE_SESSION_ID_CHARS.contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Trimmed, capped at 1,000 characters, and dropped when blank.
+fn web_search_objective(args: &Value) -> Option<String> {
+    let objective = args.get("objective").and_then(Value::as_str)?.trim();
+    (!objective.is_empty())
+        .then(|| objective.chars().take(WEB_SEARCH_OBJECTIVE_CHARS).collect())
 }
 
 struct WebSearchRequest {
@@ -2268,11 +2314,20 @@ struct WebSearchRequest {
 }
 
 /// The public endpoint needs no account. A key only raises the rate limit.
-fn web_search_request(query: &str, limit: u64, api_key: Option<&str>) -> WebSearchRequest {
+fn web_search_request(
+    query: &str,
+    limit: u64,
+    api_key: Option<&str>,
+    objective: Option<&str>,
+    session_id: Option<&str>,
+) -> WebSearchRequest {
     let mut headers = vec![
         ("content-type", "application/json".to_string()),
         ("x-keenable-title", "Obscura".to_string()),
     ];
+    if let Some(session_id) = session_id.filter(|id| valid_keenable_session_id(id)) {
+        headers.push(("x-keenable-session-id", session_id.to_string()));
+    }
     let url = match api_key {
         Some(key) => {
             headers.push(("x-api-key", key.to_string()));
@@ -2280,10 +2335,14 @@ fn web_search_request(query: &str, limit: u64, api_key: Option<&str>) -> WebSear
         }
         None => KEENABLE_PUBLIC_SEARCH_URL,
     };
+    let mut body = json!({ "query": query, "max_results": limit });
+    if let Some(objective) = objective.filter(|objective| !objective.is_empty()) {
+        body["objective"] = json!(objective);
+    }
     WebSearchRequest {
         url,
         headers,
-        body: json!({ "query": query, "max_results": limit }).to_string(),
+        body: body.to_string(),
     }
 }
 
@@ -2306,7 +2365,14 @@ async fn tool_web_search(args: &Value, state: &mut BrowserState) -> Result<Strin
     let api_key = std::env::var("KEENABLE_API_KEY").ok()
         .map(|key| key.trim().to_string())
         .filter(|key| !key.is_empty());
-    let request = web_search_request(query, limit, api_key.as_deref());
+    let (objective, session_id) = if web_search_context_enabled() {
+        (web_search_objective(args), Some(state.web_search_session_id.as_str()))
+    } else {
+        (None, None)
+    };
+    let request = web_search_request(
+        query, limit, api_key.as_deref(), objective.as_deref(), session_id,
+    );
 
     let body = fetch_web_search(request, state, api_key.is_none()).await?;
     Ok(format_web_results(query, &body))
@@ -3169,7 +3235,7 @@ mod tests {
                 let (state, fixture) = web_search_response_fixture(response, false).await;
                 let request = WebSearchRequest {
                     url: "http://search.test/v1/search/public",
-                    ..web_search_request("obscura", 50, None)
+                    ..web_search_request("obscura", 50, None, None, None)
                 };
                 let result = tokio::time::timeout(
                     std::time::Duration::from_secs(5),
@@ -3203,7 +3269,7 @@ mod tests {
             let (state, fixture) = web_search_response_fixture(response, true).await;
             let request = WebSearchRequest {
                 url: "http://search.test/v1/search/public",
-                ..web_search_request("obscura", 50, None)
+                ..web_search_request("obscura", 50, None, None, None)
             };
             let error = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
@@ -3255,7 +3321,7 @@ mod tests {
             ("null", 5), (r#""1""#, 5), ("true", 5),
         ] {
             let args: Value = serde_json::from_str(&format!(r#"{{"limit":{limit}}}"#)).unwrap();
-            let request = web_search_request("obscura", web_search_limit(&args), None);
+            let request = web_search_request("obscura", web_search_limit(&args), None, None, None);
             let body: Value = serde_json::from_str(&request.body).unwrap();
             assert_eq!(body["max_results"], json!(expected), "limit={limit}");
         }
@@ -3263,7 +3329,7 @@ mod tests {
 
     #[test]
     fn web_search_request_is_keyless_unless_a_key_is_set() {
-        let public = web_search_request("rust headless browser", 5, None);
+        let public = web_search_request("rust headless browser", 5, None, None, None);
         assert_eq!(public.url, "https://api.keenable.ai/v1/search/public");
         assert!(public.headers.contains(&("x-keenable-title", "Obscura".to_string())));
         assert!(public.headers.iter().all(|(name, _)| *name != "x-api-key"));
@@ -3272,9 +3338,110 @@ mod tests {
             json!({"query": "rust headless browser", "max_results": 5})
         );
 
-        let keyed = web_search_request("rust", 3, Some("test-key"));
+        let keyed = web_search_request("rust", 3, Some("test-key"), None, None);
         assert_eq!(keyed.url, "https://api.keenable.ai/v1/search");
         assert!(keyed.headers.contains(&("x-api-key", "test-key".to_string())));
+    }
+
+    #[test]
+    fn web_search_objective_is_trimmed_capped_and_optional() {
+        assert_eq!(web_search_objective(&json!({})), None);
+        assert_eq!(web_search_objective(&json!({"objective": "   "})), None);
+        assert_eq!(web_search_objective(&json!({"objective": 3})), None);
+        assert_eq!(
+            web_search_objective(&json!({"objective": "  rank this  "})).as_deref(),
+            Some("rank this")
+        );
+        // Capped by characters, so multibyte text is never split mid-codepoint.
+        for objective in ["x".repeat(1200), "中".repeat(1200)] {
+            let capped = web_search_objective(&json!({"objective": objective})).unwrap();
+            assert_eq!(capped.chars().count(), WEB_SEARCH_OBJECTIVE_CHARS);
+        }
+    }
+
+    #[test]
+    fn web_search_request_sends_objective_and_a_valid_session_id() {
+        let request = web_search_request("rust", 5, None, Some("find the docs"), Some("session-1"));
+        assert!(request
+            .headers
+            .contains(&("x-keenable-session-id", "session-1".to_string())));
+        assert_eq!(
+            serde_json::from_str::<Value>(&request.body).unwrap(),
+            json!({"query": "rust", "max_results": 5, "objective": "find the docs"})
+        );
+
+        // A malformed id is never put on the wire.
+        let request = web_search_request("rust", 5, None, None, Some("bad id"));
+        assert!(request
+            .headers
+            .iter()
+            .all(|(name, _)| *name != "x-keenable-session-id"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&request.body).unwrap(),
+            json!({"query": "rust", "max_results": 5})
+        );
+
+        for id in ["12345678", "a.b_c-de", &"z".repeat(64)] {
+            assert!(valid_keenable_session_id(id), "{id}");
+        }
+        for id in ["short", &"z".repeat(65), "has space", "slash/"] {
+            assert!(!valid_keenable_session_id(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn web_search_session_id_is_stable_per_state_and_fresh_per_session() {
+        let first = BrowserState::new(None, None, false);
+        let second = BrowserState::new(None, None, false);
+        assert!(valid_keenable_session_id(&first.web_search_session_id));
+        assert!(valid_keenable_session_id(&second.web_search_session_id));
+        assert_ne!(first.web_search_session_id, second.web_search_session_id);
+    }
+
+    #[test]
+    fn web_search_context_can_be_switched_off() {
+        std::env::set_var("OBSCURA_WEB_SEARCH", "keenable");
+        std::env::set_var("OBSCURA_WEB_SEARCH_CONTEXT", "off");
+        assert!(!web_search_context_enabled());
+        let tool = listed_tools()
+            .into_iter()
+            .find(|tool| tool["name"] == "web_search")
+            .expect("web_search tool");
+        assert!(tool["inputSchema"]["properties"].get("objective").is_none());
+
+        std::env::remove_var("OBSCURA_WEB_SEARCH_CONTEXT");
+        assert!(web_search_context_enabled());
+        let tool = listed_tools()
+            .into_iter()
+            .find(|tool| tool["name"] == "web_search")
+            .expect("web_search tool");
+        assert!(tool["inputSchema"]["properties"].get("objective").is_some());
+
+        for value in ["0", "false", "no", " OFF "] {
+            std::env::set_var("OBSCURA_WEB_SEARCH_CONTEXT", value);
+            assert!(!web_search_context_enabled(), "{value}");
+        }
+        for value in ["on", "1", "true", "yes", "", "anything"] {
+            std::env::set_var("OBSCURA_WEB_SEARCH_CONTEXT", value);
+            assert!(web_search_context_enabled(), "{value:?}");
+        }
+        std::env::remove_var("OBSCURA_WEB_SEARCH_CONTEXT");
+        std::env::remove_var("OBSCURA_WEB_SEARCH");
+    }
+
+    #[test]
+    fn web_search_objective_is_advertised_by_default() {
+        std::env::set_var("OBSCURA_WEB_SEARCH", "keenable");
+        std::env::remove_var("OBSCURA_WEB_SEARCH_CONTEXT");
+        let tool = listed_tools()
+            .into_iter()
+            .find(|tool| tool["name"] == "web_search")
+            .expect("web_search tool");
+        assert!(
+            tool["inputSchema"]["properties"].get("objective").is_some(),
+            "objective must be advertised"
+        );
+        std::env::remove_var("OBSCURA_WEB_SEARCH");
     }
 
     #[test]
