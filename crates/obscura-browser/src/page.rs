@@ -615,17 +615,18 @@ fn rebase_css_urls(css: &str, base: &url::Url) -> String {
 /// inline declarations are resolved against the document base here.
 #[cfg(any(feature = "render", test))]
 fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
-    css_resource_urls_with_absent_selector(css, base, |_| false)
+    css_resource_urls_with_relevance(css, base, |_| false, |_| true)
 }
 
 /// Omit a complete simple rule only when its selector is known not to match.
 /// The caller must use the current document and decline this shortcut for
 /// shadow trees. Complex and nested rules stay on the existing warmup path.
 #[cfg(any(feature = "render", test))]
-fn css_resource_urls_with_absent_selector(
+fn css_resource_urls_with_relevance(
     css: &str,
     base: &url::Url,
     mut absent: impl FnMut(&str) -> bool,
+    mut font_face_used: impl FnMut(&str) -> bool,
 ) -> Vec<String> {
     let mut urls = Vec::new();
     let mut index = 0usize;
@@ -654,8 +655,10 @@ fn css_resource_urls_with_absent_selector(
         // descriptor; the renderer considers far fewer. `css_font_face_rule`
         // collects the ones it will consider and reports the whole block as
         // consumed, the same shape as the `@import` skip above.
-        if let Some((length, sources)) = css_font_face_rule(rest, base) {
-            urls.extend(sources);
+        if let Some((length, family, sources)) = css_font_face_rule(rest, base) {
+            if family.is_none_or(&mut font_face_used) {
+                urls.extend(sources);
+            }
             index += length;
             rule_start = true;
             continue;
@@ -800,7 +803,7 @@ fn push_css_url(raw: &str, base: &url::Url, urls: &mut Vec<String>) {
 /// A malformed block is left to the normal scanner, so this cannot swallow the
 /// rules that follow it.
 #[cfg(any(feature = "render", test))]
-fn css_font_face_rule(css: &str, base: &url::Url) -> Option<(usize, Vec<String>)> {
+fn css_font_face_rule<'a>(css: &'a str, base: &url::Url) -> Option<(usize, Option<&'a str>, Vec<String>)> {
     if !css.get(..10)?.eq_ignore_ascii_case("@font-face") {
         return None;
     }
@@ -811,15 +814,17 @@ fn css_font_face_rule(css: &str, base: &url::Url) -> Option<(usize, Vec<String>)
     let open = 10 + open_relative;
     let close = open + css_block_end(&css[open..])?;
 
+    let body = &css[open + 1..close];
+    let family = css_last_declaration(body, "font-family");
     let mut urls = Vec::new();
-    if let Some(src) = css_last_declaration(&css[open + 1..close], "src") {
+    if let Some(src) = css_last_declaration(body, "src") {
         for value in css_url_values(src) {
             if font_source_is_decodable(value) {
                 push_css_url(value, base, &mut urls);
             }
         }
     }
-    Some((close + 1, urls))
+    Some((close + 1, family, urls))
 }
 
 /// Byte offset of the brace closing the block that `css` opens, or `None` when
@@ -4446,13 +4451,26 @@ impl Page {
             .with_dom(|dom| {
                 let mut urls = Vec::new();
                 let filter_simple_rules = !dom.has_shadow_roots();
+                let filter_font_faces = filter_simple_rules && dom.len() <= 256;
+                let mut font_use = std::collections::HashMap::new();
                 let mut scan = |css: &str, stylesheet: bool| {
                     if stylesheet && filter_simple_rules {
                         let mut checked = 0;
-                        urls.extend(css_resource_urls_with_absent_selector(css, &base_url, |selector| {
+                        urls.extend(css_resource_urls_with_relevance(css, &base_url, |selector| {
                             if checked == 8 { return false; }
                             checked += 1;
                             dom.query_selector(selector).is_ok_and(|found| found.is_none())
+                        }, |raw_family| {
+                            if !filter_font_faces { return true; }
+                            let family = raw_family.trim().trim_matches(['\'', '"']).trim().to_ascii_lowercase();
+                            if let Some(&used) = font_use.get(&family) { return used; }
+                            // This scans author CSS. Bound it tightly on pages
+                            // with many faces; later faces keep prior warmup.
+                            if font_use.len() == 2 { return true; }
+                            let used = obscura_js::document_may_use_font_families(
+                                dom, std::slice::from_ref(&family));
+                            font_use.insert(family, used);
+                            used
                         }));
                     } else {
                         urls.extend(css_resource_urls(css, &base_url));
@@ -11360,6 +11378,22 @@ mod tests {
         let (loadable, _) = used.render_resource_candidates();
         assert_eq!(loadable.len(), 1);
         assert_eq!(loadable[0].0, "https://example.test/unused.png");
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_skips_provably_unused_font_faces() {
+        let page = page_with_transport_and_body("unused-css-font", "https://example.test/page",
+            r#"<style>
+                @font-face{font-family:Unused;src:url('/unused.ttf')}
+                @font-face{font-family:Used;src:url('/used.ttf')}
+                .never{font-family:Unused}
+                p{font-family:Used}
+            </style><p>Visible text</p>"#);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used.ttf"]);
     }
 
     #[cfg(feature = "render")]

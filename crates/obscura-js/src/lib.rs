@@ -36,3 +36,6 @@ pub use obscura_render::{
     CaptureError, CaptureRegion, CssMediaType, ImageRequestProfile, RenderResourceCache,
     MAX_CAPTURE_DIMENSION, MAX_CAPTURE_PIXELS,
 };
+
+#[cfg(feature = "render")]
+pub use obscura_render::dom::document_may_use_font_families;
