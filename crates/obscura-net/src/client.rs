@@ -15,6 +15,16 @@ use url::Url;
 use crate::cookies::{same_site, CookieJar, SameSiteContext};
 use crate::interceptor::{InterceptAction, RequestInterceptor};
 
+/// Whether the process environment routes requests through a proxy, the
+/// variables reqwest's system matcher reads.
+fn environment_proxy_configured() -> bool {
+    [
+        "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
 fn configured_root_paths() -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
     if let Some(path) = std::env::var_os("SSL_CERT_FILE").filter(|path| !path.is_empty()) {
@@ -951,6 +961,10 @@ async fn read_reqwest_body_into(
 
 pub struct ObscuraHttpClient {
     client: tokio::sync::OnceCell<Client>,
+    /// Direct-connection client, built lazily only when an environment proxy
+    /// refuses the connection, so a stale HTTP_PROXY cannot take every fetch
+    /// down with it.
+    direct_client: tokio::sync::OnceCell<Client>,
     proxy_url: Option<String>,
     pub cookie_jar: Arc<CookieJar>,
     pub user_agent: RwLock<String>,
@@ -1245,6 +1259,7 @@ impl ObscuraHttpClient {
     ) -> Self {
         ObscuraHttpClient {
             client: tokio::sync::OnceCell::new(),
+            direct_client: tokio::sync::OnceCell::new(),
             proxy_url: proxy_url.map(|s| s.to_string()),
             cookie_jar,
             user_agent: RwLock::new(
@@ -1270,35 +1285,67 @@ impl ObscuraHttpClient {
         self.allow_file_access.store(allow, Ordering::Relaxed);
     }
 
+    fn client_builder(&self) -> reqwest::ClientBuilder {
+        let mut builder = Client::builder()
+            .redirect(Policy::none())
+            .timeout(self.timeout)
+            .danger_accept_invalid_certs(false)
+            // Read a folded header line (obs-fold) as browsers do instead of
+            // failing the response.
+            .http1_allow_obsolete_multiline_headers_in_responses(true)
+            // SSRF guard: reject hostnames that resolve to a private/loopback IP.
+            .dns_resolver(Arc::new(SsrfGuardResolver::new(self.allow_private_network)));
+
+        if std::env::var_os("SSL_CERT_FILE").is_some()
+            || std::env::var_os("SSL_CERT_DIR").is_some()
+        {
+            for certificate in configured_root_certificates() {
+                builder = builder.add_root_certificate(certificate.clone());
+            }
+        }
+        builder
+    }
+
     async fn get_client(&self) -> Result<&Client, ObscuraNetError> {
         self.client.get_or_try_init(|| async {
             let proxy = self.proxy_url.as_deref().map(reqwest_proxy).transpose()?;
-            let mut builder = Client::builder()
-                .redirect(Policy::none())
-                .timeout(self.timeout)
-                .danger_accept_invalid_certs(false)
-                // Read a folded header line (obs-fold) as browsers do instead of
-                // failing the response.
-                .http1_allow_obsolete_multiline_headers_in_responses(true)
-                // SSRF guard: reject hostnames that resolve to a private/loopback IP.
-                .dns_resolver(Arc::new(SsrfGuardResolver::new(self.allow_private_network)));
-
-            if std::env::var_os("SSL_CERT_FILE").is_some()
-                || std::env::var_os("SSL_CERT_DIR").is_some()
-            {
-                for certificate in configured_root_certificates() {
-                    builder = builder.add_root_certificate(certificate.clone());
-                }
-            }
-
+            let mut builder = self.client_builder();
             if let Some(proxy) = proxy {
                 builder = builder.proxy(proxy);
             }
-
             builder
                 .build()
                 .map_err(|err| ObscuraNetError::Network(format!("failed to build HTTP client: {err}")))
         }).await
+    }
+
+    /// A client with the environment proxy matcher disabled, built lazily for
+    /// the rare request whose environment proxy refused the connection.
+    async fn get_direct_client(&self) -> Result<&Client, ObscuraNetError> {
+        self.direct_client.get_or_try_init(|| async {
+            self.client_builder()
+                .no_proxy()
+                .build()
+                .map_err(|err| ObscuraNetError::Network(format!("failed to build direct HTTP client: {err}")))
+        }).await
+    }
+
+    /// Whether `error` is a refused TCP connection while an environment proxy
+    /// is configured: the proxy is down, so a direct attempt is safe. A
+    /// refusal means no request bytes were sent, so the retry cannot replay a
+    /// side effect; timeouts and other transport errors keep failing as before.
+    fn environment_proxy_refused(&self, error: &reqwest::Error) -> bool {
+        if self.proxy_url.is_some() || !environment_proxy_configured() {
+            return false;
+        }
+        let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
+        while let Some(current) = source {
+            if let Some(io) = current.downcast_ref::<std::io::Error>() {
+                return io.kind() == std::io::ErrorKind::ConnectionRefused;
+            }
+            source = current.source();
+        }
+        false
     }
 
     /// Clone the request client owned by this browser context.
@@ -1816,23 +1863,37 @@ impl ObscuraHttpClient {
 
             drop(extra_headers);
             let default_form_type = method == Method::POST && !headers.contains_key(reqwest::header::CONTENT_TYPE);
-            let mut req_builder = self.get_client().await?.request(method.clone(), current_url.as_str())
-                .headers(headers);
-
-            if let Some(ref b) = body {
-                if default_form_type {
-                    req_builder = req_builder.header(
-                        reqwest::header::CONTENT_TYPE,
-                        "application/x-www-form-urlencoded",
-                    );
+            let build_request = |client: &Client| {
+                let mut req_builder = client
+                    .request(method.clone(), current_url.as_str())
+                    .headers(headers.clone());
+                if let Some(ref b) = body {
+                    if default_form_type {
+                        req_builder = req_builder.header(
+                            reqwest::header::CONTENT_TYPE,
+                            "application/x-www-form-urlencoded",
+                        );
+                    }
+                    req_builder = req_builder.body(b.clone());
                 }
-                req_builder = req_builder.body(b.clone());
-            }
+                req_builder
+            };
 
             let in_flight = InFlightGuard::new(&self.in_flight);
-            let resp = req_builder.send().await.map_err(|e| {
-                request_error(&current_url, &e)
-            })?;
+            let resp = match build_request(self.get_client().await?).send().await {
+                Ok(resp) => resp,
+                Err(error) if self.environment_proxy_refused(&error) => {
+                    tracing::debug!(
+                        "environment proxy refused the connection for {}; retrying directly",
+                        current_url,
+                    );
+                    build_request(self.get_direct_client().await?)
+                        .send()
+                        .await
+                        .map_err(|error| request_error(&current_url, &error))?
+                }
+                Err(error) => return Err(request_error(&current_url, &error)),
+            };
 
             let status = resp.status();
             validate_reqwest_cors_response(
