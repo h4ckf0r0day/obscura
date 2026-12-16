@@ -75,6 +75,14 @@ struct Args {
     #[arg(long, global = true)]
     allow_private_network: bool,
 
+    /// Permit fetches to the given CIDR range while keeping every other
+    /// address in the SSRF deny-set closed. Repeatable or comma-separated,
+    /// e.g. `--allow-network 198.18.0.0/15` for Clash fake-ip DNS or
+    /// `--allow-network 172.20.0.0/16` for a WSL2 NAT segment. Equivalent to
+    /// `OBSCURA_ALLOW_NETWORK=198.18.0.0/15`.
+    #[arg(long, global = true, value_name = "CIDR", value_parser = parse_cidr)]
+    allow_network: Vec<String>,
+
     /// Pass raw flags to V8, in the same form V8/Chromium/Node accept
     /// (e.g. `"--max-old-space-size=4096 --max-semi-space-size=64 --expose-gc"`).
     /// Applied once at startup before any isolate is created.
@@ -701,6 +709,15 @@ async fn run_cli() -> anyhow::Result<()> {
         // threaded at this point.
         unsafe {
             std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        }
+    }
+    if !args.allow_network.is_empty() {
+        // The SSRF policy is shared by every transport (net, js, render) and
+        // each reads this variable, so the scoped list travels the same way
+        // the all-or-nothing private-network flag does.
+        // SAFETY: as above, this runs before any thread reads the env.
+        unsafe {
+            std::env::set_var("OBSCURA_ALLOW_NETWORK", args.allow_network.join(","));
         }
     }
 
@@ -3798,4 +3815,28 @@ mod tests {
             _ => panic!("expected identity add"),
         }
     }
+}
+
+/// Validate an `addr[/prefix]` value for `--allow-network` at parse time, so a
+/// typo cannot silently leave the range closed (or widen it past its family).
+fn parse_cidr(value: &str) -> Result<String, String> {
+    let (addr, prefix) = match value.split_once('/') {
+        Some((addr, prefix)) => (addr, Some(prefix)),
+        None => (value, None),
+    };
+    let addr: std::net::IpAddr = addr
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid CIDR address '{value}'"))?;
+    if let Some(prefix) = prefix {
+        let prefix: u8 = prefix
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid prefix length in '{value}'"))?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        if prefix > max {
+            return Err(format!("prefix length exceeds {max} in '{value}'"));
+        }
+    }
+    Ok(value.to_string())
 }
