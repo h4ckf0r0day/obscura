@@ -1074,6 +1074,12 @@ pub struct LayoutStyle {
     /// so `width` remains `Auto` while the DOM layout convergence pass applies
     /// the CSS shrink-to-fit formula from min/max-content measurements.
     pub width_fit_content: bool,
+    /// The preferred block size is the intrinsic `fit-content` keyword.
+    ///
+    /// Taffy box-size dimensions cannot represent intrinsic sizing keywords,
+    /// so `height` remains `Auto` while the DOM layout convergence pass caps
+    /// the used block size at the content height of the box.
+    pub height_fit_content: bool,
     pub height: Dimension,
     /// Which box edge `width`/`height` and min/max sizes describe. CSS starts
     /// at `content-box`; many modern reset sheets opt into `border-box`.

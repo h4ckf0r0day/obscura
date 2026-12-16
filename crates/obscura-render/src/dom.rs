@@ -7789,6 +7789,28 @@ fn layout_dom_once(
                     let _ =
                         taffy_tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
                 }
+                if deferred_cyclic_inline_sizes.is_empty()
+                    && apply_fit_content_heights(
+                        &mut taffy_tree,
+                        &id_map,
+                        &styles,
+                        |tree, node, width, height| {
+                            tree.compute_layout_with_measure_context(
+                                node,
+                                taffy::Size {
+                                    width: taffy::AvailableSpace::Definite(width),
+                                    height,
+                                },
+                                &mut measure,
+                            )
+                            .ok()?;
+                            tree.layout(node).ok().map(|layout| layout.size.height)
+                        },
+                    )
+                {
+                    let _ =
+                        taffy_tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
+                }
                 if resolve_inline_percentage_heights(
                     tree,
                     &mut taffy_tree,
@@ -7924,6 +7946,27 @@ fn layout_dom_once(
                             )
                             .ok()?;
                             tree.layout(node).ok().map(|layout| layout.size.width)
+                        },
+                    )
+                {
+                    let _ = taffy_tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
+                }
+                if deferred_cyclic_inline_sizes.is_empty()
+                    && apply_fit_content_heights(
+                        &mut taffy_tree,
+                        &id_map,
+                        &styles,
+                        |tree, node, width, height| {
+                            tree.compute_layout_with_measure_context(
+                                node,
+                                taffy::Size {
+                                    width: taffy::AvailableSpace::Definite(width),
+                                    height,
+                                },
+                                &mut measure,
+                            )
+                            .ok()?;
+                            tree.layout(node).ok().map(|layout| layout.size.height)
                         },
                     )
                 {
@@ -11693,6 +11736,97 @@ where
         };
         let mut resolved = current.clone();
         resolved.size.width = taffy::Dimension::length(declaration);
+        if taffy_tree.set_style(candidate.node, resolved).is_ok() {
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Resolve the `height: fit-content` keyword once the containing block
+/// space is known.
+///
+/// Taffy has no intrinsic keyword in its box-size `Dimension`, so these
+/// nodes start as `height:auto`. That preliminary layout already exposes the
+/// block space the box would stretch into (both block insets on an absolutely
+/// positioned box, a stretched flex or grid item, or the ordinary content
+/// height), which is the available term of the CSS intrinsic-size formula
+/// `max(min-content, min(max-content, available - block margins))`.
+/// Measuring the subtree at min/max-content height and installing the
+/// resulting definite preferred height keeps the box at its content size
+/// instead of the stretched size.
+fn apply_fit_content_heights<F>(
+    taffy_tree: &mut TaffyTree<usize>,
+    id_map: &HashMap<taffy::NodeId, NodeId>,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    mut intrinsic_height: F,
+) -> bool
+where
+    F: FnMut(&mut TaffyTree<usize>, taffy::NodeId, f32, taffy::AvailableSpace) -> Option<f32>,
+{
+    struct Candidate {
+        node: taffy::NodeId,
+        available: f32,
+        margin: f32,
+        block_edges: f32,
+        width: f32,
+        content_box: bool,
+    }
+
+    let candidates: Vec<Candidate> = id_map
+        .iter()
+        .filter_map(|(&node, &dom)| {
+            let style = styles.get(&dom)?;
+            if !style.height_fit_content || style.ignores_used_box_sizes() {
+                return None;
+            }
+            let layout = taffy_tree.layout(node).ok()?;
+            let margin = layout.margin.top + layout.margin.bottom;
+            let block_edges = layout.padding.top
+                + layout.padding.bottom
+                + layout.border.top
+                + layout.border.bottom;
+            Some(Candidate {
+                node,
+                available: (layout.size.height + margin).max(0.0),
+                margin,
+                block_edges,
+                width: layout.size.width.max(0.0),
+                content_box: style.box_sizing == crate::BoxSizing::ContentBox,
+            })
+        })
+        .collect();
+
+    let mut changed = false;
+    for candidate in candidates {
+        let Some(min_content) = intrinsic_height(
+            taffy_tree,
+            candidate.node,
+            candidate.width,
+            taffy::AvailableSpace::MinContent,
+        ) else {
+            continue;
+        };
+        let Some(max_content) = intrinsic_height(
+            taffy_tree,
+            candidate.node,
+            candidate.width,
+            taffy::AvailableSpace::MaxContent,
+        ) else {
+            continue;
+        };
+        let fill = (candidate.available - candidate.margin).max(0.0);
+        let used_outer = min_content.max(max_content.min(fill));
+        let declaration = if candidate.content_box {
+            (used_outer - candidate.block_edges).max(0.0)
+        } else {
+            used_outer.max(0.0)
+        };
+        let Ok(current) = taffy_tree.style(candidate.node) else {
+            continue;
+        };
+        let mut resolved = current.clone();
+        resolved.size.height = taffy::Dimension::length(declaration);
         if taffy_tree.set_style(candidate.node, resolved).is_ok() {
             changed = true;
         }
