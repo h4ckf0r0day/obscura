@@ -9146,6 +9146,96 @@ struct DynamicFontFaceInput {
     unicode_range: String,
 }
 
+#[cfg(feature = "render")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FontFaceCandidateInput {
+    family: String,
+    style: String,
+    weight: String,
+    unicode_range: String,
+}
+
+/// Selection is based on prepared layout, not on which font resources happened
+/// to be prefetched. Return set indices so JS retains the exact FontFace object.
+#[cfg(feature = "render")]
+#[op2]
+#[string]
+fn op_selected_font_faces(state: &OpState, #[string] registrations: &str, frame_id: u32) -> String {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Ok(inputs) = serde_json::from_str::<Vec<FontFaceCandidateInput>>(registrations) else {
+            return "[]".to_string();
+        };
+        if inputs.len() > 256 || registrations.len() > 256 * 1024 { return "[]".to_string(); }
+        let candidates = inputs.into_iter().map(|face| obscura_render::FontFaceCandidate {
+            family: face.family,
+            style: face.style,
+            weight: face.weight,
+            unicode_range: face.unicode_range,
+        }).collect::<Vec<_>>();
+        let shared = frame_state(state, frame_id);
+        let mut gs = shared.borrow_mut();
+        let families = candidates.iter().map(|face| face.family.trim().trim_matches(['\'', '"'])
+            .to_ascii_lowercase()).collect::<std::collections::HashSet<_>>();
+        if gs.dom.as_ref().is_some_and(|dom| {
+            !obscura_render::dom::document_may_use_font_families(
+                dom, &families.iter().cloned().collect::<Vec<_>>())
+        }) {
+            return "[]".to_string();
+        }
+        let base_url = document_base_url_for_javascript_task(&gs);
+        if let Some(mut cache) = take_cascade_style_cache(&mut gs, "display", base_url.as_deref()) {
+            let mut possible = false;
+            let mut uncertain = false;
+            let mut certain_single_face = false;
+            let single_full_range = candidates.len() == 1
+                && candidates[0].unicode_range.eq_ignore_ascii_case("U+0-10FFFF");
+            if let Some(dom) = gs.dom.as_ref() {
+                for node in dom.descendants(dom.document()) {
+                    let (parent, text_has_glyph) = dom.with_node(node, |entry| match &entry.data {
+                        obscura_dom::tree::NodeData::Text { contents } if !contents.trim().is_empty() =>
+                            (entry.parent, contents.chars().any(char::is_alphanumeric)),
+                        _ => (None, false),
+                    }).unwrap_or((None, false));
+                    let Some(parent) = parent else { continue };
+                    match cache.cascade.visible_font_family(dom, parent) {
+                        Some(Some(stack)) => {
+                            if stack.split(',').any(|name| families.contains(
+                                &name.trim().trim_matches(['\'', '"']).to_ascii_lowercase())) {
+                                possible = true;
+                                let special_ancestor = dom.ancestors(parent).into_iter()
+                                    .chain(std::iter::once(parent)).any(|id| dom.with_node(id, |node| {
+                                        node.as_element().is_some_and(|element| matches!(element.local.as_ref(),
+                                            "details" | "select" | "option" | "textarea" | "template" | "script" | "style" | "title"))
+                                    }).unwrap_or(false));
+                                if single_full_range && text_has_glyph && !special_ancestor
+                                    && stack.split(',').next().is_some_and(|name| {
+                                    families.contains(&name.trim().trim_matches(['\'', '"']).to_ascii_lowercase())
+                                }) {
+                                    certain_single_face = true;
+                                }
+                                break;
+                            }
+                        }
+                        Some(None) => {}
+                        None => uncertain = true,
+                    }
+                }
+            }
+            gs.style_query_cache = Some(cache);
+            // shortcut: one full-range face used by visible text needs no
+            // per-run layout selection; ambiguous faces still use layout.
+            if certain_single_face { return "[[0]]".to_string(); }
+            if !possible && !uncertain { return "[]".to_string(); }
+        }
+        if ensure_prepared_render(&mut gs).is_none() { return "[]".to_string(); }
+        let Some(dom) = gs.dom.as_ref() else { return "[]".to_string() };
+        let Some(prepared) = gs.prepared_render.as_ref() else { return "[]".to_string() };
+        serde_json::to_string(&obscura_render::selected_font_face_groups(dom, prepared, &candidates))
+            .unwrap_or_else(|_| "[]".to_string())
+    })).unwrap_or_else(|_| "[]".to_string())
+}
+
 /// Explicit CSS Font Loading API request, including faces outside document.fonts.
 #[cfg(feature = "render")]
 #[op2]
@@ -9535,6 +9625,7 @@ pub fn build_extension() -> Extension {
     {
         ops.push(op_set_dynamic_fonts());
         ops.push(op_load_font_face());
+        ops.push(op_selected_font_faces());
         ops.push(op_canvas_register_surface());
         ops.push(op_canvas_paint_damage());
         ops.push(op_image_metadata());

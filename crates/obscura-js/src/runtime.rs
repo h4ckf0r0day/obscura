@@ -2472,6 +2472,7 @@ impl ObscuraJsRuntime {
             if blocked || !allowed {
                 match profile {
                     Some(profile) => state.render_resources.seed_image_missing(url, profile),
+                    None if is_font => state.render_resources.seed_font_missing(url),
                     None => state.render_resources.seed_missing(url),
                 }
                 continue;
@@ -2898,6 +2899,7 @@ impl ObscuraJsRuntime {
                     state.render_resources.seed_font_shared(load.url, bytes);
                     crate::ops::invalidate_render_resource_geometry(state);
                 }
+                (None, None) if is_font => state.render_resources.seed_font_missing(load.url),
                 (Some(profile), bytes) => Self::seed_shared_render_image_resource_for_request(state, load.url, profile, bytes, load.image_request_generation),
                 (None, bytes) => Self::seed_shared_render_resource(state, load.url, bytes),
             }
@@ -13841,6 +13843,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn font_face_set_check_ignores_unloaded_faces_outside_sample_text() {
+        let mut rt = setup_runtime("<html><body><p>Plain text</p></body></html>");
+        let result = rt.evaluate(r#"(() => {
+            const face = new FontFace('OnlyHan', 'url(data:font/ttf;base64,AA==)',
+                {unicodeRange: 'U+4E00-9FFF'});
+            document.fonts.add(face);
+            const emoji = new FontFace('OnlyEmoji', 'url(data:font/ttf;base64,AA==)',
+                {unicodeRange: 'U+1F6??'});
+            document.fonts.add(emoji);
+            return [document.fonts.check('16px OnlyHan', 'A'),
+                document.fonts.check('16px OnlyHan', '中'),
+                document.fonts.check('16px OnlyHan', ''),
+                document.fonts.check('16px OnlyEmoji', '🌀'),
+                document.fonts.check('16px OnlyEmoji', '🚀'),
+                face.status, emoji.status];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([true, false, true, true, false, "unloaded", "unloaded"]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn font_face_set_load_does_not_request_faces_outside_sample_text() {
+        let mut rt = setup_runtime("<html><body><p>Plain text</p></body></html>");
+        #[cfg(feature = "render")]
+        rt.state.borrow_mut().render_resources.seed_font_shared(
+            "http://example.com/used-subset.woff2".into(),
+            std::sync::Arc::from(&include_bytes!("../../obscura-render/assets/dejavu-sans.ttf")[..]),
+        );
+        let result = rt.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const latin = new FontFace('OnlyHanLatin', 'url(data:font/ttf;base64,AA==)',
+                {unicodeRange: 'U+4E00-9FFF'});
+            const empty = new FontFace('OnlyHanEmpty', 'url(data:font/ttf;base64,AA==)',
+                {unicodeRange: 'U+4E00-9FFF'});
+            const used = new FontFace('OnlyHanUsed', 'url(/used-subset.woff2)',
+                {unicodeRange: 'U+4E00-9FFF'});
+            document.fonts.add(latin);
+            document.fonts.add(empty);
+            document.fonts.add(used);
+            const run = async (family, sample) => {
+                try { return (await document.fonts.load('16px ' + family, sample)).length; }
+                catch (error) { return error.name; }
+            };
+            return [await run('OnlyHanLatin', 'A'), await run('OnlyHanEmpty', ''),
+                await run('OnlyHanUsed', '中'), latin.status, empty.status, used.status];
+        })()"#, true, true, 1_000).await.unwrap().value;
+        assert_eq!(result, Some(serde_json::json!([0, 0, 1, "unloaded", "unloaded", "loaded"])));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn font_face_load_updates_status_set_readiness_and_matching() {
         let mut rt = setup_runtime("<html><body></body></html>");
@@ -13865,7 +13915,9 @@ mod tests {
                     document.fonts.check("700 16px Lifecycle")
                 ];
                 globalThis.__fontLoadResult = "pending";
-                document.fonts.load("700 16px Lifecycle").then(faces => {
+                const pending = document.fonts.load("700 16px Lifecycle");
+                globalThis.__fontSynchronousEvents = __fontEvents.length;
+                pending.then(faces => {
                     __fontLoadResult = [faces.length, faces[0] === face, face.status,
                         document.fonts.check("700 16px Lifecycle")];
                 });
@@ -13877,7 +13929,7 @@ mod tests {
         .unwrap();
         rt.run_event_loop_bounded(100).await.unwrap();
         let result = rt
-            .evaluate("return [__fontBefore, __fontLoadResult, __fontReady, __fontEvents];")
+            .evaluate("return [__fontBefore, __fontLoadResult, __fontReady, __fontSynchronousEvents, __fontEvents];")
             .unwrap();
         assert_eq!(
             result,
@@ -13885,6 +13937,7 @@ mod tests {
                 ["unloaded", "loaded", false],
                 [1, true, "loaded", true],
                 true,
+                0,
                 [["loading", 1], ["loadingdone", 1]]
             ])
         );

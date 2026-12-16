@@ -593,7 +593,7 @@ fn select_loaded_face(
 
 /// CSS Fonts' asymmetric missing-weight search. In particular, 600 selects
 /// 700 (not 400) when a family only provides regular and bold faces.
-fn match_font_weight(requested: u16, available: &[u16]) -> u16 {
+pub(crate) fn match_font_weight(requested: u16, available: &[u16]) -> u16 {
     if available.contains(&requested) {
         return requested;
     }
