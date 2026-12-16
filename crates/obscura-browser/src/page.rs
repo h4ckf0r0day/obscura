@@ -615,7 +615,7 @@ fn rebase_css_urls(css: &str, base: &url::Url) -> String {
 /// inline declarations are resolved against the document base here.
 #[cfg(any(feature = "render", test))]
 fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
-    css_resource_urls_with_relevance(css, base, |_| false, |_| true)
+    css_resource_urls_with_relevance(css, base, false, |_, _| false, |_| true)
 }
 
 /// Omit a complete simple rule only when its selector is known not to match.
@@ -625,7 +625,8 @@ fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
 fn css_resource_urls_with_relevance(
     css: &str,
     base: &url::Url,
-    mut absent: impl FnMut(&str) -> bool,
+    check_compound_rules: bool,
+    mut absent: impl FnMut(&str, bool) -> bool,
     mut font_face_used: impl FnMut(&str) -> bool,
 ) -> Vec<String> {
     let mut urls = Vec::new();
@@ -666,12 +667,23 @@ fn css_resource_urls_with_relevance(
         let Some(first) = rest.chars().next() else {
             break;
         };
-        if rule_start && matches!(first, '.' | '#') {
-            if let Some((selector, length)) = css_simple_resource_rule(rest) {
-                if absent(selector) {
+        if rule_start {
+            let simple = matches!(first, '.' | '#')
+                .then(|| css_simple_resource_rule(rest))
+                .flatten();
+            if let Some((selector, length)) = simple {
+                if absent(selector, false) {
                     index += length;
                     rule_start = true;
                     continue;
+                }
+            } else if check_compound_rules && matches!(first, '.' | '#' | '*' | 'a'..='z' | 'A'..='Z') {
+                if let Some((selector, length)) = css_safe_compound_resource_rule(rest) {
+                    if absent(selector, true) {
+                        index += length;
+                        rule_start = true;
+                        continue;
+                    }
                 }
             }
         }
@@ -753,6 +765,46 @@ fn css_simple_resource_rule(css: &str) -> Option<(&str, usize)> {
     let close = open + css_block_end(&css[open..])?;
     let body = &bytes[open + 1..close];
     if body.contains(&b'{') || body.contains(&b'}')
+        || !body.windows(4).any(|part| part.eq_ignore_ascii_case(b"url(")) {
+        return None;
+    }
+    Some((selector, close + 1))
+}
+
+/// A complete resource rule with only ordinary type, class, ID and combinator
+/// selector syntax. Unknown selector features keep the normal warmup path.
+#[cfg(any(feature = "render", test))]
+fn css_safe_compound_resource_rule(css: &str) -> Option<(&str, usize)> {
+    let bytes = css.as_bytes();
+    if !matches!(bytes.first(), Some(b'.' | b'#' | b'*' | b'a'..=b'z' | b'A'..=b'Z')) {
+        return None;
+    }
+    let mut open = 0;
+    while open < bytes.len() && open < 256 && bytes[open] != b'{' {
+        let byte = bytes[open];
+        if !byte.is_ascii_alphanumeric()
+            && !matches!(byte, b'.' | b'#' | b'*' | b'-' | b'_' | b'>' | b'+' | b'~' | b','
+                | b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+            return None;
+        }
+        open += 1;
+    }
+    if bytes.get(open) != Some(&b'{') { return None; }
+    let selector = css[..open].trim();
+    // Bare words can be keyframe selectors (`from` and `to`) rather than DOM
+    // selectors. Require a class or ID token before applying a DOM query.
+    if !selector.bytes().any(|byte| matches!(byte, b'.' | b'#')) { return None; }
+    // The simple-rule scanner has already handled this shape, including its
+    // resource-free case. Do not scan the same declaration block again.
+    if selector.strip_prefix(['.', '#']).is_some_and(|name| {
+        !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    }) {
+        return None;
+    }
+    let close = open + css_block_end(&css[open..])?;
+    let body = &bytes[open + 1..close];
+    if body.contains(&b'{') || body.contains(&b'}')
+        || body.windows(2).any(|part| part == b"/*")
         || !body.windows(4).any(|part| part.eq_ignore_ascii_case(b"url(")) {
         return None;
     }
@@ -4452,13 +4504,20 @@ impl Page {
                 let mut urls = Vec::new();
                 let filter_simple_rules = !dom.has_shadow_roots();
                 let filter_font_faces = filter_simple_rules && dom.len() <= 256;
+                let filter_compound_rules = filter_simple_rules && dom.len() <= 4096;
                 let quirks = dom.is_quirks();
                 let mut font_use = std::collections::HashMap::new();
                 let mut simple_selector_index = None;
                 let mut scan = |css: &str, stylesheet: bool| {
                     if stylesheet && filter_simple_rules {
                         let mut checked = 0;
-                        urls.extend(css_resource_urls_with_relevance(css, &base_url, |selector| {
+                        let mut compound_checked = 0;
+                        urls.extend(css_resource_urls_with_relevance(css, &base_url, true, |selector, compound| {
+                            if compound {
+                                if !filter_compound_rules || compound_checked == 4 { return false; }
+                                compound_checked += 1;
+                                return dom.query_selector(selector).is_ok_and(|found| found.is_none());
+                            }
                             if checked < 8 {
                                 checked += 1;
                                 return dom.query_selector(selector).is_ok_and(|found| found.is_none());
@@ -11449,6 +11508,32 @@ mod tests {
         assert!(rejected.is_empty());
         let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
         assert_eq!(urls, vec!["https://example.test/class.png", "https://example.test/id.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_skips_absent_compound_rules() {
+        let page = page_with_transport_and_body("compound-css-images", "https://example.test/page",
+            r#"<style>
+                .never .child{background-image:url('/descendant.png')}
+                div.never{background-image:url('/compound.png')}
+                .never .child, #missing .child{background-image:url('/list.png')}
+                .used .child{background-image:url('/used.png')}
+            </style><div class=used><span class=child>Visible</span></div>"#);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_keeps_keyframe_urls() {
+        let page = page_with_transport_and_body("keyframe-css-image", "https://example.test/page",
+            r#"<style>@keyframes blink{from{background-image:url('/frame.png')}}</style><div>Visible</div>"#);
+        let (loadable, _) = page.render_resource_candidates();
+        assert_eq!(loadable.len(), 1);
+        assert_eq!(loadable[0].0, "https://example.test/frame.png");
     }
 
     #[cfg(feature = "render")]
