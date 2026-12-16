@@ -56,11 +56,7 @@ pub async fn handle(
             Ok(json!({}))
         }
         "setUserAgentOverride" => {
-            let ua = params.get("userAgent").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(page) = ctx.get_session_page(session_id) {
-                page.http_client.set_user_agent(ua).await;
-            }
-            Ok(json!({}))
+            super::emulation::set_user_agent_override(params, ctx, session_id).await
         }
         "getCookies" | "getAllCookies" => {
             let cookies = cookie_jar_for(ctx, session_id).get_all_cookies();
