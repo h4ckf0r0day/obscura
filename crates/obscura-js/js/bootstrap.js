@@ -151,6 +151,8 @@ globalThis.dispatchEvent = function(event) {
 
 let _domMutationEpoch = 0;
 let _treeMutationEpoch = 0;
+let _activeFontDemandSet = null;
+let _fontFaceIdentitySheets = null;
 const _DOM_MUTATION_COMMANDS = new Set([
   "append_child", "insert_before", "remove_child",
   "set_attribute", "remove_attribute", "set_attribute_ns", "remove_attribute_ns",
@@ -182,6 +184,8 @@ const _dom = (cmd, a1, a2) => {
   }
   if (_DOM_MUTATION_COMMANDS.has(cmd)) {
     _domMutationEpoch++;
+    if (_activeFontDemandSet?._hasUnloadedFaces && !_activeFontDemandSet._demandDirty)
+      _activeFontDemandSet._scheduleDemand();
     // Resize observation is tied to rendering-invalidating DOM work. The
     // hook is installed later in bootstrap, before page script can run.
     if (typeof globalThis.__obscura_recompute_resizes === "function") {
@@ -10765,7 +10769,7 @@ class CSSStyleRule extends CSSRule {
   set cssText(_value) {}
   _changed() {
     const sheet = this.parentStyleSheet;
-    if (sheet) sheet._ruleChanged();
+    if (sheet) sheet._ruleChanged(undefined, false);
   }
 }
 
@@ -10891,29 +10895,39 @@ class CSSGroupingRule extends CSSRule {
     if (!parsed.valid || parsed.rules.length !== 1) throw new DOMException("The rule could not be parsed", "SyntaxError");
     const child = _cssRuleFromText(parsed.rules[0]);
     if (!child) throw new DOMException("The rule could not be parsed", "SyntaxError");
+    const fontFacesChanged = /@font-face\b/i.test(child.cssText);
+    if (_activeFontDemandSet && fontFacesChanged) {
+      if (this.parentStyleSheet) (_fontFaceIdentitySheets ||= new WeakSet()).add(this.parentStyleSheet);
+      _activeFontDemandSet._discoverCssFaces();
+    }
     child._parentRule = this;
     this._rules.splice(idx, 0, child);
-    _groupingRuleChanged(this);
+    _groupingRuleChanged(this, fontFacesChanged);
     return idx;
   }
   deleteRule(index) {
     const idx = Number(index) >>> 0;
     if (idx >= this._rules.length) throw new DOMException("Rule index is out of range", "IndexSizeError");
+    const fontFacesChanged = /@font-face\b/i.test(this._rules[idx].cssText);
+    if (_activeFontDemandSet && fontFacesChanged) {
+      if (this.parentStyleSheet) (_fontFaceIdentitySheets ||= new WeakSet()).add(this.parentStyleSheet);
+      _activeFontDemandSet._discoverCssFaces();
+    }
     const [removed] = this._rules.splice(idx, 1);
     if (removed) removed._parentRule = null;
-    _groupingRuleChanged(this);
+    _groupingRuleChanged(this, fontFacesChanged);
   }
 }
 // A nested rule changes its top-level rule's text: replace that one rule in
 // the sheet, the same incremental path as CSSStyleSheet.insertRule.
-function _groupingRuleChanged(rule) {
+function _groupingRuleChanged(rule, fontFacesChanged) {
   let top = rule;
   while (top._parentRule) top = top._parentRule;
   const sheet = top.parentStyleSheet;
   if (!sheet) return;
   const index = sheet._rules.indexOf(top);
-  if (index < 0) sheet._ruleChanged();
-  else sheet._ruleChanged({ index, deleteCount: 1, rules: [top.cssText] });
+  if (index < 0) sheet._ruleChanged(undefined, fontFacesChanged);
+  else sheet._ruleChanged({ index, deleteCount: 1, rules: [top.cssText] }, fontFacesChanged);
 }
 
 // @media and @supports expose their nested rules; other at-rules stay opaque.
@@ -11082,7 +11096,7 @@ class CSSStyleSheet extends StyleSheet {
     for (const rule of this._rules) rule._parentStyleSheet = this;
   }
   _serializeText() { return this._rules.map(rule => rule.cssText).join("\n"); }
-  _ruleChanged(change) {
+  _ruleChanged(change, fontFacesChanged = true) {
     // A rule change restyles like a DOM mutation: computed-style snapshots
     // taken before it must not be reused.
     _domMutationEpoch++;
@@ -11113,6 +11127,10 @@ class CSSStyleSheet extends StyleSheet {
     if (state && (state.linked || this._sourceNode)) {
       state.generation = __obscuraCore.ops.op_stylesheet_generation(_realmFrameId, state.linked);
     }
+    if (_activeFontDemandSet) {
+      if (fontFacesChanged) _activeFontDemandSet._discoverCssFaces();
+      if (_activeFontDemandSet._hasUnloadedFaces) _activeFontDemandSet._scheduleDemand();
+    }
   }
   insertRule(rule, index = 0) {
     if (arguments.length < 1) throw new TypeError("CSSStyleSheet.insertRule requires a rule");
@@ -11126,9 +11144,14 @@ class CSSStyleSheet extends StyleSheet {
     }
     const cssRule = _cssRuleFromText(parsed.rules[0]);
     if (!cssRule) throw new DOMException("The rule could not be parsed", "SyntaxError");
+    if (_activeFontDemandSet && /@font-face\b/i.test(cssRule.cssText)) {
+      (_fontFaceIdentitySheets ||= new WeakSet()).add(this);
+      _activeFontDemandSet._discoverCssFaces();
+    }
     cssRule._parentStyleSheet = this;
     this._rules.splice(idx, 0, cssRule);
-    this._ruleChanged({index: idx, deleteCount: 0, rules: [cssRule.cssText]});
+    this._ruleChanged({index: idx, deleteCount: 0, rules: [cssRule.cssText]},
+      /@font-face\b/i.test(cssRule.cssText));
     return idx;
   }
   deleteRule(index) {
@@ -11137,9 +11160,14 @@ class CSSStyleSheet extends StyleSheet {
     this._refreshFromOwner();
     const idx = Number(index) >>> 0;
     if (idx >= this._rules.length) throw new DOMException("Rule index is out of range", "IndexSizeError");
+    if (_activeFontDemandSet && /@font-face\b/i.test(this._rules[idx].cssText)) {
+      (_fontFaceIdentitySheets ||= new WeakSet()).add(this);
+      _activeFontDemandSet._discoverCssFaces();
+    }
     const [removed] = this._rules.splice(idx, 1);
     if (removed) removed._parentStyleSheet = null;
-    this._ruleChanged({index: idx, deleteCount: 1, rules: []});
+    this._ruleChanged({index: idx, deleteCount: 1, rules: []},
+      !!removed && /@font-face\b/i.test(removed.cssText));
   }
   addRule(selector, style, index) {
     this.insertRule(String(selector) + "{" + String(style) + "}", index ?? this._rules.length);
@@ -11150,8 +11178,15 @@ class CSSStyleSheet extends StyleSheet {
   replaceSync(text) {
     this._assertOriginClean();
     const parsed = _splitTopLevelCssRules(String(text));
+    const fontFacesChanged = !!_activeFontDemandSet &&
+      (this._rules.some(rule => /@font-face\b/i.test(rule.cssText)) ||
+        parsed.rules.some(rule => /@font-face\b/i.test(rule)));
+    if (fontFacesChanged) {
+      (_fontFaceIdentitySheets ||= new WeakSet()).add(this);
+      _activeFontDemandSet._discoverCssFaces();
+    }
     this._setRules(parsed.rules.map(_cssRuleFromText).filter(Boolean));
-    this._ruleChanged();
+    this._ruleChanged(undefined, fontFacesChanged);
   }
 }
 
@@ -20332,15 +20367,23 @@ if (typeof FontFace === 'undefined') {
     }
     return declarations;
   };
+  let _fontFaceRuleParts = null;
+  const _fontFaceRuleIdentity = (rule, index) => {
+    if (index === 0) return rule;
+    const groups = _fontFaceRuleParts ||= new WeakMap();
+    let parts = groups.get(rule);
+    if (!parts) { parts = []; groups.set(rule, parts); }
+    return parts[index - 1] ||= {};
+  };
   const _fontFaceAuthoredRules = doc => {
     const out = [];
     for (const owner of doc.querySelectorAll('style, link[rel]')) {
       const media = owner.getAttribute('media');
       if (media && !globalThis.matchMedia(media).matches) continue;
-      let css, base = _nativeNodeBaseUri(doc);
+      let css, sheet, base = _nativeNodeBaseUri(doc);
       if (owner.localName === 'link') {
         if (owner.disabled) continue;
-        const sheet = _sheetForLinkElement(owner);
+        sheet = _sheetForLinkElement(owner);
         if (!sheet) continue;
         sheet._refreshFromOwner();
         const state = _cssStyleSheetPrivate.get(sheet);
@@ -20348,18 +20391,31 @@ if (typeof FontFace === 'undefined') {
         css = state.sourceText;
         base = state.href || base;
       } else {
-        const sheet = _styleElementSheets.get(owner);
+        sheet = _styleElementSheets.get(owner);
         if (sheet) sheet._refreshFromOwner();
         css = sheet && _cssStyleSheetPrivate.get(sheet).cssom ? sheet._serializeText() : owner.textContent || '';
       }
+      const identities = [];
+      const visit = rule => {
+        if (rule._rules) {
+          for (const child of rule._rules) visit(child);
+        } else {
+          const count = [...rule.cssText.matchAll(/@font-face\s*\{/gi)].length;
+          for (let index = 0; index < count; index++) identities.push(_fontFaceRuleIdentity(rule, index));
+        }
+      };
+      if (sheet && _fontFaceIdentitySheets?.has(sheet))
+        for (const rule of sheet._rules) visit(rule);
       const pattern = /@font-face\s*\{([\s\S]*?)\}/gi;
-      let match;
+      let match, ruleIndex = 0;
       while ((match = pattern.exec(css))) {
+        const identity = identities[ruleIndex++];
         const declarations = _fontFaceDeclarations(match[1]);
         const family = (declarations['font-family'] || '').trim().replace(/^(['"])(.*)\1$/, '$2');
         const source = declarations.src || '';
         if (!family || !source) continue;
         out.push({
+          identity,
           family,
           source,
           base,
@@ -20470,6 +20526,7 @@ if (typeof FontFace === 'undefined') {
       return loaded;
     }
   };
+  const _loadFontFace = FontFace.prototype.load;
 
   const _fontFaceSelection = font => {
     const value = String(font);
@@ -20489,6 +20546,33 @@ if (typeof FontFace === 'undefined') {
     return Math.abs(faceWeight - selection.weight) < 350 && italic === (selection.style !== 'normal');
   };
 
+  const _fontFaceCoversText = (face, text) => {
+    if (!text) return false;
+    for (const part of face.unicodeRange.split(',')) {
+      const token = part.trim();
+      const range = /^U\+([0-9A-F]{1,6})(?:-([0-9A-F]{1,6}))?$/i.exec(token);
+      const wildcard = !range && /^U\+([0-9A-F]*)(\?+)$/i.exec(token);
+      let first, last;
+      if (range) {
+        first = parseInt(range[1], 16);
+        last = range[2] ? parseInt(range[2], 16) : first;
+      } else if (wildcard && wildcard[1].length + wildcard[2].length <= 6) {
+        first = parseInt((wildcard[1] + wildcard[2]).replace(/\?/g, '0'), 16);
+        last = parseInt((wildcard[1] + wildcard[2]).replace(/\?/g, 'F'), 16);
+      } else {
+        return true;
+      }
+      // Invalid descriptors are handled by FontFace parsing. Until then,
+      // avoid claiming an unloaded face cannot affect the sample.
+      if (first > last || last > 0x10FFFF) return true;
+      for (const character of text) {
+        const codepoint = character.codePointAt(0);
+        if (codepoint >= first && codepoint <= last) return true;
+      }
+    }
+    return false;
+  };
+
   globalThis.FontFaceSet = class FontFaceSet extends EventTarget {
     constructor(initialFaces=[], ownerDocument=null) {
       super();
@@ -20500,21 +20584,45 @@ if (typeof FontFace === 'undefined') {
       this._loadingFaces = new Set();
       this._loadedFaces = [];
       this._failedFaces = [];
+      this._demandDirty = false;
+      this._demandScheduled = false;
+      this._hasUnloadedFaces = false;
+      this._pendingDemandGroups = 0;
+      this._afterParseDemand = false;
       this.onloading = null;
       this.onloadingdone = null;
       this.onloadingerror = null;
       if (initialFaces != null) for (const face of initialFaces) this.add(face);
     }
     get status() { return this._status; }
-    get ready() { return this._readyPromise; }
+    get ready() {
+      if (this._demandDirty) this._refreshDemand();
+      return this._readyPromise;
+    }
     get size() { this._discoverCssFaces(); return this._faces.size; }
     _discoverCssFaces() {
       if (!this._ownerDocument) return;
       const retained = new Set();
+      const occurrences = new Map();
+      let added = false;
+      let removed = false;
+      const orderedCssFaces = [];
       for (const rule of _fontFaceAuthoredRules(this._ownerDocument)) {
-        const key = JSON.stringify([rule.family, rule.source, rule.base, rule.descriptors]);
+        const signature = JSON.stringify([rule.family, rule.source, rule.base, rule.descriptors]);
+        const ordinal = occurrences.get(signature) || 0;
+        occurrences.set(signature, ordinal + 1);
+        const previousKey = `${signature}\0${ordinal}`;
+        const key = rule.identity || previousKey;
+        if (rule.identity && !this._cssFaces.has(key) && this._cssFaces.has(previousKey)) {
+          const prior = this._cssFaces.get(previousKey);
+          this._cssFaces.delete(previousKey);
+          this._cssFaces.set(key, prior);
+        }
         retained.add(key);
-        if (this._cssFaces.has(key)) continue;
+        if (this._cssFaces.has(key)) {
+          orderedCssFaces.push(this._cssFaces.get(key));
+          continue;
+        }
         try {
           const face = new FontFace(rule.family, rule.source, rule.descriptors);
           face._sourceBase = rule.base || '';
@@ -20522,6 +20630,8 @@ if (typeof FontFace === 'undefined') {
           face._sets.add(this);
           this._cssFaces.set(key, face);
           this._faces.add(face);
+          orderedCssFaces.push(face);
+          added = true;
         } catch (_) {}
       }
       for (const [key, face] of this._cssFaces) {
@@ -20530,8 +20640,95 @@ if (typeof FontFace === 'undefined') {
         this._faces.delete(face);
         this._cssFaces.delete(key);
         this._loadingFaces.delete(face);
+        removed = true;
+      }
+      if (added || removed) {
+        this._faces = new Set([...orderedCssFaces, ...Array.from(this._faces).filter(face => !face._cssConnected)]);
       }
       this._finishLoading();
+      if (added) {
+        this._hasUnloadedFaces = true;
+        this._scheduleDemand();
+      }
+    }
+    _scheduleDemand() {
+      if (!this._ownerDocument || typeof __obscuraCore.ops.op_selected_font_faces !== 'function') return;
+      this._demandDirty = true;
+      if (!this._afterParseDemand && this._ownerDocument.readyState === 'loading') {
+        this._afterParseDemand = true;
+        this._ownerDocument.addEventListener('DOMContentLoaded', () => this._scheduleDemand(), {once:true});
+      }
+      if (this._demandScheduled) return;
+      this._demandScheduled = true;
+      _scheduleAfter(0, () => {
+        this._demandScheduled = false;
+        if (this._demandDirty) this._refreshDemand();
+      });
+    }
+    _refreshDemand() {
+      if (!this._demandDirty || this._pendingDemandGroups) return;
+      this._demandDirty = false;
+      const faces = Array.from(this._faces);
+      if (!faces.some(face => face._status === 'unloaded')) {
+        this._hasUnloadedFaces = false;
+        return;
+      }
+      const candidates = faces.map((face, index) => {
+        let sourceGroup = index;
+        for (let prior = 0; prior < index; prior++) {
+          if (faces[prior]._source === face._source && faces[prior]._sourceBase === face._sourceBase) {
+            sourceGroup = prior;
+            break;
+          }
+        }
+        return {
+          family: face._family, style: face._style, weight: face._weight,
+          unicodeRange: face._unicodeRange, sourceGroup
+        };
+      });
+      let groups;
+      try {
+        groups = JSON.parse(__obscuraCore.ops.op_selected_font_faces(JSON.stringify(candidates), _realmFrameId));
+      } catch (_) { return; }
+      if (!Array.isArray(groups)) return;
+      for (const indices of groups) {
+        if (!Array.isArray(indices)) continue;
+        if (indices.length === 1) {
+          const face = faces[indices[0]];
+          if (face && this._faces.has(face) && face._status === 'unloaded')
+            _loadFontFace.call(face).catch(() => {});
+          continue;
+        }
+        const bySource = new Map();
+        for (const index of indices) {
+          const face = faces[index];
+          if (!face || !this._faces.has(face)) continue;
+          const key = candidates[index].sourceGroup;
+          if (!bySource.has(key)) bySource.set(key, []);
+          bySource.get(key).push(face);
+        }
+        const choices = [...bySource.values()].reverse();
+        if (choices.length === 1) {
+          for (const face of choices[0])
+            if (face._status === 'unloaded') _loadFontFace.call(face).catch(() => {});
+          continue;
+        }
+        if (!choices.some(bucket => bucket.some(face => face._status === 'unloaded'))) continue;
+        this._pendingDemandGroups++;
+        const loadFallback = async () => {
+          for (const bucket of choices) {
+            if (bucket.some(face => face._status === 'loaded')) return;
+            const loads = bucket.filter(face => face._status !== 'error').map(face =>
+              _loadFontFace.call(face).then(() => true, () => false));
+            if (loads.length && (await Promise.all(loads)).some(Boolean)) return;
+          }
+        };
+        loadFallback().catch(() => {}).finally(() => {
+          this._pendingDemandGroups--;
+          this._finishLoading();
+          if (this._demandDirty) this._scheduleDemand();
+        });
+      }
     }
     _dispatch(type, faces) {
       const event = new Event(type);
@@ -20563,7 +20760,8 @@ if (typeof FontFace === 'undefined') {
         if (this._status === 'loaded') {
           this._status = 'loading';
           this._readyPromise = new Promise(resolve => { this._resolveReady = resolve; });
-          this._dispatch('loading', [face]);
+          if (_scheduleAfter(0, () => this._dispatch('loading', [face])) === undefined)
+            this._dispatch('loading', [face]);
         }
       } else if (this._loadingFaces.delete(face)) {
         (face.status === 'loaded' ? this._loadedFaces : this._failedFaces).push(face);
@@ -20571,7 +20769,7 @@ if (typeof FontFace === 'undefined') {
       }
     }
     _finishLoading() {
-      if (this._status !== 'loading' || this._loadingFaces.size) return;
+      if (this._status !== 'loading' || this._loadingFaces.size || this._pendingDemandGroups) return;
       this._status = 'loaded';
       this._resolveReady(this);
       _scheduleAfter(0, () => {
@@ -20586,16 +20784,19 @@ if (typeof FontFace === 'undefined') {
       if (!this._faces.has(face)) {
         this._faces.add(face);
         face._sets.add(this);
+        if (face._status === 'unloaded') this._hasUnloadedFaces = true;
         this._faceChanged(face);
+        this._scheduleDemand();
       }
       return this;
     }
     check(font, text=' ') {
-      void String(text);
+      const sample = String(text);
       this._discoverCssFaces();
       const selection = _fontFaceSelection(font);
       const matches = Array.from(this._faces).filter(face => _fontFaceMatches(face, selection));
-      return matches.length === 0 || matches.every(face => face.status === 'loaded');
+      return matches.length === 0 || matches.every(face =>
+        face.status === 'loaded' || !_fontFaceCoversText(face, sample));
     }
     clear() {
       for (const face of Array.from(this._faces)) {
@@ -20617,10 +20818,11 @@ if (typeof FontFace === 'undefined') {
       return true;
     }
     load(font, text=' ') {
-      void String(text);
+      const sample = String(text);
       this._discoverCssFaces();
       const selection = _fontFaceSelection(font);
-      const matches = Array.from(this._faces).filter(face => _fontFaceMatches(face, selection));
+      const matches = Array.from(this._faces).filter(face =>
+        _fontFaceMatches(face, selection) && _fontFaceCoversText(face, sample));
       return Promise.all(matches.map(face => face.load())).then(() => matches);
     }
     forEach(callback, thisArg=undefined) {
@@ -20637,6 +20839,8 @@ if (typeof FontFace === 'undefined') {
   Object.defineProperty(Document.prototype, 'fonts', {
     get() {
       if (!this._fonts) this._fonts = new FontFaceSet([], this);
+      if (this === _document && typeof __obscuraCore.ops.op_selected_font_faces === 'function')
+        _activeFontDemandSet = this._fonts;
       return this._fonts;
     },
     configurable: true
@@ -21052,6 +21256,7 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   const documentNid = +_dom("document_node_id");
   const document = new Document(documentNid);
   _document = document;
+  _activeFontDemandSet = null;
   if (onWrittenLoad) _documentRootState(_documentInstances, document).onWrittenLoad = onWrittenLoad;
   // parentNode on <html> reaches the backing document node. Keep that wrapper
   // canonical so getRootNode(), isConnected, and identity comparisons return

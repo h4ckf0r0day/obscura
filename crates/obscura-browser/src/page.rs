@@ -11868,6 +11868,270 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
+    async fn rendered_font_load_updates_only_the_selected_face() {
+        let (address, _wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("selected-font", &format!("http://{address}/page"),
+            r#"<style>
+                @font-face{font-family:Chosen;src:url('/regular.ttf');font-weight:400}
+                @font-face{font-family:Chosen;src:url('/bold.ttf');font-weight:700}
+            </style><div id=sample style="font:400 20px Chosen">WWWW</div>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const faces = [...document.fonts].sort((a, b) => +a.weight - +b.weight);
+            const first = faces[0].loaded;
+            document.getElementById('sample').getBoundingClientRect();
+            const selected = await first;
+            await document.fonts.ready;
+            return [selected === faces[0], faces[0].status, faces[1].status];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!([true, "loaded", "unloaded"])));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn identical_css_font_rules_keep_distinct_faces_with_one_source_load() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("duplicate-css-fonts", &format!("http://{address}/page"),
+            r#"<style>
+                @font-face{font-family:Chosen;src:url('/shared.ttf')}
+                @font-face{font-family:Chosen;src:url('/shared.ttf')}
+            </style><p style='font-family:Chosen'>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const faces = [...document.fonts];
+            await document.fonts.ready;
+            return [faces.length, faces[0] !== faces[1], faces.map(face => face.status)];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!([2, true, ["loaded", "loaded"]])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn overlapping_font_rules_load_the_later_face_first() {
+        let (address, _wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("font-rule-priority", &format!("http://{address}/page"),
+            &format!(r#"<style>
+                @font-face{{font-family:Chosen;src:url('http://{address}/a.ttf')}}
+                @font-face{{font-family:Chosen;src:url('http://{address}/b.ttf')}}
+            </style><p id=sample style='font-family:Chosen'>Visible text</p>"#));
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const faces = [...document.fonts];
+            sample.getBoundingClientRect();
+            await document.fonts.ready;
+            return faces.map(face => face.status);
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["unloaded", "loaded"])));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_later_font_rule_loads_the_earlier_face() {
+        let (earlier, _earlier_wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("font-rule-fallback", &format!("http://{earlier}/page"),
+            &format!(r#"<style>
+                @font-face{{font-family:Chosen;src:url('http://{earlier}/a.ttf')}}
+                @font-face{{font-family:Chosen;src:url(data:font/ttf;base64,AA==)}}
+            </style><p id=sample style='font-family:Chosen'>Visible text</p>"#));
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const faces = [...document.fonts];
+            sample.getBoundingClientRect();
+            await document.fonts.ready;
+            return faces.map(face => face.status);
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["loaded", "error"])));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_css_font_transport_is_not_requested_twice() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (wire_tx, wire_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+                        let mut request = [0u8; 4096];
+                        let read = stream.read(&mut request).unwrap_or(0);
+                        let first = String::from_utf8_lossy(&request[..read]).lines().next()
+                            .unwrap_or_default().to_string();
+                        let _ = wire_tx.send(first);
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock =>
+                        std::thread::sleep(std::time::Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+        let mut page = page_with_transport_and_body("failed-font-once", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Missing;src:url('/missing.ttf')}</style>
+                <p id=sample style='font-family:Missing'>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            sample.getBoundingClientRect();
+            await face.loaded.catch(() => {});
+            await document.fonts.ready;
+            return face.status;
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!("error")));
+        let requests = wire_rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(requests.len(), 1, "font transport should share its failed response: {requests:?}");
+        assert!(requests[0].starts_with("GET /missing.ttf "));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cssom_font_insertion_keeps_the_existing_rule_face() {
+        let (address, _wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("cssom-font-identity", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Chosen;src:url('/shared.ttf')}</style><p>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(() => {
+            const set = document.fonts;
+            const original = [...set][0];
+            const sheet = document.styleSheets[0];
+            sheet.insertRule("@font-face{font-family:Chosen;src:url('/shared.ttf')}", 0);
+            const inserted = [...set];
+            sheet.deleteRule(0);
+            const remaining = [...set];
+            return [inserted.length, inserted[0] !== original, inserted[1] === original,
+                remaining.length, remaining[0] === original];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!([2, true, true, 1, true])));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn grouped_cssom_rule_can_start_an_existing_font_load() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("grouped-font-demand", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Chosen;src:url('/chosen.ttf')}@media screen{}</style><p id=sample>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            await document.fonts.ready;
+            if (face.status !== 'unloaded') return ['loaded too early'];
+            document.styleSheets[0].cssRules[1].insertRule('#sample{font-family:Chosen}', 0);
+            await face.loaded;
+            await document.fonts.ready;
+            return [face.status, document.fonts.status];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["loaded", "loaded"])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn unused_document_face_does_not_start_a_render_or_fetch() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("unused-font", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Unused;src:url('/unused.ttf')}.hidden{display:none;font-family:Unused}</style><p>Other family</p><p class=hidden>Hidden face</p><details><p style='font-family:Unused'>Closed content</p></details>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            await document.fonts.ready;
+            return [face.status, document.fonts.status];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["unloaded", "loaded"])));
+        assert!(!page.has_pending_render_resources());
+        assert!(wire.try_recv().is_err());
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn single_document_face_loads_without_geometry_read() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("single-font", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Chosen;src:url('/chosen.ttf')}</style><p style='font-family:Chosen'>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            const original = face.loaded;
+            await document.fonts.ready;
+            return [face.status, await original === face];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["loaded", true])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn document_face_loads_after_class_begins_using_it() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("late-class-font", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Chosen;src:url('/chosen.ttf')}.active{font-family:Chosen}</style><p id=sample>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            const original = face.loaded;
+            await document.fonts.ready;
+            if (face.status !== 'unloaded') return ['loaded too early'];
+            document.getElementById('sample').className = 'active';
+            await original;
+            return [face.status, document.fonts.status];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["loaded", "loaded"])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cssom_font_rule_loads_existing_face() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("cssom-font-rule", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Chosen;src:url('/chosen.ttf')}#sample{font-family:serif}</style><p id=sample>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            await document.fonts.ready;
+            if (face.status !== 'unloaded') return ['loaded too early'];
+            document.styleSheets[0].insertRule('#sample{font-family:Chosen}', 2);
+            await face.loaded;
+            await document.fonts.ready;
+            return [face.status, document.fonts.status];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["loaded", "loaded"])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cssom_style_change_loads_existing_face() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("cssom-font-style", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Chosen;src:url('/chosen.ttf')}#sample{font-family:serif}</style><p id=sample>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            await document.fonts.ready;
+            if (face.status !== 'unloaded') return ['loaded too early'];
+            document.styleSheets[0].cssRules[1].style.fontFamily = 'Chosen';
+            await face.loaded;
+            await document.fonts.ready;
+            return [face.status, document.fonts.status];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["loaded", "loaded"])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cssom_font_face_insertion_updates_ready() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("cssom-font-face", &format!("http://{address}/page"),
+            r#"<style>#sample{font-family:Chosen}</style><p id=sample>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const set = document.fonts;
+            await set.ready;
+            const before = set.size;
+            document.styleSheets[0].insertRule('@font-face{font-family:Chosen;src:url(/chosen.ttf)}', 1);
+            await set.ready;
+            return [before, [...set].map(face => face.status)];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!([0, ["loaded"]])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
     async fn stopping_explicit_font_requests_settles_waiters_without_navigation() {
         let (address, wire) = spawn_delayed_bytes_server(1_200, 5, "font/ttf", LATE_FONT);
         let mut page = page_with_transport_and_body("stop-font", &format!("http://{address}/page"), "<body/>");
