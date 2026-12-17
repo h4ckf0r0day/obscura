@@ -32,6 +32,54 @@ fn build_ax_nodes(dom: &DomTree) -> Vec<Value> {
     build_ax_nodes_with_styles(dom, &HashMap::new())
 }
 
+/// Children of `node` in the flattened tree that accessibility exposes.
+///
+/// A shadow host shows its shadow root's children instead of its light
+/// children, and a `<slot>` shows the nodes assigned to it (or its own
+/// fallback children when nothing is assigned). A host without a shadow root
+/// keeps its ordinary children.
+fn flat_children(dom: &DomTree, node: NodeId) -> Vec<NodeId> {
+    if dom.is_html_slot_element(node) {
+        let assigned = dom.assigned_nodes(node).unwrap_or_default();
+        return if assigned.is_empty() {
+            dom.children(node)
+        } else {
+            assigned
+        };
+    }
+    let Some(root) = dom.shadow_root(node) else {
+        return dom.children(node);
+    };
+    dom.children(root)
+}
+
+/// Preorder of the flattened tree with each node's flattened parent.
+fn flat_tree(dom: &DomTree) -> Vec<(NodeId, Option<NodeId>)> {
+    let mut order = Vec::new();
+    let mut seen = HashSet::new();
+    let mut pending = vec![(dom.document(), None)];
+    while let Some((node, parent)) = pending.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        order.push((node, parent));
+        pending.extend(
+            flat_children(dom, node)
+                .into_iter()
+                .rev()
+                .map(|child| (child, Some(node))),
+        );
+    }
+    order
+}
+
+fn flat_parents(order: &[(NodeId, Option<NodeId>)]) -> HashMap<NodeId, NodeId> {
+    order
+        .iter()
+        .filter_map(|(id, parent)| parent.map(|parent| (*id, parent)))
+        .collect()
+}
+
 /// Build the visible AX tree using optional computed styles from the renderer.
 pub fn build_ax_nodes_with_styles(
     dom: &DomTree,
@@ -42,12 +90,12 @@ pub fn build_ax_nodes_with_styles(
     // Map DOM NodeId → AX string id, populated only for nodes actually in the AX tree
     let mut dom_to_ax: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
 
-    let document = dom.document();
-
-    // Collect all DOM nodes in tree order (root + descendants)
-    let mut all_dom_ids: Vec<NodeId> = vec![document];
-    all_dom_ids.extend(dom.descendants(document));
-    let context = AccessibilityContext::new(dom, &all_dom_ids, styles);
+    // The flattened tree rather than the light DOM: shadow content is what
+    // renders, and a host's light children are reachable only through slots.
+    let order = flat_tree(dom);
+    let all_dom_ids: Vec<NodeId> = order.iter().map(|(id, _)| *id).collect();
+    let parents = flat_parents(&order);
+    let context = AccessibilityContext::new(dom, &all_dom_ids, Some(&parents), styles);
 
     // First pass: assign AX IDs only to nodes that will produce an AX node
     let mut eligible: Vec<NodeId> = Vec::new();
@@ -65,7 +113,7 @@ pub fn build_ax_nodes_with_styles(
 
     // Second pass: build AXNode for eligible nodes
     for dom_id in &eligible {
-        if let Some(ax) = build_ax_node(dom, *dom_id, &dom_to_ax, &context) {
+        if let Some(ax) = build_ax_node(dom, *dom_id, &dom_to_ax, &parents, &context) {
             nodes.push(ax);
         }
     }
@@ -91,17 +139,22 @@ fn build_ax_node(
     dom: &DomTree,
     node_id: NodeId,
     dom_to_ax: &std::collections::HashMap<u32, String>,
+    flat_parents: &HashMap<NodeId, NodeId>,
     context: &AccessibilityContext,
 ) -> Option<Value> {
     let ax_id = dom_to_ax.get(&node_id.raw())?.clone();
     let mut ax_node = context.describe_node(dom, node_id)?;
 
-    // Resolve parentId — walk DOM ancestors until we find one in the AX tree
+    // Resolve parentId: walk the flattened ancestors (shadow content is
+    // parented to its host) until we find one in the AX tree.
     let parent_id: Option<String> = {
         let mut current = node_id;
         let mut result = None;
         loop {
-            let next_parent = dom.with_node(current, |n| n.parent).flatten();
+            let next_parent = flat_parents
+                .get(&current)
+                .copied()
+                .or_else(|| dom.with_node(current, |n| n.parent).flatten());
             match next_parent {
                 Some(pid) => {
                     if let Some(ax_pid) = dom_to_ax.get(&pid.raw()) {
@@ -256,9 +309,9 @@ pub struct AccessibilityContext {
 
 impl AccessibilityContext {
     pub fn for_document(dom: &DomTree, styles: &HashMap<NodeId, AccessibilityStyle>) -> Self {
-        let mut ids = vec![dom.document()];
-        ids.extend(dom.descendants(dom.document()));
-        Self::new(dom, &ids, styles)
+        let order = flat_tree(dom);
+        let ids: Vec<NodeId> = order.iter().map(|(id, _)| *id).collect();
+        Self::new(dom, &ids, Some(&flat_parents(&order)), styles)
     }
 
     /// Describe only the requested visible node; CDP adds tree links separately.
@@ -275,7 +328,12 @@ impl AccessibilityContext {
         Some(result)
     }
 
-    fn new(dom: &DomTree, ids: &[NodeId], styles: &HashMap<NodeId, AccessibilityStyle>) -> Self {
+    fn new(
+        dom: &DomTree,
+        ids: &[NodeId],
+        flat_parents: Option<&HashMap<NodeId, NodeId>>,
+        styles: &HashMap<NodeId, AccessibilityStyle>,
+    ) -> Self {
         let mut context = Self {
             visibility: HashMap::new(),
             elements_by_id: HashMap::new(),
@@ -285,8 +343,9 @@ impl AccessibilityContext {
             let Some(node) = dom.get_node(*id) else {
                 continue;
             };
-            let parent = node
-                .parent
+            let parent = flat_parents
+                .and_then(|parents| parents.get(id).copied())
+                .or(node.parent)
                 .and_then(|id| context.visibility.get(&id))
                 .copied()
                 .unwrap_or_default();
@@ -478,7 +537,7 @@ fn content_name(
             text.push(' ');
             pending.push((id, true));
         }
-        pending.extend(dom.children(id).into_iter().rev().map(|id| (id, false)));
+        pending.extend(flat_children(dom, id).into_iter().rev().map(|id| (id, false)));
     }
     flat_string(&text)
 }
