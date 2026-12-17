@@ -9161,7 +9161,7 @@ function _filterRequestHeaders(headers) {
   return filtered;
 }
 
-const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") {
+const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch", stream = false) {
   init = init || {};
   const request = input instanceof Request ? input : null;
   let url = typeof input === "string"
@@ -9212,10 +9212,13 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
       _cancelFetchHandle(cancellation);
     }
   };
+  const opOptions = signal || stream
+    ? { destination: resourceType, ...(signal ? { cancel_rid: cancelRid } : {}), ...(stream ? { stream: true } : {}) }
+    : resourceType;
   let raw;
   try {
     raw = await __obscuraCore.ops.op_fetch_url(url, method, hdrs, body, pageOrigin, fetchMode, fetchCredentials,
-      signal ? { cancel_rid: cancelRid, destination: resourceType } : resourceType);
+      opOptions);
   } catch (error) {
     cleanup();
     throw signalState && signalState.aborted ? signalState.reason : error;
@@ -9247,7 +9250,25 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
     redirected: exposeRedirectMetadata && !!parsed.redirected,
   });
   _attachResponseAbort(response, signal);
-  if (typeof parsed.bodyRid === 'number') {
+  if (typeof parsed.streamRid === 'number') {
+    const rid = parsed.streamRid;
+    response._streamSource = new ReadableStream({
+      pull: async (controller) => {
+        try {
+          const chunk = await __obscuraCore.ops.op_fetch_stream_chunk(rid);
+          if (!chunk.length) { controller.close(); cleanup(); __obscuraCore.ops.op_try_close(rid); }
+          else controller.enqueue(chunk);
+        } catch (error) {
+          controller.error(error);
+          cleanup();
+          __obscuraCore.ops.op_try_close(rid);
+        }
+      },
+      cancel: () => { cleanup(); __obscuraCore.ops.op_try_close(rid); },
+    });
+    response._bodyBytes = new Uint8Array();
+    response._bodyNull = false;
+  } else if (typeof parsed.bodyRid === 'number') {
     // ponytail: preserve bounded one-chunk bodies; incremental delivery needs
     // stream backpressure rather than eagerly queuing every network chunk.
     const promise = __obscuraCore.ops.op_fetch_body(parsed.bodyRid)
@@ -20017,22 +20038,137 @@ function _makeListenerBox(self) {
 }
 
 if (typeof EventSource === 'undefined') {
+  // SSE runs over a streaming fetch: the body arrives chunk by chunk, and each
+  // `text/event-stream` block is parsed as it is completed. The buffered fetch
+  // path is still used when the transport cannot stream (stealth), where events
+  // are delivered once the response ends.
   globalThis.EventSource = class EventSource {
     constructor(url, init) {
-      this.url = url;
-      this.readyState = 0; // CONNECTING
+      if (arguments.length === 0) {
+        throw new TypeError("Failed to construct 'EventSource': 1 argument required, but only 0 present.");
+      }
+      this.url = _resolveUrl(String(url));
       this.withCredentials = !!(init && init.withCredentials);
+      this.readyState = 0; // CONNECTING
       this.onopen = null; this.onmessage = null; this.onerror = null;
+      this._lastEventId = "";
+      this._retry = 3000;
+      this._eventType = "";
+      this._data = "";
+      this._closed = false;
+      this._timer = null;
+      this._controller = null;
       _makeListenerBox(this);
-      Promise.resolve().then(() => {
-        if (this.readyState !== 0) return;
-        this.readyState = 1; // OPEN
-        const ev = new Event('open');
-        if (typeof this.onopen === 'function') { try { this.onopen(ev); } catch (e) {} }
-        try { this.dispatchEvent(ev); } catch (e) {}
-      });
+      this._connect();
     }
-    close() { this.readyState = 2; }
+    _connect() {
+      if (this._closed) return;
+      this.readyState = 0;
+      this._controller = new AbortController();
+      this._run().catch(() => {});
+    }
+    async _run() {
+      const controller = this._controller;
+      let response;
+      try {
+        const headers = { accept: "text/event-stream" };
+        if (this._lastEventId) headers["last-event-id"] = this._lastEventId;
+        response = await _fetch(this.url, {
+          headers,
+          credentials: this.withCredentials ? "include" : "same-origin",
+          signal: controller.signal,
+        }, "Fetch", true);
+      } catch (error) {
+        if (!this._closed) this._reconnect();
+        return;
+      }
+      if (this._closed) return;
+      const contentType = (response.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+      if (response.status !== 200 || contentType !== "text/event-stream") {
+        // Wrong status or media type: per spec the connection fails for good.
+        this.readyState = 2;
+        this._closed = true;
+        this._fireEvent("error", new Event("error"));
+        return;
+      }
+      this.readyState = 1; // OPEN
+      this._fireEvent("open", new Event("open"));
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      const nextLine = () => {
+        for (let i = 0; i < buffer.length; i++) {
+          const ch = buffer[i];
+          if (ch === "\n") { const line = buffer.slice(0, i); buffer = buffer.slice(i + 1); return line; }
+          if (ch === "\r") {
+            // A trailing CR may be the first half of CRLF: wait for more bytes.
+            if (i + 1 === buffer.length) return null;
+            const line = buffer.slice(0, i);
+            buffer = buffer.slice(i + (buffer[i + 1] === "\n" ? 2 : 1));
+            return line;
+          }
+        }
+        return null;
+      };
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let line;
+          while ((line = nextLine()) !== null) this._parseLine(line);
+        }
+        buffer += decoder.decode();
+        if (buffer.length) this._parseLine(buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer);
+      } catch (error) {
+        // A network error or an aborted read: fall through to the reconnect.
+      } finally {
+        try { reader.cancel(); } catch (_) {}
+      }
+      if (!this._closed) this._reconnect();
+    }
+    _parseLine(line) {
+      if (line === "") {
+        if (this._data === "") { this._eventType = ""; return; }
+        const data = this._data.endsWith("\n") ? this._data.slice(0, -1) : this._data;
+        const type = this._eventType || "message";
+        this._data = "";
+        this._eventType = "";
+        let origin = "";
+        try { origin = new URL(this.url).origin; } catch (_) {}
+        this._fireEvent(type === "message" ? "message" : type,
+          new MessageEvent(type, { data, origin, lastEventId: this._lastEventId }));
+        return;
+      }
+      if (line.startsWith(":")) return;
+      const colon = line.indexOf(":");
+      const field = colon < 0 ? line : line.slice(0, colon);
+      let value = colon < 0 ? "" : line.slice(colon + 1);
+      if (value.startsWith(" ")) value = value.slice(1);
+      if (field === "data") this._data += value + "\n";
+      else if (field === "event") this._eventType = value;
+      else if (field === "id") { if (!value.includes("\0")) this._lastEventId = value; }
+      else if (field === "retry") { if (/^[0-9]+$/.test(value)) this._retry = Number(value); }
+    }
+    _fireEvent(type, event) {
+      const handler = this["on" + type];
+      if (typeof handler === "function") { try { handler.call(this, event); } catch (_) {} }
+      try { this.dispatchEvent(event); } catch (_) {}
+    }
+    _reconnect() {
+      this.readyState = 0; // CONNECTING
+      this._fireEvent("error", new Event("error"));
+      if (this._closed) return;
+      clearTimeout(this._timer);
+      this._timer = setTimeout(() => this._connect(), this._retry);
+    }
+    close() {
+      if (this.readyState === 2) return;
+      this._closed = true;
+      this.readyState = 2; // CLOSED
+      clearTimeout(this._timer);
+      if (this._controller) this._controller.abort();
+    }
     static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
   };
 }
