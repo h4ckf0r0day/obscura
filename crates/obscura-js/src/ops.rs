@@ -4913,13 +4913,14 @@ async fn fetch_url_inner(
     // process-wide environment setting.  Navigation already honours the
     // context's configured HTTP client; scripted fetch/XHR must use the same
     // policy for its initial URL and every URL it can reach below.
-    let allow_private_network = http_client
+    let private_network = http_client
         .as_ref()
-        .is_some_and(|client| client.allow_private_network);
+        .map(|client| client.private_network_access())
+        .unwrap_or_default();
     // Same rule as the rewrite below: a URL the gate cannot parse is one it
     // cannot check, so it never reaches the transport.
     let gate_error = match url::Url::parse(&url) {
-        Ok(parsed_url) => validate_fetch_url(&parsed_url, allow_private_network).err(),
+        Ok(parsed_url) => validate_fetch_url(&parsed_url, private_network).err(),
         Err(err) => Some(format!("Unparsable URL blocked: {}", err)),
     };
     if let Some(e) = gate_error {
@@ -5066,7 +5067,7 @@ async fn fetch_url_inner(
                 .to_string());
             }
         };
-        if let Err(reason) = validate_fetch_url(&parsed, allow_private_network) {
+        if let Err(reason) = validate_fetch_url(&parsed, private_network) {
             return Ok(serde_json::json!({
                 "status": 0,
                 "body": "",
@@ -5250,7 +5251,7 @@ async fn fetch_url_inner(
                 mode.clone(),
                 credentials,
                 callbacks.clone(),
-                allow_private_network,
+                private_network,
                 internal_load,
                 cancel,
                 network_guard,
@@ -5394,7 +5395,7 @@ async fn fetch_url_inner(
         };
 
         // Re-validate every redirect target against the SSRF policy.
-        if let Err(reason) = validate_fetch_url(&next_url, allow_private_network) {
+        if let Err(reason) = validate_fetch_url(&next_url, private_network) {
             return Ok(serde_json::json!({
                 "status": 0,
                 "body": "",
@@ -5571,7 +5572,7 @@ async fn stealth_fetch_all(
     mode: String,
     credentials: FetchCredentials,
     callbacks: Option<Arc<CallbackRegistry>>,
-    allow_private_network: bool,
+    private_network: obscura_net::PrivateNetworkAccess,
     internal_load: bool,
     cancel: Option<Rc<CancelHandle>>,
     network_guard: FetchNetworkGuard,
@@ -5672,7 +5673,7 @@ async fn stealth_fetch_all(
         };
         // Re-validate every redirect target against the SSRF policy, matching
         // op_fetch_url (GHSA-8v6v-g4rh-jmcm).
-        if let Err(reason) = validate_fetch_url(&next_url, allow_private_network) {
+        if let Err(reason) = validate_fetch_url(&next_url, private_network) {
             return Ok(serde_json::json!({
                 "status": 0, "body": "", "url": next_url.to_string(), "headers": {},
                 "blocked": true,
@@ -7314,7 +7315,10 @@ mod tests {
     }
 }
 
-fn validate_fetch_url(url: &url::Url, allow_private_network: bool) -> Result<(), String> {
+fn validate_fetch_url(
+    url: &url::Url,
+    access: obscura_net::PrivateNetworkAccess,
+) -> Result<(), String> {
     let scheme = url.scheme();
     // file:// is denied by default here, matching Page.navigate /
     // Target.createTarget (which gate it behind --allow-file-access). The
@@ -7327,7 +7331,7 @@ fn validate_fetch_url(url: &url::Url, allow_private_network: bool) -> Result<(),
         ));
     }
 
-    if allow_private_network || obscura_net::env_allows_private_network() {
+    if access.allows() {
         return Ok(());
     }
 

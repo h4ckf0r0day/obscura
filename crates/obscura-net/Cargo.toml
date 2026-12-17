@@ -7,7 +7,7 @@ repository.workspace = true
 
 [features]
 default = []
-stealth = ["wreq", "wreq-util", "futures-util"]
+stealth = ["wreq", "wreq-util", "futures-util", "webpki-root-certs"]
 
 [dependencies]
 obscura-ssrf = { workspace = true }
@@ -32,6 +32,10 @@ futures-util = { version = "0.3", optional = true }
 # newer, incompatible rc and broke `cargo build --features stealth` (issue #234).
 # Pin exact versions so the build always resolves to the API wreq_client.rs targets.
 wreq-util = { path = "../../vendor/wreq-util", version = "=3.0.0-rc.12", optional = true, features = ["emulation-compression"] }
+# The wreq client's bundled trust anchors. Supplying a CertStore replaces them,
+# so the stealth client has to add them back when an extra root is configured.
+# Already in the graph through wreq; pinned to the same 1.x line.
+webpki-root-certs = { version = "1.0", optional = true }
 
 [dev-dependencies]
 socket2 = "0.6"

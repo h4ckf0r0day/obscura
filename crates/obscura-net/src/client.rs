@@ -15,6 +15,29 @@ use url::Url;
 use crate::cookies::{same_site, CookieJar, SameSiteContext};
 use crate::interceptor::{InterceptAction, RequestInterceptor};
 
+/// An extra trust anchor supplied by the embedding application.
+///
+/// Bundled Mozilla roots stay in place; these are added on top of them, so a
+/// private CA can be trusted without replacing the public roots (unlike
+/// `SSL_CERT_FILE`, which the transports treat as a full override).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RootCertificate {
+    /// One or more certificates in PEM encoding; a bundle is fine.
+    Pem(Vec<u8>),
+    /// A single DER-encoded certificate.
+    Der(Vec<u8>),
+}
+
+impl RootCertificate {
+    pub fn pem(bytes: impl Into<Vec<u8>>) -> Self {
+        Self::Pem(bytes.into())
+    }
+
+    pub fn der(bytes: impl Into<Vec<u8>>) -> Self {
+        Self::Der(bytes.into())
+    }
+}
+
 fn configured_root_paths() -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
     if let Some(path) = std::env::var_os("SSL_CERT_FILE").filter(|path| !path.is_empty()) {
@@ -676,7 +699,7 @@ impl Default for CallbackRegistry {
     }
 }
 
-pub use obscura_ssrf::{env_allows_private_network, is_forbidden_ip};
+pub use obscura_ssrf::{env_allows_private_network, is_forbidden_ip, PrivateNetworkAccess};
 
 /// DNS resolver that performs the lookup and then rejects the whole request if
 /// ANY resolved address is in the SSRF deny-set. This closes the DNS-rebinding
@@ -690,18 +713,18 @@ pub use obscura_ssrf::{env_allows_private_network, is_forbidden_ip};
 /// `wreq::dns::Resolve` in `wreq_client.rs`, so `--stealth` never trades the
 /// guard away for a better TLS fingerprint.
 pub struct SsrfGuardResolver {
-    pub(crate) allow_private: bool,
+    pub(crate) access: PrivateNetworkAccess,
 }
 
 impl SsrfGuardResolver {
-    pub fn new(allow_private: bool) -> Self {
-        Self { allow_private }
+    pub fn new(access: impl Into<PrivateNetworkAccess>) -> Self {
+        Self { access: access.into() }
     }
 }
 
 impl Resolve for SsrfGuardResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let allow = self.allow_private || env_allows_private_network();
+        let allow = self.access.allows();
         let host = name.as_str().to_string();
         Box::pin(async move {
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
@@ -723,8 +746,11 @@ impl Resolve for SsrfGuardResolver {
     }
 }
 
-pub(crate) fn validate_url(url: &Url, allow_private_network: bool) -> Result<(), ObscuraNetError> {
-    let allow_private_network = allow_private_network || env_allows_private_network();
+pub(crate) fn validate_url(
+    url: &Url,
+    access: impl Into<PrivateNetworkAccess>,
+) -> Result<(), ObscuraNetError> {
+    let allow_private_network = access.into().allows();
     let scheme = url.scheme();
     if scheme != "http" && scheme != "https" && scheme != "file" {
         return Err(ObscuraNetError::Network(format!(
@@ -968,6 +994,10 @@ pub struct ObscuraHttpClient {
     /// Lets `fetch_file_url` read local files. Off by default. Atomic because
     /// `BrowserContext` flips it after the client is already shared.
     allow_file_access: AtomicBool,
+    /// Extra trust anchors added to the bundled roots when the client is built.
+    root_certificates: Vec<RootCertificate>,
+    /// When set, wins over `OBSCURA_ALLOW_PRIVATE_NETWORK` for this client.
+    private_network_override: Option<bool>,
 }
 
 const RESOURCE_CACHE_MAX_ENTRIES: usize = 256;
@@ -1259,6 +1289,8 @@ impl ObscuraHttpClient {
             resource_loader: Mutex::new(ResourceLoaderState::default()),
             allow_private_network,
             allow_file_access: AtomicBool::new(false),
+            root_certificates: Vec::new(),
+            private_network_override: None,
         }
     }
 
@@ -1270,9 +1302,29 @@ impl ObscuraHttpClient {
         self.allow_file_access.store(allow, Ordering::Relaxed);
     }
 
+    /// Extra trust anchors for this client, on top of the bundled roots.
+    /// Must be set before the first request: the transport is built once.
+    pub fn set_root_certificates(&mut self, certificates: Vec<RootCertificate>) {
+        self.root_certificates = certificates;
+    }
+
+    /// Pin this client's private-network policy. `Some(false)` refuses private
+    /// addresses even when `OBSCURA_ALLOW_PRIVATE_NETWORK` is set; `Some(true)`
+    /// allows them; `None` (the default) consults the environment. Must be set
+    /// before the first request.
+    pub fn set_private_network_override(&mut self, override_with: Option<bool>) {
+        self.private_network_override = override_with;
+    }
+
+    /// The effective SSRF policy for this client.
+    pub fn private_network_access(&self) -> PrivateNetworkAccess {
+        PrivateNetworkAccess::resolve(self.allow_private_network, self.private_network_override)
+    }
+
     async fn get_client(&self) -> Result<&Client, ObscuraNetError> {
         self.client.get_or_try_init(|| async {
             let proxy = self.proxy_url.as_deref().map(reqwest_proxy).transpose()?;
+            let access = self.private_network_access();
             let mut builder = Client::builder()
                 .redirect(Policy::none())
                 .timeout(self.timeout)
@@ -1281,7 +1333,26 @@ impl ObscuraHttpClient {
                 // failing the response.
                 .http1_allow_obsolete_multiline_headers_in_responses(true)
                 // SSRF guard: reject hostnames that resolve to a private/loopback IP.
-                .dns_resolver(Arc::new(SsrfGuardResolver::new(self.allow_private_network)));
+                .dns_resolver(Arc::new(SsrfGuardResolver::new(access)));
+
+            for certificate in &self.root_certificates {
+                match certificate {
+                    RootCertificate::Pem(bytes) => {
+                        let certs = reqwest::Certificate::from_pem_bundle(bytes).map_err(|err| {
+                            ObscuraNetError::Network(format!("invalid PEM root certificate: {err}"))
+                        })?;
+                        for cert in certs {
+                            builder = builder.add_root_certificate(cert);
+                        }
+                    }
+                    RootCertificate::Der(bytes) => {
+                        let cert = reqwest::Certificate::from_der(bytes).map_err(|err| {
+                            ObscuraNetError::Network(format!("invalid DER root certificate: {err}"))
+                        })?;
+                        builder = builder.add_root_certificate(cert);
+                    }
+                }
+            }
 
             if std::env::var_os("SSL_CERT_FILE").is_some()
                 || std::env::var_os("SSL_CERT_DIR").is_some()
@@ -1627,7 +1698,7 @@ impl ObscuraHttpClient {
         callbacks: Option<&CallbackRegistry>, request: ResourceRequest,
         mut request_headers: Option<HashMap<String, String>>,
     ) -> Result<Response, ObscuraNetError> {
-        validate_url(url, self.allow_private_network)?;
+        validate_url(url, self.private_network_access())?;
         validate_request_mode(&request, url)?;
         let document_request = crate::DocumentRequest::claim(request.resource_type);
 
@@ -1867,7 +1938,7 @@ impl ObscuraHttpClient {
                     let next_url = current_url.join(location_str).map_err(|e| {
                         ObscuraNetError::Network(format!("Invalid redirect URL: {}", e))
                     })?;
-                    validate_url(&next_url, self.allow_private_network)?;
+                    validate_url(&next_url, self.private_network_access())?;
                     validate_request_mode(&request, &next_url)?;
                     referrer = referer.as_deref().map(Url::parse).transpose()
                         .map_err(|error| ObscuraNetError::Network(format!("Invalid redirect referrer: {error}")))?;
@@ -2264,6 +2335,7 @@ mod resource_cache_tests {
 mod ssrf_tests {
     use super::{
         is_forbidden_ip, merge_response_header, request_fetch_site, request_referrer, validate_url,
+        RootCertificate,
         CallbackRegistry, ObscuraHttpClient, ObscuraNetError, RequestCredentials, RequestMode,
         ResourceRequest, ResourceType, Response, SsrfGuardResolver,
     };
@@ -3646,6 +3718,36 @@ mod ssrf_tests {
             .expect("private CA in SSL_CERT_DIR must be trusted");
         assert_eq!(resp.status, 200);
         assert_eq!(resp.text(), "private ca ok");
+    }
+
+    #[tokio::test]
+    async fn extra_root_certificate_trusts_a_private_ca_without_env() {
+        let (port, ca_pem) = https_fixture_with_private_ca().await;
+        let mut client =
+            ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
+        client.set_root_certificates(vec![RootCertificate::pem(ca_pem)]);
+        let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
+        let resp = client
+            .fetch(&url)
+            .await
+            .expect("a root certificate supplied by the embedder must be trusted");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.text(), "private ca ok");
+    }
+
+    #[tokio::test]
+    async fn explicit_private_network_denial_overrides_environment() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let mut client =
+            ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, false);
+        client.set_private_network_override(Some(false));
+        let url = Url::parse("http://127.0.0.1:9/").unwrap();
+        let error = client
+            .fetch(&url)
+            .await
+            .expect_err("an explicit denial must win over the env opt-in");
+        std::env::remove_var("OBSCURA_ALLOW_PRIVATE_NETWORK");
+        assert!(matches!(error, ObscuraNetError::Blocked(_)), "{error}");
     }
 
     #[tokio::test]
