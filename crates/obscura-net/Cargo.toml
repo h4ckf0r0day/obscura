@@ -10,6 +10,8 @@ default = []
 stealth = ["wreq", "wreq-util", "futures-util"]
 
 [dependencies]
+base64 = { workspace = true }
+sha2 = "0.10"
 obscura-ssrf = { workspace = true }
 reqwest = { workspace = true }
 hyper-util = { version = "0.1", features = ["client-proxy"] }
