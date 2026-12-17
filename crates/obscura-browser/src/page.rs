@@ -684,6 +684,14 @@ fn css_resource_urls_with_relevance(
                         rule_start = true;
                         continue;
                     }
+                } else if matches!(first, '.' | '#') {
+                    if let Some((prefix, length)) = css_required_prefix_resource_rule(rest) {
+                        if absent(prefix, true) {
+                            index += length;
+                            rule_start = true;
+                            continue;
+                        }
+                    }
                 }
             }
         }
@@ -809,6 +817,49 @@ fn css_safe_compound_resource_rule(css: &str) -> Option<(&str, usize)> {
         return None;
     }
     Some((selector, close + 1))
+}
+
+/// An initial class or ID remains required when an attached pseudo-class or
+/// attribute makes the narrow compound parser decline the selector.
+/// Selector lists and ambiguous headers keep the existing warmup behavior.
+#[cfg(any(feature = "render", test))]
+fn css_required_prefix_resource_rule(css: &str) -> Option<(&str, usize)> {
+    let bytes = css.as_bytes();
+    if !matches!(bytes.first(), Some(b'.' | b'#')) { return None; }
+    let mut end = 1;
+    while bytes.get(end).is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+        end += 1;
+    }
+    if end == 1 || !matches!(bytes.get(end), Some(b':' | b'[')) { return None; }
+    let mut open = end;
+    let mut parentheses = 0usize;
+    let mut brackets = 0usize;
+    while open < bytes.len() && open < 256 {
+        match bytes[open] {
+            b'{' if parentheses == 0 && brackets == 0 => break,
+            b'{' => return None,
+            b'(' => parentheses += 1,
+            b')' if parentheses > 0 => parentheses -= 1,
+            b')' => return None,
+            b'[' => brackets += 1,
+            b']' if brackets > 0 => brackets -= 1,
+            b']' => return None,
+            b',' if parentheses == 0 && brackets == 0 => return None,
+            b'\\' | b'\'' | b'"' | b'/' | b';' | b'}' => return None,
+            byte if !byte.is_ascii() => return None,
+            _ => {}
+        }
+        open += 1;
+    }
+    if bytes.get(open) != Some(&b'{') { return None; }
+    let close = open + css_block_end(&css[open..])?;
+    let body = &bytes[open + 1..close];
+    if body.contains(&b'{') || body.contains(&b'}')
+        || body.windows(2).any(|part| part == b"/*")
+        || !body.windows(4).any(|part| part.eq_ignore_ascii_case(b"url(")) {
+        return None;
+    }
+    Some((&css[..end], close + 1))
 }
 
 #[cfg(feature = "render")]
@@ -4580,7 +4631,7 @@ impl Page {
                     if stylesheet && filter_simple_rules {
                         let mut checked = 0;
                         let mut compound_checked = 0;
-                        urls.extend(css_resource_urls_with_relevance(css, &base_url, true, |selector, compound| {
+                        urls.extend(css_resource_urls_with_relevance(css, &base_url, filter_compound_rules, |selector, compound| {
                             if compound {
                                 if !filter_compound_rules { return false; }
                                 if compound_checked < 4 {
@@ -11619,6 +11670,26 @@ mod tests {
         assert!(rejected.is_empty());
         let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
         assert_eq!(urls, vec!["https://example.test/used.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_skips_rules_with_absent_required_prefixes() {
+        let page = page_with_transport_and_body("prefix-css-images", "https://example.test/page",
+            r#"<style>
+                .missing:hover{background-image:url('/hover.png')}
+                #missing:focus{background-image:url('/focus.png')}
+                .missing::before{background-image:url('/before.png')}
+                .missing[data-x=a]{background-image:url('/attribute.png')}
+                .missing:is(.used,.child){background-image:url('/is.png')}
+                .missing:not(.used){background-image:url('/not.png')}
+                .missing:hover, .used{background-image:url('/used-list.png')}
+                .used:hover{background-image:url('/used-hover.png')}
+            </style><div class=used><span class=child>Visible</span></div>"#);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used-hover.png", "https://example.test/used-list.png"]);
     }
 
     #[cfg(feature = "render")]
