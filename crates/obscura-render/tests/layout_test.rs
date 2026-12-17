@@ -328,6 +328,141 @@ fn table_width_uses_local_space_and_keeps_width_hints_shrinkable() {
 
 #[cfg(feature = "paint")]
 #[test]
+fn table_rows_include_cell_padding_and_borders() {
+    let style = "table{border-spacing:0;font:14px/16px Arial}td{padding:8px}.small{font:10px/11px Arial}";
+    for (table_style, cell_style, row_heights, table_height) in [
+        ("", "border-bottom:1px solid", [33.0, 33.0], 66.0),
+        ("border-collapse:collapse", "border-bottom:1px solid", [32.5, 33.0], 66.0),
+        ("border-collapse:collapse", "border-bottom:4px solid", [34.0, 36.0], 72.0),
+        ("border-collapse:collapse", "border:2px solid", [34.0, 34.0], 70.0),
+    ] {
+        let tree = parse_html(&format!(r#"
+            <style>{style}td{{{cell_style}}}</style>
+            <table id="table" style="{table_style}">
+                <tr id="first"><td>A</td></tr><tr id="second"><td>B</td></tr>
+            </table>"#));
+        let layout = layout_dom(&tree, (800.0, 600.0));
+        let rect = |name| layout.rects[&tree.get_element_by_id(name).unwrap()];
+        assert_eq!([rect("first").height, rect("second").height], row_heights,
+            "{table_style} {cell_style}");
+        assert_eq!(rect("table").height, table_height, "{table_style} {cell_style}");
+    }
+
+    for first in ["<span>A</span>", "A", "<div>A</div>"] {
+        let tree = parse_html(&format!(r#"
+            <style>{style}</style><table>
+                <tr id="first"><td>{first}<div id="small" class="small">small</div></td></tr>
+                <tr id="second"><td>Next row</td></tr>
+            </table>"#));
+        let layout = layout_dom(&tree, (800.0, 600.0));
+        let rect = |name| layout.rects[&tree.get_element_by_id(name).unwrap()];
+        assert_eq!(rect("first").height, 43.0, "{first}");
+        assert_eq!(rect("small").y + rect("small").height + 8.0, rect("second").y,
+            "The small line and bottom padding belong to the first row: {first}");
+    }
+}
+
+#[test]
+fn collapsed_table_columns_ignore_table_padding() {
+    for algorithm in ["fixed", "auto"] {
+        for padding in ["20px", "10%"] {
+            let tree = parse_html(&format!(r#"
+                <table id="table" style="border-collapse: collapse; width: 220px;
+                    border: 1px solid blue; table-layout: {algorithm}; padding: {padding}">
+                  <tr><td id="cell">First cell</td></tr>
+                </table>
+            "#));
+            let layout = layout_dom(&tree, (400.0, 200.0));
+            let rect = |name| layout.rects[&tree.get_element_by_id(name).unwrap()];
+            assert_eq!(rect("table").width, 220.0, "{algorithm} {padding}");
+            assert_eq!(rect("cell").x - rect("table").x, 0.5, "{algorithm} {padding}");
+            assert_eq!(rect("cell").width, 219.0, "{algorithm} {padding}");
+        }
+    }
+}
+
+#[cfg(feature = "paint")]
+#[cfg(feature = "paint")]
+#[test]
+fn collapsed_table_paints_only_the_winning_segment_above_cell_backgrounds() {
+    let tree = parse_html(r#"
+        <style>
+          body { margin: 0 }
+          table { width: 120px; table-layout: fixed; border-collapse: collapse }
+          td { height: 20px; padding: 0; background: white }
+          #span { border-bottom: 4px solid red }
+          #left { border-top: 6px solid blue }
+          #right { border-top: hidden }
+          #overlay { position: absolute; z-index: 1; left: 10px; top: 0;
+                     width: 10px; height: 80px; background: lime }
+        </style>
+        <table>
+          <colgroup><col><col></colgroup>
+          <tr><td id="span" colspan="2"></td></tr>
+          <tr><td id="left"></td><td id="right"></td></tr>
+        </table>
+        <div id="overlay"></div>
+    "#);
+    let viewport = (200.0, 100.0);
+    let layout = layout_dom(&tree, viewport);
+    let seam = layout.rects[&tree.get_element_by_id("left").unwrap()].y.round() as u32;
+    let pixmap = obscura_render::paint_dom(&tree, viewport, None).unwrap();
+    let rgb = |x, y| {
+        let p = pixmap.pixel(x, y).unwrap();
+        [p.red(), p.green(), p.blue()]
+    };
+    assert_eq!(rgb(30, seam - 2), [0, 0, 255]);
+    assert_eq!(rgb(30, seam + 2), [0, 0, 255]);
+    assert_eq!(rgb(90, seam), [255, 255, 255]);
+    assert_eq!(rgb(15, seam), [0, 255, 0]);
+}
+
+#[cfg(feature = "paint")]
+#[test]
+fn collapsed_table_paints_rtl_edges_at_physical_track_boundaries() {
+    let tree = parse_html(r#"
+        <style>
+          body { margin: 0 }
+          table { width: 120px; table-layout: fixed; border-collapse: collapse; direction: rtl }
+          td { height: 24px; padding: 0; background: white }
+          #first { border-left: 4px solid blue }
+        </style>
+        <table>
+          <colgroup><col style="width: 90px"><col style="width: 30px"></colgroup>
+          <tr><td id="first"></td><td></td></tr>
+        </table>
+    "#);
+    let viewport = (200.0, 100.0);
+    let layout = layout_dom(&tree, viewport);
+    let seam = layout.rects[&tree.get_element_by_id("first").unwrap()].x.round() as u32;
+    assert!(seam < 45, "physical seam is near the left edge: {seam}");
+    let pixmap = obscura_render::paint_dom(&tree, viewport, None).unwrap();
+    let border = pixmap.pixel(seam, 12).unwrap();
+    assert_eq!([border.red(), border.green(), border.blue()], [0, 0, 255]);
+}
+
+#[cfg(feature = "paint")]
+#[test]
+fn collapsed_table_keeps_individual_paint_for_clipped_borders() {
+    let tree = parse_html(r#"
+        <style>
+          body { margin: 0 }
+          table { width: 120px; border-collapse: collapse; border: 6px solid blue;
+                  clip-path: polygon(0 0, 50% 0, 50% 100%, 0 100%) }
+          td { height: 30px }
+        </style>
+        <table><tr><td></td></tr></table>
+    "#);
+    let pixmap = obscura_render::paint_dom(&tree, (200.0, 100.0), None).unwrap();
+    let rgb = |x, y| {
+        let p = pixmap.pixel(x, y).unwrap();
+        [p.red(), p.green(), p.blue()]
+    };
+    assert_eq!(rgb(30, 2), [0, 0, 255]);
+    assert_eq!(rgb(90, 2), [255, 255, 255]);
+}
+
+#[test]
 fn hidden_table_rows_do_not_generate_cells_tracks_or_rowspan_slots() {
     let tree = parse_html(r#"<style>
         html,body{margin:0}table{border-spacing:0}td{width:30px;height:20px;padding:0}
