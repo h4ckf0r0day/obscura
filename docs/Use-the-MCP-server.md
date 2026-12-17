@@ -83,6 +83,10 @@ Read the page:
   metadata. Descriptions preview at most 80 characters per name or value and
   do not include password control values.
 - `browser_markdown`, `browser_links`, `browser_extract`: page as markdown, link list, or structured content.
+  `browser_markdown` returns `max_chars` characters (default 4000) starting at
+  `offset` (default 0). When the page is longer, the reply ends with a note
+  giving the offset to continue from, so a long page can be read in pieces.
+  Runs of blank lines are collapsed to one outside fenced code blocks.
 - `browser_interactive_elements`, `browser_detect_forms`: actionable elements and form fields.
 
 Snapshots and interactive-element listings exclude HTML/ARIA-hidden content;
