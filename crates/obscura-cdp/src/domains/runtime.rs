@@ -459,6 +459,10 @@ pub async fn handle(
                                 item.subtype = 'array';\
                                 item.className = 'Array';\
                                 item.description = 'Array(' + v.length + ')';\
+                            }} else if (v && v.constructor && (v.constructor.name === 'NodeList' || v.constructor.name === 'HTMLCollection' || v.constructor.name === 'DOMTokenList' || v.constructor.name === 'HTMLAllCollection') && typeof v.length === 'number') {{\
+                                item.subtype = 'array';\
+                                item.className = v.constructor.name;\
+                                item.description = v.constructor.name + '(' + v.length + ')';\
                             }} else {{\
                                 item.className = (v.constructor && v.constructor.name) || 'Object';\
                                 item.description = item.className;\
@@ -798,6 +802,38 @@ mod tests {
         let other_value = handle("evaluate", &json!({"expression":"globalThis"}), &mut ctx, &other).await.unwrap();
         assert_ne!(object_context(&main).0, object_context(&other_value).0);
         assert!(handle("callFunctionOn", &json!({"objectId":oid,"functionDeclaration":"function(){return 1}"}), &mut ctx, &other).await.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn get_properties_describes_dom_collections_as_arrays() {
+        let mut ctx = CdpContext::new();
+        let (_page, session) = object_page(&mut ctx);
+        let value = handle(
+            "evaluate",
+            &json!({"expression":"({list: document.querySelectorAll(\"a\")})"}),
+            &mut ctx,
+            &session,
+        )
+        .await
+        .unwrap();
+        let oid = value["result"]["objectId"].as_str().expect("remote object");
+        let props = handle(
+            "getProperties",
+            &json!({"objectId":oid,"ownProperties":true}),
+            &mut ctx,
+            &session,
+        )
+        .await
+        .unwrap();
+        let list = props["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|property| property["name"] == "list")
+            .expect("list property");
+        assert_eq!(list["value"]["subtype"], json!("array"));
+        assert_eq!(list["value"]["className"], json!("NodeList"));
+        assert_eq!(list["value"]["description"], json!("NodeList(0)"));
     }
 
     #[tokio::test(flavor = "current_thread")]
