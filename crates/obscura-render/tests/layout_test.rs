@@ -5756,3 +5756,63 @@ fn a_functional_zero_basis_preserves_intrinsic_column_content() {
         assert_eq!(rect.height, 100.0, "{basis}: {rect:?}");
     }
 }
+
+#[test]
+fn single_line_text_input_floors_intrinsic_height_at_normal_line_height() {
+    let html = r#"<!doctype html><style>
+        body { margin: 0; font: 14px sans-serif; }
+        .wrap { display: flex; align-items: center; width: 240px; height: 28px; line-height: 0; }
+        .row { height: 40px; }
+        input { display: block; width: 120px; border: 0; padding: 0; font: 14px sans-serif; background: #ffffff; }
+    </style>
+    <div class="wrap"><input id="inherited_zero" style="line-height:inherit" placeholder="All recipients"></div>
+    <div class="wrap"><input id="normal_in_wrap" style="line-height:normal" placeholder="Normal"></div>
+    <div class="row"><input id="explicit_small" style="line-height:4px" placeholder="Small"></div>
+    <div class="row"><input id="normal" style="line-height:normal" placeholder="Normal"></div>
+    <div class="row"><input id="tall" style="line-height:30px" placeholder="Tall"></div>
+    <div class="row"><input id="explicit_height" style="line-height:0; height:10px" placeholder="Fixed"></div>
+    <div class="row"><input id="pass_zero" type="password" style="line-height:0"></div>
+    <div class="row"><input id="num_zero" type="number" style="line-height:0"></div>
+    <div class="row"><input id="search_zero" type="search" style="line-height:0"></div>
+    <div class="row"><input id="btn_zero" type="button" value="Btn" style="line-height:0"></div>
+    <div class="row"><input id="submit_zero" type="submit" value="Go" style="line-height:0"></div>
+    <div class="row"><input id="border_box_zero" style="line-height:0; box-sizing:border-box; padding:4px; border:2px solid #000"></div>
+    <div class="row"><input id="max_height_zero" style="line-height:0; max-height:10px"></div>"#;
+    let tree = parse_html(html);
+    let layout = layout_dom(&tree, (400.0, 600.0));
+    let rect = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()];
+
+    let normal_h = rect("normal").height;
+    let normal_wrap_h = rect("normal_in_wrap").height;
+    assert!(normal_h >= 14.0, "expected normal 14px input height >= 14px, got {normal_h}");
+    assert!(normal_wrap_h >= 14.0, "expected wrapped normal 14px input height >= 14px, got {normal_wrap_h}");
+    assert_eq!(rect("inherited_zero").height, normal_wrap_h);
+    assert_eq!(rect("explicit_small").height, normal_h);
+    assert_eq!(rect("pass_zero").height, normal_h);
+    assert_eq!(rect("num_zero").height, normal_h);
+    assert_eq!(rect("search_zero").height, normal_h);
+    assert_eq!(rect("tall").height, 30.0);
+    assert_eq!(rect("explicit_height").height, 10.0);
+    assert_eq!(rect("btn_zero").height, 1.0);
+    assert_eq!(rect("submit_zero").height, 1.0);
+    assert_eq!(rect("border_box_zero").height, normal_h + 12.0);
+    assert_eq!(rect("max_height_zero").height, 10.0);
+
+    // Verify placeholder glyphs visibly paint inside the inherited line-height: 0 input.
+    #[cfg(feature = "paint")]
+    {
+        let pixmap = obscura_render::paint_dom(&tree, (400.0, 300.0), None).unwrap();
+        let r = rect("inherited_zero");
+        let mut non_white = 0usize;
+        for y in (r.y as u32)..((r.y + r.height) as u32) {
+            for x in (r.x as u32)..((r.x + r.width) as u32) {
+                let idx = ((y * 400 + x) * 4) as usize;
+                let px = &pixmap.data()[idx..idx + 4];
+                if px[0] < 245 || px[1] < 245 || px[2] < 245 {
+                    non_white += 1;
+                }
+            }
+        }
+        assert!(non_white > 20, "expected visible placeholder pixels, found {non_white}");
+    }
+}
