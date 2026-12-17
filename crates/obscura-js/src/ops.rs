@@ -526,6 +526,9 @@ pub struct ObscuraState {
     pub title: String,
     /// (reduced motion, dark scheme), shared by every document in this page.
     pub(crate) media_preferences: Rc<Cell<(bool, bool)>>,
+    /// (touch emulation enabled, max touch points), shared by every document
+    /// in this page. CDP's Emulation.setTouchEmulationEnabled owns it.
+    pub(crate) touch_emulation: Rc<Cell<(bool, u32)>>,
     /// URL of the document that initiated this document's navigation. Direct
     /// browser/API navigations leave this empty; document-initiated
     /// navigations set it to the source document URL.
@@ -838,6 +841,7 @@ impl ObscuraState {
 
     pub(crate) fn inherit_resources(&mut self, parent: &Self) {
         self.media_preferences = parent.media_preferences.clone();
+        self.touch_emulation = parent.touch_emulation.clone();
         #[cfg(feature = "render")]
         {
             let (reduce, dark) = parent.media_preferences.get();
@@ -884,6 +888,7 @@ impl ObscuraState {
             content_type: String::new(),
             title: String::new(),
             media_preferences: Rc::new(Cell::new((false, false))),
+            touch_emulation: Rc::new(Cell::new((false, 0))),
             referrer: String::new(),
             navigation_timing: NavigationTiming::default(),
             blocked_urls: Vec::new(),
@@ -2951,6 +2956,10 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
     }
     if cmd == "prefers_dark" {
         return shared.borrow().media_preferences.get().1.to_string();
+    }
+    if cmd == "touch_emulation" {
+        let (enabled, max_touch_points) = shared.borrow().touch_emulation.get();
+        return format!("{},{}", u8::from(enabled), max_touch_points);
     }
     if cmd == "performance_time_origin" {
         return shared.borrow().navigation_timing.time_origin.to_string();

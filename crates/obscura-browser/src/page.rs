@@ -287,6 +287,9 @@ pub struct Page {
     device_metrics_baseline: Option<DeviceMetricsBaseline>,
     reduced_motion: bool,
     dark_color_scheme: bool,
+    /// (touch emulation enabled, max touch points) from CDP. Persists across
+    /// navigation and is inherited by child documents through the runtime.
+    touch_emulation: (bool, u32),
     /// Output device pixels per CSS pixel for CDP surface capture. Layout and
     /// CSSOM stay in CSS pixels; Emulation.setDeviceMetricsOverride owns this
     /// independent raster scale.
@@ -1380,6 +1383,7 @@ impl Page {
             device_metrics_baseline: None,
             reduced_motion: false,
             dark_color_scheme: false,
+            touch_emulation: (false, 0),
             device_scale_factor: 1.0,
             default_background_color_override: None,
             encoding: "UTF-8".to_string(),
@@ -2029,6 +2033,16 @@ impl Page {
         }
     }
 
+    /// Override touch capability for `navigator.maxTouchPoints` and the
+    /// pointer/hover media features. Like the other media preferences it
+    /// persists across navigation and applies to child documents.
+    pub fn set_touch_emulation(&mut self, enabled: bool, max_touch_points: u32) {
+        self.touch_emulation = (enabled, max_touch_points);
+        if let Some(js) = &mut self.js {
+            js.set_touch_emulation(enabled, max_touch_points);
+        }
+    }
+
     /// Set the screenshot surface density without changing CSS layout. CDP
     /// uses zero to disable its override, which restores the native 1x surface
     /// in Obscura's headless-only model.
@@ -2355,6 +2369,7 @@ impl Page {
         rt.set_frame_preload_scripts(&self.preload_scripts);
         if incomplete { rt.run_incomplete_page_init(); } else { rt.run_page_init(); }
         rt.set_media_preferences(self.reduced_motion, self.dark_color_scheme);
+        rt.set_touch_emulation(self.touch_emulation.0, self.touch_emulation.1);
         let _ = rt.execute_script(
             "<device-metrics>",
             &format!("globalThis.devicePixelRatio={};", self.device_scale_factor),

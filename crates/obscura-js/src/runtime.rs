@@ -1837,6 +1837,19 @@ impl ObscuraJsRuntime {
         self.set_media_preferences(reduce, dark);
     }
 
+    /// Override the touch capability exposed through `navigator.maxTouchPoints`
+    /// and the pointer/hover media features. The state is shared with every
+    /// child document of this page, like the other media preferences.
+    pub fn set_touch_emulation(&mut self, enabled: bool, max_touch_points: u32) {
+        self.state.borrow().touch_emulation.set((enabled, max_touch_points));
+        let realms = self.realm_states().borrow().media_realms();
+        let script = "globalThis.__obscura_update_touch_emulation();";
+        let _ = self.execute_runtime_script("<touch-emulation>", script.into());
+        for (context, _) in realms {
+            let _ = self.eval_in_realm(&context, script, true);
+        }
+    }
+
     /// Override the physical screen metrics exposed to page JavaScript.
     /// Unlike the CSS viewport, CDP only changes these when both optional
     /// screen dimensions are supplied. Passing `None` restores the native
