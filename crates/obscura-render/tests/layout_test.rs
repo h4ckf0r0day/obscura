@@ -5756,3 +5756,121 @@ fn a_functional_zero_basis_preserves_intrinsic_column_content() {
         assert_eq!(rect.height, 100.0, "{basis}: {rect:?}");
     }
 }
+
+#[test]
+fn deferred_percentage_inline_flex_does_not_wrap_in_auto_outer_container() {
+    let html = r#"<!doctype html><style>
+        body { margin: 0; font-family: sans-serif; }
+        .layout { display: flex; width: 1440px; }
+        .sider { width: 200px; flex-shrink: 0; }
+        .content { flex: 1; min-width: 0; padding: 16px; box-sizing: border-box; }
+        .tabs-content-item { overflow-x: hidden; width: 100%; }
+        .tabs-pane { width: 100%; }
+        .search-table-layout { display: inline-flex; flex-direction: column; width: 100%; }
+        .space-item { display: block; }
+        .toolbar { display: flex; justify-content: space-between; width: 100%; padding: 8px; box-sizing: border-box; }
+        .table-scroll { overflow-x: hidden; }
+        .table-inner { overflow-x: auto; }
+        table { width: 2700px; table-layout: fixed; border-collapse: collapse; }
+        th, td { border: 1px solid #ccc; padding: 8px; }
+        .sticky { position: sticky; right: 0; }
+    </style>
+    <div class="layout">
+      <div class="sider">Sider</div>
+      <div class="content">
+        <div class="tabs-content-item">
+          <div class="tabs-pane">
+            <div>
+              <div id="sv" class="search-table-layout">
+                <div class="space-item">
+                  <div class="toolbar"><span>Search</span><button id="btn">Create</button></div>
+                </div>
+                <div class="space-item">
+                  <div class="table-scroll">
+                    <div id="inner" class="table-inner">
+                      <table>
+                        <thead><tr><th style="width:2480px">Col1</th><th id="act" class="sticky" style="width:220px">Action</th></tr></thead>
+                        <tbody><tr><td>Data</td><td class="sticky">View</td></tr></tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>"#;
+    let tree = parse_html(html);
+    let layout = layout_dom(&tree, (1440.0, 900.0));
+    let rect = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()];
+
+    let sv = rect("sv");
+    let inner = rect("inner");
+    let btn = rect("btn");
+    assert_eq!(sv.width, 1208.0, "sv should resolve width: 100% against 1208px content box: {sv:?}");
+    assert_eq!(inner.width, 1208.0, "scroll wrapper should stay constrained to 1208px: {inner:?}");
+    assert!(
+        btn.x > 1200.0 && btn.x + btn.width <= 1424.0,
+        "right-aligned toolbar button must stay inside the 1440px viewport: {btn:?}"
+    );
+}
+
+#[test]
+fn deferred_inline_flex_and_grid_preserve_auto_shrink_and_percent_min_max_constraints() {
+    let html = r#"<!doctype html><style>
+        body { margin: 0; font-family: sans-serif; }
+        .layout { display: flex; width: 1000px; }
+        .sider { width: 200px; flex-shrink: 0; }
+        .content { flex: 1; min-width: 0; }
+    </style>
+    <div class="layout"><div class="sider">S</div><div class="content">
+      <div id="if_max" style="display:inline-flex; max-width:50%"><div style="width:600px; height:20px; flex-shrink:0"></div></div>
+    </div></div>
+    <div class="layout"><div class="sider">S</div><div class="content">
+      <div id="if_calc_max" style="display:inline-flex; max-width:calc(50% - 20px)"><div style="width:600px; height:20px; flex-shrink:0"></div></div>
+    </div></div>
+    <div class="layout"><div class="sider">S</div><div class="content">
+      <div id="if_min" style="display:inline-flex; min-width:50%"><div style="width:100px; height:20px"></div></div>
+    </div></div>
+    <div class="layout"><div class="sider">S</div><div class="content">
+      <div id="if_auto" style="display:inline-flex"><div style="width:100px; height:20px"></div></div>
+    </div></div>
+    <div class="layout"><div class="sider">S</div><div class="content">
+      <div id="ig_100" style="display:inline-grid; width:100%"><div style="overflow-x:auto"><div style="width:1500px; height:20px"></div></div></div>
+    </div></div>
+    <div class="layout"><div class="sider">S</div><div class="content">
+      <div id="if_w100_max50" style="display:inline-flex; width:100%; max-width:50%"><div style="width:600px; height:20px; flex-shrink:0"></div></div>
+    </div></div>
+    <div class="layout"><div class="sider">S</div><div class="content">
+      <div id="if_w100_max300" style="display:inline-flex; width:100%; max-width:300px"><div style="width:600px; height:20px; flex-shrink:0"></div></div>
+    </div></div>
+    <div class="layout"><div class="sider">S</div><div class="content">
+      <div id="if_min50_max80" style="display:inline-flex; min-width:50%; max-width:80%"><div style="width:700px; height:20px; flex-shrink:0"></div></div>
+    </div></div>
+    <div class="layout"><div class="sider">S</div><div class="content">
+      <span>Label</span><div id="if_sib_max" style="display:inline-flex; max-width:50%"><div style="width:600px; height:20px; flex-shrink:0"></div></div>
+    </div></div>
+    <div class="layout"><div class="sider">S</div><div class="content">
+      <div id="ib_wrap" style="display:inline-block; width:100%; font:16px/20px sans-serif"><span style="display:inline-block; width:500px; height:20px"></span><span style="display:inline-block; width:500px; height:20px"></span></div>
+    </div></div>"#;
+    let tree = parse_html(html);
+    let layout = layout_dom(&tree, (1200.0, 900.0));
+    let rect = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()];
+
+    assert_eq!(rect("if_max").width, 400.0);
+    assert_eq!(rect("if_calc_max").width, 380.0);
+    assert_eq!(rect("if_min").width, 400.0);
+    assert_eq!(rect("if_auto").width, 100.0);
+    assert_eq!(rect("ig_100").width, 800.0);
+    assert_eq!(rect("if_w100_max50").width, 400.0);
+    assert_eq!(rect("if_w100_max300").width, 300.0);
+    assert_eq!(rect("if_min50_max80").width, 640.0);
+    assert_eq!(rect("if_sib_max").width, 400.0);
+    assert_eq!(rect("ib_wrap").width, 800.0);
+    assert!(
+        rect("ib_wrap").height >= 40.0,
+        "deferred width:100% inline-block must wrap its two 500px children inside 800px: {:?}",
+        rect("ib_wrap")
+    );
+}
