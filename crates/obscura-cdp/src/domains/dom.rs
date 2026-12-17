@@ -28,6 +28,106 @@ impl DomDocument {
     }
 }
 
+/// How many searches a connection may leave undiscarded before the oldest is
+/// dropped. A client is meant to discard each one; this only bounds one that
+/// does not.
+const MAX_OPEN_SEARCHES: usize = 64;
+
+#[derive(Default)]
+pub(crate) struct DomSearches {
+    next_id: u64,
+    /// Search id, the session that ran it, and the nodes it found.
+    open: std::collections::VecDeque<(String, Option<String>, Vec<NodeId>)>,
+}
+
+/// Evaluates `query` as an XPath expression in the page and returns the ids
+/// of the nodes it selects. An expression that is not valid XPath selects
+/// nothing.
+const XPATH_SCRIPT: &str = r#"(function(query) {
+    var found = [];
+    try {
+        var result = document.evaluate(query, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+        for (var i = 0; i < result.snapshotLength; i++) {
+            var node = result.snapshotItem(i);
+            if (node && typeof node._nid === 'number') found.push(node._nid);
+        }
+    } catch (error) {}
+    return found;
+})"#;
+
+/// Whether `query` can only be meant as XPath. A plain word or a selector is
+/// answered from the DOM tree without running anything in the page, where a
+/// script could see the query or change the answer.
+fn looks_like_xpath(query: &str) -> bool {
+    let query = query.trim_start();
+    query.contains('/') || query.contains("::") || query.starts_with('(')
+}
+
+/// The nodes `DOM.performSearch` finds for `query`, as Chrome's inspector
+/// finds them: the nodes it selects as an XPath expression (`from_xpath`) or
+/// as a CSS selector, then the nodes that match it as plain text: a tag name,
+/// optionally written with `<` or `>`, an attribute name or value, or text
+/// content. A query that is not a valid selector contributes nothing from
+/// that reading.
+fn search_nodes(dom: &DomTree, query: &str, from_xpath: Vec<NodeId>) -> Vec<NodeId> {
+    let mut seen = std::collections::HashSet::new();
+    let mut found = Vec::new();
+    let mut add = |id: NodeId| if seen.insert(id) { found.push(id); };
+    for id in from_xpath {
+        if dom.get_node(id).is_some() { add(id); }
+    }
+    if let Ok(selected) = dom.query_selector_all_from(dom.document(), query) {
+        for id in selected { add(id); }
+    }
+
+    let trimmed = query.trim();
+    let starts = trimmed.starts_with('<');
+    let ends = trimmed.ends_with('>');
+    let tag = trimmed[usize::from(starts)..trimmed.len() - usize::from(ends && trimmed.len() > usize::from(starts))]
+        .to_lowercase();
+    let quoted_start = trimmed.starts_with('"');
+    let quoted_end = trimmed.ends_with('"');
+    let exact = quoted_start && quoted_end && trimmed.len() > 1;
+    let value = trimmed[usize::from(quoted_start)..trimmed.len() - usize::from(quoted_end && trimmed.len() > usize::from(quoted_start))]
+        .to_lowercase();
+    let text = trimmed.to_lowercase();
+
+    let Some(root) = dom.children(dom.document()).into_iter()
+        .find(|id| dom.with_node(*id, |node| matches!(node.data, NodeData::Element { .. })).unwrap_or(false))
+    else { return found };
+    let mut walk = vec![root];
+    walk.extend(dom.descendants(root));
+    for id in walk {
+        let matched = dom.with_node(id, |node| match &node.data {
+            NodeData::Text { contents } | NodeData::Comment { contents } => contents.to_lowercase().contains(&text),
+            NodeData::Element { name, attrs, .. } => {
+                let name = name.local.to_lowercase();
+                let by_tag = !tag.is_empty() && match (starts, ends) {
+                    (true, true) => name == tag,
+                    (true, false) => name.starts_with(&tag),
+                    (false, true) => name.ends_with(&tag),
+                    (false, false) => name.contains(&tag),
+                };
+                by_tag || attrs.iter().any(|attribute| {
+                    let held = attribute.value.to_lowercase();
+                    attribute.name.local.to_lowercase().contains(&text)
+                        || if exact { held == value } else { held.contains(&value) }
+                })
+            }
+            _ => false,
+        }).unwrap_or(false);
+        if matched { add(id); }
+    }
+    found
+}
+
+impl DomSearches {
+    /// Drops the searches of every session `gone` selects.
+    pub(crate) fn release(&mut self, gone: impl Fn(Option<&String>) -> bool) {
+        self.open.retain(|(_, session, _)| !gone(session.as_ref()));
+    }
+}
+
 fn node_id_param(params: &Value) -> Result<NodeId, String> {
     params["nodeId"].as_u64().and_then(|id| u32::try_from(id).ok())
         .map(NodeId::new).ok_or_else(|| "valid nodeId required".into())
@@ -106,13 +206,23 @@ fn push_node(ctx: &mut CdpContext, session_id: &Option<String>, node: NodeId,
                 if allow_unpublished { return Ok(0); }
                 return Err("Node is outside the requested light-DOM document".into());
             }
-            for parent in path.into_iter().rev() {
+            // From the document down to the node. A step the client has not
+            // been sent, although it was sent that parent's children, was
+            // inserted afterwards: there are no live DOM mutation events to
+            // have announced it, so the parent's children are sent again.
+            let mut chain: Vec<NodeId> = path.into_iter().rev().collect();
+            chain.push(node);
+            for step in chain.windows(2) {
+                let (parent, child) = (step[0], step[1]);
                 push_children(page, dom, &mut state, parent, 1, session_id, &mut events);
+                if !state.children_sent.contains_key(&child) && state.children_sent.contains_key(&parent) {
+                    state.children_sent.insert(parent, false);
+                    push_children(page, dom, &mut state, parent, 1, session_id, &mut events);
+                }
             }
             if !state.children_sent.contains_key(&node) {
                 if allow_unpublished { return Ok(0); }
-                // shortcut: refresh inserted children until live DOM mutation events publish them.
-                return Err("Node requires DOM mutation events; request the document again".into());
+                return Err("Node is outside the requested light-DOM document".into());
             }
         }
         Ok(node.index() as u32)
@@ -266,9 +376,14 @@ pub async fn handle(
     session_id: &Option<String>,
 ) -> Result<Value, String> {
     match method {
-        "enable" => Ok(json!({})),
+        "enable" => {
+            if let Some(session) = session_id { ctx.dom_enabled.insert(session.clone()); }
+            Ok(json!({}))
+        }
         "disable" => {
             ctx.dom_documents.remove(session_id);
+            if let Some(session) = session_id { ctx.dom_enabled.remove(session); }
+            ctx.dom_searches.release(|session| session == session_id.as_ref());
             Ok(json!({}))
         }
         "getDocument" => {
@@ -365,6 +480,61 @@ pub async fn handle(
                 id.is_finite() && *id >= 0.0 && *id <= u32::MAX as f64 && id.fract() == 0.0)
                 .ok_or("Object id does not reference a Node in this document")? as u32;
             Ok(json!({"nodeId":push_node(ctx, session_id, NodeId::new(id), false)?}))
+        }
+        "performSearch" => {
+            let query = params.get("query").and_then(Value::as_str).ok_or("query required")?;
+            let page = ctx.get_session_page_mut(session_id).ok_or("No page")?;
+            let from_xpath: Vec<NodeId> = if looks_like_xpath(query) {
+                let literal = serde_json::to_string(query).map_err(|error| error.to_string())?;
+                page.evaluate(&format!("{XPATH_SCRIPT}({literal})"))
+                    .as_array()
+                    .map(|ids| ids.iter()
+                        .filter_map(|id| id.as_f64())
+                        .filter(|id| id.is_finite() && *id >= 0.0 && *id <= u32::MAX as f64 && id.fract() == 0.0)
+                        .map(|id| NodeId::new(id as u32))
+                        .collect())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let found = page.with_dom(|dom| search_nodes(dom, query, from_xpath)).ok_or("No DOM loaded")?;
+            let searches = &mut ctx.dom_searches;
+            searches.next_id += 1;
+            let search_id = format!("search-{}", searches.next_id);
+            let count = found.len();
+            if searches.open.len() >= MAX_OPEN_SEARCHES { searches.open.pop_front(); }
+            searches.open.push_back((search_id.clone(), session_id.clone(), found));
+            Ok(json!({"searchId": search_id, "resultCount": count}))
+        }
+        "getSearchResults" => {
+            let search_id = params.get("searchId").and_then(Value::as_str).ok_or("searchId required")?;
+            let from = params.get("fromIndex").and_then(Value::as_i64).ok_or("fromIndex required")?;
+            let to = params.get("toIndex").and_then(Value::as_i64).ok_or("toIndex required")?;
+            let (_, _, found) = ctx.dom_searches.open.iter()
+                .find(|(id, session, _)| id == search_id && session == session_id)
+                .ok_or("No search session with given id found")?;
+            if from < 0 || from >= to || to as u64 > found.len() as u64 {
+                return Err("Invalid search result range".to_string());
+            }
+            let nodes = found[from as usize..to as usize].to_vec();
+            // Each node is pushed with the path that leads to it, so the
+            // client knows the ids it is handed. Before any document was
+            // requested there is nothing to push against; the ids stand.
+            let mut ids = Vec::with_capacity(nodes.len());
+            for node in &nodes {
+                ids.push(match push_node(ctx, session_id, *node, false) {
+                    Ok(0) => node.index() as u32,
+                    Ok(id) => id,
+                    // A node that has left the document since the search.
+                    Err(_) => 0,
+                });
+            }
+            Ok(json!({"nodeIds": ids}))
+        }
+        "discardSearchResults" => {
+            let search_id = params.get("searchId").and_then(Value::as_str).ok_or("searchId required")?;
+            ctx.dom_searches.open.retain(|(id, session, _)| !(id == search_id && session == session_id));
+            Ok(json!({}))
         }
         "getNodeForLocation" => {
             let x = params["x"].as_i64().ok_or("integer x required")?;
@@ -911,6 +1081,255 @@ mod tests {
     // A stale/invalid objectId resolves to -1 in JS. describeNode/resolveNode
     // must surface an error, not cast -1 to nodeId 0 (the document root) and
     // return the wrong node. See #917.
+    const SEARCH_PAGE: &str = "data:text/html,<html><head><title>Search page</title></head><body>\
+        <h1 id=\"top\" class=\"headline\">Amiibo list</h1>\
+        <ul><li><a href=\"/one\">First</a></li><li><a href=\"/two\" title=\"second link\">Second</a></li></ul>\
+        <p data-kind=\"note\">no links here</p><a name=\"anchor\">plain</a><!-- a comment about links --></body></html>";
+
+    async fn search_names(ctx: &mut CdpContext, session: &Option<String>, query: &str) -> Vec<String> {
+        let search = handle("performSearch", &json!({"query":query}), ctx, session).await.unwrap();
+        let count = search["resultCount"].as_u64().unwrap();
+        let mut names = Vec::new();
+        if count > 0 {
+            let results = handle("getSearchResults",
+                &json!({"searchId":search["searchId"], "fromIndex":0, "toIndex":count}), ctx, session).await.unwrap();
+            for id in results["nodeIds"].as_array().unwrap() {
+                let node = handle("describeNode", &json!({"nodeId":id}), ctx, session).await.unwrap();
+                let node = &node["node"];
+                let value = node["nodeValue"].as_str().unwrap_or("").trim();
+                names.push(if value.is_empty() { node["nodeName"].as_str().unwrap().to_string() }
+                    else { format!("{}:{value}", node["nodeName"].as_str().unwrap()) });
+            }
+        }
+        handle("discardSearchResults", &json!({"searchId":search["searchId"]}), ctx, session).await.unwrap();
+        names
+    }
+
+    // The expected lists are what headless Chromium 159 returns for the same
+    // page and queries, in its order: selector and XPath matches first, then
+    // plain-text matches in document order.
+    #[tokio::test(flavor = "current_thread")]
+    async fn perform_search_finds_what_chromium_finds() {
+        let mut ctx = CdpContext::new();
+        let page = ctx.create_page();
+        let session = Some(format!("{page}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), page.clone());
+        crate::domains::page::handle("navigate", &json!({"url":SEARCH_PAGE}), &mut ctx, &session).await.unwrap();
+        handle("getDocument", &json!({}), &mut ctx, &session).await.unwrap();
+        let expected: [(&str, &[&str]); 20] = [
+            ("a[href]", &["A", "A"]),
+            ("a", &["A", "A", "A", "HEAD", "#text:Search page", "H1", "#text:Amiibo list", "P", "#text:plain",
+                "#comment:a comment about links"]),
+            ("<a>", &["A", "A", "A"]),
+            ("href", &["A", "A"]),
+            ("\"/one\"", &["A"]),
+            ("/one", &["A"]),
+            ("\"/on\"", &[]),
+            ("//a", &["A", "A", "A"]),
+            ("li a", &["A", "A"]),
+            ("First", &["#text:First"]),
+            ("links", &["#text:no links here", "#comment:a comment about links"]),
+            ("zzz", &[]),
+            ("<h", &["HTML", "HEAD", "H1"]),
+            ("tle>", &["TITLE"]),
+            ("headline", &["H1"]),
+            ("A[HREF]", &["A", "A"]),
+            ("FIRST", &["#text:First"]),
+            (" a[href] ", &["A", "A"]),
+            ("data-kind", &["P"]),
+            ("note", &["P"]),
+        ];
+        for (query, names) in expected {
+            assert_eq!(search_names(&mut ctx, &session, query).await, names, "query {query:?}");
+        }
+        assert!(ctx.dom_searches.open.is_empty(), "discarded searches must be released");
+    }
+
+    // chromedp resolves every result id against the nodes it has been sent,
+    // so each result must arrive in a DOM.setChildNodes event first.
+    #[tokio::test(flavor = "current_thread")]
+    async fn search_results_are_pushed_to_the_client_and_ranges_are_checked() {
+        let mut ctx = CdpContext::new();
+        let page = ctx.create_page();
+        let session = Some(format!("{page}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), page.clone());
+        crate::domains::page::handle("navigate", &json!({"url":SEARCH_PAGE}), &mut ctx, &session).await.unwrap();
+        let document = handle("getDocument", &json!({"depth":1}), &mut ctx, &session).await.unwrap();
+        let mut known = std::collections::HashSet::new();
+        fn collect(node: &Value, known: &mut std::collections::HashSet<u64>) {
+            known.insert(node["nodeId"].as_u64().unwrap());
+            for child in node["children"].as_array().into_iter().flatten() { collect(child, known); }
+        }
+        collect(&document["root"], &mut known);
+        ctx.pending_events.clear();
+
+        let search = handle("performSearch", &json!({"query":"a[href]"}), &mut ctx, &session).await.unwrap();
+        assert_eq!(search["resultCount"], 2);
+        let id = search["searchId"].clone();
+        let results = handle("getSearchResults", &json!({"searchId":id, "fromIndex":0, "toIndex":2}),
+            &mut ctx, &session).await.unwrap();
+        for event in &ctx.pending_events {
+            assert_eq!(event.method, "DOM.setChildNodes");
+            assert_eq!(event.session_id, session);
+            assert!(known.contains(&event.params["parentId"].as_u64().unwrap()),
+                "children were pushed for a parent the client was never sent");
+            for node in event.params["nodes"].as_array().unwrap() { collect(node, &mut known); }
+        }
+        let ids = results["nodeIds"].as_array().unwrap();
+        assert_eq!(ids.len(), 2);
+        for id in ids { assert!(known.contains(&id.as_u64().unwrap()), "result {id} was never sent to the client"); }
+
+        // Chromium's errors, word for word.
+        for (from, to) in [(2, 2), (1, 0), (0, 3), (-1, 1)] {
+            assert_eq!(handle("getSearchResults", &json!({"searchId":id, "fromIndex":from, "toIndex":to}),
+                &mut ctx, &session).await.unwrap_err(), "Invalid search result range");
+        }
+        assert_eq!(handle("getSearchResults", &json!({"searchId":"missing", "fromIndex":0, "toIndex":1}),
+            &mut ctx, &session).await.unwrap_err(), "No search session with given id found");
+        // A search belongs to the session that ran it.
+        let other = Some("another-session".to_string());
+        ctx.sessions.insert(other.clone().unwrap(), page.clone());
+        assert_eq!(handle("getSearchResults", &json!({"searchId":id, "fromIndex":0, "toIndex":1}),
+            &mut ctx, &other).await.unwrap_err(), "No search session with given id found");
+        handle("discardSearchResults", &json!({"searchId":id}), &mut ctx, &session).await.unwrap();
+        assert_eq!(handle("getSearchResults", &json!({"searchId":id, "fromIndex":0, "toIndex":1}),
+            &mut ctx, &session).await.unwrap_err(), "No search session with given id found");
+
+        // Searches a client never discards do not accumulate without bound.
+        for _ in 0..(MAX_OPEN_SEARCHES + 10) {
+            handle("performSearch", &json!({"query":"a"}), &mut ctx, &session).await.unwrap();
+        }
+        assert_eq!(ctx.dom_searches.open.len(), MAX_OPEN_SEARCHES);
+        // A new document, a detached session and a closed page each release them.
+        crate::domains::page::handle("navigate", &json!({"url":SEARCH_PAGE}), &mut ctx, &session).await.unwrap();
+        assert!(ctx.dom_searches.open.is_empty());
+        handle("performSearch", &json!({"query":"a"}), &mut ctx, &session).await.unwrap();
+        handle("disable", &json!({}), &mut ctx, &session).await.unwrap();
+        assert!(ctx.dom_searches.open.is_empty());
+        handle("enable", &json!({}), &mut ctx, &session).await.unwrap();
+        handle("performSearch", &json!({"query":"a"}), &mut ctx, &session).await.unwrap();
+        crate::domains::target::handle("detachFromTarget", &json!({"sessionId":session}),
+            &mut ctx, &None).await.unwrap();
+        assert!(ctx.dom_searches.open.is_empty() && ctx.dom_enabled.is_empty());
+        ctx.sessions.insert(session.clone().unwrap(), page.clone());
+        handle("enable", &json!({}), &mut ctx, &session).await.unwrap();
+        handle("performSearch", &json!({"query":"a"}), &mut ctx, &session).await.unwrap();
+        ctx.remove_page(&page);
+        assert!(ctx.dom_searches.open.is_empty() && ctx.dom_enabled.is_empty());
+    }
+
+    // A page that renders after the client took its copy of the document:
+    // the result was inserted under a parent whose children the client had
+    // already been sent, and nothing announced it. Returning node id 0 for it
+    // leaves chromedp waiting on a node it will never be told about.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_result_inserted_after_the_document_was_fetched_is_still_pushed() {
+        let mut ctx = CdpContext::new();
+        let page = ctx.create_page();
+        let session = Some(format!("{page}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), page.clone());
+        crate::domains::page::handle("navigate",
+            &json!({"url":"data:text/html,<html><body><div id=app></div><p>static</p></body></html>"}),
+            &mut ctx, &session).await.unwrap();
+        // The whole tree, so every parent's children count as sent.
+        handle("getDocument", &json!({"depth":-1}), &mut ctx, &session).await.unwrap();
+        ctx.get_session_page_mut(&session).unwrap().evaluate(
+            "document.getElementById('app').innerHTML = '<ul><li><a class=item href=/late>late</a></li></ul>';");
+        ctx.pending_events.clear();
+
+        let search = handle("performSearch", &json!({"query":"#app .item"}), &mut ctx, &session).await.unwrap();
+        assert_eq!(search["resultCount"], 1);
+        let results = handle("getSearchResults", &json!({"searchId":search["searchId"], "fromIndex":0, "toIndex":1}),
+            &mut ctx, &session).await.unwrap();
+        let id = results["nodeIds"][0].as_u64().unwrap();
+        assert_ne!(id, 0, "the inserted node was not resolved");
+        let mut pushed = std::collections::HashSet::new();
+        fn collect(node: &Value, known: &mut std::collections::HashSet<u64>) {
+            known.insert(node["nodeId"].as_u64().unwrap());
+            for child in node["children"].as_array().into_iter().flatten() { collect(child, known); }
+        }
+        for event in &ctx.pending_events {
+            assert_eq!(event.method, "DOM.setChildNodes");
+            for node in event.params["nodes"].as_array().unwrap() { collect(node, &mut pushed); }
+        }
+        assert!(pushed.contains(&id), "the inserted node never reached the client: {:?}", ctx.pending_events);
+        let described = handle("describeNode", &json!({"nodeId":id}), &mut ctx, &session).await.unwrap();
+        assert_eq!(described["node"]["nodeName"], "A");
+    }
+
+    // A selector or a plain word is answered from the DOM tree. Nothing runs
+    // in the page, so a page that has replaced the DOM APIs neither sees the
+    // query nor changes the answer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_selector_search_does_not_go_through_page_script() {
+        let mut ctx = CdpContext::new();
+        let page = ctx.create_page();
+        let session = Some(format!("{page}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), page.clone());
+        crate::domains::page::handle("navigate", &json!({"url":SEARCH_PAGE}), &mut ctx, &session).await.unwrap();
+        handle("getDocument", &json!({}), &mut ctx, &session).await.unwrap();
+        ctx.get_session_page_mut(&session).unwrap().evaluate(
+            "(() => { globalThis.seen = 0; \
+             document.querySelectorAll = function() { seen++; return []; }; \
+             document.evaluate = function() { seen++; throw new Error('no'); }; })()");
+        assert_eq!(search_names(&mut ctx, &session, "a[href]").await, ["A", "A"]);
+        assert_eq!(search_names(&mut ctx, &session, "First").await, ["#text:First"]);
+        assert_eq!(ctx.get_session_page_mut(&session).unwrap().evaluate("seen"), json!(0.0));
+        for (query, xpath) in [("a[href]", false), ("li a", false), ("First", false), ("<a>", false),
+            ("//a", true), ("/html/body", true), ("(//a)[1]", true), ("descendant::a", true)] {
+            assert_eq!(looks_like_xpath(query), xpath, "{query}");
+        }
+    }
+
+    // Chrome sends DOM.documentUpdated to every session that enabled the
+    // domain, after Page.frameNavigated. chromedp asks for the document only
+    // when it receives it, and keeps the document on the frame it was last
+    // told about.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dom_enabled_session_is_told_of_a_new_document_after_its_frame() {
+        let mut ctx = CdpContext::new();
+        let page = ctx.create_page();
+        let session = Some(format!("{page}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), page.clone());
+        let updates = |ctx: &CdpContext| -> Vec<usize> {
+            ctx.pending_events.iter().enumerate()
+                .filter(|(_, event)| event.method == "DOM.documentUpdated").map(|(index, _)| index).collect()
+        };
+        let navigated = |ctx: &CdpContext| ctx.pending_events.iter()
+            .position(|event| event.method == "Page.frameNavigated").unwrap();
+
+        // Not enabled, no document requested: nothing to tell.
+        crate::domains::page::handle("navigate", &json!({"url":"data:text/html,<p>first</p>"}),
+            &mut ctx, &session).await.unwrap();
+        assert!(updates(&ctx).is_empty());
+
+        // Enabled, no document requested yet.
+        handle("enable", &json!({}), &mut ctx, &session).await.unwrap();
+        ctx.pending_events.clear();
+        crate::domains::page::handle("navigate", &json!({"url":"data:text/html,<p>second</p>"}),
+            &mut ctx, &session).await.unwrap();
+        let sent = updates(&ctx);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(ctx.pending_events[sent[0]].session_id, session);
+        assert!(sent[0] > navigated(&ctx), "the document was announced before its frame");
+
+        // Enabled and holding a document: still exactly one, still after.
+        handle("getDocument", &json!({}), &mut ctx, &session).await.unwrap();
+        ctx.pending_events.clear();
+        crate::domains::page::handle("navigate", &json!({"url":"data:text/html,<p>third</p>"}),
+            &mut ctx, &session).await.unwrap();
+        let sent = updates(&ctx);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0] > navigated(&ctx));
+
+        // Disabled again: silent.
+        handle("disable", &json!({}), &mut ctx, &session).await.unwrap();
+        ctx.pending_events.clear();
+        crate::domains::page::handle("navigate", &json!({"url":"data:text/html,<p>fourth</p>"}),
+            &mut ctx, &session).await.unwrap();
+        assert!(updates(&ctx).is_empty());
+    }
+
     #[tokio::test]
     async fn describe_node_errors_on_unresolvable_object_id() {
         let mut ctx = CdpContext::new();

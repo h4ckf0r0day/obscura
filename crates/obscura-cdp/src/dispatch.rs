@@ -74,6 +74,11 @@ pub struct CdpContext {
     pub(crate) dom_documents: HashMap<Option<String>, domains::dom::DomDocument>,
     pub(crate) pressed_mouse_frames: HashMap<String, u32>,
     pub(crate) hovered_mouse_frames: HashMap<String, Vec<u32>>,
+    /// Sessions that sent `DOM.enable`. Chrome tells each of them when a
+    /// document is replaced, whether or not it has asked for the document.
+    pub(crate) dom_enabled: std::collections::HashSet<String>,
+    /// Results of `DOM.performSearch`, until the client discards them.
+    pub(crate) dom_searches: domains::dom::DomSearches,
     pub(crate) pending_beforeunload_close: HashMap<String, Option<String>>,
     #[cfg(feature = "render")]
     pub(crate) screencasts: HashMap<String, ScreencastState>,
@@ -198,6 +203,8 @@ impl CdpContext {
             dom_documents: HashMap::new(),
             pressed_mouse_frames: HashMap::new(),
             hovered_mouse_frames: HashMap::new(),
+            dom_enabled: Default::default(),
+            dom_searches: Default::default(),
             pending_beforeunload_close: HashMap::new(),
             #[cfg(feature = "render")]
             screencasts: HashMap::new(),
@@ -386,6 +393,10 @@ impl CdpContext {
         self.dom_documents.retain(|_, document| document.page_id != id);
         self.pressed_mouse_frames.remove(id);
         self.hovered_mouse_frames.remove(id);
+        let sessions = &self.sessions;
+        let on_page = |session: &String| sessions.get(session).is_none_or(|page| page == id);
+        self.dom_enabled.retain(|session| !on_page(session));
+        self.dom_searches.release(|session| session.is_none_or(on_page));
         self.pending_beforeunload_close.remove(id);
         let removed_sessions: Vec<String> = self
             .sessions
@@ -485,13 +496,31 @@ impl CdpContext {
         self.announced_frames.remove(page_id);
         self.pressed_mouse_frames.remove(page_id);
         self.hovered_mouse_frames.remove(page_id);
+        let mut told: Vec<Option<String>> = Vec::new();
         self.dom_documents.retain(|session, document| {
             if document.page_id != page_id { return true; }
             self.pending_events.push(CdpEvent {
                 method: "DOM.documentUpdated".into(), params: json!({}), session_id: session.clone(),
             });
+            told.push(session.clone());
             false
         });
+        // Results found in the old document name nodes that are gone.
+        let sessions = &self.sessions;
+        self.dom_searches.release(|session| session
+            .is_some_and(|session| sessions.get(session).is_some_and(|page| page == page_id)));
+        // A client that enabled the domain and has not asked for the document
+        // yet is waiting for this event to know there is one to ask for.
+        let mut waiting: Vec<&String> = self.dom_enabled.iter()
+            .filter(|session| self.sessions.get(*session).is_some_and(|page| page == page_id))
+            .filter(|session| !told.iter().any(|told| told.as_deref() == Some(session.as_str())))
+            .collect();
+        waiting.sort();
+        for session in waiting {
+            self.pending_events.push(CdpEvent {
+                method: "DOM.documentUpdated".into(), params: json!({}), session_id: Some(session.clone()),
+            });
+        }
         if let Some(previous) = self.page_contexts.remove(page_id) {
             for id in previous {
                 self.execution_contexts.remove(&id);

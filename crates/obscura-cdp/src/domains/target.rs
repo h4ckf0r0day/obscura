@@ -229,6 +229,8 @@ pub async fn handle(
             if let Some(session_id) = params.get("sessionId").and_then(Value::as_str) {
                 let page_id = ctx.detach_session(session_id);
                 ctx.dom_documents.remove(&Some(session_id.to_string()));
+                ctx.dom_enabled.remove(session_id);
+                ctx.dom_searches.release(|session| session.is_some_and(|session| session == session_id));
                 ctx.runtime_enabled_sessions.remove(session_id);
                 ctx.lifecycle_enabled_sessions.remove(session_id);
                 if let Some(page_id) = page_id {
