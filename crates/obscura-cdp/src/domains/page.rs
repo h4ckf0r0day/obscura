@@ -870,7 +870,392 @@ pub(crate) fn schedule_screencast_frame(
     }
 }
 
-/// Emit the post-navigation event stream into `ctx.pending_events`. Shared
+fn network_request_will_be_sent(
+    rid: &str,
+    loader_id: &str,
+    document_url: &str,
+    frame_id: &str,
+    net_event: &obscura_browser::NetworkEvent,
+    session_id: Option<String>,
+) -> CdpEvent {
+    CdpEvent {
+        method: "Network.requestWillBeSent".into(),
+        params: json!({
+            "requestId": rid,
+            "loaderId": loader_id,
+            "documentURL": document_url,
+            "request": {
+                "url": net_event.url,
+                "method": net_event.method,
+                "headers": net_event.headers
+            },
+            "timestamp": net_event.timestamp,
+            "wallTime": net_event.timestamp,
+            "initiator": {"type": "other"},
+            "type": net_event.resource_type,
+            "frameId": frame_id
+        }),
+        session_id,
+    }
+}
+
+fn emit_phase1_commit(
+    ctx: &mut CdpContext,
+    es: &Option<String>,
+    frame_id: &str,
+    loader_id: &str,
+    page_url: &str,
+    page_id: &str,
+    nav_mime: &str,
+    ts: f64,
+) {
+    let contexts = ctx.commit_default_context(page_id, frame_id, page_url);
+    let runtime_sessions = ctx.runtime_sessions_for_page(page_id);
+    let mut phase1 = vec![CdpEvent {
+        method: "Page.lifecycleEvent".into(),
+        params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "init", "timestamp": ts}),
+        session_id: es.clone(),
+    }];
+    for runtime_session in &runtime_sessions {
+        phase1.push(CdpEvent::with_session(
+            "Runtime.executionContextsCleared",
+            json!({}),
+            runtime_session.clone(),
+        ));
+    }
+    phase1.push(CdpEvent {
+        method: "Page.frameNavigated".into(),
+        params: json!({"frame": frame_value(frame_id, None, loader_id, page_url, nav_mime), "type": "Navigation"}),
+        session_id: es.clone(),
+    });
+    for runtime_session in runtime_sessions {
+        for context in &contexts {
+            phase1.push(super::runtime::execution_context_created_event(
+                context,
+                Some(runtime_session.clone()),
+            ));
+        }
+    }
+    phase1.push(CdpEvent {
+        method: "Page.lifecycleEvent".into(),
+        params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "commit", "timestamp": ts}),
+        session_id: es.clone(),
+    });
+    ctx.pending_events.extend(phase1);
+}
+
+fn emit_network_event_completion(
+    ctx: &mut CdpContext,
+    es: &Option<String>,
+    frame_id: &str,
+    loader_id: &str,
+    page_id: &str,
+    net_event: &obscura_browser::NetworkEvent,
+    rid: &str,
+) {
+    if let Some(error_text) = &net_event.error_text {
+        if net_event.resource_type != "Document" || net_event.status == 0 {
+            ctx.pending_events
+                .push(network_loading_failed(net_event, rid, es.clone(), error_text));
+            return;
+        }
+    }
+    let event_loader_id = if net_event.resource_type == "Document"
+        && net_event.intercepted
+        && net_event
+            .request_id
+            .strip_prefix(page_id)
+            .is_some_and(|suffix| suffix.starts_with('.'))
+    {
+        rid
+    } else {
+        loader_id
+    };
+    let mime_type = net_event
+        .response_headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    ctx.pending_events.push(CdpEvent {
+        method: "Network.responseReceived".into(),
+        params: json!({
+            "requestId": rid,
+            "loaderId": event_loader_id,
+            "timestamp": net_event.timestamp,
+            "type": net_event.resource_type,
+            "response": {
+                "url": net_event.url,
+                "status": net_event.status,
+                "statusText": "",
+                "headers": &*net_event.response_headers,
+                "mimeType": mime_type
+            },
+            "frameId": frame_id
+        }),
+        session_id: es.clone(),
+    });
+    if let Some(error_text) = &net_event.error_text {
+        ctx.pending_events
+            .push(network_loading_failed(net_event, rid, es.clone(), error_text));
+    } else {
+        ctx.pending_events.push(CdpEvent {
+            method: "Network.loadingFinished".into(),
+            params: json!({
+                "requestId": rid,
+                "timestamp": net_event.timestamp,
+                "encodedDataLength": net_event.body_size
+            }),
+            session_id: es.clone(),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_phase3_lifecycle(
+    ctx: &mut CdpContext,
+    session_id: &Option<String>,
+    frame_id: &str,
+    loader_id: &str,
+    page_url: &str,
+    page_id: &str,
+    wait_until: WaitUntil,
+    reached_network_idle: bool,
+    commit_timestamp: Option<f64>,
+    ts: f64,
+) {
+    let es = session_id.clone();
+    // A recorder can stop as soon as navigation completes. Give the new
+    // document a compositor opportunity before publishing that boundary,
+    // through the normal sampling and bounded acknowledgement window.
+    #[cfg(feature = "render")]
+    if session_id.as_ref().is_some_and(|id| ctx.screencasts.contains_key(id)) {
+        schedule_screencast_frame(ctx, session_id);
+        if let Err(error) = queue_screencast_frame(ctx, session_id, false) {
+            tracing::warn!("could not produce navigation screencast frame: {error}");
+        }
+    }
+    let failed = ctx
+        .get_page(page_id)
+        .is_some_and(|page| page.lifecycle == obscura_browser::LifecycleState::Failed);
+    let loaded = ctx
+        .get_page(page_id)
+        .is_some_and(|page| page.lifecycle.is_loaded());
+    let mut lifecycle_timestamps = [Some(commit_timestamp.unwrap_or(ts)), None, None, None, None];
+    if !failed {
+        lifecycle_timestamps[1] = Some(ts);
+        if loaded {
+            lifecycle_timestamps[2] = Some(ts);
+        }
+    }
+    let mut phase3 = if failed {
+        Vec::new()
+    } else {
+        vec![
+            CdpEvent {
+                method: "Page.lifecycleEvent".into(),
+                params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "DOMContentLoaded", "timestamp": ts}),
+                session_id: es.clone(),
+            },
+            CdpEvent {
+                method: "Page.domContentEventFired".into(),
+                params: json!({"timestamp": ts}),
+                session_id: es.clone(),
+            },
+        ]
+    };
+    if loaded {
+        phase3.push(CdpEvent {
+            method: "Page.lifecycleEvent".into(),
+            params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "load", "timestamp": ts}),
+            session_id: es.clone(),
+        });
+        phase3.push(CdpEvent {
+            method: "Page.loadEventFired".into(),
+            params: json!({"timestamp": ts}),
+            session_id: es.clone(),
+        });
+    }
+    if loaded && (reached_network_idle || matches!(wait_until, WaitUntil::Load | WaitUntil::DomContentLoaded)) {
+        let idle_ts = timestamp();
+        lifecycle_timestamps[3] = Some(idle_ts);
+        lifecycle_timestamps[4] = Some(idle_ts);
+        phase3.push(CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "networkAlmostIdle", "timestamp": idle_ts}), session_id: es.clone() });
+        phase3.push(CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "networkIdle", "timestamp": idle_ts}), session_id: es.clone() });
+    }
+    if loaded || failed {
+        phase3.push(CdpEvent {
+            method: "Page.frameStoppedLoading".into(),
+            params: json!({"frameId": frame_id}),
+            session_id: es.clone(),
+        });
+    }
+    if !loaded && !failed {
+        ctx.pending_load_sessions.insert(page_id.to_string(), es);
+    } else {
+        ctx.pending_load_sessions.remove(page_id);
+    }
+    ctx.pending_events.extend(phase3);
+    ctx.lifecycle_timestamps
+        .insert(page_id.to_string(), lifecycle_timestamps);
+
+    // Target.targetInfoChanged: strict CDP clients (browser-use, and
+    // Puppeteer/Playwright `page.url()` tracking) cache the TargetInfo from
+    // attachedToTarget and only refresh it on this event. Without it they keep
+    // reporting the pre-navigation url/title (about:blank) and never see the
+    // loaded page. Emit it browser-level (no sessionId) with the new url/title.
+    let (tic_title, tic_ctx) = ctx
+        .get_page(page_id)
+        .map(|p| (p.title.clone(), p.context.id.clone()))
+        .unwrap_or_default();
+    ctx.pending_events.push(CdpEvent::new(
+        "Target.targetInfoChanged",
+        json!({
+            "targetInfo": {
+                "targetId": page_id,
+                "type": "page",
+                "title": tic_title,
+                "url": page_url,
+                "attached": true,
+                "canAccessOpener": false,
+                "browserContextId": tic_ctx,
+            }
+        }),
+    ));
+}
+
+/// Emit completion events for an intercepted document request that finished
+/// before a client-side redirect chain moved to a newer document.
+pub(crate) fn emit_completed_document_network_event(
+    ctx: &mut CdpContext,
+    session_id: &Option<String>,
+    frame_id: &str,
+    page_id: &str,
+    event: &obscura_browser::NetworkEvent,
+) {
+    let event_start = ctx.pending_events.len();
+    emit_network_event_completion(
+        ctx,
+        session_id,
+        frame_id,
+        &event.request_id,
+        page_id,
+        event,
+        &event.request_id,
+    );
+    fan_out_network_events(ctx, page_id, session_id, event_start);
+}
+
+/// Emit the commit boundary and optional main-document completion as soon as
+/// the main document parses during a live intercepted navigation, so
+/// subresources started afterwards (parser scripts, fetch/XHR, iframes) arrive
+/// after `Page.frameNavigated` rather than being aborted as previous-document
+/// loads. Returns the timestamp recorded for `init` / `commit`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_committed_document_events(
+    ctx: &mut CdpContext,
+    session_id: &Option<String>,
+    frame_id: &str,
+    loader_id: &str,
+    page_id: &str,
+    url: &str,
+    event: Option<&obscura_browser::NetworkEvent>,
+    mime_type: &str,
+) -> f64 {
+    let event_start = ctx.pending_events.len();
+    ctx.current_loader_ids
+        .insert(page_id.to_string(), loader_id.to_string());
+    ctx.nav_events_emitted.insert(page_id.to_string());
+    let ts = timestamp();
+    if let Some(event) = event {
+        if !event.intercepted {
+            ctx.pending_events.push(network_request_will_be_sent(
+                loader_id,
+                loader_id,
+                url,
+                frame_id,
+                event,
+                session_id.clone(),
+            ));
+        }
+    }
+    emit_phase1_commit(
+        ctx,
+        session_id,
+        frame_id,
+        loader_id,
+        url,
+        page_id,
+        mime_type,
+        ts,
+    );
+    if let Some(event) = event {
+        emit_network_event_completion(ctx, session_id, frame_id, loader_id, page_id, event, loader_id);
+    }
+    fan_out_network_events(ctx, page_id, session_id, event_start);
+    ts
+}
+
+/// Emit remaining subresource events and post-commit lifecycle events once a
+/// navigation whose document commit was already streamed via
+/// `emit_committed_document_events` completes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_post_commit_navigation_events(
+    ctx: &mut CdpContext,
+    session_id: &Option<String>,
+    frame_id: &str,
+    loader_id: &str,
+    page_url: &str,
+    page_id: &str,
+    network_events: &[obscura_browser::NetworkEvent],
+    committed_request_ids: &std::collections::HashSet<String>,
+    wait_until: WaitUntil,
+    reached_network_idle: bool,
+    commit_timestamp: f64,
+) {
+    let event_start = ctx.pending_events.len();
+    ctx.current_loader_ids
+        .insert(page_id.to_string(), loader_id.to_string());
+    ctx.nav_events_emitted.insert(page_id.to_string());
+    let ts = timestamp();
+
+    for net_event in network_events {
+        if committed_request_ids.contains(&net_event.request_id) {
+            continue;
+        }
+        let rid = &net_event.request_id;
+        if !net_event.intercepted {
+            ctx.pending_events.push(network_request_will_be_sent(
+                rid,
+                loader_id,
+                page_url,
+                frame_id,
+                net_event,
+                session_id.clone(),
+            ));
+        }
+        emit_network_event_completion(ctx, session_id, frame_id, loader_id, page_id, net_event, rid);
+    }
+
+    emit_phase3_lifecycle(
+        ctx,
+        session_id,
+        frame_id,
+        loader_id,
+        page_url,
+        page_id,
+        wait_until,
+        reached_network_idle,
+        Some(commit_timestamp),
+        ts,
+    );
+    fan_out_network_events(ctx, page_id, session_id, event_start);
+}
+
+/// Emit the post-navigation event stream (lifecycle events, execution context
+/// reset, network events, Target.targetInfoChanged) into `ctx.pending_events`.
+///
+/// Factored out from `do_navigate` so the exact same event ordering is shared
 /// by both the in-process `do_navigate` path and the spawned path in
 /// `server::process_navigation`, so the recent goto-returns-Response /
 /// per-isolated-world fixes don't have to be duplicated.
@@ -910,9 +1295,16 @@ pub fn emit_navigation_events(
     let mut nav_mime = "text/html".to_string();
     if let Some(idx) = nav_idx {
         let internal_id = &network_events[idx].request_id;
-        if let Some(ct) = network_events[idx].response_headers.get("content-type") {
+        if let Some((_, ct)) = network_events[idx]
+            .response_headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        {
             // Strip any `; charset=...` parameter; frameNavigated wants the essence.
-            nav_mime = ct.split(';').next().unwrap_or(ct).trim().to_string();
+            let essence = ct.split(';').next().unwrap_or(ct).trim();
+            if !essence.is_empty() {
+                nav_mime = essence.to_string();
+            }
         }
         if internal_id != loader_id {
             if let Some(page) = ctx.get_page_mut(page_id) {
@@ -927,159 +1319,46 @@ pub fn emit_navigation_events(
         let net_event = &network_events[idx];
         let rid = &nav_request_ids[idx];
         if !net_event.intercepted {
-        ctx.pending_events.push(CdpEvent {
-            method: "Network.requestWillBeSent".into(),
-            params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": {"url": net_event.url, "method": net_event.method, "headers": net_event.headers}, "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
-            session_id: es.clone(),
-        });
-        }
-    }
-
-    let contexts = ctx.commit_default_context(page_id, frame_id, page_url);
-    let runtime_sessions = ctx.runtime_sessions_for_page(page_id);
-    let mut phase1 = vec![CdpEvent {
-        method: "Page.lifecycleEvent".into(),
-        params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "init", "timestamp": ts}),
-        session_id: es.clone(),
-    }];
-    for runtime_session in &runtime_sessions {
-        phase1.push(CdpEvent::with_session(
-            "Runtime.executionContextsCleared",
-            json!({}),
-            runtime_session.clone(),
-        ));
-    }
-    phase1.push(CdpEvent {
-        method: "Page.frameNavigated".into(),
-        params: json!({"frame": frame_value(frame_id, None, loader_id, page_url, &nav_mime), "type": "Navigation"}),
-        session_id: es.clone(),
-    });
-    for runtime_session in runtime_sessions {
-        for context in &contexts {
-            phase1.push(super::runtime::execution_context_created_event(
-                context,
-                Some(runtime_session.clone()),
+            ctx.pending_events.push(network_request_will_be_sent(
+                rid,
+                loader_id,
+                page_url,
+                frame_id,
+                net_event,
+                es.clone(),
             ));
         }
     }
-    phase1.push(CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "commit", "timestamp": ts}), session_id: es.clone() });
-    ctx.pending_events.extend(phase1);
+
+    emit_phase1_commit(ctx, &es, frame_id, loader_id, page_url, page_id, &nav_mime, ts);
 
     for (i, net_event) in network_events.iter().enumerate() {
         let rid = &nav_request_ids[i];
         if Some(i) != nav_idx && !net_event.intercepted {
-            ctx.pending_events.push(CdpEvent {
-                method: "Network.requestWillBeSent".into(),
-                params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": {"url": net_event.url, "method": net_event.method, "headers": net_event.headers}, "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
-                session_id: es.clone(),
-            });
+            ctx.pending_events.push(network_request_will_be_sent(
+                rid,
+                loader_id,
+                page_url,
+                frame_id,
+                net_event,
+                es.clone(),
+            ));
         }
-        if let Some(error_text) = &net_event.error_text {
-            if net_event.resource_type != "Document" || net_event.status == 0 {
-                ctx.pending_events.push(network_loading_failed(net_event, rid, es.clone(), error_text));
-                continue;
-            }
-        }
-        ctx.pending_events.push(CdpEvent {
-            method: "Network.responseReceived".into(),
-            params: json!({"requestId": rid, "loaderId": if net_event.resource_type == "Document" && net_event.intercepted
-                && net_event.request_id.strip_prefix(page_id).is_some_and(|suffix| suffix.starts_with('.')) { rid.as_str() } else { loader_id }, "timestamp": net_event.timestamp, "type": net_event.resource_type, "response": {"url": net_event.url, "status": net_event.status, "statusText": "", "headers": &*net_event.response_headers, "mimeType": net_event.response_headers.get("content-type").cloned().unwrap_or_default()}, "frameId": frame_id}),
-            session_id: es.clone(),
-        });
-        if let Some(error_text) = &net_event.error_text {
-            ctx.pending_events.push(network_loading_failed(net_event, rid, es.clone(), error_text));
-        } else {
-            ctx.pending_events.push(CdpEvent {
-                method: "Network.loadingFinished".into(),
-                params: json!({"requestId": rid, "timestamp": net_event.timestamp, "encodedDataLength": net_event.body_size}),
-                session_id: es.clone(),
-            });
-        }
+        emit_network_event_completion(ctx, &es, frame_id, loader_id, page_id, net_event, rid);
     }
 
-    // A recorder can stop as soon as navigation completes. Give the new
-    // document a compositor opportunity before publishing that boundary,
-    // through the normal sampling and bounded acknowledgement window.
-    #[cfg(feature = "render")]
-    if session_id.as_ref().is_some_and(|id| ctx.screencasts.contains_key(id)) {
-        schedule_screencast_frame(ctx, session_id);
-        if let Err(error) = queue_screencast_frame(ctx, session_id, false) {
-            tracing::warn!("could not produce navigation screencast frame: {error}");
-        }
-    }
-    let failed = ctx.get_page(page_id).is_some_and(|page| page.lifecycle == obscura_browser::LifecycleState::Failed);
-    let loaded = ctx.get_page(page_id).is_some_and(|page| page.lifecycle.is_loaded());
-    let mut lifecycle_timestamps = [Some(ts), None, None, None, None];
-    if !failed {
-        lifecycle_timestamps[1] = Some(ts);
-        if loaded { lifecycle_timestamps[2] = Some(ts); }
-    }
-    let mut phase3 = if failed {
-        Vec::new()
-    } else { vec![
-        CdpEvent {
-            method: "Page.lifecycleEvent".into(),
-            params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "DOMContentLoaded", "timestamp": ts}),
-            session_id: es.clone(),
-        },
-        CdpEvent {
-            method: "Page.domContentEventFired".into(),
-            params: json!({"timestamp": ts}),
-            session_id: es.clone(),
-        },
-    ] };
-    if loaded {
-        phase3.push(CdpEvent { method: "Page.lifecycleEvent".into(),
-            params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "load", "timestamp": ts}),
-            session_id: es.clone() });
-        phase3.push(CdpEvent { method: "Page.loadEventFired".into(),
-            params: json!({"timestamp": ts}), session_id: es.clone() });
-    }
-    if loaded && (reached_network_idle || matches!(wait_until, WaitUntil::Load | WaitUntil::DomContentLoaded)) {
-        let idle_ts = timestamp();
-        lifecycle_timestamps[3] = Some(idle_ts);
-        lifecycle_timestamps[4] = Some(idle_ts);
-        phase3.push(CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "networkAlmostIdle", "timestamp": idle_ts}), session_id: es.clone() });
-        phase3.push(CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "networkIdle", "timestamp": idle_ts}), session_id: es.clone() });
-    }
-    if loaded || failed {
-        phase3.push(CdpEvent {
-            method: "Page.frameStoppedLoading".into(),
-            params: json!({"frameId": frame_id}),
-            session_id: es.clone(),
-        });
-    }
-    if !loaded && !failed {
-        ctx.pending_load_sessions.insert(page_id.to_string(), es);
-    } else {
-        ctx.pending_load_sessions.remove(page_id);
-    }
-    ctx.pending_events.extend(phase3);
-    ctx.lifecycle_timestamps.insert(page_id.to_string(), lifecycle_timestamps);
-
-    // Target.targetInfoChanged: strict CDP clients (browser-use, and
-    // Puppeteer/Playwright `page.url()` tracking) cache the TargetInfo from
-    // attachedToTarget and only refresh it on this event. Without it they keep
-    // reporting the pre-navigation url/title (about:blank) and never see the
-    // loaded page. Emit it browser-level (no sessionId) with the new url/title.
-    let (tic_title, tic_ctx) = ctx
-        .get_page(page_id)
-        .map(|p| (p.title.clone(), p.context.id.clone()))
-        .unwrap_or_default();
-    ctx.pending_events.push(CdpEvent::new(
-        "Target.targetInfoChanged",
-        json!({
-            "targetInfo": {
-                "targetId": page_id,
-                "type": "page",
-                "title": tic_title,
-                "url": page_url,
-                "attached": true,
-                "canAccessOpener": false,
-                "browserContextId": tic_ctx,
-            }
-        }),
-    ));
+    emit_phase3_lifecycle(
+        ctx,
+        session_id,
+        frame_id,
+        loader_id,
+        page_url,
+        page_id,
+        wait_until,
+        reached_network_idle,
+        None,
+        ts,
+    );
     fan_out_network_events(ctx, page_id, session_id, event_start);
 }
 
