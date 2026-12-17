@@ -3645,17 +3645,35 @@ impl Page {
         if duration_ms == 0 {
             return;
         }
-        if let Some(js) = &mut self.js {
-            Self::settle_runtime_for_duration(js, duration_ms).await;
+        if self.js.is_none() {
+            self.advance_frames().await;
+            if self.has_pending_navigation() {
+                if let Err(error) = self.process_pending_navigation().await {
+                    tracing::warn!("fixed settle navigation failed: {}", error);
+                }
+            }
+            return;
         }
-        // A fixed wait must retain its full wall clock, so frames get their
-        // realms once at the end instead of being interleaved as in `settle`.
-        // Their document scripts still run; only their own deferred work is
-        // left for a later settle.
-        self.advance_frames().await;
-        if self.has_pending_navigation() {
-            if let Err(error) = self.process_pending_navigation().await {
-                tracing::warn!("fixed settle navigation failed: {}", error);
+        // A fixed wait must retain its full wall clock, but frames still have
+        // to advance inside it: a frame added after navigation gets its realm
+        // only when the frame pump runs, and its load event can start the next
+        // one. Pump the runtime in slices and advance between them instead of
+        // advancing once at the end (issue #1371).
+        const SLICE_MS: u64 = 25;
+        let started = tokio::time::Instant::now();
+        loop {
+            let remaining = duration_ms.saturating_sub(started.elapsed().as_millis() as u64);
+            if remaining == 0 {
+                break;
+            }
+            if let Some(js) = &mut self.js {
+                Self::settle_runtime_for_duration(js, remaining.min(SLICE_MS)).await;
+            }
+            self.advance_frames().await;
+            if self.has_pending_navigation() {
+                if let Err(error) = self.process_pending_navigation().await {
+                    tracing::warn!("fixed settle navigation failed: {}", error);
+                }
             }
         }
     }
@@ -7616,6 +7634,70 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn fixed_settle_commits_timer_reload_and_keeps_duration() {
         assert_timer_reload_commits_during_settle(true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fixed_settle_runs_frames_added_after_navigation_inside_the_wait() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_served = served.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let served = server_served.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    loop {
+                        let mut buffer = [0u8; 2048];
+                        let count = socket.read(&mut buffer).await.unwrap_or(0);
+                        if count == 0 { return; }
+                        request.extend_from_slice(&buffer[..count]);
+                        if request.windows(4).any(|part| part == b"\r\n\r\n") { break; }
+                    }
+                    let path = String::from_utf8_lossy(&request)
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_ascii_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    let body = if path == "/chain" {
+                        r#"<html><body><script>
+                            window.__loads = 0;
+                            const frame = document.createElement("iframe");
+                            document.body.appendChild(frame);
+                            window.__nextFrame = () => { frame.src = "/step?n=" + window.__loads; };
+                            frame.onload = () => { window.__loads += 1; setTimeout(() => window.__nextFrame(), 0); };
+                            window.__nextFrame();
+                        </script></body></html>"#
+                    } else {
+                        served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        "<html><body>step</body></html>"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let mut page = chain_page("fixed-settle-frames", 3);
+        page.navigate(&format!("{base}/chain")).await.unwrap();
+        let before = served.load(std::sync::atomic::Ordering::SeqCst);
+
+        let started = std::time::Instant::now();
+        page.settle_for_duration(1_000).await;
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(1_000),
+            "a fixed wait must retain its full wall clock"
+        );
+
+        let after = served.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(after > before + 5, "only {} frame loads ran inside the fixed wait", after - before);
+        drop(page);
+        server.abort();
     }
 
     #[tokio::test(flavor = "current_thread")]
