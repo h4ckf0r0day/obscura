@@ -811,6 +811,74 @@ fn css_safe_compound_resource_rule(css: &str) -> Option<(&str, usize)> {
     Some((selector, close + 1))
 }
 
+#[cfg(feature = "render")]
+fn css_dom_class_id_index(
+    dom: &DomTree,
+    quirks: bool,
+) -> (std::collections::HashSet<String>, std::collections::HashSet<String>) {
+    let mut classes = std::collections::HashSet::new();
+    let mut ids = std::collections::HashSet::new();
+    for node_id in dom.descendants(dom.document()) {
+        dom.with_node(node_id, |node| {
+            if let Some(value) = node.get_attribute("class") {
+                classes.extend(value.split_ascii_whitespace().map(|class| {
+                    if quirks { class.to_ascii_lowercase() } else { class.to_string() }
+                }));
+            }
+            if let Some(value) = node.get_attribute("id") {
+                ids.insert(if quirks { value.to_ascii_lowercase() } else { value.to_string() });
+            }
+        });
+    }
+    (classes, ids)
+}
+
+/// Every selector-list branch needs at least one absent class or ID for the
+/// complete rule to be safely skipped. Call only for the restricted syntax
+/// accepted by `css_safe_compound_resource_rule`.
+#[cfg(feature = "render")]
+fn css_compound_selector_absent(
+    selector: &str,
+    classes: &std::collections::HashSet<String>,
+    ids: &std::collections::HashSet<String>,
+    quirks: bool,
+) -> bool {
+    let bytes = selector.as_bytes();
+    let mut index = 0;
+    let mut branch_absent = false;
+    while index < bytes.len() {
+        match bytes[index] {
+            b',' => {
+                if !branch_absent { return false; }
+                branch_absent = false;
+                index += 1;
+            }
+            kind @ (b'.' | b'#') => {
+                index += 1;
+                let start = index;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'-' | b'_')) {
+                    index += 1;
+                }
+                if index == start { return false; }
+                let raw = &selector[start..index];
+                let normalized;
+                let name = if quirks {
+                    normalized = raw.to_ascii_lowercase();
+                    normalized.as_str()
+                } else { raw };
+                branch_absent |= if kind == b'.' {
+                    !classes.contains(name)
+                } else {
+                    !ids.contains(name)
+                };
+            }
+            _ => index += 1,
+        }
+    }
+    branch_absent
+}
+
 /// Record one `url(...)` value when it names a network resource.
 ///
 /// Shared by the generic scan and the `@font-face` path so the two cannot
@@ -4507,16 +4575,20 @@ impl Page {
                 let filter_compound_rules = filter_simple_rules && dom.len() <= 4096;
                 let quirks = dom.is_quirks();
                 let mut font_use = std::collections::HashMap::new();
-                let mut simple_selector_index = None;
+                let mut selector_token_index = None;
                 let mut scan = |css: &str, stylesheet: bool| {
                     if stylesheet && filter_simple_rules {
                         let mut checked = 0;
                         let mut compound_checked = 0;
                         urls.extend(css_resource_urls_with_relevance(css, &base_url, true, |selector, compound| {
                             if compound {
-                                if !filter_compound_rules || compound_checked == 4 { return false; }
-                                compound_checked += 1;
-                                return dom.query_selector(selector).is_ok_and(|found| found.is_none());
+                                if !filter_compound_rules { return false; }
+                                if compound_checked < 4 {
+                                    compound_checked += 1;
+                                    return dom.query_selector(selector).is_ok_and(|found| found.is_none());
+                                }
+                                let (classes, ids) = selector_token_index.get_or_insert_with(|| css_dom_class_id_index(dom, quirks));
+                                return css_compound_selector_absent(selector, classes, ids, quirks);
                             }
                             if checked < 8 {
                                 checked += 1;
@@ -4526,23 +4598,7 @@ impl Page {
                             // on long sheets. For bounded documents, one index
                             // answers the remaining simple class and ID checks.
                             if dom.len() > 4096 { return false; }
-                            let (classes, ids) = simple_selector_index.get_or_insert_with(|| {
-                                let mut classes = std::collections::HashSet::new();
-                                let mut ids = std::collections::HashSet::new();
-                                for node_id in dom.descendants(dom.document()) {
-                                    dom.with_node(node_id, |node| {
-                                        if let Some(value) = node.get_attribute("class") {
-                                            classes.extend(value.split_ascii_whitespace().map(|class| {
-                                                if quirks { class.to_ascii_lowercase() } else { class.to_string() }
-                                            }));
-                                        }
-                                        if let Some(value) = node.get_attribute("id") {
-                                            ids.insert(if quirks { value.to_ascii_lowercase() } else { value.to_string() });
-                                        }
-                                    });
-                                }
-                                (classes, ids)
-                            });
+                            let (classes, ids) = selector_token_index.get_or_insert_with(|| css_dom_class_id_index(dom, quirks));
                             let normalized;
                             let name = if quirks {
                                 normalized = selector[1..].to_ascii_lowercase();
@@ -11520,6 +11576,45 @@ mod tests {
                 .never .child, #missing .child{background-image:url('/list.png')}
                 .used .child{background-image:url('/used.png')}
             </style><div class=used><span class=child>Visible</span></div>"#);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_skips_late_absent_compound_rules() {
+        let mut css = String::from("<style>");
+        for index in 0..12 {
+            css.push_str(&format!(
+                ".absent{index} .child{{background-image:url('/absent{index}.png')}}"
+            ));
+        }
+        css.push_str(".absent .child, #missing .child{background-image:url('/list.png')}");
+        css.push_str(".absent .child, div.used{background-image:url('/used-list.png')}");
+        css.push_str(".used .child{background-image:url('/used.png')}</style>");
+        css.push_str("<div class=used><span class=child>Visible</span></div>");
+        let page = page_with_transport_and_body("late-compound-css-images", "https://example.test/page", &css);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used-list.png", "https://example.test/used.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_preserves_late_quirks_compound_matches() {
+        let page = page_with_transport_and_body("quirks-compound-css-images", "https://example.test/page",
+            r#"<style>
+                .missing0 .child{background-image:url('/missing0.png')}
+                .missing1 .child{background-image:url('/missing1.png')}
+                .missing2 .child{background-image:url('/missing2.png')}
+                .missing3 .child{background-image:url('/missing3.png')}
+                .MISSING .CHILD{background-image:url('/missing.png')}
+                .USED .CHILD{background-image:url('/used.png')}
+            </style><div class=used><span class=child>Visible</span></div>"#);
+        assert!(page.with_dom(|dom| dom.is_quirks()).unwrap());
         let (loadable, rejected) = page.render_resource_candidates();
         assert!(rejected.is_empty());
         let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
