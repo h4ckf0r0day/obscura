@@ -171,6 +171,16 @@ const _DOM_TREE_MUTATION_COMMANDS = new Set([
 // the caller's. Set by __obscura_init; 0 is the page.
 let _realmFrameId = 0;
 let _realmContextId = 0;
+// Wrapper realm identity and the cross-realm adoption hooks. A wrapper belongs
+// to the realm that created it, and every frame realm owns a separate DOM tree,
+// so node ids are only meaningful inside their own realm. The marker and the
+// hooks are symbol-keyed so they stay out of the page-visible property surface,
+// and every realm defines the same keys from this bootstrap, which is what lets
+// one realm call into another realm's closure.
+const _realmIdSymbol = Symbol.for("obscura.nodeRealm");
+const _adoptSymbol = Symbol.for("obscura.adoptNode");
+const _registerAdoptedSymbol = Symbol.for("obscura.registerAdoptedNode");
+const _resetAdoptedSymbol = Symbol.for("obscura.resetAdoptedNode");
 
 const _dom = (cmd, a1, a2) => {
   let result = __obscuraCore.ops.op_dom(cmd, String(a1 ?? ""), String(a2 ?? ""), _realmFrameId);
@@ -2768,7 +2778,11 @@ function _ensureInsertionValidity(parent, node, child, method, replacing) {
   // error, so the walk is only needed when ordering or side effects matter.
   const needsAncestorCheck = child !== null || node.nodeType === 11
     || node._shadowParent || node.parentNode !== null;
-  if (needsAncestorCheck ? _isHostIncludingInclusiveAncestor(node, parent) : node === parent) {
+  // A node from another realm lives in another tree, so its node id says
+  // nothing about this one: it cannot be an ancestor of the parent here, and
+  // the insert step adopts it into this document before touching the tree.
+  if (node === parent
+      || (!_isForeignNode(node) && needsAncestorCheck && _isHostIncludingInclusiveAncestor(node, parent))) {
     throw _mutationError(method, "The new child element contains the parent.", "HierarchyRequestError", parent);
   }
   if (child !== null && child.parentNode !== parent) {
@@ -2893,7 +2907,7 @@ function _plainInsertionNodes(parent, args, context) {
       const type = n.nodeType;
       if (type !== 1 && type !== 3 && type !== 4 && type !== 7 && type !== 8) return null;
       if (seen.has(n) || n.parentNode === parent || n._shadowParent) return null;
-      if (type === 1 && _isHostIncludingInclusiveAncestor(n, parent)) return null;
+      if (type === 1 && !_isForeignNode(n) && _isHostIncludingInclusiveAncestor(n, parent)) return null;
       seen.add(n);
     }
     nodes.push(n);
@@ -2954,6 +2968,7 @@ function _removeNode(parent, child, suppress, method = "removeChild") {
 // that still has a parent is removed from it first, which old-parent
 // observers see as a removal (adopt runs "remove" before inserting).
 function _insertOneNode(parent, node, child, method, queueOldParentRecord) {
+  node = _adoptForeignNode(node);
   let leavingCustomElements = null;
   if (node._shadowParent) {
     node._shadowParent.removeChild(node);
@@ -2985,6 +3000,7 @@ function _insertOneNode(parent, node, child, method, queueOldParentRecord) {
 
 // "Insert": returns the inserted nodes. `suppress` skips parent's record.
 function _insertNode(parent, node, child, suppress, method) {
+  node = _adoptForeignNode(node);
   const isFragment = node.nodeType === 11;
   let nodes;
   if (isFragment) {
@@ -3079,7 +3095,10 @@ class Node {
   static DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32;
 
   #childList;
-  constructor(nid) { this._nid = nid; }
+  constructor(nid) { this._nid = nid; if (_realmFrameId) this[_realmIdSymbol] = _realmFrameId; }
+  // An adopted wrapper switches realms, so the child list cached for its old
+  // tree must not be served by the new realm childNodes getter.
+  [_resetAdoptedSymbol]() { this.#childList = null; }
   get nodeType() { return +_dom("node_type", this._nid); }
   get nodeName() { return _domParse("node_name", this._nid) || ""; }
   get ownerDocument() { return _nodeDocumentOf(this); }
@@ -13376,8 +13395,16 @@ globalThis.DOMParser = class DOMParser {
         if (s.indexOf("?>") !== -1) throw new DOMException("Processing instruction data must not contain '?>'", "InvalidCharacterError");
         return _stampNodeDocument(new ProcessingInstruction(+_dom("create_text_node", s), t), docNode);
       },
-      adoptNode: (n) => n,
-      importNode: (n) => n,
+      adoptNode: (n) => {
+        n = _adoptNodeInto(n, globalThis.document);
+        const parent = n.parentNode;
+        if (parent) parent.removeChild(n);
+        if (n._nodeDocument !== undefined) n._nodeDocument = undefined;
+        return _stampNodeDocument(n, docNode);
+      },
+      importNode: (n, deep) => _stampNodeDocument(
+        _adoptNodeInto(n.cloneNode(!!deep), globalThis.document), docNode),
+      [_registerAdoptedSymbol](nid, node) { _cache.set(nid, node); },
       // Document-level node insertion. Detached docs from createHTMLDocument /
       // createDocument back onto the same tree, so appending lands under the
       // documentElement; enough for dom/common.js to build its Range fixtures.
@@ -20862,6 +20889,102 @@ if (typeof URLPattern === 'undefined') {
   };
 }
 
+// Cross-realm adoption (DOM "adopt"). A node handed to another realm is first
+// moved into that realm's document: the wrapper keeps its identity, but it is
+// re-pointed at a node of the target tree and takes that realm's prototypes.
+// The work runs in the node's own realm, because only that realm can resolve
+// its node ids and drop its wrapper cache entry; the target realm is reached
+// through the document object and the registration hook below.
+const _realmIdOf = (node) => {
+  const realm = node && node[_realmIdSymbol];
+  return realm === undefined ? 0 : realm;
+};
+const _isForeignNode = (node) => _realmIdOf(node) !== _realmFrameId;
+
+function _adoptNodeInto(node, targetDocument) {
+  const targetRealm = _realmIdOf(targetDocument);
+  if (_realmIdOf(node) === targetRealm) return node;
+  const adopt = node[_adoptSymbol];
+  return typeof adopt === "function" ? adopt.call(node, targetDocument, targetRealm) : node;
+}
+const _adoptForeignNode = (node) => _adoptNodeInto(node, globalThis.document);
+
+Node.prototype[_adoptSymbol] = function (targetDocument, targetRealmId) {
+  return _adoptSubtree(this, targetDocument, targetRealmId);
+};
+
+// The target document registers the adopted wrapper under its new node id, so
+// wrapping that id again returns the same object.
+Document.prototype[_registerAdoptedSymbol] = function (nid, node) {
+  _cache.set(nid, node);
+};
+
+function _adoptSubtree(node, targetDocument, targetRealmId) {
+  if (_realmIdOf(node) === targetRealmId) return node;
+  const type = node.nodeType;
+  if (type === 9 || type === 10) {
+    throw new DOMException("The node provided is a document, which may not be adopted.", "NotSupportedError");
+  }
+  if (type === 11 && node.host) {
+    throw new DOMException("The node provided is a shadow root, which may not be adopted.", "HierarchyRequestError");
+  }
+  const oldParent = node._shadowParent || node.parentNode;
+  if (oldParent) oldParent.removeChild(node);
+  let target;
+  if (type === 1) {
+    const namespace = node.namespaceURI;
+    target = namespace ? targetDocument.createElementNS(namespace, node.localName)
+      : targetDocument.createElement(node.localName);
+    const attributes = node.attributes;
+    for (let i = 0; i < attributes.length; i++) {
+      const attribute = attributes[i];
+      target.setAttributeNS(attribute.namespaceURI, attribute.name, attribute.value);
+    }
+    if (node.localName === "template" && node.content && target.content) {
+      for (const child of Array.from(node.content.childNodes)) {
+        target.content.appendChild(_adoptSubtree(child, targetDocument, targetRealmId));
+      }
+    }
+    for (const child of Array.from(node.childNodes)) {
+      target.appendChild(_adoptSubtree(child, targetDocument, targetRealmId));
+    }
+  } else if (type === 3) {
+    target = targetDocument.createTextNode(node.data);
+  } else if (type === 4) {
+    try { target = targetDocument.createCDATASection(node.data); }
+    catch (e) { target = targetDocument.createTextNode(node.data); }
+  } else if (type === 7) {
+    if (typeof targetDocument.createProcessingInstruction !== "function") {
+      throw new DOMException("The node provided may not be adopted.", "NotSupportedError");
+    }
+    target = targetDocument.createProcessingInstruction(node.target, node.data);
+  } else if (type === 8) {
+    target = targetDocument.createComment(node.data);
+  } else if (type === 11) {
+    target = targetDocument.createDocumentFragment();
+    for (const child of Array.from(node.childNodes)) {
+      target.appendChild(_adoptSubtree(child, targetDocument, targetRealmId));
+    }
+  } else {
+    throw new DOMException("The node provided may not be adopted.", "NotSupportedError");
+  }
+  node[_resetAdoptedSymbol]();
+  _cache.delete(node._nid);
+  node._nid = target._nid;
+  if (targetRealmId) node[_realmIdSymbol] = targetRealmId;
+  else delete node[_realmIdSymbol];
+  delete node._treeParent;
+  delete node._treeParentEpoch;
+  delete node._treeDetachedExact;
+  delete node._treeConnected;
+  delete node._treeConnectedEpoch;
+  delete node._shadowParent;
+  if (node._nodeDocument !== undefined) node._nodeDocument = undefined;
+  Object.setPrototypeOf(node, Object.getPrototypeOf(target));
+  targetDocument[_registerAdoptedSymbol](target._nid, node);
+  return node;
+}
+
 if (typeof Document !== 'undefined' && !Document.prototype.importNode) {
   Document.prototype.importNode = function(node) {
     const deep = arguments[1];
@@ -20869,7 +20992,7 @@ if (typeof Document !== 'undefined' && !Document.prototype.importNode) {
     if (node.nodeType === 9 || node instanceof ShadowRoot) {
       throw new DOMException("Failed to execute 'importNode' on 'Document': The node provided is a document, which may not be imported.", "NotSupportedError");
     }
-    const clone = node.cloneNode(!!deep);
+    const clone = _adoptNodeInto(node.cloneNode(!!deep), this);
     return _stampNodeDocument(clone, this);
   };
 }
@@ -20888,6 +21011,7 @@ if (typeof Document !== 'undefined' && !Document.prototype.adoptNode) {
     if (node instanceof ShadowRoot) {
       throw new DOMException("Failed to execute 'adoptNode' on 'Document': The node provided is a shadow root, which may not be adopted.", "HierarchyRequestError");
     }
+    node = _adoptNodeInto(node, this);
     const parent = node.parentNode;
     if (parent) parent.removeChild(node);
     if (node._nodeDocument !== undefined) node._nodeDocument = undefined;
