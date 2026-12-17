@@ -583,7 +583,11 @@ async fn handle_with_hit_source(
 
             Ok(json!({}))
         }
-        "dispatchTouchEvent" => Ok(json!({})),
+        // #1086: no touch contact tracking or gesture semantics yet.
+        "dispatchTouchEvent" => Err(
+            "Input.dispatchTouchEvent is not supported: no touch contact tracking or gesture semantics"
+                .to_string(),
+        ),
         "setIgnoreInputEvents" => Ok(json!({})),
         _ => Err(format!("Unknown Input method: {}", method)),
     }
