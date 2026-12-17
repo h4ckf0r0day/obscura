@@ -1703,7 +1703,8 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         }
         "vertical-align" => {
             style.vertical_align = match value.trim().to_ascii_lowercase().as_str() {
-                "top" | "baseline" | "text-top" => Some(crate::VerticalAlign::Top),
+                "baseline" => None,
+                "top" | "text-top" => Some(crate::VerticalAlign::Top),
                 "middle" => Some(crate::VerticalAlign::Middle),
                 "bottom" | "text-bottom" => Some(crate::VerticalAlign::Bottom),
                 // sub/super/lengths are text-level; leave the cell default.
