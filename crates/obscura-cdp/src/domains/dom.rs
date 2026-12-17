@@ -163,7 +163,7 @@ fn resolve_node_object(page: &mut Page, node_id: NodeId, frame_id: Option<u32>,
 /// and `objectId` in that order. Playwright commonly passes only `objectId`
 /// (returned by a prior `DOM.resolveNode`); without this fallback those
 /// requests silently default to node 0 and click the wrong element.
-fn resolve_node_id(page: &mut Page, params: &Value) -> Result<u64, String> {
+pub(crate) fn resolve_node_id(page: &mut Page, params: &Value) -> Result<u64, String> {
     if let Some(nid) = params.get("nodeId").and_then(|v| v.as_u64()) {
         return Ok(nid);
     }
