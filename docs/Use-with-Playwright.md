@@ -48,6 +48,15 @@ const items = await page.$$eval('.item', els => els.map(el => ({
 })));
 ```
 
+## DOMMatrix transforms
+
+Page scripts can chain mutable `DOMMatrix` methods such as
+`new DOMMatrix().translateSelf(10, 20).scaleSelf(2)`. The methods update and
+return the same matrix. `setMatrixValue()` replaces the matrix with a CSS
+transform list that can be resolved without layout. Use absolute units such
+as `px` for translations. The parser supports `calc()`, `min()`, `max()`,
+`clamp()`, `abs()` and `sign()` for context-independent values.
+
 ## SVG element interfaces
 
 SVG nodes created with `document.createElementNS` or parsed from SVG markup
