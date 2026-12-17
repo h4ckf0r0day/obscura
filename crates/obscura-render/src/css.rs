@@ -4322,6 +4322,12 @@ impl Stylesheet {
                 .any(|&(_, _, i)| self.rules[i].important_flags.has_animation);
         style.animation_has_render_effect = false;
         style.animation_effect_impact = crate::AnimationEffectImpact::None;
+        #[cfg(any(feature = "paint", test))]
+        {
+            style.css_animation_sample_state = None;
+        }
+        #[cfg(any(feature = "paint", test))]
+        let mut css_sample_state = None;
         if !self.keyframes.is_empty() && (style.animation_name.is_some() || important_has_animation)
         {
             let mut animation_style = style.clone();
@@ -4361,6 +4367,10 @@ impl Stylesheet {
                         animation_sample,
                     );
                     style.animation_local_time_ms = local_sample.milliseconds;
+                    #[cfg(any(feature = "paint", test))]
+                    {
+                        css_sample_state = Some(resolve_visual_css_tracks(keyframes, style, props));
+                    }
                     sample_animation_properties(
                         keyframes,
                         style,
@@ -4417,6 +4427,14 @@ impl Stylesheet {
             shadow_important_flags.has_var,
         );
         crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
+        #[cfg(any(feature = "paint", test))]
+        {
+            style.css_animation_sample_state = css_sample_state.map(|mut state| {
+                state.transform_fast_path = !important_has_transform;
+                state.opacity_fast_path = !important_has_opacity;
+                Box::new(state)
+            });
+        }
         style.waapi_sample_state =
             waapi_underlying_transform_ops.map(|underlying_transform_ops| {
                 Box::new(crate::WaapiSampleState {
@@ -4430,66 +4448,317 @@ impl Stylesheet {
     }
 }
 
-/// Replay transform-only Web Animations from their exact underlying cascade
-/// value. Returns the sampled operations and transform containing-block bit;
-/// callers apply them only after every target has passed preflight.
-pub(crate) struct ResampledVisualWaapi {
+/// Replay pure-visual (`transform`/`opacity`) declarative CSS `@keyframes` and
+/// Web Animations for one node from their retained pre-animation cascade
+/// provenance. Callers apply the result only after every animated node passes
+/// preflight.
+#[cfg(any(feature = "paint", test))]
+#[cfg_attr(not(feature = "paint"), allow(dead_code))]
+pub(crate) struct ResampledVisualAnimation {
     pub transform_ops: Vec<crate::TransformOp>,
     pub opacity: Option<f32>,
     pub has_transform_effect: bool,
     pub has_opacity_effect: bool,
     pub establishes_transform_cb: bool,
+    pub animation_local_time_ms: Option<f32>,
+    pub updated_waapi_underlying: Option<(Vec<crate::TransformOp>, Option<f32>)>,
 }
 
-pub(crate) fn resample_visual_waapi(
+#[cfg(any(feature = "paint", test))]
+fn css_animation_may_change(style: &LayoutStyle) -> bool {
+    if style.animation_name.is_none()
+        || !style.animation_has_render_effect
+        || style.animation_timing.play_state == crate::AnimationPlayState::Paused
+    {
+        return false;
+    }
+    let active_duration = if style.animation_timing.duration_ms <= 0.0
+        || style.animation_timing.iteration_count <= 0.0
+    {
+        0.0
+    } else {
+        style.animation_timing.duration_ms * style.animation_timing.iteration_count
+    };
+    let end = (style.animation_timing.delay_ms + active_duration).max(0.0);
+    end.is_infinite() || style.animation_local_time_ms < end
+}
+
+#[cfg(any(feature = "paint", test))]
+fn resolve_visual_css_tracks(
+    keyframes: &Keyframes,
+    underlying: &LayoutStyle,
+    props: &HashMap<String, String>,
+) -> crate::CssAnimationSampleState {
+    let visual_only = keyframes
+        .tracks
+        .keys()
+        .all(|property| matches!(property, AnimatedProperty::Transform | AnimatedProperty::Opacity));
+    if !visual_only {
+        return crate::CssAnimationSampleState {
+            underlying_transform_ops: Vec::new(),
+            underlying_opacity: None,
+            transform_track: None,
+            opacity_track: None,
+            visual_only: false,
+            transform_fast_path: false,
+            opacity_fast_path: false,
+        };
+    }
+
+    let transform_track = keyframes.tracks.get(&AnimatedProperty::Transform).and_then(|track| {
+        let mut resolved = Vec::<(f32, Vec<crate::TransformOp>)>::with_capacity(track.len() + 2);
+        for stop in track {
+            let Some(value) = substitute_var_value(&stop.declaration.value, props, 0) else {
+                continue;
+            };
+            if !supports_animation_declaration(&stop.declaration.name, &value) {
+                continue;
+            }
+            let mut endpoint = underlying.clone();
+            crate::style::apply_animation_property_value(&mut endpoint, &stop.declaration.name, &value);
+            resolved.push((stop.offset, endpoint.transform_ops));
+        }
+        if resolved.is_empty() {
+            return None;
+        }
+        if resolved.first().is_none_or(|stop| stop.0 > 0.0) {
+            resolved.insert(0, (0.0, underlying.transform_ops.clone()));
+        }
+        if resolved.last().is_none_or(|stop| stop.0 < 1.0) {
+            resolved.push((1.0, underlying.transform_ops.clone()));
+        }
+        Some(resolved)
+    });
+
+    let opacity_track = keyframes.tracks.get(&AnimatedProperty::Opacity).and_then(|track| {
+        let underlying_val = underlying.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
+        let mut resolved = Vec::<(f32, f32)>::with_capacity(track.len() + 2);
+        for stop in track {
+            let Some(value) = substitute_var_value(&stop.declaration.value, props, 0) else {
+                continue;
+            };
+            if !supports_animation_declaration(&stop.declaration.name, &value) {
+                continue;
+            }
+            let mut endpoint = underlying.clone();
+            crate::style::apply_animation_property_value(&mut endpoint, &stop.declaration.name, &value);
+            resolved.push((stop.offset, endpoint.opacity.unwrap_or(1.0).clamp(0.0, 1.0)));
+        }
+        if resolved.is_empty() {
+            return None;
+        }
+        if resolved.first().is_none_or(|stop| stop.0 > 0.0) {
+            resolved.insert(0, (0.0, underlying_val));
+        }
+        if resolved.last().is_none_or(|stop| stop.0 < 1.0) {
+            resolved.push((1.0, underlying_val));
+        }
+        Some(resolved)
+    });
+
+    crate::CssAnimationSampleState {
+        underlying_transform_ops: underlying.transform_ops.clone(),
+        underlying_opacity: underlying.opacity,
+        transform_track,
+        opacity_track,
+        visual_only: true,
+        transform_fast_path: false,
+        opacity_fast_path: false,
+    }
+}
+
+#[cfg(any(feature = "paint", test))]
+fn sample_resolved_transform_track(
+    resolved: &[(f32, Vec<crate::TransformOp>)],
+    progress: f32,
+) -> Vec<crate::TransformOp> {
+    if progress <= resolved[0].0 {
+        return resolved[0].1.clone();
+    }
+    for pair in resolved.windows(2) {
+        let (from_offset, from_value) = (&pair[0].0, &pair[0].1);
+        let (to_offset, to_value) = (&pair[1].0, &pair[1].1);
+        if progress <= *to_offset {
+            if progress == *to_offset || to_offset == from_offset {
+                return to_value.clone();
+            }
+            let position = (progress - *from_offset) / (*to_offset - *from_offset);
+            return interpolate_transform_list(from_value, to_value, position);
+        }
+    }
+    resolved.last().map(|stop| stop.1.clone()).unwrap_or_default()
+}
+
+#[cfg(any(feature = "paint", test))]
+fn sample_resolved_opacity_track(resolved: &[(f32, f32)], progress: f32) -> f32 {
+    if progress <= resolved[0].0 {
+        return resolved[0].1;
+    }
+    for pair in resolved.windows(2) {
+        let (from_offset, from_value) = (pair[0].0, pair[0].1);
+        let (to_offset, to_value) = (pair[1].0, pair[1].1);
+        if progress <= to_offset {
+            if progress == to_offset || to_offset == from_offset {
+                return to_value;
+            }
+            let position = (progress - from_offset) / (to_offset - from_offset);
+            return from_value + (to_value - from_value) * position;
+        }
+    }
+    resolved.last().map(|stop| stop.1).unwrap_or(1.0)
+}
+
+#[cfg(any(feature = "paint", test))]
+pub(crate) fn resample_visual_animations(
     timeline: &crate::AnimationTimelineState,
     node: NodeId,
     style: &LayoutStyle,
     sample: crate::AnimationSample,
-) -> Option<ResampledVisualWaapi> {
-    let retained = style.waapi_sample_state.as_deref()?;
-    let animations = timeline
+) -> Option<ResampledVisualAnimation> {
+    let mut sampled = style.clone();
+    let mut has_transform_effect = false;
+    let mut has_opacity_effect = false;
+    let mut animation_local_time_ms = None;
+    let mut css_replaces_transform = false;
+    let mut css_replaces_opacity = false;
+
+    let waapi_animations = timeline
         .waapi_for_node(node, sample.time)
         .collect::<Vec<_>>();
-    if animations.is_empty() {
+    // If a node previously had active WAAPI and now has none (for example,
+    // after `cancel_waapi` removed it from the timeline), fall back to full
+    // rebuild so the underlying cascade value is restored cleanly.
+    if style.waapi_sample_state.is_some() && waapi_animations.is_empty() {
         return None;
     }
-    let has_transform_effect = animations.iter().any(|(animation, _)| {
-        animation.keyframes.iter().any(|frame| frame.transform.is_some())
-    });
-    let has_opacity_effect = animations.iter().any(|(animation, _)| {
-        animation.keyframes.iter().any(|frame| frame.opacity.is_some())
-    });
-    let all_effects_supported = animations.iter().all(|(animation, _)| {
-        animation
-            .keyframes
-            .iter()
-            .any(|frame| frame.transform.is_some() || frame.opacity.is_some())
-    });
-    if !all_effects_supported
-        || (has_transform_effect && !retained.transform_fast_path)
-        || (has_opacity_effect && !retained.opacity_fast_path)
-    {
-        return None;
+
+    let mut post_css_transform_ops = style
+        .waapi_sample_state
+        .as_deref()
+        .map(|w| w.underlying_transform_ops.clone())
+        .unwrap_or_else(|| style.transform_ops.clone());
+    let mut post_css_opacity = style
+        .waapi_sample_state
+        .as_deref()
+        .map(|w| w.underlying_opacity)
+        .unwrap_or(style.opacity);
+    let mut css_changed_waapi_base = false;
+
+    if let Some(css_state) = style.css_animation_sample_state.as_deref() {
+        let name = style.animation_name.as_deref()?;
+        let local = timeline.sample_existing_css(
+            node,
+            name,
+            style.animation_timing.play_state,
+            sample,
+        )?;
+        animation_local_time_ms = Some(local.milliseconds);
+        if css_animation_may_change(style) {
+            if !css_state.visual_only {
+                return None;
+            }
+            let css_has_transform = css_state.transform_track.is_some();
+            let css_has_opacity = css_state.opacity_track.is_some();
+            if (css_has_transform && !css_state.transform_fast_path)
+                || (css_has_opacity && !css_state.opacity_fast_path)
+            {
+                return None;
+            }
+            css_replaces_transform = css_has_transform;
+            css_replaces_opacity = css_has_opacity;
+            has_transform_effect |= css_has_transform;
+            has_opacity_effect |= css_has_opacity;
+            if css_has_transform {
+                sampled.transform_ops = css_state.underlying_transform_ops.clone();
+                let has_transform = !sampled.transform_ops.is_empty();
+                set_animation_containing_block_trigger(
+                    &mut sampled,
+                    crate::CB_TRIGGER_TRANSFORM,
+                    has_transform,
+                );
+            }
+            if css_has_opacity {
+                sampled.opacity = css_state.underlying_opacity;
+            }
+            if let Some(progress) = animation_directed_progress(&style.animation_timing, local) {
+                if let Some(track) = css_state.transform_track.as_deref() {
+                    let ops = sample_resolved_transform_track(track, progress);
+                    apply_animation_value(
+                        &mut sampled,
+                        AnimatedProperty::Transform,
+                        AnimationValue::Transform(ops),
+                    );
+                }
+                if let Some(track) = css_state.opacity_track.as_deref() {
+                    let op = sample_resolved_opacity_track(track, progress);
+                    apply_animation_value(
+                        &mut sampled,
+                        AnimatedProperty::Opacity,
+                        AnimationValue::Number(op),
+                    );
+                }
+            }
+            if css_has_transform {
+                post_css_transform_ops = sampled.transform_ops.clone();
+                css_changed_waapi_base = true;
+            }
+            if css_has_opacity {
+                post_css_opacity = sampled.opacity;
+                css_changed_waapi_base = true;
+            }
+        }
     }
-    let mut sampled = style.clone();
-    sampled.transform_ops = retained.underlying_transform_ops.clone();
-    sampled.opacity = retained.underlying_opacity;
-    let has_underlying_transform = !sampled.transform_ops.is_empty();
-    set_animation_containing_block_trigger(
-        &mut sampled,
-        crate::CB_TRIGGER_TRANSFORM,
-        has_underlying_transform,
-    );
-    sample_waapi_properties(timeline, node, &mut sampled, sample);
-    Some(ResampledVisualWaapi {
+
+    let mut updated_waapi_underlying = None;
+    if !waapi_animations.is_empty() {
+        let retained = style.waapi_sample_state.as_deref()?;
+        let waapi_has_transform = waapi_animations.iter().any(|(animation, _)| {
+            animation.keyframes.iter().any(|frame| frame.transform.is_some())
+        });
+        let waapi_has_opacity = waapi_animations.iter().any(|(animation, _)| {
+            animation.keyframes.iter().any(|frame| frame.opacity.is_some())
+        });
+        let all_effects_supported = waapi_animations.iter().all(|(animation, _)| {
+            animation
+                .keyframes
+                .iter()
+                .any(|frame| frame.transform.is_some() || frame.opacity.is_some())
+        });
+        if !all_effects_supported
+            || (waapi_has_transform && !retained.transform_fast_path)
+            || (waapi_has_opacity && !retained.opacity_fast_path)
+        {
+            return None;
+        }
+        has_transform_effect |= waapi_has_transform;
+        has_opacity_effect |= waapi_has_opacity;
+        if waapi_has_transform && !css_replaces_transform {
+            sampled.transform_ops = retained.underlying_transform_ops.clone();
+            let has_transform = !sampled.transform_ops.is_empty();
+            set_animation_containing_block_trigger(
+                &mut sampled,
+                crate::CB_TRIGGER_TRANSFORM,
+                has_transform,
+            );
+        }
+        if waapi_has_opacity && !css_replaces_opacity {
+            sampled.opacity = retained.underlying_opacity;
+        }
+        sample_waapi_properties(timeline, node, &mut sampled, sample);
+        if css_changed_waapi_base {
+            updated_waapi_underlying = Some((post_css_transform_ops, post_css_opacity));
+        }
+    }
+
+    Some(ResampledVisualAnimation {
         transform_ops: sampled.transform_ops,
         opacity: sampled.opacity,
         has_transform_effect,
         has_opacity_effect,
-        establishes_transform_cb: sampled.containing_block_triggers
-            & crate::CB_TRIGGER_TRANSFORM
+        establishes_transform_cb: sampled.containing_block_triggers & crate::CB_TRIGGER_TRANSFORM
             != 0,
+        animation_local_time_ms,
+        updated_waapi_underlying,
     })
 }
 
@@ -9085,7 +9354,7 @@ mod tests {
         let mut timeline = make_timeline();
         let retained = apply(0.0, &mut timeline);
         for time in [500.0, 750.0] {
-            let resampled = resample_visual_waapi(
+            let resampled = resample_visual_animations(
                 &timeline,
                 target,
                 &retained,
@@ -9140,7 +9409,7 @@ mod tests {
             crate::AnimationSample::document(0.0),
             &mut important_timeline,
         );
-        assert!(resample_visual_waapi(
+        assert!(resample_visual_animations(
             &important_timeline,
             important_target,
             &important_style,
