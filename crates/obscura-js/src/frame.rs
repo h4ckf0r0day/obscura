@@ -98,6 +98,15 @@ impl FrameRealm {
             }).unwrap_or((true, false));
         let origin = if sandbox_opaque_origin { "null".to_string() } else { origin_of(url) };
         let same_origin = origin != "null" && origin == parent.page_origin();
+        // Same-origin is measured against the page; a nested frame also needs
+        // its immediate parent's origin before it may see that realm's globals.
+        let parent_same_origin = if parent_frame_id == 0 {
+            same_origin
+        } else {
+            realms.borrow().by_frame_id(parent_frame_id)
+                .map(|state| state.borrow().url.clone())
+                .is_some_and(|url| origin_of(&url) == origin)
+        };
         if same_origin {
             parent.share_security_token_with_realm(&context);
         }
@@ -139,9 +148,16 @@ impl FrameRealm {
         ));
         parent.disarm_watchdog(watchdog);
         initialized.ok()?;
-        // Only after init, so the document the page reaches through
-        // `contentDocument` is the initialized one.
         if same_origin {
+            // Initial about:blank and srcdoc realms already had their parent
+            // set by the creator realm; a fetched document needs the host to
+            // publish the parent's real globals (#1714).
+            if parent_same_origin && url != "about:blank" && url != "about:srcdoc"
+                && parent.publish_parent_objects(&realm.context, frame_id, parent_frame_id) {
+                let _ = realm.run(parent, "__obscura_installFramingRelationships();");
+            }
+            // Only after init, so the document the page reaches through
+            // `contentDocument` is the initialized one.
             parent.publish_realm_objects(&realm.context, frame_id);
         }
         Some(realm)
@@ -2138,5 +2154,54 @@ mod tests {
             ]
         "#).unwrap();
         assert_eq!(result_c, serde_json::json!([true, 2, false]));
+    }
+
+    /// A same-origin frame must reach its parent's real window (#1714):
+    /// `parent.document` and `parent.navigator` are readable, `top` and
+    /// `parent` are the same object when the parent is the top, and
+    /// `window.frameElement` is the page's wrapper for the frame element.
+    #[test]
+    fn same_origin_frame_reaches_the_parent_window() {
+        let mut parent = page(
+            "https://parent.example/",
+            "<html><head><title>Parent page</title></head><body></body></html>",
+        );
+        parent.execute_script("publish-frame-element", r#"
+            globalThis.frameProbe = document.createElement('iframe');
+            globalThis.__obscura_frameElements[1] = frameProbe;
+        "#).unwrap();
+        let frame = FrameRealm::new(
+            &mut parent, 1, 0,
+            "https://parent.example/child",
+            "<html><body>Child</body></html>",
+        ).expect("frame realm");
+        assert_eq!(frame.evaluate(&mut parent, r#"(() => {
+            const t = (f) => { try { return f(); } catch (e) { return e.name; } };
+            return [
+                t(() => parent.document.title),
+                t(() => typeof parent.navigator.userAgent),
+                t(() => top === parent),
+                t(() => window.frameElement === parent.frameProbe),
+            ];
+        })()"#).unwrap(), serde_json::json!(["Parent page", "string", true, true]));
+
+        // postMessage through the wrapped parent still reports this frame as
+        // the sender, not the parent realm the function is defined in.
+        frame.execute_script(&mut parent, "parent.postMessage(\"hello\", \"*\");").unwrap();
+        let messages = parent.take_pending_frame_messages();
+        assert_eq!(messages.iter().map(|message| (
+            message.target_frame_id, message.source_frame_id,
+        )).collect::<Vec<_>>(), vec![(0, 1)]);
+
+        // A cross-origin parent stays behind the opaque window proxy.
+        let foreign = FrameRealm::new(
+            &mut parent, 2, 0,
+            "https://other.example/child",
+            "<html><body>Other</body></html>",
+        ).expect("frame realm");
+        assert_eq!(foreign.evaluate(&mut parent, r#"(() => {
+            const t = (f) => { try { return f(); } catch (e) { return e.name; } };
+            return [t(() => parent.document.title), window.frameElement];
+        })()"#).unwrap(), serde_json::json!(["SecurityError", null]));
     }
 }
