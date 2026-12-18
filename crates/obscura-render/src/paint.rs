@@ -6011,34 +6011,71 @@ fn paint_laid_dom_scrolled(
             // control renders empty however it was filled in — from markup,
             // from script, or by typing — while its `value` reads back
             // correctly, so only a screenshot or PDF shows anything wrong.
-            // `<textarea>` is unaffected: its value *is* a text node.
-            if has_value && name.local.as_ref() == "input" {
-                if let Some(value) = value {
-                    if !value.is_empty() {
+            //
+            // `<textarea>` has the same symptom now: native controls are leaf
+            // nodes in layout (no child layout), so its text-node content is
+            // never shaped or painted. Paint its value directly too, one line
+            // at a time (`\n` separated), using the control's line height.
+            if has_value {
+                let display_value: Option<String> = value.map(|v| v.to_string()).or_else(|| {
+                    if name.local.as_ref() == "textarea" {
+                        let text = tree.text_content(nid);
+                        if text.is_empty() { None } else { Some(text) }
+                    } else {
+                        None
+                    }
+                });
+                if let Some(shown_owned) = display_value {
+                    if !shown_owned.is_empty() {
                         let color = style.color.unwrap_or([0, 0, 0, 255]);
                         let masked;
                         let shown = if input_type
                             .is_some_and(|kind| kind.eq_ignore_ascii_case("password"))
                         {
-                            masked = "\u{2022}".repeat(value.chars().count());
+                            masked = "\u{2022}".repeat(shown_owned.chars().count());
                             masked.as_str()
                         } else {
-                            value
+                            shown_owned.as_str()
                         };
                         if color[3] != 0 {
-                            laid.text_engine.paint_direct_text(
-                                &mut pixmap,
-                                shown,
-                                text_x,
-                                text_y,
-                                color,
-                                fsize,
-                                Some(style),
-                                false,
-                                Some(text_clip),
-                                element_clip_mask,
-                                raster_scale,
-                            );
+                            if single_line {
+                                laid.text_engine.paint_direct_text(
+                                    &mut pixmap,
+                                    shown,
+                                    text_x,
+                                    text_y,
+                                    color,
+                                    fsize,
+                                    Some(style),
+                                    false,
+                                    Some(text_clip),
+                                    element_clip_mask,
+                                    raster_scale,
+                                );
+                            } else {
+                                // One `paint_direct_text` per line, clipped by
+                                // the content box. (WeCom's IP dialog has a
+                                // one-line value; multi-line text still works.)
+                                let lh = line_height.max(1.0);
+                                for (i, line) in shown.split('\n').enumerate() {
+                                    if line.is_empty() {
+                                        continue;
+                                    }
+                                    laid.text_engine.paint_direct_text(
+                                        &mut pixmap,
+                                        line,
+                                        text_x,
+                                        text_y + i as f32 * lh,
+                                        color,
+                                        fsize,
+                                        Some(style),
+                                        false,
+                                        Some(text_clip),
+                                        element_clip_mask,
+                                        raster_scale,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
