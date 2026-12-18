@@ -3389,6 +3389,12 @@ impl Page {
             Err(PageError::NetworkError(format!("navigation exceeded {}ms deadline", duration_millis_u64(timeout))))
         });
         if result.is_err() {
+            #[cfg(feature = "stealth")]
+            if progress.retry_after_connection_reset() {
+                if let Err(PageError::NetworkError(message)) = &mut result {
+                    message.push_str("; previous GET attempt failed: connection reset by peer");
+                }
+            }
             if let Some(interrupted) = progress.take().filter(|document|
                 expired || document.cause == DocumentInterruption::BodyTimeout)
             {
