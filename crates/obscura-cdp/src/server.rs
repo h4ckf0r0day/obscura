@@ -1196,6 +1196,20 @@ fn peek_request_head(stream: &std::net::TcpStream) -> PeekStatus {
     PeekStatus::Head(String::from_utf8_lossy(head).into_owned())
 }
 
+/// Classify CDP discovery using the request line, ignoring headers.
+pub fn discovery_endpoint(head: &str) -> Option<&'static str> {
+    let target = head.lines().next().and_then(|line| line.split_whitespace().nth(1));
+    let absolute = target.filter(|target| !target.starts_with('/'))
+        .and_then(|target| url::Url::parse(target).ok());
+    let path = absolute.as_ref().map(url::Url::path).or(target);
+    match path.map(|path| path.split('?').next().unwrap_or(path)) {
+        Some("/json/version" | "/json/version/") => Some("version"),
+        Some("/json" | "/json/" | "/json/list" | "/json/list/") => Some("list"),
+        Some("/json/protocol" | "/json/protocol/") => Some("protocol"),
+        _ => None,
+    }
+}
+
 /// Dispatch a freshly-accepted TCP connection on the dedicated accept thread.
 ///
 /// The connection's request head has already been peeked by the accept loop
@@ -1218,18 +1232,7 @@ fn accept_dispatch(
         refuse_control_connection(stream, refusal);
         return Ok(());
     }
-    let target = head.lines().next().and_then(|line| line.split_whitespace().nth(1));
-    let absolute = target.filter(|target| !target.starts_with('/'))
-        .and_then(|target| url::Url::parse(target).ok());
-    let path = absolute.as_ref().map(url::Url::path).or(target);
-    let endpoint = match path.map(|path| path.split('?').next().unwrap_or(path)) {
-        Some("/json/version" | "/json/version/") => Some("version"),
-        Some("/json" | "/json/" | "/json/list" | "/json/list/") => Some("list"),
-        Some("/json/protocol" | "/json/protocol/") => Some("protocol"),
-        _ => None,
-    };
-
-    if let Some(ep) = endpoint {
+    if let Some(ep) = discovery_endpoint(head) {
         // The request head is already sitting in the kernel receive buffer;
         // switch back to blocking mode for the synchronous /json serve.
         let _ = stream.set_nonblocking(false);
