@@ -6520,19 +6520,25 @@ pub(crate) fn resolve_contextual_length(
 /// CSSOM preserves spellings such as `calc(100%)`, but sizing algorithms must
 /// treat them like the typed `100%` value. Sampling at zero and two positive
 /// bases rejects offsets and non-linear min/max/clamp expressions while still
-/// accepting algebraically equivalent percentage-only forms.
+/// accepting algebraically equivalent percentage-only forms. A fourth sample
+/// far above any layout size catches a length cap: `min(100%, 300px)` is
+/// exactly proportional below 300px and only departs from 100% above it.
 pub(crate) fn functional_percentage_factor(value: &str) -> Option<f32> {
     if !value.contains('%') || !value.contains('(') {
         return None;
     }
+    const LARGE_BASE: f32 = 1_000_000.0;
     let at_zero = resolve_contextual_length(value, 16.0, 16.0, 1.0, 1.0, 0.0)?;
     let at_hundred = resolve_contextual_length(value, 16.0, 16.0, 1.0, 1.0, 100.0)?;
     let at_two_hundred =
         resolve_contextual_length(value, 16.0, 16.0, 1.0, 1.0, 200.0)?;
+    let at_large = resolve_contextual_length(value, 16.0, 16.0, 1.0, 1.0, LARGE_BASE)?;
     let tolerance = 0.0001;
+    let expected_large = at_hundred * (LARGE_BASE / 100.0);
     if at_zero.abs() > tolerance
         || (at_two_hundred - at_hundred * 2.0).abs() > tolerance
         || !at_hundred.is_finite()
+        || (at_large - expected_large).abs() > expected_large.abs().max(1.0) * 1e-5
     {
         return None;
     }
@@ -11113,6 +11119,16 @@ mod tests {
     fn calc_add_and_subtract() {
         assert_eq!(resolve_length("calc(750px - 1px)"), Some(749.0));
         assert_eq!(resolve_length("calc(10px + 5px)"), Some(15.0));
+    }
+
+    #[test]
+    fn functional_percentage_factor_rejects_length_caps() {
+        assert_eq!(functional_percentage_factor("calc(100%)"), Some(1.0));
+        assert_eq!(functional_percentage_factor("calc(50% * 2)"), Some(1.0));
+        assert_eq!(functional_percentage_factor("min(100%, 100%)"), Some(1.0));
+        for capped in ["min(100%, 300px)", "min(300px, 50%)", "clamp(0px, 100%, 300px)"] {
+            assert_eq!(functional_percentage_factor(capped), None, "{capped}");
+        }
     }
 
     #[test]

@@ -4264,6 +4264,35 @@ fn functional_percentage_max_replaced_items_shrink_in_a_flex_row() {
     }
 }
 
+/// `min(100%, 300px)` equals `100%` only while the containing block is
+/// narrower than 300px. A replaced element must keep the length cap instead
+/// of being normalized to a bare percentage maximum.
+#[test]
+fn replaced_max_width_min_with_a_length_cap_keeps_the_cap() {
+    let tree = parse_html(
+        r#"
+        <style>
+          html, body { margin:0 }
+          .box { width:666px }
+          img { display:block; max-width:min(100%, 300px) }
+          #stretched { width:100% }
+          #half { width:100%; max-width:min(50%, 300px) }
+        </style>
+        <div class="box"><img id="stretched" width="881" height="226"></div>
+        <div class="box"><img id="natural" width="881" height="226"></div>
+        <div class="box"><img id="half" width="881" height="226"></div>
+        <div style="width:200px"><img id="narrow" width="881" height="226"></div>
+        "#,
+    );
+    let ids = ["stretched", "natural", "half", "narrow"]
+        .map(|id| tree.get_element_by_id(id).unwrap());
+    let intrinsic = HashMap::from(ids.map(|id| (id, (881.0, 226.0))));
+    let layout = layout_dom_with_images(&tree, (1280.0, 800.0), &intrinsic);
+    let widths = ids.map(|id| layout.rects[&id].width);
+
+    assert_eq!(widths, [300.0, 300.0, 300.0, 200.0], "{widths:?}");
+}
+
 /// The compressible-percentage exception is specific to proper replaced
 /// sizing. A non-replaced descendant with `max-width:100%` keeps its ordinary
 /// min-content contribution while its flex item is intrinsically sized; its
