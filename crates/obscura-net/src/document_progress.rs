@@ -14,6 +14,8 @@ pub struct DocumentProgress(Arc<Mutex<ProgressState>>);
 #[derive(Default)]
 struct ProgressState {
     claimed: bool,
+    #[cfg(feature = "stealth")]
+    retry_after_connection_reset: bool,
     intercepted: bool,
     intercepted_document_url: Option<Url>,
     interrupted: Option<InterruptedDocument>,
@@ -61,11 +63,25 @@ impl DocumentProgress {
     pub fn take(&self) -> Option<InterruptedDocument> {
         self.0.lock().ok()?.interrupted.take()
     }
+
+    #[cfg(feature = "stealth")]
+    pub fn retry_after_connection_reset(&self) -> bool {
+        self.0.lock().is_ok_and(|state| state.retry_after_connection_reset)
+    }
 }
 
 pub struct DocumentRequest(Option<DocumentProgress>);
 
 impl DocumentRequest {
+    #[cfg(feature = "stealth")]
+    pub(crate) fn set_retry_after_connection_reset(&self, pending: bool) {
+        if let Some(progress) = &self.0 {
+            if let Ok(mut state) = progress.0.lock() {
+                state.retry_after_connection_reset = pending;
+            }
+        }
+    }
+
     /// Nested requests made by callbacks must not replace the primary response.
     pub fn claim(resource_type: ResourceType) -> Self {
         let progress = (resource_type == ResourceType::Document)
