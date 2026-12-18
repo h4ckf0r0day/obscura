@@ -2561,6 +2561,27 @@ fn percentage_height_under_indefinite_parent_uses_content_height() {
 }
 
 #[test]
+fn stretched_grid_item_is_a_definite_percentage_height_basis() {
+    let tree = parse_html(include_str!(
+        "../../../render-repros/stretched-grid-item-percentage-height.html"
+    ));
+    let layout = layout_dom(&tree, (900.0, 1000.0));
+    for (id, expected_height) in [
+        ("main", 400.0),
+        ("fill", 400.0),
+        ("scroll", 400.0),
+        ("half", 50.0),
+        ("unstretched", 30.0),
+    ] {
+        let rect = layout.rects[&tree.get_element_by_id(id).unwrap()];
+        assert!(
+            (rect.height - expected_height).abs() < 0.01,
+            "{id}: {rect:?}, expected height {expected_height}"
+        );
+    }
+}
+
+#[test]
 fn stretched_row_flex_item_is_a_definite_percentage_height_basis() {
     let tree = parse_html(include_str!(
         "../../../render-repros/stretched-flex-item-percentage-height.html"
