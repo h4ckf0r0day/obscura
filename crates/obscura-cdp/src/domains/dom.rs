@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use obscura_browser::Page;
 use obscura_dom::{DomTree, NodeData, NodeId};
+use obscura_js::runtime::CdpEvaluation;
 use serde_json::{json, Value};
 
 use crate::dispatch::CdpContext;
@@ -54,6 +55,14 @@ fn annotate_frame_owners(page: &Page, parent_frame_id: u32, root: &mut Value) {
                 .and_then(|id| js.child_frame_for_node(parent_frame_id, NodeId::new(id)))
             {
                 node["frameId"] = json!(super::page::child_frame_id(&page.frame_id, frame));
+                if parent_frame_id != 0 {
+                    if let Some(id) = js.cdp_nested_frame_owner_id(frame) {
+                        node["backendNodeId"] = json!(id);
+                        node["nodeId"] = json!(0);
+                    } else {
+                        tracing::error!(frame, "Could not allocate a nested frame owner backend id");
+                    }
+                }
             }
         }
         if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
@@ -85,7 +94,8 @@ fn push_children(page: &Page, dom: &DomTree, state: &mut DomDocument, node: Node
     }
 }
 
-fn push_node(ctx: &mut CdpContext, session_id: &Option<String>, node: NodeId) -> Result<u32, String> {
+fn push_node(ctx: &mut CdpContext, session_id: &Option<String>, node: NodeId,
+    allow_unpublished: bool) -> Result<u32, String> {
     let Some(mut state) = ctx.dom_documents.remove(session_id) else { return Ok(0) };
     let mut events = Vec::new();
     let result = ctx.get_session_page(session_id).and_then(|page| page.with_dom(|dom| {
@@ -93,12 +103,14 @@ fn push_node(ctx: &mut CdpContext, session_id: &Option<String>, node: NodeId) ->
         if !state.children_sent.contains_key(&node) {
             let path = dom.ancestors(node);
             if path.last().copied() != Some(dom.document()) {
+                if allow_unpublished { return Ok(0); }
                 return Err("Node is outside the requested light-DOM document".into());
             }
             for parent in path.into_iter().rev() {
                 push_children(page, dom, &mut state, parent, 1, session_id, &mut events);
             }
             if !state.children_sent.contains_key(&node) {
+                if allow_unpublished { return Ok(0); }
                 // shortcut: refresh inserted children until live DOM mutation events publish them.
                 return Err("Node requires DOM mutation events; request the document again".into());
             }
@@ -108,6 +120,43 @@ fn push_node(ctx: &mut CdpContext, session_id: &Option<String>, node: NodeId) ->
     ctx.dom_documents.insert(session_id.clone(), state);
     ctx.pending_events.extend(events);
     result
+}
+
+fn nested_owner_id(params: &Value) -> Option<i32> {
+    if params["nodeId"].as_u64().is_some() { return None; }
+    i32::try_from(params["backendNodeId"].as_i64()?).ok().filter(|id| *id < 0)
+}
+
+fn with_nested_owner<R>(page: &Page, owner_id: i32,
+    inspect: impl FnOnce(&DomTree, u32, NodeId) -> R) -> Result<R, String> {
+    page.js.as_ref().and_then(|js| js.with_cdp_nested_frame_owner(owner_id, inspect))
+        .ok_or_else(|| "Could not find node with given id".into())
+}
+
+fn resolve_node_object(page: &mut Page, node_id: NodeId, frame_id: Option<u32>,
+    context_id: i64) -> Result<Value, String> {
+    let js_code = format!("globalThis.__obscura_wrapNode({})", node_id.raw());
+    let js = page.js.as_mut().ok_or("No JS runtime")?;
+    js.set_cdp_context_id(context_id);
+    let info = if frame_id.is_some() {
+        match js.start_cdp_evaluation_in_frame(frame_id, &js_code, false, false)? {
+            CdpEvaluation::Complete(info) => info,
+            CdpEvaluation::Pending(_) => return Err("DOM node resolution did not complete".into()),
+        }
+    } else {
+        js.store_object_with_meta(&js_code)?
+    };
+    if info.thrown { return Err("Could not resolve node to a remote object".into()); }
+    let object_id = info.object_id.ok_or("Could not resolve node to a remote object")?;
+    Ok(json!({
+        "object": {
+            "type": "object",
+            "subtype": "node",
+            "className": if info.class_name.is_empty() { "HTMLElement".to_string() } else { info.class_name },
+            "description": info.description,
+            "objectId": object_id,
+        }
+    }))
 }
 
 /// Resolve a DOM `nodeId` from CDP params. Honors `nodeId`, `backendNodeId`,
@@ -233,6 +282,27 @@ pub async fn handle(
             ctx.dom_documents.insert(session_id.clone(), state);
             Ok(json!({"root":root}))
         }
+        "getFrameOwner" => {
+            const NOT_FOUND: &str = "Frame with the given id was not found.";
+            let frame_id = params["frameId"].as_str().ok_or("frameId required")?;
+            let page = ctx.get_session_page(session_id).ok_or("No page")?;
+            if frame_id == page.frame_id {
+                return Err("Frame with the given id does not belong to the target.".into());
+            }
+            let child = super::page::parse_child_frame_id(&page.frame_id, frame_id)
+                .filter(|id| page.frames.iter().any(|frame| frame.frame_id() == *id))
+                .ok_or(NOT_FOUND)?;
+            let js = page.js.as_ref().ok_or(NOT_FOUND)?;
+            let (parent, node) = js.frame_owner(child).ok_or(NOT_FOUND)?;
+            if parent != 0 {
+                let id = js.cdp_nested_frame_owner_id(child).ok_or("Could not allocate a frame owner backend id")?;
+                return Ok(json!({"backendNodeId":id}));
+            }
+            let mut result = json!({"backendNodeId":node.raw()});
+            let node_id = push_node(ctx, session_id, node, true)?;
+            if node_id != 0 { result["nodeId"] = json!(node_id); }
+            Ok(result)
+        }
         "getAttributes" => {
             let node_id = node_id_param(params)?;
             let page = ctx.get_session_page(session_id).ok_or("No page")?;
@@ -294,7 +364,7 @@ pub async fn handle(
             let id = page.evaluate(&code).as_f64().filter(|id|
                 id.is_finite() && *id >= 0.0 && *id <= u32::MAX as f64 && id.fract() == 0.0)
                 .ok_or("Object id does not reference a Node in this document")? as u32;
-            Ok(json!({"nodeId":push_node(ctx, session_id, NodeId::new(id))?}))
+            Ok(json!({"nodeId":push_node(ctx, session_id, NodeId::new(id), false)?}))
         }
         "getNodeForLocation" => {
             let x = params["x"].as_i64().ok_or("integer x required")?;
@@ -310,7 +380,7 @@ pub async fn handle(
                 .ok_or("No node found at given location")? as u32;
             let mut result = json!({"backendNodeId":id,"frameId":frame});
             if ctx.dom_documents.contains_key(session_id) {
-                result["nodeId"] = json!(push_node(ctx, session_id, NodeId::new(id))?);
+                result["nodeId"] = json!(push_node(ctx, session_id, NodeId::new(id), false)?);
             }
             Ok(result)
         }
@@ -336,6 +406,10 @@ pub async fn handle(
             // accepts all three identifiers here; accepting nodeId alone made
             // every rod page.HTML() fail with "nodeId required".
             let page = ctx.get_session_page_mut(session_id).ok_or("No page")?;
+            if let Some(id) = nested_owner_id(params) {
+                let html = with_nested_owner(page, id, |dom, _, node| dom.outer_html(node))?;
+                return Ok(json!({"outerHTML":html}));
+            }
             if params["nodeId"].as_u64().is_none() && params["backendNodeId"].as_u64().is_none() {
                 if let Some(object_id) = params["objectId"].as_str() {
                     let html = page.js.as_mut().ok_or("No JS runtime")?
@@ -352,6 +426,14 @@ pub async fn handle(
         "describeNode" => {
             let page = ctx.get_session_page_mut(session_id).ok_or("No page")?;
             let depth = params.get("depth").and_then(|v| v.as_i64()).unwrap_or(0);
+            if let Some(id) = nested_owner_id(params) {
+                let (mut node, parent) = with_nested_owner(page, id, |dom, parent, node|
+                    (serialize_node(dom, node, depth as u32, 0), parent))?;
+                annotate_frame_owners(page, parent, &mut node);
+                node["backendNodeId"] = json!(id);
+                node["nodeId"] = json!(0);
+                return Ok(json!({"node":node}));
+            }
             if params["nodeId"].as_u64().is_none() && params["backendNodeId"].as_u64().is_none() {
                 if let Some(object_id) = params["objectId"].as_str() {
                     let page_frame_id = page.frame_id.clone();
@@ -412,6 +494,30 @@ pub async fn handle(
             Ok(json!({ "node": node }))
         }
         "resolveNode" => {
+            let (frame_id, context_id) = super::runtime::validate_context(
+                params, "executionContextId", ctx, session_id, "resolveNode",
+            )?;
+            if let Some(id) = nested_owner_id(params) {
+                let page = ctx.get_session_page(session_id).ok_or("No page")?;
+                let (parent, node) = with_nested_owner(page, id, |_, parent, node| (parent, node))?;
+                let context_id = if frame_id == Some(parent) {
+                    context_id
+                } else if params.get("executionContextId").is_none() && params.get("uniqueContextId").is_none() {
+                    ctx.default_context_id_for_frame(&page.id, &super::page::child_frame_id(&page.frame_id, parent))
+                        .ok_or("Cannot find parent execution context")?
+                } else {
+                    return Err("Node does not belong to the requested execution context".into());
+                };
+                let page = ctx.get_session_page_mut(session_id).ok_or("No page")?;
+                return resolve_node_object(page, node, Some(parent), context_id);
+            }
+            // DOM backend ids currently name the main document. A frame has
+            // its own arena, where the same numeric id can name another node.
+            // Keep the existing main-document wrapper and report its real owner.
+            let context_id = if frame_id.is_some() {
+                ctx.get_session_page(session_id).and_then(|page| ctx.default_context_id(&page.id))
+                    .ok_or("Cannot find main execution context")?
+            } else { context_id };
             let page = ctx.get_session_page_mut(session_id).ok_or("No page")?;
             let node_id = if let Some(nid) = params.get("nodeId").and_then(|v| v.as_u64())
                 .or_else(|| params.get("backendNodeId").and_then(|v| v.as_u64()))
@@ -433,36 +539,10 @@ pub async fn handle(
             } else {
                 return Err("nodeId or objectId required".to_string());
             };
-
-            let js_code = format!("globalThis._wrap({node_id})");
-
-            let info = if let Some(js) = &mut page.js {
-                match js.store_object_with_meta(&js_code) {
-                    Ok(info) => info,
-                    Err(_) => {
-                        return Ok(json!({
-                            "object": {
-                                "type": "object",
-                                "subtype": "node",
-                                "className": "HTMLElement",
-                                "objectId": format!("node-{}", node_id),
-                            }
-                        }));
-                    }
-                }
-            } else {
-                return Err("No JS runtime".to_string());
-            };
-
-            Ok(json!({
-                "object": {
-                    "type": "object",
-                    "subtype": "node",
-                    "className": if info.class_name.is_empty() { "HTMLElement".to_string() } else { info.class_name },
-                    "description": info.description,
-                    "objectId": info.object_id.unwrap_or_else(|| format!("node-{}", node_id)),
-                }
-            }))
+            let node = u32::try_from(node_id).ok().map(NodeId::new)
+                .filter(|&node| page.with_dom(|dom| dom.with_node(node, |_| ()).is_some()) == Some(true))
+                .ok_or("Could not find node with given id")?;
+            resolve_node_object(page, node, None, context_id)
         }
         "setAttributeValue" => Ok(json!({})),
         "removeNode" => Ok(json!({})),

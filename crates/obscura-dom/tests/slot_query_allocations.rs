@@ -38,6 +38,30 @@ fn slot_queries_do_not_copy_unrelated_attributes_or_text() {
 }
 
 #[test]
+fn first_slot_queries_do_not_snapshot_the_whole_shadow_tree() {
+    let tree = parse_html(&format!(
+        "<x-card id=host><b id=light slot=title></b></x-card>\
+         <div id=source><slot id=first name=title></slot>{}</div>",
+        "<i></i>".repeat(4096),
+    ));
+    let host = tree.get_element_by_id("host").unwrap();
+    let light = tree.get_element_by_id("light").unwrap();
+    let source = tree.get_element_by_id("source").unwrap();
+    let first = tree.get_element_by_id("first").unwrap();
+    let root = tree.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+    for child in tree.children(source) {
+        tree.append_child(root, child);
+    }
+
+    let (assigned, slot_bytes) = allocations::measure(|| tree.assigned_slot(light));
+    let (nodes, nodes_bytes) = allocations::measure(|| tree.assigned_nodes(first));
+    assert_eq!(assigned, Some(first));
+    assert_eq!(nodes, Some(vec![light]));
+    assert!(slot_bytes < 4096, "first slot lookup allocated {slot_bytes} bytes");
+    assert!(nodes_bytes < 4096, "first assigned-nodes lookup allocated {nodes_bytes} bytes");
+}
+
+#[test]
 fn relational_selector_walks_do_not_copy_unrelated_payloads() {
     let payload = "x".repeat(64 * 1024);
     let tree = parse_html(&format!(

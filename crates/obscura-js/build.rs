@@ -15,8 +15,18 @@ fn main() {
     let host = std::env::var("HOST").unwrap_or_default();
     let is_cross = target != host;
 
+    let native_webgl = if std::env::var_os("CARGO_FEATURE_NATIVE_WEBGL").is_some()
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+    {
+        println!("cargo:rerun-if-changed=js/webgl.js");
+        std::fs::read_to_string("js/webgl.js").expect("Failed to read WebGL bootstrap")
+    } else {
+        String::new()
+    };
+    let native_webgl = native_webgl.replace("/* NATIVE_FUNCTION_INTRINSIC */", "");
     let bootstrap_source = include_str!("js/bootstrap.js")
-        .replace("/* INDEXED_DB */", include_str!("js/indexed_db.js"));
+        .replace("/* INDEXED_DB */", include_str!("js/indexed_db.js"))
+        .replace("/* NATIVE_WEBGL */", &native_webgl);
     let bootstrap_js = bootstrap_source.as_str();
 
     if is_cross {

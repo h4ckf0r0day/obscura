@@ -76,16 +76,39 @@ async fn main() {
         .with_writer(std::io::stderr)
         .init();
 
-    let proxy = std::env::var("OBSCURA_PROXY")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+    let proxy = match std::env::var("OBSCURA_PROXY") {
+        Ok(proxy) => Some(proxy).filter(|s| !s.is_empty()),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("Invalid OBSCURA_PROXY: expected UTF-8");
+            std::process::exit(1);
+        }
+    };
+    if let Some(ref proxy_url) = proxy {
+        if let Err(err) = obscura_net::validate_proxy_url(proxy_url) {
+            eprintln!("Invalid OBSCURA_PROXY: {err}");
+            std::process::exit(1);
+        }
+    }
     let stealth = std::env::var("OBSCURA_STEALTH")
         .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false);
     let obey_robots = std::env::var("OBSCURA_OBEY_ROBOTS")
         .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false);
+    // Empty or unset means the Windows default; anything else must parse, the
+    // same as `--platform` on the parent, so a typo never silently changes
+    // the identity.
+    let stealth_platform = match std::env::var("OBSCURA_STEALTH_PLATFORM") {
+        Ok(v) if !v.trim().is_empty() => match v.trim().parse::<obscura_net::StealthPlatform>() {
+            Ok(platform) => platform,
+            Err(e) => {
+                eprintln!("Error: invalid OBSCURA_STEALTH_PLATFORM value: {e}");
+                std::process::exit(1);
+            }
+        },
+        _ => obscura_net::StealthPlatform::default(),
+    };
     let user_agent = std::env::var("OBSCURA_USER_AGENT")
         .ok()
         .map(|value| value.trim().to_string())
@@ -93,6 +116,7 @@ async fn main() {
     let mut context =
         BrowserContext::with_full_options("worker".to_string(), proxy, stealth, user_agent);
     context.obey_robots = obey_robots;
+    context.stealth_platform = stealth_platform;
     let context = Arc::new(context);
     let mut page = Page::new("page-1".to_string(), context);
 

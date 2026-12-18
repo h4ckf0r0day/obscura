@@ -506,9 +506,9 @@ impl<'a> Element for DomElement<'a> {
                     .unwrap_or_else(|| self.has_boolean_attr("checked") || self.has_boolean_attr("selected"))
             }
             PseudoClass::Hover => self.tree.is_hovered(self.node_id),
+            PseudoClass::Focus => self.tree.is_focused(self.node_id),
             // These dynamic states are not tracked yet.
             PseudoClass::Active
-            | PseudoClass::Focus
             | PseudoClass::FocusVisible
             | PseudoClass::FocusWithin => false,
         }
@@ -728,6 +728,9 @@ impl DomTree {
             }
         }
         let selector_list = parse_selector(selector)?;
+        if !self.may_match_some_element(&selector_list) {
+            return Ok(None);
+        }
         let mut caches = selectors::context::SelectorCaches::default();
         let mut context = MatchingContext::new(
             MatchingMode::Normal,
@@ -761,6 +764,26 @@ impl DomTree {
         Ok(None)
     }
 
+    /// Cheap rejection before a full scan. When every selector in the list
+    /// names the tag of its subject (`base[href]`, `ul > li.item`) and this
+    /// tree has never held an element with any of those tags, nothing can
+    /// match. A selector whose subject compound has no type selector (`.a`,
+    /// `*`, `div::before`) could match any element, so the scan must run.
+    fn may_match_some_element(&self, list: &SelectorList<ObscuraSelector>) -> bool {
+        list.slice().iter().any(|selector| {
+            let mut names = selector.iter().filter_map(|component| match component {
+                parser::Component::LocalName(local) => Some(local),
+                _ => None,
+            }).peekable();
+            // The engine compares against `lower_name` for HTML elements in an
+            // HTML document and `name` otherwise, so either spelling can match.
+            names.peek().is_none() || names.any(|local| {
+                self.may_contain_element_named(&local.name.0)
+                    || self.may_contain_element_named(&local.lower_name.0)
+            })
+        })
+    }
+
     // Map the document's quirks flag onto the selector crate's QuirksMode. In
     // quirks mode the crate matches class/id selectors ASCII-case-insensitively.
     fn selector_quirks_mode(&self) -> QuirksMode {
@@ -777,6 +800,9 @@ impl DomTree {
         selector: &str,
     ) -> Result<Vec<NodeId>, String> {
         let selector_list = parse_selector(selector)?;
+        if !self.may_match_some_element(&selector_list) {
+            return Ok(Vec::new());
+        }
         let mut caches = selectors::context::SelectorCaches::default();
         let mut context = MatchingContext::new(
             MatchingMode::Normal,
@@ -822,7 +848,7 @@ impl DomTree {
             MatchingMode::Normal,
             None,
             &mut caches,
-            QuirksMode::NoQuirks,
+            self.selector_quirks_mode(),
             NeedsSelectorFlags::No,
             MatchingForInvalidation::No,
         );
@@ -847,7 +873,7 @@ impl DomTree {
         let sel = list.slice().first()?.clone();
         let specificity = sel.specificity();
         let keys = SubjectKeys::from_vec(subject_keys(&sel));
-        let hashes = parser::AncestorHashes::new(&sel, QuirksMode::NoQuirks);
+        let hashes = parser::AncestorHashes::new(&sel, self.selector_quirks_mode());
         Some(CompiledSelector {
             sel,
             specificity,
@@ -929,7 +955,7 @@ impl Matcher {
             MatchingMode::Normal,
             Some(self.ancestors.filter()),
             &mut self.caches,
-            QuirksMode::NoQuirks,
+            tree.selector_quirks_mode(),
             NeedsSelectorFlags::No,
             MatchingForInvalidation::No,
         );
@@ -982,7 +1008,7 @@ impl Matcher {
             // without an incompatible ancestor filter.
             None,
             &mut self.caches,
-            QuirksMode::NoQuirks,
+            tree.selector_quirks_mode(),
             NeedsSelectorFlags::No,
             MatchingForInvalidation::No,
         );
@@ -1277,6 +1303,50 @@ mod tests {
     use crate::tree_sink::parse_html;
 
     use super::{DomElement, SelectorKey};
+
+    /// A query for a tag the document never held is answered without a walk.
+    /// It must still agree with matching every element one by one, before and
+    /// after such an element appears.
+    #[test]
+    fn tag_presence_prefilter_agrees_with_per_element_matching() {
+        let tree = parse_html(
+            "<!doctype html><html><head><title>t</title></head><body><section><div class=a><p>one</p>\
+             <span>two</span></div><ul><li>x</li><li class=a>y</li></ul></section></body></html>",
+        );
+        let selectors = [
+            "iframe", "IFRAME", "object", "div iframe", "iframe, p", "p, iframe", "frame, object, embed",
+            ":not(iframe)", "*", "section > *", "li.a", "video source", "svg", "linearGradient",
+            "div > span", "body iframe.a", "iframe[src]", ":is(iframe, li)", "ul > li + li",
+        ];
+        let check = |when: &str| {
+            for selector in selectors {
+                let expected: Vec<_> = tree.descendants(tree.document()).into_iter()
+                    .filter(|id| tree.matches_selector(*id, selector).unwrap_or(false))
+                    .collect();
+                assert_eq!(tree.query_selector_all(selector).unwrap(), expected, "{selector} {when}");
+            }
+        };
+        check("before any such element exists");
+        assert!(tree.query_selector_all("iframe").unwrap().is_empty());
+
+        let body = tree.query_selector_all("body").unwrap()[0];
+        let element = |ns, tag: &str| tree.new_node(NodeData::Element {
+            name: QualName::new(None, ns, LocalName::from(tag)),
+            attrs: Vec::new(),
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+        });
+        let iframe = element(ns!(html), "iframe");
+        tree.append_child(body, iframe);
+        let gradient = element(ns!(svg), "linearGradient");
+        tree.append_child(body, gradient);
+        check("after the elements were appended");
+        assert_eq!(tree.query_selector_all("iframe").unwrap(), vec![iframe]);
+
+        tree.remove(iframe);
+        check("after the iframe was removed");
+        assert!(tree.query_selector_all("iframe").unwrap().is_empty());
+    }
 
     #[test]
     fn streaming_selectors_keep_scope_order_and_see_reparented_matches() {

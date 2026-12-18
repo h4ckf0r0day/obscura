@@ -52,9 +52,12 @@ pub(crate) struct ExecutionContextRecord {
     pub is_default: bool,
 }
 
+pub(crate) type InterruptRoutes = Arc<std::sync::Mutex<HashMap<String, String>>>;
+
 pub struct CdpContext {
     pub pages: Vec<Page>,
     pub sessions: HashMap<String, String>, // session_id -> page_id
+    pub(crate) interrupt_routes: InterruptRoutes,
     /// Current document loader per page. Navigation events and later
     /// script-initiated Network events must share this id; inventing a loader
     /// for each fetch breaks DevTools request grouping.
@@ -69,6 +72,8 @@ pub struct CdpContext {
     pub announced_frames: HashMap<String, Vec<String>>,
     pub pending_events: Vec<CdpEvent>,
     pub(crate) dom_documents: HashMap<Option<String>, domains::dom::DomDocument>,
+    pub(crate) pressed_mouse_frames: HashMap<String, u32>,
+    pub(crate) hovered_mouse_frames: HashMap<String, Vec<u32>>,
     pub(crate) pending_beforeunload_close: HashMap<String, Option<String>>,
     #[cfg(feature = "render")]
     pub(crate) screencasts: HashMap<String, ScreencastState>,
@@ -96,6 +101,7 @@ pub struct CdpContext {
     /// Reached phases of the current main-frame document, retained for late
     /// subscribers even when no session was listening at completion time.
     pub(crate) lifecycle_timestamps: HashMap<String, [Option<f64>; 5]>,
+    pub(crate) pending_load_sessions: HashMap<String, Option<String>>,
     // Legacy direct-embedder configuration. Protocol-created worlds live only
     // in `page_isolated_worlds`, so this vector does not grow with page churn.
     pub isolated_worlds: Vec<String>,
@@ -184,11 +190,14 @@ impl CdpContext {
         CdpContext {
             pages: Vec::new(),
             sessions: HashMap::new(),
+            interrupt_routes: Default::default(),
             current_loader_ids: HashMap::new(),
             nav_events_emitted: std::collections::HashSet::new(),
             announced_frames: HashMap::new(),
             pending_events: Vec::new(),
             dom_documents: HashMap::new(),
+            pressed_mouse_frames: HashMap::new(),
+            hovered_mouse_frames: HashMap::new(),
             pending_beforeunload_close: HashMap::new(),
             #[cfg(feature = "render")]
             screencasts: HashMap::new(),
@@ -205,6 +214,7 @@ impl CdpContext {
             runtime_enabled_sessions: HashSet::new(),
             lifecycle_enabled_sessions: HashSet::new(),
             lifecycle_timestamps: HashMap::new(),
+            pending_load_sessions: HashMap::new(),
             preload_counter: 0,
             fetch_intercept: FetchInterceptState::new(),
             intercept_tx: None,
@@ -326,6 +336,23 @@ impl CdpContext {
         Ok(page_ids)
     }
 
+    pub(crate) fn attach_session(&mut self, session_id: String, page_id: String) {
+        self.interrupt_routes.lock().unwrap().insert(session_id.clone(), page_id.clone());
+        self.sessions.insert(session_id, page_id);
+    }
+
+    pub(crate) fn detach_session(&mut self, session_id: &str) -> Option<String> {
+        self.interrupt_routes.lock().unwrap().remove(session_id);
+        let page_id = self.sessions.remove(session_id);
+        self.fetch_intercept.remove_session(&Some(session_id.to_string()));
+        if let Some(page_id) = &page_id {
+            if let Some(page) = self.pages.iter_mut().find(|page| &page.id == page_id) {
+                self.fetch_intercept.sync_page(page);
+            }
+        }
+        page_id
+    }
+
     pub fn get_page(&self, id: &str) -> Option<&Page> {
         self.pages.iter().find(|p| p.id == id)
     }
@@ -357,6 +384,8 @@ impl CdpContext {
             self.preload_script_pages.get(script_id).is_none_or(|owner| owner != id));
         self.preload_script_pages.retain(|_, owner| owner != id);
         self.dom_documents.retain(|_, document| document.page_id != id);
+        self.pressed_mouse_frames.remove(id);
+        self.hovered_mouse_frames.remove(id);
         self.pending_beforeunload_close.remove(id);
         let removed_sessions: Vec<String> = self
             .sessions
@@ -367,6 +396,7 @@ impl CdpContext {
         self.pages.retain(|p| p.id != id);
         self.current_loader_ids.remove(id);
         self.lifecycle_timestamps.remove(id);
+        self.pending_load_sessions.remove(id);
         self.nav_events_emitted.remove(id);
         self.announced_frames.remove(id);
         self.binding_sessions.retain(|_, owners| {
@@ -380,6 +410,7 @@ impl CdpContext {
             }
         }
         for session_id in &removed_sessions {
+            self.fetch_intercept.remove_session(&Some(session_id.clone()));
             self.runtime_enabled_sessions.remove(session_id);
             self.lifecycle_enabled_sessions.remove(session_id);
         }
@@ -391,6 +422,7 @@ impl CdpContext {
         }
         self.page_isolated_worlds.remove(id);
         self.sessions.retain(|_, v| v != id);
+        self.interrupt_routes.lock().unwrap().retain(|_, page| page != id);
     }
 
     fn allocate_context(
@@ -451,6 +483,8 @@ impl CdpContext {
         origin: &str,
     ) -> Vec<ExecutionContextRecord> {
         self.announced_frames.remove(page_id);
+        self.pressed_mouse_frames.remove(page_id);
+        self.hovered_mouse_frames.remove(page_id);
         self.dom_documents.retain(|session, document| {
             if document.page_id != page_id { return true; }
             self.pending_events.push(CdpEvent {
@@ -524,8 +558,12 @@ impl CdpContext {
 
     pub(crate) fn default_context_id(&self, page_id: &str) -> Option<i64> {
         let frame_id = &self.get_page(page_id)?.frame_id;
+        self.default_context_id_for_frame(page_id, frame_id)
+    }
+
+    pub(crate) fn default_context_id_for_frame(&self, page_id: &str, frame_id: &str) -> Option<i64> {
         self.contexts_for_page(page_id)
-            .find(|context| context.is_default && &context.frame_id == frame_id)
+            .find(|context| context.is_default && context.frame_id == frame_id)
             .map(|context| context.id)
     }
 
@@ -567,6 +605,21 @@ impl CdpContext {
     pub fn get_session_page(&self, session_id: &Option<String>) -> Option<&Page> {
         let page_id = session_id.as_ref().and_then(|sid| self.sessions.get(sid))?;
         self.get_page(page_id)
+    }
+
+    /// Mutable access for handlers that only record page state.
+    ///
+    /// Unlike [`Self::get_session_page_mut`] this does not bring the page's JS
+    /// isolate live. A setter that stores a value on the `Page` and forwards it
+    /// to the runtime only when one exists gains nothing from creating a
+    /// runtime first: `Page::init_js` applies the stored value to whichever
+    /// runtime the page builds next.
+    pub fn get_session_page_mut_without_js(&mut self, session_id: &Option<String>) -> Option<&mut Page> {
+        let page_id = session_id
+            .as_ref()
+            .and_then(|sid| self.sessions.get(sid))
+            .cloned()?;
+        self.get_page_mut(&page_id)
     }
 
     pub fn get_session_page_mut(&mut self, session_id: &Option<String>) -> Option<&mut Page> {
@@ -726,6 +779,7 @@ fn is_v8_free_method(method: &str) -> bool {
             | "Page.enable"
             | "Page.disable"
             | "Page.getFrameTree"
+            | "DOM.getFrameOwner"
             | "Page.setDownloadBehavior"
             | "Page.setLifecycleEventsEnabled"
             | "Page.removeScriptToEvaluateOnNewDocument"
@@ -827,13 +881,25 @@ pub(crate) async fn dispatch_with_deferred(
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(60_000);
-    let cmd_watchdog = if cmd_budget_ms == 0 || is_v8_free_method(&req.method) {
+    let cmd_watchdog = if is_v8_free_method(&req.method) {
         None
     } else {
         ctx.get_session_page(&req.session_id)
-            .and_then(|p| p.isolate_handle())
-            .map(|h| {
-                obscura_js::cdp_watchdog::arm(h, std::time::Duration::from_millis(cmd_budget_ms))
+            .and_then(|p| p.js.as_ref())
+            .map(|js| js.arm_execution_watchdog((cmd_budget_ms != 0)
+                .then(|| std::time::Duration::from_millis(cmd_budget_ms))))
+            .or_else(|| {
+                // Script commands can create their isolate inside the handler.
+                // Arm that first call too, without creating a realm for navigation.
+                if matches!(req.method.as_str(), "Runtime.evaluate" | "Runtime.callFunctionOn")
+                    || (req.method == "Page.addScriptToEvaluateOnNewDocument"
+                        && req.params.get("runImmediately").and_then(serde_json::Value::as_bool) == Some(true)
+                        && req.params.get("source").and_then(serde_json::Value::as_str).is_some_and(|source| !source.is_empty()))
+                {
+                    ctx.get_session_page_mut(&req.session_id).and_then(|p| p.js.as_ref())
+                        .map(|js| js.arm_execution_watchdog((cmd_budget_ms != 0)
+                            .then(|| std::time::Duration::from_millis(cmd_budget_ms))))
+                } else { None }
             })
     };
 
@@ -851,7 +917,8 @@ pub(crate) async fn dispatch_with_deferred(
 
     let result = match domain {
         "Target" => domains::target::handle(method, &req.params, ctx, &req.session_id).await,
-        "Browser" => domains::browser::handle(method, &req.params).await,
+        "Browser" => domains::browser::handle(method, &req.params,
+            domains::browser::user_agent(&ctx.default_context)).await,
         "Page" => domains::page::handle(method, &req.params, ctx, &req.session_id).await,
         "DOM" => domains::dom::handle(method, &req.params, ctx, &req.session_id).await,
         "DOMSnapshot" => {
@@ -908,11 +975,10 @@ pub(crate) async fn dispatch_with_deferred(
     // budget), V8 is left in a terminating state, so clear that flag before the
     // next command runs on this page.
     if let Some(wd) = cmd_watchdog {
-        if obscura_js::cdp_watchdog::disarm(wd) {
+        if wd.stop() {
             tracing::warn!(
-                "CDP command {} held V8 past {}ms; terminated the isolate to free the dispatcher",
-                req.method,
-                cmd_budget_ms
+                "CDP command {} was terminated; clearing the isolate for subsequent commands",
+                req.method
             );
             if let Some(page) = ctx.get_session_page_mut(&req.session_id) {
                 page.cancel_v8_termination();
@@ -928,7 +994,8 @@ pub(crate) async fn dispatch_with_deferred(
         Ok(value) => CdpResponse::success(req.id, value, req.session_id.clone()),
         Err(msg) => {
             tracing::warn!("CDP error for {}: {}", req.method, msg);
-            CdpResponse::error(req.id, -32601, msg, req.session_id.clone())
+            let code = if req.method == "Target.createTarget" { -32000 } else { -32601 };
+            CdpResponse::error(req.id, code, msg, req.session_id.clone())
         }
     }
 }
@@ -1533,6 +1600,25 @@ mod tests {
         assert!(
             parsed.get("error").is_none(),
             "inner response is not an error"
+        );
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test]
+    async fn get_version_reports_the_stealth_platform_user_agent() {
+        let mut bctx = BrowserContext::with_options("default".into(), None, true);
+        bctx.stealth_platform = obscura_net::StealthPlatform::Windows;
+        let mut ctx = CdpContext::new_with_shared_context(Arc::new(bctx));
+        let req = CdpRequest {
+            id: 1,
+            method: "Browser.getVersion".into(),
+            params: json!({}),
+            session_id: None,
+        };
+        let resp = dispatch(&req, &mut ctx).await;
+        assert_eq!(
+            resp.result.unwrap()["userAgent"],
+            obscura_net::StealthPlatform::Windows.user_agent()
         );
     }
 

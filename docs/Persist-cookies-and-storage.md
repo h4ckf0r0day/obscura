@@ -35,6 +35,11 @@ Inside `./obscura-data`:
   hash of the origin, avoiding collisions caused by filename sanitization.
   This implementation retains entries in insertion order.
 
+The cookie jar retains at most 180 cookies per exact domain and 3,300 overall.
+Cookie names and values together may use up to 4,096 bytes; Domain and Path
+attributes may use up to 1,024 bytes each. When full, the jar evicts the oldest
+stored cookie. These limits also apply when loading a saved profile.
+
 Inspect one with `jq`:
 
 ```bash
@@ -127,6 +132,10 @@ Drive a login flow once via Puppeteer or Playwright. Stop the server. Subsequent
 obscura serve --port 9222 --storage-dir ./identity-a
 obscura serve --port 9223 --storage-dir ./identity-b
 ```
+
+To keep each storage directory paired with its own proxy, browser profile,
+and timezone, save them as named identities and run with `--identity <NAME>`.
+See [Manage identities](Manage-identities.md).
 
 ## Clear state
 

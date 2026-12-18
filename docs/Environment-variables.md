@@ -117,6 +117,7 @@ OBSCURA_FETCH_TIMEOUT_MS=15000 obscura serve
 ### `OBSCURA_PROXY`
 
 Default proxy URL for `serve` and direct `obscura-worker` invocations.
+An invalid explicit proxy configuration is rejected rather than ignored.
 The `scrape` command passes its `--proxy` value to workers through this variable;
 an unset `--proxy` clears the inherited worker value. Use `--proxy` for `fetch`,
 `scrape`, and `mcp`.
@@ -163,6 +164,22 @@ OBSCURA_SHOT_W=1440 OBSCURA_SHOT_H=1000 \
   obscura fetch https://example.com --screenshot page.png
 ```
 
+## WebGL preview
+
+These variables affect Linux builds compiled with `native-webgl`. The tested
+preview archive is Linux x86-64 only; standard archives do not include the
+feature. See
+[WebGL preview](WebGL-preview.md) for the archive layout and a working command.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `OBSCURA_WEBGL_ENABLE` | Unset | Set to exactly `1` to allow `canvas.getContext('webgl')` to start the helper. |
+| `OBSCURA_WEBGL_HELPER` | Unset | Path to the `obscura-webgl-helper` executable. |
+| `OBSCURA_WEBGL_RUNTIME_DIR` | Unset | Directory containing the bundled ANGLE/SwiftShader libraries. |
+
+Without the helper, runtime, or working sandbox, WebGL context creation
+returns `null`. Set the variables before starting the Obscura process.
+
 ## Stealth and identity
 
 These tune the browser identity the engine presents so it stays internally consistent. See [Configure stealth and proxies](Configure-stealth-and-proxies.md) for the full picture.
@@ -200,7 +217,10 @@ OBSCURA_GEOLOCATION="40.7128,-74.0060" obscura serve
 
 ### `OBSCURA_PROFILE`
 
-Pin a specific browser profile from the built-in pool by index (`0`-based). Each profile keeps `navigator.platform`, `userAgentData`, and the UA string internally consistent. Without it a single stable profile is used.
+Pin a specific browser profile from the built-in pool by index (`0`-based).
+Each profile keeps `navigator.platform`, `userAgentData`, and the UA string
+internally consistent. The stealth HTTP transport uses its own profile.
+Neither profile selection pins randomized JavaScript fingerprint values.
 
 ```bash
 OBSCURA_PROFILE=2 obscura serve
@@ -212,6 +232,33 @@ Opt into picking a random profile per browser context instead of the stable defa
 
 ```bash
 OBSCURA_ROTATE_PROFILE=1 obscura serve
+```
+
+### `OBSCURA_FINGERPRINT_SEED`
+
+Set a process-wide seed for Obscura's randomized JavaScript fingerprint
+values. Use a decimal integer from `0` to `4294967295`. With the same seed,
+Obscura build and identity settings, seeded values are reproducible across
+navigations, pages, frames, workers, CDP connections, and restarts. This works
+with or without `--stealth` and does not require `--storage-dir`.
+
+Unset keeps per-document randomization. Invalid values log a warning and are
+ignored. The seed does not select a UA or TLS profile, change network settings,
+or override CDP emulation. Native rendering can still depend on host fonts and
+other inputs. Reuse a seed only for sessions you want to be linkable.
+
+```bash
+OBSCURA_FINGERPRINT_SEED=3742901571 obscura serve --stealth
+```
+
+### `OBSCURA_IDENTITIES_DIR`
+
+Directory holding saved identities. Defaults to
+`$XDG_CONFIG_HOME/obscura/identities`, `~/.config/obscura/identities`, or
+`%APPDATA%\obscura\identities` on Windows. See [Manage identities](Manage-identities.md).
+
+```bash
+OBSCURA_IDENTITIES_DIR=/srv/obscura/identities obscura --identity alice serve
 ```
 
 ## MCP
@@ -278,7 +325,7 @@ V8 flags are passed via `--v8-flags`, not environment variables:
 obscura --v8-flags "--max-old-space-size=2048 --expose-gc" serve
 ```
 
-Defaults are `--max-old-space-size=4096 --max-semi-space-size=4 --optimize-for-size` on 64-bit systems. In the current V8, `--optimize-for-size` overrides the requested semi-space cap to **1 MiB**, not 4 MiB. The old-generation ceiling remains 4 GB.
+Defaults are `--max-old-space-size=4096 --max-semi-space-size=4 --optimize-for-size --baseline-batch-compilation-threshold=131072` on 64-bit systems. The last one keeps V8 from baseline-compiling a small page's functions in the background, where the page is gone before the code is used; pass `--baseline-batch-compilation-threshold=4096` to restore V8's own default. In the current V8, `--optimize-for-size` overrides the requested semi-space cap to **1 MiB**, not 4 MiB. The old-generation ceiling remains 4 GB.
 
 User flags are appended after the defaults, but V8 applies flag implications afterwards. To change the young-generation cap, also disable size optimization, for example `obscura --v8-flags "--no-optimize-for-size --max-semi-space-size=8" serve`. This can reduce GC CPU at the cost of more memory; measure the complete workload before adopting it. Use `--v8-flags "--print-flag-values"` to inspect the effective settings after V8 initialization.
 

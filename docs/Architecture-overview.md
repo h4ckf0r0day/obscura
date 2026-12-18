@@ -1,4 +1,4 @@
-Obscura is a workspace of ten crates.
+Obscura is a workspace of eleven crates.
 
 ```
 obscura-cli       CLI entry point. fetch, serve, scrape, mcp.
@@ -10,6 +10,7 @@ obscura-net       HTTP client, stealth client, cookie jar, robots cache, tracker
 obscura-ssrf      Shared URL and IP-address validation for request policies.
 obscura-mcp       Model Context Protocol server.
 obscura-render    CSS cascade, retained layout, text shaping, and CPU paint.
+obscura-webgl     Opt-in Linux WebGL 1 helper and bounded graphics protocol.
 obscura           Embeddable Rust library API (Browser, Page, Element, CookieStore).
 ```
 
@@ -56,6 +57,11 @@ Layout is retained between captures and invalidated by relevant DOM, style,
 viewport, scroll, animation, font, and resource changes. The same geometry
 therefore drives browser APIs and paint instead of maintaining separate
 measurement and screenshot models.
+
+With the `native-webgl` feature and `OBSCURA_WEBGL_ENABLE=1`, a canvas can
+start a sandboxed `obscura-webgl-helper` on demand. The helper presents pixels
+back to the canvas backing surface; `obscura-render` paints those pixels with
+the rest of the page. Standard builds do not start or package this helper.
 
 Grid and table track sizing stops redistribution when floating-point rounding
 leaves both the track increases and remaining space unchanged. Reaching a
@@ -153,6 +159,8 @@ Iframe content compositing remains a separate compatibility gap; evaluating
 a child document does not establish iframe screenshot fidelity.
 
 ## Robustness
+
+On flattened CDP page sessions, `Runtime.terminateExecution` interrupts the target page's active JavaScript and leaves its runtime usable. Termination through legacy `Target.sendMessageToTarget` is not implemented.
 
 `obscura-js/runtime.rs` provides a V8 termination watchdog (`arm_watchdog`, `run_event_loop_bounded`) that terminates the isolate from a separate thread when synchronous work overruns a budget, because `tokio::time::timeout` cannot preempt synchronous V8. It bounds the post-load settle, the navigation event-loop pumps, and `--eval`. The complete script phase is bounded by `OBSCURA_SCRIPT_DEADLINE_MS`; enhancement modules have a shorter per-module graph-loading/evaluation budget controlled by `OBSCURA_MODULE_BUDGET_MS`, while modules mounting an empty SPA shell receive the full script deadline. `obscura-js/cdp_watchdog.rs` is a watchdog the dispatcher arms around CDP commands, to release the connection's V8 lock after an execution timeout (tunable via `OBSCURA_CDP_COMMAND_TIMEOUT_MS`). `op_dom` is wrapped in `catch_unwind` so a DOM-op panic degrades to a null result instead of aborting the process through V8's FFI frame, and `obscura-dom/tree.rs` rejects cyclic reparenting that would make tree walks loop forever. Scripted `fetch()`/XHR and module network requests are timeout-bounded (`OBSCURA_FETCH_TIMEOUT_MS`), and the one-shot `fetch` CLI has a process-level hard deadline as a final backstop.
 
@@ -297,6 +305,10 @@ The JavaScript shim executes each classic Worker source once and retains its
 message handlers and lexical state. Bare `onmessage` assignments target the
 worker scope, and messages posted before the source loads are queued until
 initialization finishes. Terminating a worker discards pending messages.
+
+Worker `location` is read-only and identifies the final entry script URL.
+Relative `fetch()`, `Request` and nested `Worker` URLs resolve against that URL;
+relative resource URLs from a blob worker are rejected.
 
 Workers remain emulated within the page runtime, not separate V8 isolates or
 OS threads. This is not a complete WorkerGlobalScope implementation.

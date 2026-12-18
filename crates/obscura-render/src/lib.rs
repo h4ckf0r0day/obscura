@@ -99,14 +99,16 @@ mod paint;
 pub use tiny_skia::Pixmap;
 #[cfg(feature = "paint")]
 pub use paint::{
-    image_intrinsic_dimensions, paint_dom, paint_dom_scrolled,
+    FontFaceCandidate, selected_font_face_groups,
+    image_intrinsic_dimensions, image_rgba8, paint_dom, paint_dom_scrolled,
     paint_dom_scrolled_at_animation_time,
     paint_dom_scrolled_at_animation_time_with_surface_color_and_resources,
     paint_dom_scrolled_at_animation_time_with_surface_color, paint_prepared,
     paint_prepared_region_with_scroll, paint_prepared_region_with_scroll_and_surface_color,
     paint_prepared_region_with_scroll_and_surface_color_and_canvas_surfaces,
     paint_prepared_with_scroll, paint_prepared_with_scroll_and_surface_color,
-    paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces, prepare_dom,
+    paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces, pixmap_into_rgba,
+    prepare_dom,
     prepare_dom_at_animation_time,
     prepare_dom_with_dynamic_fonts, prepare_dom_with_dynamic_fonts_at_animation_time,
     prepare_dom_with_dynamic_fonts_and_stylesheet_cache,
@@ -128,7 +130,7 @@ pub use paint::{
     screenshot_prepared_with_scroll,
     screenshot_prepared_with_scroll_and_surface_color,
     screenshot_prepared_with_scroll_and_surface_color_and_canvas_surfaces,
-    validate_capture_region, CaptureError, CaptureRegion, DynamicFontFace, ElementScrollMetrics,
+    validate_capture_region, CaptureError, CaptureRegion, DynamicFontFace, ElementScrollMetrics, ExplicitFontSource,
     CanvasSurface, CanvasSurfaceSource, ImageRequestProfile, PreparedRender, RenderResourceCache, RenderResourceLoader,
     ResolvedScrollState, SelectedImage,
     MAX_CAPTURE_DIMENSION, MAX_CAPTURE_PIXELS,
@@ -1334,6 +1336,9 @@ pub struct LayoutStyle {
     /// is the default. Fixed-basis sidebars/columns (`flex: 0 0 260px`)
     /// collapse to content width without it.
     pub flex_basis: Dimension,
+    /// Owns a functional basis until the local Taffy tree is dropped. Retained
+    /// restyles build a new tree, so replacing this owner cannot stale a handle.
+    pub(crate) flex_basis_calc: Option<std::sync::Arc<crate::style::GridCalcExpression>>,
 
     // CSS Grid. Tracks are stored as taffy sizing functions; `grid_areas` is the
     // parsed `grid-template-areas` matrix (one Vec per row, `.` for a null cell),
@@ -1786,7 +1791,36 @@ impl LayoutStyle {
         self.display == Display::Inline && !self.is_inline_block && !self.is_replaced_box
     }
 
-    pub(crate) fn establishes_positioning_containing_block(&self) -> bool {
+    /// Computed CSS position, including the fixed and sticky positioning flags.
+    pub fn computed_position_name(&self) -> &'static str {
+        if self.position_fixed {
+            "fixed"
+        } else if self.position_sticky {
+            "sticky"
+        } else {
+            match self.position {
+                Some(taffy::Position::Absolute) => "absolute",
+                Some(taffy::Position::Relative) => "relative",
+                _ => "static",
+            }
+        }
+    }
+
+    /// Computed CSS overflow keywords after the two axes are resolved together.
+    pub fn computed_overflow_names(&self) -> (&'static str, &'static str) {
+        let name = |axis| match axis {
+            1 => "clip",
+            2 => "hidden",
+            3 => "scroll",
+            4 => "auto",
+            _ => "visible",
+        };
+        let (x, y) = style::computed_overflow_axes(self);
+        (name(x), name(y))
+    }
+
+    /// Whether fixed and absolute descendants use this element as a containing block.
+    pub fn establishes_positioning_containing_block(&self) -> bool {
         self.containing_block_triggers != 0
     }
 
@@ -2673,7 +2707,9 @@ pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
     if let Some(fs) = style.flex_shrink {
         s.flex_shrink = fs;
     }
-    if style.flex_basis != Dimension::Auto {
+    if let Some(calc) = &style.flex_basis_calc {
+        s.flex_basis = calc.flex_basis_dimension();
+    } else if style.flex_basis != Dimension::Auto {
         s.flex_basis = dimension(style.flex_basis);
     }
 

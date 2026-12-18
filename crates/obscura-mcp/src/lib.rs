@@ -12,7 +12,9 @@ use anyhow::Result;
 #[cfg(feature = "render")]
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use obscura_browser::{BrowserContext, Page};
+use obscura_browser::page::PendingNavigationOutcome;
 use obscura_dom::NodeId;
+use obscura_net::StealthPlatform;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -60,6 +62,12 @@ impl RpcResponse {
     }
 }
 
+struct ElementRef {
+    node_id: NodeId,
+    // Native consumers may free an arena slot and reuse its numeric id.
+    allocation_generation: u64,
+}
+
 pub struct BrowserState {
     /// Open tabs keyed by tab_id (e.g. "tab-1"). BTreeMap so list ordering
     /// is stable across calls (agents reason about "tab #2" deterministically).
@@ -69,38 +77,52 @@ pub struct BrowserState {
     active_tab: Option<String>,
     tab_counter: u32,
     context: Arc<BrowserContext>,
-    user_agent: Option<String>,
+    slim_tools: bool,
     operator_network_hints: bool,
     console_messages: Vec<String>,
     /// Element-ref table from the last `browser_snapshot` on the ACTIVE
     /// tab. Agents click / fill / type by `ref` (e.g. `"e3"`) instead of
     /// guessing a CSS selector. Refs are stable within a snapshot; the
-    /// table is wiped on every navigation / tab switch and refilled on
-    /// the next snapshot call.
-    interactive_refs: HashMap<String, NodeId>,
+    /// table is wiped on document navigation attempts / tab switches and
+    /// refilled on the next snapshot call.
+    interactive_refs: HashMap<String, ElementRef>,
     ref_generation: u64,
 }
 
 impl BrowserState {
-    pub fn new(proxy: Option<String>, user_agent: Option<String>, stealth: bool) -> Self {
+    pub fn new(
+        proxy: Option<String>,
+        user_agent: Option<String>,
+        stealth: bool,
+    ) -> Self {
+        Self::with_platform(proxy, user_agent, stealth, StealthPlatform::default())
+    }
+
+    pub fn with_platform(
+        proxy: Option<String>,
+        user_agent: Option<String>,
+        stealth: bool,
+        platform: StealthPlatform,
+    ) -> Self {
         // `--storage-dir` is a global flag, so the profile arrives through the
         // environment rather than through every constructor call. Without this
         // the MCP path silently ignored the flag and persisted nothing, cookies
         // included.
         let storage_dir = std::env::var_os("OBSCURA_STORAGE_DIR").map(std::path::PathBuf::from);
-        let context = BrowserContext::with_storage_full(
+        let mut context = BrowserContext::with_storage_full(
             "mcp".to_string(),
             proxy,
             stealth,
-            None,
+            user_agent,
             storage_dir,
         );
+        context.stealth_platform = platform;
         BrowserState {
             tabs: std::collections::BTreeMap::new(),
             active_tab: None,
             tab_counter: 0,
             context: Arc::new(context),
-            user_agent,
+            slim_tools: false,
             operator_network_hints: false,
             console_messages: Vec::new(),
             interactive_refs: HashMap::new(),
@@ -170,14 +192,15 @@ impl BrowserState {
 
     // Complete navigation outside the cancelable wait: it consumes pending state before I/O.
     async fn finish_active_page_turn(&mut self, reached_idle: bool) -> Result<bool, String> {
-        let navigated = self.page_mut()
-            .process_pending_navigation()
+        let navigation = self.page_mut()
+            .process_pending_navigation_outcome()
             .await
+            .inspect_err(|_| self.interactive_refs.clear())
             .map_err(|error| error.to_string())?;
-        if navigated {
+        if navigation == PendingNavigationOutcome::Document {
             self.interactive_refs.clear();
         }
-        Ok(reached_idle && !navigated)
+        Ok(reached_idle && navigation == PendingNavigationOutcome::None)
     }
 
     /// Consume a navigation that a synthesized interaction just queued,
@@ -198,14 +221,17 @@ impl BrowserState {
     /// written before any pump turn could run, so the tool would answer
     /// "Clicked" while the request has not left the process.
     async fn settle_synthetic_navigation(&mut self) -> Result<(), String> {
-        let navigated = self
+        let navigation = self
             .page_mut()
-            .process_pending_navigation()
+            .process_pending_navigation_outcome()
             .await
+            .inspect_err(|_| self.interactive_refs.clear())
             .map_err(|error| error.to_string())?;
-        if navigated {
+        if navigation == PendingNavigationOutcome::Document {
             // The ref table names elements in a document that has gone away.
             self.interactive_refs.clear();
+        }
+        if navigation != PendingNavigationOutcome::None {
             // One slice on the landed document, so a tool that reads the URL
             // or the text next sees the new page rather than an empty one.
             self.page_mut()
@@ -222,14 +248,15 @@ impl BrowserState {
     /// the page isn't re-rendered without it. Returns `Err` if the ref
     /// hasn't been registered (caller must call browser_snapshot first).
     fn ref_to_selector(&self, r: &str) -> Result<String, String> {
-        let node_id = *self.interactive_refs.get(r).ok_or_else(|| format!(
+        let reference = self.interactive_refs.get(r).ok_or_else(|| format!(
                 "unknown ref '{r}'; call browser_snapshot first to refresh the ref table"
             ))?;
         let selector = format!("[data-obscura-ref=\"{r}\"]");
         let same_node = self.active_tab.as_ref()
             .and_then(|id| self.tabs.get(id))
             .and_then(|page| page.with_dom(|dom| {
-                dom.query_selector(&selector).ok().flatten() == Some(node_id)
+                dom.node_allocation_generation(reference.node_id) == Some(reference.allocation_generation)
+                    && dom.query_selector(&selector).ok().flatten() == Some(reference.node_id)
             }))
             .unwrap_or(false);
         if !same_node {
@@ -243,7 +270,7 @@ pub(crate) async fn dispatch(method: &str, id: Value, params: &Value, state: &mu
     match method {
         "initialize" => handle_initialize(id, params),
         "ping" => RpcResponse::ok(id, json!({})),
-        "tools/list" => handle_tools_list(id),
+        "tools/list" => handle_tools_list(id, state.slim_tools),
         "tools/call" => handle_tool_call(id, params, state).await,
         "resources/list" => RpcResponse::ok(id, json!({"resources": []})),
         "prompts/list" => RpcResponse::ok(id, json!({"prompts": []})),
@@ -251,13 +278,37 @@ pub(crate) async fn dispatch(method: &str, id: Value, params: &Value, state: &mu
     }
 }
 
-pub async fn run(proxy: Option<String>, user_agent: Option<String>, stealth: bool) -> Result<()> {
+pub async fn run(
+    proxy: Option<String>,
+    user_agent: Option<String>,
+    stealth: bool,
+) -> Result<()> {
+    run_with_slim(proxy, user_agent, stealth, false).await
+}
+
+pub async fn run_with_slim(
+    proxy: Option<String>,
+    user_agent: Option<String>,
+    stealth: bool,
+    slim: bool,
+) -> Result<()> {
+    run_with_platform(proxy, user_agent, stealth, StealthPlatform::default(), slim).await
+}
+
+pub async fn run_with_platform(
+    proxy: Option<String>,
+    user_agent: Option<String>,
+    stealth: bool,
+    platform: StealthPlatform,
+    slim: bool,
+) -> Result<()> {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
     let mut writer = stdout;
 
-    let mut state = BrowserState::new(proxy, user_agent, stealth);
+    let mut state = BrowserState::with_platform(proxy, user_agent, stealth, platform);
+    state.slim_tools = slim;
     state.operator_network_hints = true;
     // Cookies and Web Storage are written on every navigation; this covers the
     // writes an agent makes after a page has settled, on the way out.
@@ -338,7 +389,7 @@ fn handle_initialize(id: Value, params: &Value) -> RpcResponse {
     }))
 }
 
-fn handle_tools_list(id: Value) -> RpcResponse {
+fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
     #[allow(unused_mut)]
     let mut tools = json!([
             {
@@ -782,6 +833,13 @@ fn handle_tools_list(id: Value) -> RpcResponse {
         }));
     }
 
+    if slim {
+        tools.retain(|tool| matches!(tool["name"].as_str(),
+            Some("browser_navigate" | "browser_snapshot" | "browser_click" | "browser_fill"
+                | "browser_evaluate" | "browser_wait_for" | "browser_markdown"
+                | "browser_screenshot" | "browser_close")));
+    }
+
     RpcResponse::ok(id, json!({ "tools": tools }))
 }
 
@@ -1011,12 +1069,10 @@ async fn tool_navigate(args: &Value, state: &mut BrowserState) -> Result<String,
     let wait_until = args.get("waitUntil").and_then(Value::as_str).unwrap_or("load");
 
     let condition = obscura_browser::lifecycle::WaitUntil::from_str(wait_until);
-    let ua = state.user_agent.clone();
+    // A timed-out load can already have replaced the document's arena.
+    state.interactive_refs.clear();
     let operator_hints = state.operator_network_hints;
     let page = state.page_mut();
-    if let Some(ref ua) = ua {
-        page.http_client.set_user_agent(ua).await;
-    }
 
     page.navigate_with_wait(url, condition).await
         .map_err(|e| {
@@ -1030,8 +1086,6 @@ async fn tool_navigate(args: &Value, state: &mut BrowserState) -> Result<String,
         })?;
 
     let summary = format!("Navigated to {} — \"{}\"", page.url_string(), page.title);
-    // DOM changed — invalidate the ref table. Next snapshot will rebuild.
-    state.interactive_refs.clear();
     Ok(summary)
 }
 
@@ -1088,9 +1142,6 @@ async fn tool_click(args: &Value, state: &mut BrowserState) -> Result<String, St
     if result.as_str() == Some("error:element not found") {
         Err(format!("Element not found: {selector}"))
     } else {
-        // A click can navigate or rewrite the DOM; the old ref table may
-        // no longer match. Conservative: invalidate. Next snapshot rebuilds.
-        state.interactive_refs.clear();
         state.settle_synthetic_navigation().await?;
         Ok(format!("Clicked '{selector}'"))
     }
@@ -1106,8 +1157,8 @@ async fn tool_fill(args: &Value, state: &mut BrowserState) -> Result<String, Str
             var el = document.querySelector({sel});
             if (!el) return "error:element not found";
             globalThis.__obscura_setFieldValue(el, "value", {val});
-            el.dispatchEvent(globalThis.__obscura_markTrusted(new Event("input", {{bubbles:true}})));
-            el.dispatchEvent(globalThis.__obscura_markTrusted(new Event("change", {{bubbles:true}})));
+            globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event("input", {{bubbles:true}})));
+            globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event("change", {{bubbles:true}})));
             return "ok";
         }})()"#,
         sel = serde_json::to_string(&selector).unwrap(),
@@ -1133,7 +1184,7 @@ async fn tool_type(args: &Value, state: &mut BrowserState) -> Result<String, Str
             var el = document.querySelector({sel});
             if (!el) return "error:element not found";
             globalThis.__obscura_setFieldValue(el, "value", (el.value || "") + {txt});
-            el.dispatchEvent(globalThis.__obscura_markTrusted(new Event("input", {{bubbles:true}})));
+            globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event("input", {{bubbles:true}})));
             return "ok";
         }})()"#,
         sel = serde_json::to_string(&selector).unwrap(),
@@ -1449,7 +1500,7 @@ fn accessibility_context(page: &Page) -> Option<obscura_browser::accessibility::
 
 fn interactive_lines(state: &BrowserState, context: &obscura_browser::accessibility::AccessibilityContext, limit: usize) -> Vec<String> {
     let Some(page) = state.active_tab.as_ref().and_then(|id| state.tabs.get(id)) else { return Vec::new(); };
-    let refs: HashMap<_, _> = state.interactive_refs.iter().map(|(reference, id)| (id.raw(), reference.as_str())).collect();
+    let refs: HashMap<_, _> = state.interactive_refs.iter().map(|(reference, node)| (node.node_id.raw(), reference.as_str())).collect();
     page.with_dom(|dom| dom.descendants(dom.document()).into_iter().filter_map(|id| {
         let reference = refs.get(&id.raw())?;
         let ax = context.describe_node(dom, id)?;
@@ -1507,9 +1558,12 @@ fn rebuild_interactive_refs(state: &mut BrowserState) -> Result<(), String> {
     for r in refs {
         let selector = format!("[data-obscura-ref=\"{r}\"]");
         let page = state.page_mut();
-        let nid = page.with_dom(|dom| dom.query_selector(&selector).ok().flatten());
-        if let Some(Some(node_id)) = nid {
-            state.interactive_refs.insert(r, node_id);
+        let node = page.with_dom(|dom| {
+            let node_id = dom.query_selector(&selector).ok().flatten()?;
+            Some(ElementRef { node_id, allocation_generation: dom.node_allocation_generation(node_id)? })
+        }).flatten();
+        if let Some(node) = node {
+            state.interactive_refs.insert(r, node);
         }
     }
     Ok(())
@@ -1529,11 +1583,11 @@ async fn tool_back(state: &mut BrowserState) -> Result<String, String> {
     page.set_history_index(prev_idx);
     let condition = obscura_browser::lifecycle::WaitUntil::DomContentLoaded;
     let stash = (page.history.clone(), page.history_index);
-    page.navigate_with_wait(&url, condition).await.map_err(|e| e.to_string())?;
+    state.interactive_refs.clear();
+    state.page_mut().navigate_with_wait(&url, condition).await.map_err(|e| e.to_string())?;
     let page = state.page_mut();
     page.history = stash.0;
     page.history_index = stash.1;
-    state.interactive_refs.clear();
     Ok(format!("Back to {url}"))
 }
 
@@ -1547,11 +1601,11 @@ async fn tool_forward(state: &mut BrowserState) -> Result<String, String> {
     page.set_history_index(next_idx);
     let condition = obscura_browser::lifecycle::WaitUntil::DomContentLoaded;
     let stash = (page.history.clone(), page.history_index);
-    page.navigate_with_wait(&url, condition).await.map_err(|e| e.to_string())?;
+    state.interactive_refs.clear();
+    state.page_mut().navigate_with_wait(&url, condition).await.map_err(|e| e.to_string())?;
     let page = state.page_mut();
     page.history = stash.0;
     page.history_index = stash.1;
-    state.interactive_refs.clear();
     Ok(format!("Forward to {url}"))
 }
 
@@ -1561,8 +1615,8 @@ async fn tool_reload(state: &mut BrowserState) -> Result<String, String> {
         return Err("Nothing to reload.".to_string());
     }
     let condition = obscura_browser::lifecycle::WaitUntil::DomContentLoaded;
-    state.page_mut().navigate_with_wait(&url, condition).await.map_err(|e| e.to_string())?;
     state.interactive_refs.clear();
+    state.page_mut().navigate_with_wait(&url, condition).await.map_err(|e| e.to_string())?;
     Ok(format!("Reloaded {url}"))
 }
 
@@ -1734,16 +1788,16 @@ async fn tool_fill_form(args: &Value, state: &mut BrowserState) -> Result<String
                 var el = document.querySelector({sel});
                 if (!el) return "error:not found";
                 globalThis.__obscura_setFieldValue(el, 'checked', true);
-                el.dispatchEvent(globalThis.__obscura_markTrusted(new Event('input', {{bubbles:true}})));
-                el.dispatchEvent(globalThis.__obscura_markTrusted(new Event('change', {{bubbles:true}})));
+                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event('input', {{bubbles:true}})));
+                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event('change', {{bubbles:true}})));
                 return "ok";
             }})()"#, sel = serde_json::to_string(&selector).unwrap()),
             "uncheck" => format!(r#"(function(){{
                 var el = document.querySelector({sel});
                 if (!el) return "error:not found";
                 globalThis.__obscura_setFieldValue(el, 'checked', false);
-                el.dispatchEvent(globalThis.__obscura_markTrusted(new Event('input', {{bubbles:true}})));
-                el.dispatchEvent(globalThis.__obscura_markTrusted(new Event('change', {{bubbles:true}})));
+                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event('input', {{bubbles:true}})));
+                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event('change', {{bubbles:true}})));
                 return "ok";
             }})()"#, sel = serde_json::to_string(&selector).unwrap()),
             "select" => format!(r#"(function(){{
@@ -1760,16 +1814,16 @@ async fn tool_fill_form(args: &Value, state: &mut BrowserState) -> Result<String
                     }}
                 }}
                 if (!matched) return "error:no matching option";
-                el.dispatchEvent(globalThis.__obscura_markTrusted(new Event('input', {{bubbles:true}})));
-                el.dispatchEvent(globalThis.__obscura_markTrusted(new Event('change', {{bubbles:true}})));
+                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event('input', {{bubbles:true}})));
+                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event('change', {{bubbles:true}})));
                 return "ok";
             }})()"#, sel = serde_json::to_string(&selector).unwrap(), val = serde_json::to_string(value).unwrap()),
             _ => format!(r#"(function(){{
                 var el = document.querySelector({sel});
                 if (!el) return "error:not found";
                 globalThis.__obscura_setFieldValue(el, 'value', {val});
-                el.dispatchEvent(globalThis.__obscura_markTrusted(new Event('input', {{bubbles:true}})));
-                el.dispatchEvent(globalThis.__obscura_markTrusted(new Event('change', {{bubbles:true}})));
+                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event('input', {{bubbles:true}})));
+                globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event('change', {{bubbles:true}})));
                 return "ok";
             }})()"#, sel = serde_json::to_string(&selector).unwrap(), val = serde_json::to_string(value).unwrap()),
         };
@@ -1804,7 +1858,6 @@ async fn tool_fill_form(args: &Value, state: &mut BrowserState) -> Result<String
         if result.as_str() != Some("ok") {
             return Err(format!("Submit target not found: {sel}"));
         }
-        state.interactive_refs.clear();
     }
 
     state.settle_synthetic_navigation().await?;
@@ -1857,8 +1910,6 @@ fn tool_scroll(args: &Value, state: &mut BrowserState) -> Result<String, String>
         amt = amt,
     );
     let res = evaluate_tool_script(state.page_mut(), &js)?;
-    // A scroll can reveal new DOM (infinite scroll); invalidate refs.
-    state.interactive_refs.clear();
     Ok(format!("Scrolled {direction}. {}", res.as_str().unwrap_or("")))
 }
 
@@ -1948,11 +1999,7 @@ async fn tool_tab_new(args: &Value, state: &mut BrowserState) -> Result<String, 
     let url = args.get("url").and_then(Value::as_str);
     let id = state.new_tab();
     if let Some(u) = url {
-        let ua = state.user_agent.clone();
         let page = state.page_mut();
-        if let Some(ref ua) = ua {
-            page.http_client.set_user_agent(ua).await;
-        }
         page.navigate_with_wait(u, obscura_browser::lifecycle::WaitUntil::DomContentLoaded)
             .await.map_err(|e| e.to_string())?;
         Ok(format!("Opened {id} and navigated to {}", page.url_string()))
@@ -2271,7 +2318,12 @@ async fn fetch_web_search(
     keyless: bool,
 ) -> Result<Value, String> {
     // The context's client carries the configured proxy, CA roots and SSRF guard.
-    let client = state.context.http_client.request_client().await;
+    let client = state
+        .context
+        .http_client
+        .request_client()
+        .await
+        .map_err(|error| format!("web search client error: {error}"))?;
     let mut builder = client.post(request.url).body(request.body);
     for (name, value) in request.headers {
         builder = builder.header(name, value);
@@ -2438,6 +2490,21 @@ fn tool_set_storage_state(args: &Value, state: &mut BrowserState) -> Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test]
+    async fn stealth_identity_respects_mcp_user_agent_override() {
+        let ua = StealthPlatform::MacOS.user_agent();
+        let mut state = BrowserState::with_platform(
+            None, Some(ua.into()), true, StealthPlatform::Linux,
+        );
+        tool_tab_new(&json!({"url": "data:text/html,<title>MCP</title>"}), &mut state)
+            .await
+            .unwrap();
+        let result = evaluate_tool_script(state.page_mut(), "[navigator.userAgent, navigator.platform]")
+            .unwrap();
+        assert_eq!(result, json!([ua, "MacIntel"]));
+    }
 
     #[test]
     fn cookie_tools_restore_public_suffix_host_sessions() {
@@ -2832,6 +2899,126 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn element_refs_survive_actions_that_stay_on_the_page() {
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate(concat!(
+            "data:text/html,<button id=more onclick=\"window.clicks=(window.clicks||0)+1;history.pushState({},'',String.fromCharCode(35)+'route')\">More</button>",
+            "<input id=quantity><form onsubmit=\"event.preventDefault()\"><input id=email><button id=send>Send</button></form>",
+            "<a id=next href=\"data:text/html,<button id=landed>Landed</button>\">Next</a>",
+        )).await.expect("test page");
+        tool_interactive_elements(&json!({}), &mut state).expect("listing");
+        let refs = state.page_mut().evaluate(r#"(function(){
+            return ['more','quantity','email','send','next'].map(function(id){
+                return document.getElementById(id).getAttribute('data-obscura-ref');
+            });
+        })()"#);
+        let more = refs[0].as_str().unwrap();
+        let quantity = refs[1].as_str().unwrap();
+        tool_click(&json!({"ref": more}), &mut state).await.expect("non-navigating click");
+        tool_fill(&json!({"ref": quantity, "value": "3"}), &mut state).await.expect("ref survives click");
+        tool_scroll(&json!({"direction": "down", "amount": 1}), &mut state).expect("scroll");
+        tool_click(&json!({"ref": more}), &mut state).await.expect("ref survives scroll");
+        tool_fill_form(&json!({"fields": [{"ref": refs[2], "value": "test@example.test"}], "submit_ref": refs[3]}), &mut state)
+            .await.expect("prevented submit");
+        tool_fill(&json!({"ref": quantity, "value": "4"}), &mut state).await.expect("ref survives submit");
+        assert_eq!(state.page_mut().evaluate("[window.clicks,document.getElementById('quantity').value]"), json!([2, "4"]));
+        state.page_mut().evaluate("history.replaceState({},'',String.fromCharCode(35)+'later')");
+        assert!(!state.finish_active_page_turn(true).await.expect("same-document history turn"));
+        state.ref_to_selector(quantity).expect("ref survives background same-document navigation");
+
+        tool_click(&json!({"ref": refs[4]}), &mut state).await.expect("navigating click");
+        assert_eq!(state.page_mut().evaluate("!!document.getElementById('landed')"), json!(true));
+        assert!(state.ref_to_selector(more).unwrap_err().contains("unknown ref"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn element_refs_reject_reused_arena_slots() {
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate("data:text/html,<input id=target>").await.expect("test page");
+        tool_snapshot(&json!({}), &mut state).expect("snapshot");
+        let reference = state.interactive_refs.keys().next().unwrap().clone();
+        let old_node = state.page_mut().with_dom(|dom| {
+            let id = dom.query_selector("#target").unwrap().unwrap();
+            dom.remove(id);
+            id
+        }).unwrap();
+        // Native consumers may free an arena slot; its numeric id can then
+        // name a different action, even with a copied ref attribute.
+        state.page_mut().evaluate(&format!(r#"(function(){{
+            var replacement=document.createElement('input'); replacement.id='replacement';
+            replacement.setAttribute('data-obscura-ref',{}); document.body.appendChild(replacement);
+            return true;
+        }})()"#, serde_json::to_string(&reference).unwrap()));
+        assert_eq!(state.page_mut().with_dom(|dom| dom.query_selector("#replacement").unwrap()), Some(Some(old_node)));
+        let error = tool_fill(&json!({"ref": reference, "value": "wrong action"}), &mut state).await.unwrap_err();
+        assert!(error.contains("stale ref"), "{error}");
+        assert_eq!(state.page_mut().evaluate("document.getElementById('replacement').value"), json!(""));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn element_refs_retire_after_failed_document_navigation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        for route in ["navigate", "click", "background"] {
+            let mut state = BrowserState::new(None, None, false);
+            state.page_mut().navigate("data:text/html,<input id=target><button id=go>Go</button>").await.unwrap();
+            tool_snapshot(&json!({}), &mut state).unwrap();
+            let reference = state.page_mut().evaluate("document.getElementById('target').getAttribute('data-obscura-ref')").as_str().unwrap().to_string();
+            let old_node = state.page_mut().with_dom(|dom| dom.query_selector("#target").unwrap().unwrap()).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/replacement", listener.local_addr().unwrap());
+            let html = format!("<input id=target data-obscura-ref={reference}><script src=/hang></script>");
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                socket.read(&mut request).await.unwrap();
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len()).as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+                let (hanging_script, _) = listener.accept().await.unwrap();
+                std::future::pending::<()>().await;
+                drop(hanging_script);
+            });
+            state.page_mut().set_navigation_timeout(std::time::Duration::from_millis(300));
+            let result = match route {
+                "navigate" => tool_navigate(&json!({"url": url}), &mut state).await.map(|_| ()),
+                "click" => {
+                    state.page_mut().evaluate(&format!("document.getElementById('go').onclick=function(){{location.href={};}}", serde_json::to_string(&url).unwrap()));
+                    tool_click(&json!({"selector":"#go"}), &mut state).await.map(|_| ())
+                }
+                _ => {
+                    state.page_mut().evaluate(&format!("location.href={}", serde_json::to_string(&url).unwrap()));
+                    state.finish_active_page_turn(true).await.map(|_| ())
+                }
+            };
+            server.abort();
+            let _ = server.await;
+            assert!(result.unwrap_err().contains("deadline"), "{route}");
+            assert_eq!(state.page_mut().evaluate("[!!document.querySelector('script[src=\"/hang\"]'),!!document.getElementById('go')]"), json!([true, false]), "replacement committed before timeout: {route}");
+            assert_eq!(state.page_mut().with_dom(|dom| dom.query_selector("#target").unwrap()), Some(Some(old_node)), "replacement reuses the numeric id: {route}");
+            assert!(state.ref_to_selector(&reference).unwrap_err().contains("unknown ref"), "{route}");
+            assert_eq!(state.page_mut().evaluate("document.getElementById('target').value"), json!(""));
+            tool_snapshot(&json!({}), &mut state).unwrap();
+            let fresh = state.interactive_refs.keys().next().unwrap();
+            assert_ne!(fresh, &reference, "retired tokens must never name the replacement");
+            assert!(state.ref_to_selector(&reference).is_err());
+        }
+
+        // An error before a replacement commits also retires refs: callers
+        // must refresh rather than guessing which phase of a load failed.
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate("data:text/html,<input id=retained>").await.unwrap();
+        tool_snapshot(&json!({}), &mut state).unwrap();
+        let reference = state.interactive_refs.keys().next().unwrap().clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/unreachable", listener.local_addr().unwrap());
+        drop(listener);
+        state.page_mut().evaluate(&format!("location.href={}", serde_json::to_string(&url).unwrap()));
+        assert!(state.finish_active_page_turn(true).await.is_err());
+        assert_eq!(state.page_mut().evaluate("!!document.getElementById('retained')"), json!(true));
+        assert!(state.ref_to_selector(&reference).unwrap_err().contains("unknown ref"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn first_evaluation_and_promise_results_work_without_prior_state() {
         let mut state = BrowserState::new(None, None, false);
         state.page_mut().navigate("data:text/html,<p>Evaluate</p>").await.unwrap();
@@ -2865,8 +3052,29 @@ mod tests {
     }
 
     fn listed_tools() -> Vec<Value> {
-        handle_tools_list(json!(1)).result.expect("tools/list result")
+        handle_tools_list(json!(1), false).result.expect("tools/list result")
             .get("tools").and_then(Value::as_array).cloned().expect("tools array")
+    }
+
+    #[tokio::test]
+    async fn slim_list_keeps_core_tools_without_disabling_other_calls() {
+        let mut state = BrowserState::new(None, None, false);
+        let full = dispatch("tools/list", json!(1), &json!({}), &mut state).await;
+        state.slim_tools = true;
+        let compact = dispatch("tools/list", json!(2), &json!({}), &mut state).await;
+        let mut names: Vec<String> = compact.result.as_ref().unwrap()["tools"].as_array().unwrap()
+            .iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect();
+        names.sort();
+        let mut expected = vec!["browser_click", "browser_close", "browser_evaluate", "browser_fill",
+            "browser_markdown", "browser_navigate", "browser_snapshot", "browser_wait_for"];
+        if cfg!(feature = "render") { expected.push("browser_screenshot"); }
+        expected.sort();
+        assert_eq!(names, expected);
+        assert!(serde_json::to_vec(&compact).unwrap().len() * 2
+            < serde_json::to_vec(&full).unwrap().len());
+        let hidden_call = dispatch("tools/call", json!(3),
+            &json!({"name":"browser_tab_list","arguments":{}}), &mut state).await;
+        assert!(hidden_call.error.is_none(), "slim is discovery, not an access restriction");
     }
 
     #[test]

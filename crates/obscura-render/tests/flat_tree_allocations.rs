@@ -50,3 +50,34 @@ fn layout_reads_do_not_copy_element_payloads() {
     assert!(large_bytes < small_bytes + 128 * 1024,
         "read-only layout copied payloads: small={small_bytes}, large={large_bytes}");
 }
+
+#[cfg(feature = "paint")]
+#[test]
+fn resource_refresh_does_not_copy_unchanged_stylesheet_text() {
+    use obscura_render::{
+        prepare_dom_with_dynamic_fonts_and_stylesheet_cache,
+        prepare_dom_with_retained_styles, RenderResourceCache, RetainedStyleMutation,
+        StylesheetCache,
+    };
+
+    let refresh_bytes = |comment: &str| {
+        let tree = parse_html(&format!(
+            "<!doctype html><style>/*{comment}*/ @media screen {{ div {{ height: 10px }} }}</style><div id=target>row</div>"
+        ));
+        let mut resources = RenderResourceCache::default();
+        let mut cache = StylesheetCache::default();
+        let previous = prepare_dom_with_dynamic_fonts_and_stylesheet_cache(
+            &tree, (400.0, 300.0), None, &mut resources, &[], &mut cache,
+        ).unwrap();
+        let (next, bytes) = allocations::measure(|| prepare_dom_with_retained_styles(
+            &tree, (400.0, 300.0), None, &mut resources, &[], &mut cache,
+            previous, &[RetainedStyleMutation::Resource],
+        ).unwrap());
+        assert_eq!(next.layout().rects[&tree.get_element_by_id("target").unwrap()].height, 10.0);
+        bytes
+    };
+    let small = refresh_bytes("x");
+    let large = refresh_bytes(&"x".repeat(512 * 1024));
+    assert!(large < small + 128 * 1024,
+        "resource refresh copied unchanged CSS: small={small}, large={large}");
+}

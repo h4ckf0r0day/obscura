@@ -2,13 +2,17 @@
 
 Embeddable Rust API for the [Obscura](https://github.com/h4ckf0r0day/obscura)
 headless browser. Drive a real V8 + DOM browser (`Browser`, `Page`, `Element`,
-`CookieStore`) directly from Rust, with no separate process or CDP round-trips.
+`CookieStore`) directly from Rust, without CDP round-trips. Ordinary pages run
+in-process; the opt-in WebGL preview starts a sandboxed helper when used.
 
 ## Install
 
 This crate is not published to crates.io, so depend on it via git. Building it
 compiles Obscura from source, including its embedded V8 (`deno_core`), so the
 first build is large and slow.
+
+For the Linux-only WebGL 1 preview, enable the `native-webgl` feature and
+follow the [helper and runtime setup](../../docs/WebGL-preview.md).
 
 ```toml
 [dependencies]
@@ -40,4 +44,4 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-See `examples/basic.rs` for a runnable version (`cargo run --example basic`).
+See `examples/basic.rs` for a runnable version (`cargo run -p obscura --example basic --features stealth`).

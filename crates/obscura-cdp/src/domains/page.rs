@@ -19,6 +19,12 @@ pub(crate) fn child_frame_id(page_frame_id: &str, frame_id: u32) -> String {
     format!("{page_frame_id}-frame-{frame_id}")
 }
 
+pub(super) fn parse_child_frame_id(page_frame_id: &str, frame_id: &str) -> Option<u32> {
+    let child = frame_id.strip_prefix(page_frame_id)?.strip_prefix("-frame-")?;
+    if !matches!(child.as_bytes().first(), Some(b'1'..=b'9')) { return None; }
+    child.parse().ok()
+}
+
 fn is_localhost(url: &url::Url) -> bool {
     match url.host() {
         Some(url::Host::Domain(host)) => {
@@ -362,7 +368,7 @@ fn encode_screenshot(
                 image::codecs::png::PngEncoder::new_with_quality(
                     &mut output,
                     image::codecs::png::CompressionType::Fast,
-                    image::codecs::png::FilterType::NoFilter,
+                    image::codecs::png::FilterType::Up,
                 )
             } else {
                 image::codecs::png::PngEncoder::new(&mut output)
@@ -403,7 +409,7 @@ fn encode_screenshot(
 /// single-surface path stays faster for captures within the renderer's limits;
 /// this fallback exists for tall pages whose complete RGBA surface would exceed
 /// that bound. Each strip is independently validated by the renderer and only
-/// one decoded strip is live while the PNG encoder consumes its scanlines.
+/// one rasterized RGBA strip is live while the PNG encoder consumes its scanlines.
 #[cfg(feature = "render")]
 fn encode_long_full_page_png(
     page: &obscura_browser::Page,
@@ -465,7 +471,7 @@ fn encode_long_full_page_png(
     if max_native_rows == 0 || max_output_rows == 0 || native_bounded_output_rows == 0 {
         return Err("Page.captureScreenshot bitmap is too large".to_string());
     }
-    // Keep each decoded strip materially below the renderer's absolute limit.
+    // Keep each rasterized strip materially below the renderer's absolute limit.
     // This leaves headroom for the encoder's scanlines and compressed output.
     let target_output_rows = max_output_rows
         .min(native_bounded_output_rows)
@@ -478,7 +484,7 @@ fn encode_long_full_page_png(
     encoder.set_depth(png::BitDepth::Eight);
     if optimize_for_speed {
         encoder.set_compression(png::Compression::Fast);
-        encoder.set_filter(png::Filter::NoFilter);
+        encoder.set_filter(png::Filter::Up);
     }
     let mut writer = encoder
         .write_header()
@@ -515,14 +521,9 @@ fn encode_long_full_page_png(
                 output_width,
                 strip_height,
             );
-            let strip_png = page
-                .screenshot_region_with_animation_sample(region, animation_sample)
+            let strip = page
+                .screenshot_region_raster_with_animation_sample(region, animation_sample)
                 .map_err(capture_error_message)?;
-            let strip = image::load_from_memory_with_format(&strip_png, image::ImageFormat::Png)
-                .map_err(|error| {
-                    format!("Page.captureScreenshot could not decode a PNG strip: {error}")
-                })?
-                .to_rgba8();
             if strip.dimensions() != (output_width, strip_height) {
                 return Err(format!(
                     "Page.captureScreenshot PNG strip has dimensions {:?}, expected ({output_width}, {strip_height})",
@@ -554,14 +555,15 @@ fn encode_long_full_page_png(
 pub(crate) async fn prepare_capture_resources_if_requested(
     page: &mut obscura_browser::Page,
 ) {
-    let Some(deadline_ms) = std::env::var("OBSCURA_RENDER_RESOURCE_DEADLINE_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value != 0)
-    else {
-        return;
-    };
-    let _ = page.prepare_screenshot_resources(deadline_ms).await;
+    if let Some(deadline_ms) = capture_resource_deadline_ms() {
+        let _ = page.prepare_screenshot_resources(deadline_ms).await;
+    }
+}
+
+#[cfg(feature = "render")]
+pub(crate) fn capture_resource_deadline_ms() -> Option<u64> {
+    std::env::var("OBSCURA_RENDER_RESOURCE_DEADLINE_MS").ok()
+        .and_then(|value| value.parse::<u64>().ok()).filter(|value| *value != 0)
 }
 
 #[cfg(feature = "render")]
@@ -730,19 +732,26 @@ pub(crate) fn queue_screencast_frame(
     };
     let attached_session = Some(cdp_session_id.to_string());
     let (viewport, scroll, raster, activity_generation) = {
+        // An automatic capture must not activate a deferred document's realm.
         let page = ctx
-            .get_session_page_mut(&attached_session)
+            .get_session_page(&attached_session)
             .ok_or("No page for session")?;
         let animation_sample = page.live_animation_sample();
         let viewport = page.viewport;
-        let scroll = page.screenshot_scroll_offset();
+        let scroll = page.screenshot_scroll_offset_with_animation_sample(animation_sample);
         let (region, output) = screencast_capture_region(viewport, scroll, &state);
-        let raster = page
-            .screenshot_region_raster_with_animation_sample(
-                region,
-                animation_sample,
-            )
-            .map_err(capture_error_message)?;
+        let raster = if page.js.is_none() {
+            // Recovered HTML can be painted without activating its scripts.
+            // Keep the viewport allocation bound before the DOM-only fallback.
+            obscura_browser::validate_capture_region(obscura_browser::CaptureRegion::new(
+                0.0, 0.0, viewport.0, viewport.1, 1.0,
+            )).map_err(capture_error_message)?;
+            page.screenshot_raster_with_animation_sample(viewport, animation_sample)
+                .ok_or("Could not paint recovered document")?
+        } else {
+            page.screenshot_region_raster_with_animation_sample(region, animation_sample)
+                .map_err(capture_error_message)?
+        };
         let raster = if raster.dimensions() == output {
             raster
         } else {
@@ -801,7 +810,7 @@ pub(crate) async fn pump_screencast_frames(ctx: &mut CdpContext) {
         }
         let attached_session = Some(cdp_session_id.clone());
         let (activity_generation, css_animation_active) = {
-            let Some(page) = ctx.get_session_page_mut(&attached_session) else {
+            let Some(page) = ctx.get_session_page(&attached_session) else {
                 continue;
             };
             let Some(js) = page.js.as_ref() else {
@@ -859,19 +868,6 @@ pub(crate) fn schedule_screencast_frame(
     {
         state.autonomous_frame_pending = true;
     }
-}
-
-/// Whether a request reported after navigation may be paused for the client.
-/// Chrome only pauses requests that match the `Fetch.enable` URL patterns;
-/// omitted patterns mean every request.
-fn fetch_pause_matches(ctx: &CdpContext, url: &str) -> bool {
-    ctx.fetch_intercept.enabled
-        && (ctx.fetch_intercept.patterns.is_empty()
-            || ctx
-                .fetch_intercept
-                .patterns
-                .iter()
-                .any(|pattern| obscura_browser::url_matches_cdp_pattern(pattern, url)))
 }
 
 /// Emit the post-navigation event stream into `ctx.pending_events`. Shared
@@ -937,23 +933,6 @@ pub fn emit_navigation_events(
             session_id: es.clone(),
         });
         }
-        if !net_event.intercepted && fetch_pause_matches(ctx, &net_event.url) {
-            ctx.pending_events.push(CdpEvent {
-                method: "Fetch.requestPaused".into(),
-                params: json!({
-                    "requestId": rid,
-                    "request": {
-                        "url": net_event.url,
-                        "method": net_event.method,
-                        "headers": net_event.headers,
-                    },
-                    "frameId": frame_id,
-                    "resourceType": net_event.resource_type,
-                    "networkId": rid,
-                }),
-                session_id: es.clone(),
-            });
-        }
     }
 
     let contexts = ctx.commit_default_context(page_id, frame_id, page_url);
@@ -986,33 +965,6 @@ pub fn emit_navigation_events(
     phase1.push(CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "commit", "timestamp": ts}), session_id: es.clone() });
     ctx.pending_events.extend(phase1);
 
-    if ctx.fetch_intercept.enabled {
-        for (i, net_event) in network_events.iter().enumerate() {
-            if Some(i) == nav_idx
-                || net_event.intercepted
-                || !fetch_pause_matches(ctx, &net_event.url)
-            {
-                continue;
-            }
-            let rid = &nav_request_ids[i];
-            ctx.pending_events.push(CdpEvent {
-                method: "Fetch.requestPaused".into(),
-                params: json!({
-                    "requestId": rid,
-                    "request": {
-                        "url": net_event.url,
-                        "method": net_event.method,
-                        "headers": net_event.headers,
-                    },
-                    "frameId": frame_id,
-                    "resourceType": net_event.resource_type,
-                    "networkId": rid,
-                }),
-                session_id: es.clone(),
-            });
-        }
-    }
-
     for (i, net_event) in network_events.iter().enumerate() {
         let rid = &nav_request_ids[i];
         if Some(i) != nav_idx && !net_event.intercepted {
@@ -1023,8 +975,10 @@ pub fn emit_navigation_events(
             });
         }
         if let Some(error_text) = &net_event.error_text {
-            ctx.pending_events.push(network_loading_failed(net_event, rid, es.clone(), error_text));
-            continue;
+            if net_event.resource_type != "Document" || net_event.status == 0 {
+                ctx.pending_events.push(network_loading_failed(net_event, rid, es.clone(), error_text));
+                continue;
+            }
         }
         ctx.pending_events.push(CdpEvent {
             method: "Network.responseReceived".into(),
@@ -1032,11 +986,15 @@ pub fn emit_navigation_events(
                 && net_event.request_id.strip_prefix(page_id).is_some_and(|suffix| suffix.starts_with('.')) { rid.as_str() } else { loader_id }, "timestamp": net_event.timestamp, "type": net_event.resource_type, "response": {"url": net_event.url, "status": net_event.status, "statusText": "", "headers": &*net_event.response_headers, "mimeType": net_event.response_headers.get("content-type").cloned().unwrap_or_default()}, "frameId": frame_id}),
             session_id: es.clone(),
         });
-        ctx.pending_events.push(CdpEvent {
-            method: "Network.loadingFinished".into(),
-            params: json!({"requestId": rid, "timestamp": net_event.timestamp, "encodedDataLength": net_event.body_size}),
-            session_id: es.clone(),
-        });
+        if let Some(error_text) = &net_event.error_text {
+            ctx.pending_events.push(network_loading_failed(net_event, rid, es.clone(), error_text));
+        } else {
+            ctx.pending_events.push(CdpEvent {
+                method: "Network.loadingFinished".into(),
+                params: json!({"requestId": rid, "timestamp": net_event.timestamp, "encodedDataLength": net_event.body_size}),
+                session_id: es.clone(),
+            });
+        }
     }
 
     // A recorder can stop as soon as navigation completes. Give the new
@@ -1050,10 +1008,11 @@ pub fn emit_navigation_events(
         }
     }
     let failed = ctx.get_page(page_id).is_some_and(|page| page.lifecycle == obscura_browser::LifecycleState::Failed);
+    let loaded = ctx.get_page(page_id).is_some_and(|page| page.lifecycle.is_loaded());
     let mut lifecycle_timestamps = [Some(ts), None, None, None, None];
     if !failed {
         lifecycle_timestamps[1] = Some(ts);
-        lifecycle_timestamps[2] = Some(ts);
+        if loaded { lifecycle_timestamps[2] = Some(ts); }
     }
     let mut phase3 = if failed {
         Vec::new()
@@ -1068,28 +1027,33 @@ pub fn emit_navigation_events(
             params: json!({"timestamp": ts}),
             session_id: es.clone(),
         },
-        CdpEvent {
-            method: "Page.lifecycleEvent".into(),
-            params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "load", "timestamp": ts}),
-            session_id: es.clone(),
-        },
-        CdpEvent {
-            method: "Page.loadEventFired".into(),
-            params: json!({"timestamp": ts}),
-            session_id: es.clone(),
-        },
     ] };
-    if !phase3.is_empty() && (reached_network_idle || matches!(wait_until, WaitUntil::Load | WaitUntil::DomContentLoaded)) {
+    if loaded {
+        phase3.push(CdpEvent { method: "Page.lifecycleEvent".into(),
+            params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "load", "timestamp": ts}),
+            session_id: es.clone() });
+        phase3.push(CdpEvent { method: "Page.loadEventFired".into(),
+            params: json!({"timestamp": ts}), session_id: es.clone() });
+    }
+    if loaded && (reached_network_idle || matches!(wait_until, WaitUntil::Load | WaitUntil::DomContentLoaded)) {
         let idle_ts = timestamp();
         lifecycle_timestamps[3] = Some(idle_ts);
         lifecycle_timestamps[4] = Some(idle_ts);
+        phase3.push(CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "networkAlmostIdle", "timestamp": idle_ts}), session_id: es.clone() });
         phase3.push(CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "networkIdle", "timestamp": idle_ts}), session_id: es.clone() });
     }
-    phase3.push(CdpEvent {
-        method: "Page.frameStoppedLoading".into(),
-        params: json!({"frameId": frame_id}),
-        session_id: es,
-    });
+    if loaded || failed {
+        phase3.push(CdpEvent {
+            method: "Page.frameStoppedLoading".into(),
+            params: json!({"frameId": frame_id}),
+            session_id: es.clone(),
+        });
+    }
+    if !loaded && !failed {
+        ctx.pending_load_sessions.insert(page_id.to_string(), es);
+    } else {
+        ctx.pending_load_sessions.remove(page_id);
+    }
     ctx.pending_events.extend(phase3);
     ctx.lifecycle_timestamps.insert(page_id.to_string(), lifecycle_timestamps);
 
@@ -1117,6 +1081,35 @@ pub fn emit_navigation_events(
         }),
     ));
     fan_out_network_events(ctx, page_id, session_id, event_start);
+}
+
+pub(crate) fn emit_deferred_load_events(ctx: &mut CdpContext, page_id: &str) {
+    let Some(page) = ctx.get_page(page_id) else { return; };
+    if !page.lifecycle.is_loaded() { return; }
+    let frame_id = page.frame_id.clone();
+    let Some(session_id) = ctx.pending_load_sessions.remove(page_id) else { return; };
+    let Some(loader_id) = ctx.current_loader_ids.get(page_id).cloned() else { return; };
+    let Some(timestamps) = ctx.lifecycle_timestamps.get_mut(page_id) else { return; };
+    if timestamps[2].is_some() { return; }
+    let ts = timestamp();
+    timestamps[2] = Some(ts);
+    timestamps[3] = Some(ts);
+    timestamps[4] = Some(ts);
+    ctx.pending_events.extend([
+        CdpEvent { method: "Page.lifecycleEvent".into(),
+            params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "load", "timestamp": ts}),
+            session_id: session_id.clone() },
+        CdpEvent { method: "Page.loadEventFired".into(),
+            params: json!({"timestamp": ts}), session_id: session_id.clone() },
+        CdpEvent { method: "Page.lifecycleEvent".into(),
+            params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "networkAlmostIdle", "timestamp": ts}),
+            session_id: session_id.clone() },
+        CdpEvent { method: "Page.lifecycleEvent".into(),
+            params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "networkIdle", "timestamp": ts}),
+            session_id: session_id.clone() },
+        CdpEvent { method: "Page.frameStoppedLoading".into(),
+            params: json!({"frameId": frame_id}), session_id },
+    ]);
 }
 
 /// Additional sessions observing the same target. Fetch pauses and lifecycle
@@ -1285,9 +1278,9 @@ pub(crate) fn emit_navigation_failure(
     fan_out_network_events(ctx, page_id, session_id, start);
 }
 
-pub(crate) fn emit_aborted_navigation(
+pub(crate) fn emit_uncommitted_navigation_failure(
     ctx: &mut CdpContext, session_id: &Option<String>, frame_id: &str,
-    loader_id: &str, url: &str, method: &str, page_id: &str, request_started: bool,
+    loader_id: &str, url: &str, method: &str, page_id: &str, request_started: bool, error_text: &str,
 ) {
     let start = ctx.pending_events.len();
     let ts = timestamp();
@@ -1302,7 +1295,7 @@ pub(crate) fn emit_aborted_navigation(
     ctx.pending_events.push(CdpEvent {
         method: "Network.loadingFailed".into(), session_id: session_id.clone(),
         params: json!({"requestId": loader_id, "timestamp": ts, "type": "Document",
-            "errorText": "net::ERR_ABORTED", "canceled": true}),
+            "errorText": error_text, "canceled": error_text == "net::ERR_ABORTED"}),
     });
     ctx.pending_events.push(CdpEvent {
         method: "Page.frameStoppedLoading".into(), session_id: session_id.clone(),
@@ -1347,6 +1340,15 @@ pub fn parse_wait_until(params: &Value) -> WaitUntil {
         .unwrap_or(WaitUntil::DomContentLoaded)
 }
 
+pub(crate) fn navigation_error_message(message: String, blocked: bool) -> String {
+    if blocked {
+        if let Some(hint) = obscura_net::private_network_error_hint(&message) {
+            return format!("{message} {hint}");
+        }
+    }
+    message
+}
+
 async fn do_navigate(
     url: &str,
     params: &Value,
@@ -1374,12 +1376,13 @@ async fn do_navigate(
     let preload_page = ctx.get_session_page(session_id).ok_or("No page for session")?.id.clone();
     let preload_scripts = ctx.preload_sources_for_page(&preload_page);
 
-    let (frame_id, loader_id, network_events, page_url, page_id, reached_network_idle) = {
+    let (frame_id, loader_id, network_events, page_url, page_id, reached_network_idle, result, committed) = {
         let page = ctx
             .get_session_page_mut(session_id)
             .ok_or("No page for session")?;
         let frame_id = page.frame_id.clone();
         let loader_id = format!("loader-{}", uuid::Uuid::new_v4());
+        let previous_document = page.with_dom(|dom| dom.form_cache_generation_handle());
 
         // Preloads (addBinding shims, addScriptToEvaluateOnNewDocument sources)
         // must run BEFORE the page's own scripts (CDP contract). Hand them to
@@ -1391,15 +1394,17 @@ async fn do_navigate(
             .and_then(|v| v.as_str())
             .unwrap_or("GET");
         let nav_body = params.get("__body").and_then(|v| v.as_str()).unwrap_or("");
-        if nav_method == "POST" && !nav_body.is_empty() {
+        let result = if nav_method == "POST" && !nav_body.is_empty() {
             page.navigate_with_wait_post(url, wait_until, nav_method, nav_body)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| navigation_error_message(e.to_string(), page.navigation_was_blocked()))
         } else {
             page.navigate_with_wait(url, wait_until)
                 .await
-                .map_err(|e| e.to_string())?;
-        }
+                .map_err(|e| navigation_error_message(e.to_string(), page.navigation_was_blocked()))
+        };
+        let committed = page.with_dom(|dom| previous_document.as_ref().is_none_or(|previous|
+            !std::sync::Arc::ptr_eq(previous, &dom.form_cache_generation_handle()))).unwrap_or(false);
 
         let reached_network_idle = page.lifecycle.is_network_idle();
         // Fold in script-initiated requests (fetch/XHR/dynamic resource) so they
@@ -1415,8 +1420,20 @@ async fn do_navigate(
             page_url,
             page_id,
             reached_network_idle,
+            result,
+            committed,
         )
     };
+
+    if result.is_err() && !committed {
+        let error = result.as_ref().unwrap_err();
+        let error = error.strip_prefix("Network error: ").unwrap_or(error);
+        let error_text = if error.starts_with("net::ERR_") { error } else { "net::ERR_FAILED" };
+        let method = params.get("__method").and_then(Value::as_str).unwrap_or("GET");
+        emit_uncommitted_navigation_failure(ctx, session_id, &frame_id, &loader_id, url, method,
+            &page_id, false, error_text);
+        return Err(result.unwrap_err());
+    }
 
     emit_navigation_events(
         ctx,
@@ -1429,6 +1446,8 @@ async fn do_navigate(
         wait_until,
         reached_network_idle,
     );
+
+    result?;
 
     Ok(json!({
         "frameId": frame_id,
@@ -1478,6 +1497,7 @@ pub async fn handle(
                     CdpEvent { method: "Page.domContentEventFired".into(), params: json!({"timestamp": ts}), session_id: es.clone() },
                     CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "load", "timestamp": ts}), session_id: es.clone() },
                     CdpEvent { method: "Page.loadEventFired".into(), params: json!({"timestamp": ts}), session_id: es.clone() },
+                    CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "networkAlmostIdle", "timestamp": ts}), session_id: es.clone() },
                     CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "networkIdle", "timestamp": ts}), session_id: es.clone() },
                     CdpEvent { method: "Page.frameStoppedLoading".into(), params: json!({"frameId": frame_id, "timestamp": ts}), session_id: es },
                 ];
@@ -1963,13 +1983,15 @@ pub async fn handle(
                 let page = ctx
                     .get_session_page_mut(session_id)
                     .ok_or("No page for session")?;
-                prepare_capture_resources_if_requested(page).await;
-                let animation_sample = page.live_animation_sample();
                 let viewport = page.viewport;
                 let device_scale_factor = f64::from(page.device_scale_factor);
-                let trusted_scroll = page.screenshot_scroll_offset();
-                let scroll = (f64::from(trusted_scroll.0), f64::from(trusted_scroll.1));
-                let full_page_size = if options.capture_beyond_viewport && options.clip.is_none() {
+                let clip_region = options
+                    .clip
+                    .map(|clip| chromium_clip_region(clip, device_scale_factor))
+                    .transpose()?;
+                prepare_capture_resources_if_requested(page).await;
+                let animation_sample = page.live_animation_sample();
+                let full_page_size = if options.capture_beyond_viewport && clip_region.is_none() {
                     let content_size = page
                         .prepared_content_size_with_animation_sample(animation_sample)
                         .ok_or_else(|| {
@@ -1982,9 +2004,16 @@ pub async fn handle(
                 } else {
                     None
                 };
+                let scroll = if clip_region.is_none() && full_page_size.is_none() {
+                    let trusted_scroll =
+                        page.screenshot_scroll_offset_with_animation_sample(animation_sample);
+                    (f64::from(trusted_scroll.0), f64::from(trusted_scroll.1))
+                } else {
+                    (0.0, 0.0)
+                };
 
-                let region = if let Some(clip) = options.clip {
-                    Some(chromium_clip_region(clip, device_scale_factor)?)
+                let region = if let Some(region) = clip_region {
+                    Some(region)
                 } else if let Some(content_size) = full_page_size {
                     Some(obscura_browser::CaptureRegion::new(
                         0.0,
@@ -2005,17 +2034,31 @@ pub async fn handle(
                     None
                 };
 
-                let (png, png_is_final_encoding) = match region {
-                    Some(region) => match page
-                        .screenshot_region_with_animation_sample(region, animation_sample)
-                    {
-                        Ok(png) => (png, false),
-                        Err(obscura_browser::CaptureError::AllocationLimitExceeded)
-                            if options.format == ScreenshotFormat::Png
-                                && options.clip.is_none()
-                                && options.capture_beyond_viewport =>
-                        {
-                            (
+                // Keep the default PNG path byte-for-byte compatible with the
+                // renderer's native PNG encoder, and paint directly to straight
+                // RGBA when encoding JPEG, WebP, or optimizeForSpeed PNG so we
+                // skip an intermediate PNG encode and decode round-trip.
+                let use_native_png =
+                    options.format == ScreenshotFormat::Png && !options.optimize_for_speed;
+                let encoded = match region {
+                    Some(region) => {
+                        let capture = if use_native_png {
+                            page.screenshot_region_with_animation_sample(region, animation_sample)
+                                .map(Ok)
+                        } else {
+                            page.screenshot_region_raster_with_animation_sample(
+                                region,
+                                animation_sample,
+                            )
+                            .map(|raster| encode_screenshot(&raster, options))
+                        };
+                        match capture {
+                            Ok(encoded) => encoded?,
+                            Err(obscura_browser::CaptureError::AllocationLimitExceeded)
+                                if options.format == ScreenshotFormat::Png
+                                    && options.clip.is_none()
+                                    && options.capture_beyond_viewport =>
+                            {
                                 encode_long_full_page_png(
                                     page,
                                     full_page_size
@@ -2023,12 +2066,11 @@ pub async fn handle(
                                     page.device_scale_factor,
                                     animation_sample,
                                     options.optimize_for_speed,
-                                )?,
-                                true,
-                            )
+                                )?
+                            }
+                            Err(error) => return Err(capture_error_message(error)),
                         }
-                        Err(error) => return Err(capture_error_message(error)),
-                    },
+                    }
                     None => {
                         obscura_browser::validate_capture_region(
                             obscura_browser::CaptureRegion::new(
@@ -2040,27 +2082,20 @@ pub async fn handle(
                             ),
                         )
                         .map_err(capture_error_message)?;
-                        (page.screenshot_with_animation_sample(viewport, animation_sample)
-                            .ok_or_else(|| {
-                                "Page.captureScreenshot failed: the page has no DOM to render"
-                                    .to_string()
-                            })?, false)
+                        let missing_dom = || {
+                            "Page.captureScreenshot failed: the page has no DOM to render"
+                                .to_string()
+                        };
+                        if use_native_png {
+                            page.screenshot_with_animation_sample(viewport, animation_sample)
+                                .ok_or_else(missing_dom)?
+                        } else {
+                            let raster = page
+                                .screenshot_raster_with_animation_sample(viewport, animation_sample)
+                                .ok_or_else(missing_dom)?;
+                            encode_screenshot(&raster, options)?
+                        }
                     }
-                };
-
-                // Keep the common path allocation-free and byte-for-byte
-                // compatible with the renderer's native PNG encoder.
-                let encoded = if options.format == ScreenshotFormat::Png
-                    && (!options.optimize_for_speed || png_is_final_encoding)
-                {
-                    png
-                } else {
-                    let source = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
-                        .map_err(|error| {
-                            format!("Page.captureScreenshot could not decode renderer PNG: {error}")
-                        })?
-                        .to_rgba8();
-                    encode_screenshot(&source, options)?
                 };
 
                 use base64::Engine as _;
@@ -2605,7 +2640,7 @@ mod tests {
     }
 
     #[test]
-    fn post_navigation_fetch_pauses_follow_enable_patterns() {
+    fn completed_requests_never_emit_post_navigation_fetch_pauses() {
         let page_url = "https://example.test/";
         let events = [
             (page_url, "Document"),
@@ -2628,15 +2663,12 @@ mod tests {
             timestamp: 1.0,
         })
         .collect::<Vec<_>>();
-        for (patterns, expected) in [
-            (vec!["*never-matches*"], vec![]),
-            (vec!["*/value/*"], vec!["https://example.test/value/1"]),
-            (vec!["*/value/?"], vec!["https://example.test/value/1"]),
-            (vec![r"*/value/\?"], vec![]),
-            (
-                vec!["*"],
-                vec![page_url, "https://example.test/image.png", "https://example.test/value/1"],
-            ),
+        for patterns in [
+            vec!["*never-matches*"],
+            vec!["*/value/*"],
+            vec!["*/value/?"],
+            vec![r"*/value/\?"],
+            vec!["*"],
         ] {
             let mut ctx = CdpContext::new();
             let page_id = ctx.create_page();
@@ -2654,7 +2686,7 @@ mod tests {
                 .filter(|event| event.method == "Fetch.requestPaused")
                 .map(|event| event.params["request"]["url"].as_str().unwrap().to_owned())
                 .collect::<Vec<_>>();
-            assert_eq!(paused, expected, "patterns {patterns:?}");
+            assert!(paused.is_empty(), "completed requests cannot be paused: {patterns:?}");
             // Network reporting is independent of interception patterns.
             for method in ["Network.requestWillBeSent", "Network.responseReceived", "Network.loadingFinished"] {
                 assert_eq!(
@@ -2698,7 +2730,7 @@ mod tests {
     }
 
     #[test]
-    fn intercepted_document_is_paused_before_frame_commit() {
+    fn completed_document_is_not_falsely_paused_before_frame_commit() {
         let mut ctx = CdpContext::new();
         let page_id = ctx.create_page();
         let session_id = Some(format!("{page_id}-session"));
@@ -2737,15 +2769,8 @@ mod tests {
             .iter()
             .map(|event| event.method.as_str())
             .collect::<Vec<_>>();
-        let paused = methods
-            .iter()
-            .position(|method| *method == "Fetch.requestPaused")
-            .unwrap();
-        let committed = methods
-            .iter()
-            .position(|method| *method == "Page.frameNavigated")
-            .unwrap();
-        assert!(paused < committed, "document pause must precede frame commit: {methods:?}");
+        assert!(!methods.contains(&"Fetch.requestPaused"));
+        assert!(methods.contains(&"Page.frameNavigated"));
     }
 
     #[tokio::test]

@@ -33,7 +33,7 @@ fn insert_text_js(text: &str, ime_commit: bool) -> String {
             var commitStart = {ime_commit} ? t.selectionStart : null;\
             if ({ime_commit} && commitStart == null) commitStart = (t.value || '').length;\
             var before = globalThis.__obscura_markTrusted(new InputEvent('beforeinput', {{bubbles:true,composed:true,cancelable:true,data:ins,inputType:'insertText'}}));\
-            if (!t.dispatchEvent(before)) return;\
+            if (!globalThis.__obscura_dispatchDomEvent(t, before)) return;\
             if (t.hasAttribute('readonly') || globalThis.__obscura_isDisabled(t)) return;\
             var v = t.value || '';\
             var s = t.selectionStart, e = t.selectionEnd;\
@@ -47,7 +47,7 @@ fn insert_text_js(text: &str, ime_commit: bool) -> String {
                 var caret = Math.max(0, Math.min((commitStart == null ? lo : commitStart) + ins.length, t.value.length));\
                 t.setSelectionRange(caret, caret);\
             }}\
-            t.dispatchEvent(globalThis.__obscura_markTrusted(new InputEvent('input', {{bubbles:true,composed:true,data:ins,inputType:'insertText'}})));\
+            globalThis.__obscura_dispatchDomEvent(t, globalThis.__obscura_markTrusted(new InputEvent('input', {{bubbles:true,composed:true,data:ins,inputType:'insertText'}})));\
         }})()",
         text = literal,
     )
@@ -86,7 +86,7 @@ const BACKSPACE_JS: &str = "(function() {\
             t.setSelectionRange(s - d, s - d);\
         }\
     }\
-    t.dispatchEvent(globalThis.__obscura_markTrusted(new Event('input', {bubbles:true})));\
+    globalThis.__obscura_dispatchDomEvent(t, globalThis.__obscura_markTrusted(new Event('input', {bubbles:true})));\
 })()";
 
 const DELETE_JS: &str = "(function() {\
@@ -103,7 +103,7 @@ const DELETE_JS: &str = "(function() {\
     if (lo === hi) return;\
     globalThis.__obscura_setFieldValue(t, 'value', v.slice(0, lo) + v.slice(hi));\
     t.setSelectionRange(lo, lo);\
-    t.dispatchEvent(globalThis.__obscura_markTrusted(new Event('input', {bubbles:true})));\
+    globalThis.__obscura_dispatchDomEvent(t, globalThis.__obscura_markTrusted(new Event('input', {bubbles:true})));\
 })()";
 
 fn mouse_button_code(button: &str) -> u8 {
@@ -143,9 +143,31 @@ pub async fn handle(
     ctx: &mut CdpContext,
     session_id: &Option<String>,
 ) -> Result<Value, String> {
+    handle_with_hit_source(method, params, ctx, session_id, false).await
+}
+
+pub async fn handle_with_native_hit(
+    method: &str,
+    params: &Value,
+    ctx: &mut CdpContext,
+    session_id: &Option<String>,
+) -> Result<Value, String> {
+    handle_with_hit_source(method, params, ctx, session_id, true).await
+}
+
+async fn handle_with_hit_source(
+    method: &str,
+    params: &Value,
+    ctx: &mut CdpContext,
+    session_id: &Option<String>,
+    native_hit: bool,
+) -> Result<Value, String> {
     match method {
         "dispatchMouseEvent" => {
             let event_type = params.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if !matches!(event_type, "mouseMoved" | "mousePressed" | "mouseReleased" | "mouseWheel") {
+                return Ok(json!({}));
+            }
             let x = params.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let y = params.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let button = params.get("button").and_then(|v| v.as_str()).unwrap_or("left");
@@ -158,47 +180,103 @@ pub async fn handle(
             let modifiers = params.get("modifiers").and_then(|v| v.as_u64()).unwrap_or(0);
             let (alt_key, ctrl_key, meta_key, shift_key) = modifier_flags(modifiers);
 
+            // A release in another document consumes the original press.
+            let previous_press = if matches!(event_type, "mousePressed" | "mouseReleased") {
+                let Some(page) = ctx.get_session_page(session_id) else { return Ok(json!({})) };
+                let id = page.id.clone();
+                ctx.pressed_mouse_frames.remove(&id)
+            } else { None };
+            let previous_hover = if event_type == "mouseMoved" && !ctx.hovered_mouse_frames.is_empty() {
+                let Some(page) = ctx.get_session_page(session_id) else { return Ok(json!({})) };
+                let id = page.id.clone();
+                ctx.hovered_mouse_frames.remove(&id)
+            } else { None };
+            let Some(page) = ctx.get_session_page_mut(session_id) else { return Ok(json!({})) };
+            #[cfg(feature = "render")]
+            let mut ancestors = Vec::new();
+            #[cfg(not(feature = "render"))]
+            let ancestors: Vec<(u32, f64, f64, obscura_dom::NodeId)> = Vec::new();
+            #[cfg(feature = "render")]
+            let hit = if page.frames.is_empty() { None }
+                else { page.js.as_mut().map(|js|
+                    js.frame_mouse_target(x, y, (event_type == "mouseMoved").then_some(&mut ancestors))) };
+            #[cfg(not(feature = "render"))]
+            let hit: Option<(u32, f64, f64, Option<obscura_dom::NodeId>)> = None;
+            let (frame, x, y, node) = hit.unwrap_or((0, x, y, None));
+            let native_hit = native_hit && event_type != "mouseWheel";
+            let target = match (hit, frame, native_hit) {
+                (None, _, true) => format!("globalThis.__obscura_deepElementFromPoint({x},{y})"),
+                (None, _, false) => format!("globalThis.__obscura_inputElementFromPoint({x},{y})"),
+                (Some(_), 0, false) => {
+                    let id = node.map_or_else(|| "null".into(), |id| id.raw().to_string());
+                    format!("globalThis.__obscura_inputElementFromPoint({x},{y},{id})")
+                }
+                (Some(_), _, _) => node.map_or_else(|| "null".into(), |id|
+                    format!("globalThis.__obscura_wrapNode({})", id.raw())),
+            };
+            let js = page.js.as_mut().ok_or("No JS runtime")?;
+            if let Some(previous) = previous_press.filter(|previous| *previous != frame) {
+                if previous == 0 || js.frame_is_active(previous) {
+                    js.dispatch_mouse_script(previous, "globalThis.__obscura_mouse_down = null;")?;
+                }
+            }
+
             if event_type == "mouseMoved" {
-                if let Some(page) = ctx.get_session_page_mut(session_id) {
-                    let code = format!(
+                let movement = |target: &str, x: f64, y: f64, through: bool| {
+                    format!(
                         "(function() {{\
-                            var target = (document.elementFromPoint && document.elementFromPoint({x},{y})) || document.body;\
+                            var target = {target} || document.body;\
                             if (!target) return;\
                             var old = globalThis.__obscura_hover_target || null;\
                             globalThis.__obscura_hover_target = target;\
-                            globalThis.__obscura_setHovered(target);\
+                            globalThis.__obscura_setHovered({through} ? null : target);\
                             var init = {{bubbles:true,cancelable:true,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:{buttons},detail:0,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}};\
                             if (old !== target) {{\
-                                if (old) old.dispatchEvent(globalThis.__obscura_markTrusted(new MouseEvent('mouseout', Object.assign({{}}, init, {{relatedTarget:target}}))));\
-                                target.dispatchEvent(globalThis.__obscura_markTrusted(new MouseEvent('mouseover', Object.assign({{}}, init, {{relatedTarget:old}}))));\
-                                target.dispatchEvent(globalThis.__obscura_markTrusted(new MouseEvent('mouseenter', Object.assign({{}}, init, {{bubbles:false,relatedTarget:old}}))));\
+                                if (old) globalThis.__obscura_dispatchDomEvent(old, globalThis.__obscura_markTrusted(new MouseEvent('mouseout', Object.assign({{}}, init, {{relatedTarget:target}}))));\
+                                globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mouseover', Object.assign({{}}, init, {{relatedTarget:old}}))));\
+                                globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mouseenter', Object.assign({{}}, init, {{bubbles:false,relatedTarget:old}}))));\
                             }}\
-                            target.dispatchEvent(globalThis.__obscura_markTrusted(new MouseEvent('mousemove', init)));\
-                        }})()",
-                        x = x,
-                        y = y,
-                        button_code = button_code,
-                        buttons = buttons,
-                        alt_key = alt_key,
-                        ctrl_key = ctrl_key,
-                        meta_key = meta_key,
-                        shift_key = shift_key,
-                    );
-                    page.evaluate(&code);
+                            if (!{through}) globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mousemove', init)));\
+                        }})()"
+                    )
+                };
+                let previous = previous_hover.as_deref().unwrap_or_default();
+                for &old in previous.iter().rev() {
+                    if old != frame && !ancestors.iter().any(|(id, ..)| *id == old)
+                        && js.frame_is_active(old)
+                    {
+                        js.dispatch_mouse_script(old, "globalThis.__obscura_hover_target = null; globalThis.__obscura_setHovered(null);")?;
+                    }
                 }
-            } else if event_type == "mousePressed" {
-                if let Some(page) = ctx.get_session_page_mut(session_id) {
-                    let code = format!(
+                // The owner gets boundary events, not the child's mousemove.
+                for (index, &(parent, x, y, owner)) in ancestors.iter().enumerate() {
+                    let child = ancestors.get(index + 1).map_or(frame, |(id, ..)| *id);
+                    if previous.get(index) == Some(&child) { continue; }
+                    let owner = format!("globalThis.__obscura_wrapNode({})", owner.raw());
+                    js.dispatch_mouse_script(parent, &movement(&owner, x, y, true))?;
+                }
+                js.dispatch_mouse_script(frame, &movement(&target, x, y, false))?;
+                if frame != 0 {
+                    let path = ancestors.into_iter().map(|(id, ..)| id)
+                        .filter(|id| *id != 0).chain(std::iter::once(frame)).collect();
+                    let id = page.id.clone();
+                    ctx.hovered_mouse_frames.insert(id, path);
+                }
+                return Ok(json!({}));
+            }
+
+            let code = if event_type == "mousePressed" {
+                    format!(
                         "(function() {{\
-                            var target = (document.elementFromPoint && document.elementFromPoint({x},{y})) || globalThis.__obscura_click_target || document.activeElement || document.body;\
+                            var target = {target} || globalThis.__obscura_click_target || document.activeElement || document.body;\
                             if (!target) return;\
                             globalThis.__obscura_click_target = target;\
                             globalThis.__obscura_mouse_down = {{target:target,button:{button_code},clickCount:{click_count}}};\
                             var previousTarget = globalThis.__obscura_mouse_over_target || null;\
                             if (previousTarget !== target) {{\
                                 function ancestry(node) {{ var path=[]; while (node) {{ path.push(node); node=node.parentNode || null; }} return path; }}\
-                                function pointerEvent(node,type,bubbles,related) {{ node.dispatchEvent(globalThis.__obscura_markTrusted(new PointerEvent(type, {{bubbles:bubbles,cancelable:bubbles,composed:bubbles,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:{buttons},detail:0,pointerId:1,pointerType:'mouse',isPrimary:true,pressure:{pointer_pressure},relatedTarget:related,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}))); }}\
-                                function mouseEvent(node,type,bubbles,related) {{ node.dispatchEvent(globalThis.__obscura_markTrusted(new MouseEvent(type, {{bubbles:bubbles,cancelable:bubbles,composed:bubbles,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:{buttons},detail:0,relatedTarget:related,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}))); }}\
+                                function pointerEvent(node,type,bubbles,related) {{ globalThis.__obscura_dispatchDomEvent(node, globalThis.__obscura_markTrusted(new PointerEvent(type, {{bubbles:bubbles,cancelable:bubbles,composed:bubbles,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:{buttons},detail:0,pointerId:1,pointerType:'mouse',isPrimary:true,pressure:{pointer_pressure},relatedTarget:related,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}))); }}\
+                                function mouseEvent(node,type,bubbles,related) {{ globalThis.__obscura_dispatchDomEvent(node, globalThis.__obscura_markTrusted(new MouseEvent(type, {{bubbles:bubbles,cancelable:bubbles,composed:bubbles,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:{buttons},detail:0,relatedTarget:related,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}))); }}\
                                 var oldPath = previousTarget && previousTarget.isConnected ? ancestry(previousTarget) : [];\
                                 var newPath = ancestry(target);\
                                 var common = newPath.find(function(node) {{ return oldPath.includes(node); }}) || null;\
@@ -216,9 +294,9 @@ pub async fn handle(
                             }}\
                             var focusTarget = target.closest && target.closest('input,select,textarea,button,a[href],[tabindex],[contenteditable]');\
                             var pointer = globalThis.__obscura_markTrusted(new PointerEvent('pointerdown', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:{buttons},detail:0,pointerId:1,pointerType:'mouse',isPrimary:true,pressure:{pointer_pressure},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                            target.dispatchEvent(pointer);\
+                            globalThis.__obscura_dispatchDomEvent(target, pointer);\
                             var evt = globalThis.__obscura_markTrusted(new MouseEvent('mousedown', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:{buttons},detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                            target.dispatchEvent(evt);\
+                            globalThis.__obscura_dispatchDomEvent(target, evt);\
                             if (!evt.defaultPrevented) {{\
                                 var focusTarget = globalThis.__obscura_interactiveHost(target) || (target.closest && target.closest('[tabindex]'));\
                                 if (focusTarget && !globalThis.__obscura_isDisabled(focusTarget)) focusTarget.focus();\
@@ -235,22 +313,20 @@ pub async fn handle(
                         meta_key = meta_key,
                         shift_key = shift_key,
                         pointer_pressure = if buttons == 0 { 0.0 } else { 0.5 },
-                    );
-                    page.evaluate(&code);
-                }
+                    )
             } else if event_type == "mouseReleased" {
-                let moved_frame = if let Some(page) = ctx.get_session_page_mut(session_id) {
-                    let code = format!(
+                let matched_press = previous_press == Some(frame);
+                    format!(
                         "(function() {{\
-                            var target = (document.elementFromPoint && document.elementFromPoint({x},{y})) || globalThis.__obscura_click_target || document.activeElement || document.body;\
+                            var target = {target} || globalThis.__obscura_click_target || document.activeElement || document.body;\
                             if (!target) return;\
                             var down = globalThis.__obscura_mouse_down;\
                             globalThis.__obscura_mouse_down = null;\
                             var pointer = globalThis.__obscura_markTrusted(new PointerEvent('pointerup', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:0,detail:0,pointerId:1,pointerType:'mouse',isPrimary:true,pressure:0,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                            target.dispatchEvent(pointer);\
+                            globalThis.__obscura_dispatchDomEvent(target, pointer);\
                             var evt = globalThis.__obscura_markTrusted(new MouseEvent('mouseup', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:0,detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                            target.dispatchEvent(evt);\
-                            if (!down || down.button !== {button_code} || {button_code} !== 0) return;\
+                            globalThis.__obscura_dispatchDomEvent(target, evt);\
+                            if (!{matched_press} || !down || down.button !== {button_code} || {button_code} !== 0) return;\
                             var clickTarget = down.target;\
                             while (clickTarget && clickTarget !== target && !(clickTarget.contains && clickTarget.contains(target))) {{\
                                 clickTarget = clickTarget.parentElement;\
@@ -281,7 +357,7 @@ pub async fn handle(
                                 globalThis.__obscura_setInputIndeterminate(clickTarget, false);\
                             }}\
                             var click = globalThis.__obscura_markTrusted(new MouseEvent('click', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:0,buttons:0,detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                            var cancelled = !clickTarget.dispatchEvent(click);\
+                            var cancelled = !globalThis.__obscura_dispatchDomEvent(clickTarget, click);\
                             if (cancelled) {{\
                                 if (radioStates) {{\
                                     for (var rr = 0; rr < radioStates.length; rr++) globalThis.__obscura_setInputChecked(radioStates[rr][0], radioStates[rr][1]);\
@@ -290,11 +366,11 @@ pub async fn handle(
                             }}\
                             if ({click_count} === 2) {{\
                                 var doubleClick = globalThis.__obscura_markTrusted(new MouseEvent('dblclick', {{bubbles:true,cancelable:true,view:globalThis,clientX:{x},clientY:{y},button:0,buttons:0,detail:2,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                                clickTarget.dispatchEvent(doubleClick);\
+                                globalThis.__obscura_dispatchDomEvent(clickTarget, doubleClick);\
                             }}\
                             if (checkable && globalThis.__obscura_inputChecked(clickTarget) !== oldChecked) {{\
-                                try {{ clickTarget.dispatchEvent(globalThis.__obscura_markTrusted(new Event('input', {{bubbles:true}}))); }} catch(e) {{}}\
-                                try {{ clickTarget.dispatchEvent(globalThis.__obscura_markTrusted(new Event('change', {{bubbles:true}}))); }} catch(e) {{}}\
+                                try {{ globalThis.__obscura_dispatchDomEvent(clickTarget, globalThis.__obscura_markTrusted(new Event('input', {{bubbles:true}}))); }} catch(e) {{}}\
+                                try {{ globalThis.__obscura_dispatchDomEvent(clickTarget, globalThis.__obscura_markTrusted(new Event('change', {{bubbles:true}}))); }} catch(e) {{}}\
                                 return;\
                             }}\
                             var labelHost = tag === 'LABEL' ? clickTarget : (clickTarget.closest ? clickTarget.closest('label') : null);\
@@ -334,31 +410,16 @@ pub async fn handle(
                         ctrl_key = ctrl_key,
                         meta_key = meta_key,
                         shift_key = shift_key,
-                    );
-                    page.evaluate(&code);
-                    // Document navigation runs after the input acknowledgement.
-                    // Same-document routing still needs a frame notification.
-                    if !page.has_pending_navigation() && page.sync_virtual_url() {
-                        Some((page.frame_id.clone(), page.url_string()))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some((frame_id, url)) = moved_frame {
-                    crate::domains::page::emit_same_document_navigation(ctx, session_id, &frame_id, &url);
-                }
-            } else if event_type == "mouseWheel" {
+                    )
+            } else {
                 let delta_x = params.get("deltaX").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let delta_y = params.get("deltaY").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                if let Some(page) = ctx.get_session_page_mut(session_id) {
-                    let code = format!(
+                    format!(
                         "(function() {{\
-                            var target = (document.elementFromPoint && document.elementFromPoint({x},{y})) || document.body || document.documentElement;\
+                            var target = {target} || document.body || document.documentElement;\
                             if (!target) return;\
                             var wheel = globalThis.__obscura_markTrusted(new WheelEvent('wheel', {{bubbles:true,cancelable:true,view:globalThis,clientX:{x},clientY:{y},deltaX:{delta_x},deltaY:{delta_y},deltaMode:0,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                            if (!target.dispatchEvent(wheel)) return;\
+                            if (!globalThis.__obscura_dispatchDomEvent(target, wheel)) return;\
                             var dx = {delta_x}, dy = {delta_y};\
                             var root = document.scrollingElement || document.documentElement || document.body;\
                             var scrollTarget = null;\
@@ -395,8 +456,18 @@ pub async fn handle(
                         ctrl_key = ctrl_key,
                         meta_key = meta_key,
                         shift_key = shift_key,
-                    );
-                    page.evaluate(&code);
+                    )
+            };
+            js.dispatch_mouse_script(frame, &code)?;
+            if event_type == "mousePressed" {
+                let id = page.id.clone();
+                ctx.pressed_mouse_frames.insert(id, frame);
+            } else if event_type == "mouseReleased" {
+                // Document navigation runs after the input acknowledgement.
+                // Same-document routing still needs a frame notification.
+                if !page.has_pending_navigation() && page.sync_virtual_url() {
+                    let (frame_id, url) = (page.frame_id.clone(), page.url_string());
+                    crate::domains::page::emit_same_document_navigation(ctx, session_id, &frame_id, &url);
                 }
             }
 
@@ -432,7 +503,7 @@ pub async fn handle(
                             "(function() {{\
                                 var target = document.activeElement || document.body;\
                                 var evt = globalThis.__obscura_markTrusted(new KeyboardEvent('keydown', {{bubbles:true,cancelable:true,key:{key},code:{code},keyCode:{virtual_key_code},which:{virtual_key_code},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                                return target.dispatchEvent(evt);\
+                                return globalThis.__obscura_dispatchDomEvent(target, evt);\
                             }})()",
                             // Escape backslash BEFORE single-quote (as the text
                             // path below does) so a key like "\" — Chrome's
@@ -458,7 +529,7 @@ pub async fn handle(
                             let js = "(function() {\
                                 var target = document.activeElement;\
                                 if (!target) return;\
-                                target.dispatchEvent(globalThis.__obscura_markTrusted(new KeyboardEvent('keypress', {bubbles:true,key:'Enter',code:'Enter',keyCode:$VK,which:$VK,charCode:$VK,$MODIFIERS})));\
+                                globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new KeyboardEvent('keypress', {bubbles:true,key:'Enter',code:'Enter',keyCode:$VK,which:$VK,charCode:$VK,$MODIFIERS})));\
                                 if (target.localName === 'textarea') {\
                                     if (target.hasAttribute('readonly')) return;\
                                     var value = target.value || '';\
@@ -468,7 +539,7 @@ pub async fn handle(
                                     var lower = Math.min(start, end), upper = Math.max(start, end);\
                                     globalThis.__obscura_setFieldValue(target, 'value', value.slice(0, lower) + '\\n' + value.slice(upper));\
                                     target.setSelectionRange(lower + 1, lower + 1);\
-                                    target.dispatchEvent(globalThis.__obscura_markTrusted(new Event('input', {bubbles:true})));\
+                                    globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new Event('input', {bubbles:true})));\
                                 } else {\
                                     var form = target.form;\
                                     if (form) {{ try {{ if (typeof form.requestSubmit === 'function') {{ form.requestSubmit(); }} else {{ form.submit(); }} }} catch(e) {{}} }}\
@@ -491,7 +562,7 @@ pub async fn handle(
                             "(function() {{\
                                 var target = document.activeElement || document.body;\
                                 var evt = globalThis.__obscura_markTrusted(new KeyboardEvent('keyup', {{bubbles:true,key:{key},code:{code},keyCode:{virtual_key_code},which:{virtual_key_code},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                                target.dispatchEvent(evt);\
+                                globalThis.__obscura_dispatchDomEvent(target, evt);\
                             }})()",
                             key = js_str(key),
                             code = js_str(code),

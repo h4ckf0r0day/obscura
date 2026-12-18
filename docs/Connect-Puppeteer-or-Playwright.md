@@ -13,6 +13,10 @@ obscura serve --port 9222
 obscura listening on ws://127.0.0.1:9222
 ```
 
+For pages that need WebGL 1, start `serve` with the separate Linux preview
+archive and its environment variables. The client connection code below is
+unchanged. See [WebGL preview](WebGL-preview.md) for setup and limits.
+
 ## Puppeteer
 
 ```bash
@@ -87,7 +91,7 @@ await page.goto('https://example.com', { waitUntil: 'load' });
 
 | Value              | Returns when                            |
 | ------------------ | --------------------------------------- |
-| `domcontentloaded` | HTML parsed, scripts ran      |
+| `domcontentloaded` | HTML parsed and blocking scripts ran; images may still load |
 | `load`             | All subresources finished (default)     |
 | `networkidle2`     | ≤2 network connections active for 500ms |
 | `networkidle0`     | 0 network connections active for 500ms  |
@@ -133,6 +137,18 @@ screencasting, and current output limits.
 
 ## Raw CDP node queries
 
+Playwright's `Frame.frameElement()` uses `DOM.getFrameOwner` to find the
+element hosting a live child frame. `DOM.resolveNode` resolves the returned
+backend node ID in the owner's document, including for nested frames.
+`DOM.getFrameOwner` includes a frontend `nodeId` only if the session can
+publish the owner through its requested top-level light DOM.
+
+With rendering enabled, `Input.dispatchMouseEvent` takes top-level viewport
+coordinates and routes trusted mouse and wheel events into the hit frame,
+including nested cross-origin frames. Event coordinates are local to the
+receiving frame. This does not change `document.elementFromPoint()` or give
+page scripts access to cross-origin documents.
+
 `DOM.getAttributes`, `DOM.requestNode`, `DOM.requestChildNodes`, and
 `DOM.getNodeForLocation` support the top-level light DOM. Request the document
 with `DOM.getDocument` before publishing frontend node IDs. Ancestors and
@@ -168,6 +184,16 @@ CSS-created tables with explicit rows/groups share column tracks and expose row
 and group geometry. Full anonymous-table fixup for mixed content is not implemented;
 unsupported CSS table structures retain ordinary box layout rather than dropping
 their non-table children.
+
+## Response bodies
+
+`Network.getResponseBody` decodes recognized text MIME types using their charset
+and byte order mark. Binary, untyped, or undecodable bodies use Base64.
+`Fetch.takeResponseBodyAsStream` transfers the original response bytes, including
+legacy text encodings.
+
+For Rust callers, `Page::get_response_body` keeps raw bytes;
+`Page::get_response_body_for_cdp` returns the decoded CDP presentation.
 
 ## Current limits
 

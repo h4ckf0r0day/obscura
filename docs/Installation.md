@@ -16,6 +16,12 @@ tar xzf obscura-aarch64-linux.tar.gz
 
 Linux builds target Ubuntu 22.04 and require glibc 2.35+.
 
+For opt-in WebGL 1, use the separate
+`obscura-x86_64-linux-webgl-preview.tar.gz` archive. It includes a graphics
+helper and runtime libraries and needs `bubblewrap` and unprivileged user
+namespaces. See [WebGL preview](WebGL-preview.md) for the startup command and
+current limits. The standard archives do not include WebGL.
+
 ## macOS Apple Silicon
 
 ```bash
@@ -71,7 +77,8 @@ See [Build from source](Build-from-source.md).
 
 Archive suffixes identify the feature set: no suffix includes rendering,
 `-stealth` includes rendering and stealth, `-no-render` includes neither, and
-`-no-render-stealth` includes stealth without rendering.
+`-no-render-stealth` includes stealth without rendering. The separate
+`-webgl-preview` archive is Linux x86-64 only.
 
 ## Smoke test
 
