@@ -693,6 +693,14 @@ fn css_resource_urls_with_relevance(
                         }
                     }
                 }
+            } else if check_compound_rules && matches!(first, '[' | ':') {
+                if let Some((prefix, length)) = css_required_prefix_resource_rule(rest) {
+                    if absent(prefix, true) {
+                        index += length;
+                        rule_start = true;
+                        continue;
+                    }
+                }
             }
         }
         if first == '"' || first == '\'' {
@@ -819,18 +827,47 @@ fn css_safe_compound_resource_rule(css: &str) -> Option<(&str, usize)> {
     Some((selector, close + 1))
 }
 
-/// An initial class or ID remains required when an attached pseudo-class or
-/// attribute makes the narrow compound parser decline the selector.
+/// An initial class, ID, simple attribute or single-arm :is/:where condition
+/// remains required even when the rest of the selector cannot be queried.
 /// Selector lists and ambiguous headers keep the existing warmup behavior.
 #[cfg(any(feature = "render", test))]
 fn css_required_prefix_resource_rule(css: &str) -> Option<(&str, usize)> {
     let bytes = css.as_bytes();
-    if !matches!(bytes.first(), Some(b'.' | b'#')) { return None; }
-    let mut end = 1;
-    while bytes.get(end).is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
-        end += 1;
-    }
-    if end == 1 || !matches!(bytes.get(end), Some(b':' | b'[')) { return None; }
+    let end = match bytes.first()? {
+        b'.' | b'#' => {
+            let mut end = 1;
+            while bytes.get(end).is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+                end += 1;
+            }
+            if end == 1 || !matches!(bytes.get(end), Some(b':' | b'[')) { return None; }
+            end
+        }
+        b'[' => {
+            let mut end = 1;
+            while bytes.get(end).is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+                end += 1;
+            }
+            if end == 1 || bytes.get(end) != Some(&b'=') { return None; }
+            end += 1;
+            let value_start = end;
+            while bytes.get(end).is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+                end += 1;
+            }
+            if end == value_start || bytes.get(end) != Some(&b']') { return None; }
+            end + 1
+        }
+        b':' => {
+            let start = if css.starts_with(":where(") { 7 } else if css.starts_with(":is(") { 4 } else { return None };
+            if !matches!(bytes.get(start), Some(b'.' | b'#')) { return None; }
+            let mut end = start + 1;
+            while bytes.get(end).is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+                end += 1;
+            }
+            if end == start + 1 || bytes.get(end) != Some(&b')') { return None; }
+            end + 1
+        }
+        _ => return None,
+    };
     let mut open = end;
     let mut parentheses = 0usize;
     let mut brackets = 0usize;
@@ -4631,9 +4668,15 @@ impl Page {
                     if stylesheet && filter_simple_rules {
                         let mut checked = 0;
                         let mut compound_checked = 0;
+                let mut static_checked = 0;
                         urls.extend(css_resource_urls_with_relevance(css, &base_url, filter_compound_rules, |selector, compound| {
                             if compound {
                                 if !filter_compound_rules { return false; }
+                        if matches!(selector.as_bytes().first(), Some(b'[' | b':')) {
+                            if static_checked == 2 { return false; }
+                            static_checked += 1;
+                            return dom.query_selector(selector).is_ok_and(|found| found.is_none());
+                        }
                                 if compound_checked < 4 {
                                     compound_checked += 1;
                                     return dom.query_selector(selector).is_ok_and(|found| found.is_none());
@@ -11690,6 +11733,44 @@ mod tests {
         assert!(rejected.is_empty());
         let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
         assert_eq!(urls, vec!["https://example.test/used-hover.png", "https://example.test/used-list.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_checks_static_required_prefixes() {
+        let page = page_with_transport_and_body("static-prefix-css-images", "https://example.test/page",
+            r#"<style>
+                [data-role=missing] .child{background-image:url('/absent-attribute.png')}
+                :where(.missing) .child{background-image:url('/absent-where.png')}
+                [data-role=used] .child{background-image:url('/used-attribute.png')}
+                :where(.used) .child{background-image:url('/used-where.png')}
+                :where(.missing,.used) .child{background-image:url('/selector-list.png')}
+            </style><div class=used data-role=used><span class=child>Visible</span></div>"#);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec![
+            "https://example.test/selector-list.png",
+            "https://example.test/used-attribute.png",
+            "https://example.test/used-where.png",
+        ]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_rechecks_static_prefixes_after_dom_mutation() {
+        let mut page = page_with_transport_and_body("dynamic-static-prefix-css-images", "https://example.test/page",
+            r#"<style>
+                [data-role=ready] .child{background-image:url('/attribute.png')}
+                :where(.ready) .child{background-image:url('/where.png')}
+            </style><div id=parent><span class=child>Visible</span></div>"#);
+        assert!(page.render_resource_candidates().0.is_empty());
+        page.evaluate("document.getElementById('parent').setAttribute('data-role', 'ready')");
+        page.evaluate("document.getElementById('parent').classList.add('ready')");
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/attribute.png", "https://example.test/where.png"]);
     }
 
     #[cfg(feature = "render")]
