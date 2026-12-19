@@ -1033,7 +1033,167 @@ fn sticky_axis_position(
     position
 }
 
+/// Elements whose content a sighted reader cannot see, for text extraction
+/// (markdown, agent snapshots). Text that is laid out but not visible is a
+/// prompt-injection channel aimed at agents, so readers should skip it.
+#[derive(Debug, Default)]
+pub struct ReaderHidden {
+    /// The element and its whole subtree are invisible.
+    pub subtree: HashSet<NodeId>,
+    /// Only the element's own text children are invisible; element children
+    /// carry their own entry.
+    pub text: HashSet<NodeId>,
+}
+
+fn is_closed_details(tree: &DomTree, id: NodeId) -> bool {
+    tree.get_node(id).is_some_and(|node| {
+        node.as_element().is_some_and(|element| element.local.as_ref() == "details")
+            && node.get_attribute("open").is_none()
+    })
+}
+
+/// A closed `<details>` shows only its first `<summary>` child.
+fn reader_in_closed_details(tree: &DomTree, id: NodeId) -> bool {
+    let Some(parent) = tree.get_node(id).and_then(|node| node.parent) else { return false };
+    if !is_closed_details(tree, parent) {
+        return false;
+    }
+    let first_summary = tree.children(parent).into_iter().find(|child| {
+        tree.get_node(*child).is_some_and(|node| {
+            node.as_element().is_some_and(|element| element.local.as_ref() == "summary")
+        })
+    });
+    first_summary != Some(id)
+}
+
+/// Text colour this close to the background (per channel) reads as hidden.
+const READER_SAME_COLOUR_TOLERANCE: u8 = 8;
+
 impl DomLayout {
+    /// Classify rendered elements as hidden from a sighted reader. Geometry
+    /// checks are skipped inside transformed subtrees rather than guessed.
+    /// Covering by other boxes is not detected.
+    pub fn reader_hidden(&self, tree: &DomTree) -> ReaderHidden {
+        let mut hidden = ReaderHidden::default();
+        for id in tree.descendants(tree.document()) {
+            let Some(node) = tree.get_node(id) else { continue };
+            if !node.is_element() {
+                continue;
+            }
+            if node.parent.is_some_and(|parent| hidden.subtree.contains(&parent)) {
+                hidden.subtree.insert(id);
+                continue;
+            }
+            if reader_in_closed_details(tree, id) {
+                hidden.subtree.insert(id);
+                continue;
+            }
+            if is_closed_details(tree, id) {
+                // Its own text is body content; the summary is an element.
+                hidden.text.insert(id);
+            }
+            let Some(style) = self.styles.get(&id) else { continue };
+            if style.display == crate::Display::None || self.reader_geometry_hidden(tree, id, style) {
+                hidden.subtree.insert(id);
+                continue;
+            }
+            if style.effectively_invisible
+                || style.font_size.is_some_and(|size| size <= 0.0)
+                || self.reader_text_colour_hidden(tree, id, style)
+            {
+                hidden.text.insert(id);
+            }
+        }
+        hidden
+    }
+
+    fn reader_geometry_hidden(
+        &self,
+        tree: &DomTree,
+        id: NodeId,
+        style: &crate::LayoutStyle,
+    ) -> bool {
+        if self.transforms.contains_key(&id) {
+            return false;
+        }
+        let Some(rect) = self.rects.get(&id) else { return false };
+        let (tx, ty) = self.translates.get(&id).copied().unwrap_or((0.0, 0.0));
+        let rect = Rect { x: rect.x + tx, y: rect.y + ty, ..*rect };
+        // A box that clips its own overflow and has no extent on that axis
+        // shows none of its content.
+        if (style.clips_overflow_x() && rect.width <= 0.0)
+            || (style.clips_overflow_y() && rect.height <= 0.0)
+        {
+            return true;
+        }
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return false;
+        }
+        // Documents cannot scroll to negative coordinates.
+        if rect.x + rect.width <= 0.0 || rect.y + rect.height <= 0.0 {
+            return true;
+        }
+        let clipped_out = self
+            .clip_rects
+            .get(&id)
+            .and_then(|clip| clip.as_ref())
+            .is_some_and(|clip| clip.intersect_rect(&rect).is_none());
+        // Content outside a scroll container's viewport is one scroll away,
+        // not hidden. Under any scroller the clip test is skipped, so the
+        // check errs towards keeping text.
+        clipped_out && !self.inside_user_scroller(tree, id)
+    }
+
+    fn inside_user_scroller(&self, tree: &DomTree, id: NodeId) -> bool {
+        let mut current = tree.get_node(id).and_then(|node| node.parent);
+        while let Some(ancestor) = current {
+            if self
+                .styles
+                .get(&ancestor)
+                .is_some_and(|style| {
+                    !style.overflow_propagated_to_viewport && crate::style::user_scrollable(style)
+                })
+            {
+                return true;
+            }
+            current = tree.get_node(ancestor).and_then(|node| node.parent);
+        }
+        false
+    }
+
+    fn reader_text_colour_hidden(
+        &self,
+        tree: &DomTree,
+        id: NodeId,
+        style: &crate::LayoutStyle,
+    ) -> bool {
+        let Some(colour) = style.color else { return false };
+        // Background-clipped text shows the background through the glyphs.
+        let mut current = Some(id);
+        let mut background = None;
+        while let Some(node) = current {
+            let Some(ancestor) = self.styles.get(&node) else { break };
+            if ancestor.background_clip_text || ancestor.background_image.is_some() {
+                return false;
+            }
+            if let Some(bg) = ancestor.background_color.filter(|bg| bg[3] == 255) {
+                background = Some(bg);
+                break;
+            }
+            current = tree.get_node(node).and_then(|node| node.parent);
+        }
+        if colour[3] < 16 {
+            return true;
+        }
+        // Without an opaque ancestor background the canvas is white.
+        let background = background.unwrap_or([255, 255, 255, 255]);
+        colour[3] == 255
+            && colour[..3]
+                .iter()
+                .zip(&background[..3])
+                .all(|(a, b)| a.abs_diff(*b) <= READER_SAME_COLOUR_TOLERANCE)
+    }
+
     pub(crate) fn derived_layout_state(
         &self,
         tree: &DomTree,
@@ -16107,6 +16267,37 @@ fn build_children_with_float_zone(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reader_hidden_classifies_laid_out_but_unseen_text() {
+        let tree = parse_html(r#"<body style="margin:0;background:white">
+            <p id=shown>Shown</p>
+            <p id=gone style="display:none"><b id=gone_child>x</b></p>
+            <p id=invisible style="visibility:hidden">x</p>
+            <p id=transparent style="opacity:0">x</p>
+            <p id=tiny style="font-size:0">x</p>
+            <p id=same style="color:white">x</p>
+            <p id=dark style="color:white;background:black">x</p>
+            <p id=left style="position:absolute;left:-9999px">x</p>
+            <p id=flat style="height:0;overflow:hidden">x</p>
+            <div style="height:20px;overflow:hidden"><p id=cut style="margin-top:100px">x</p></div>
+            <div style="height:20px;overflow:auto"><p id=scroll style="margin-top:100px">x</p></div>
+            <p id=moved style="transform:translateX(-5000px)">x</p>
+            <details id=closed><summary id=summary>s</summary><p id=folded>x</p></details>
+        </body>"#);
+        let layout = layout_dom(&tree, (400.0, 300.0));
+        let hidden = layout.reader_hidden(&tree);
+        let id = |name: &str| tree.get_element_by_id(name).unwrap();
+        for name in ["gone", "gone_child", "left", "flat", "cut", "folded"] {
+            assert!(hidden.subtree.contains(&id(name)), "{name} subtree");
+        }
+        for name in ["invisible", "transparent", "tiny", "same", "closed"] {
+            assert!(hidden.text.contains(&id(name)), "{name} text");
+        }
+        for name in ["shown", "dark", "scroll", "moved", "summary"] {
+            assert!(!hidden.subtree.contains(&id(name)) && !hidden.text.contains(&id(name)), "{name} visible");
+        }
+    }
     use obscura_dom::tree::ShadowRootMode;
     use obscura_dom::tree_sink::parse_html;
 

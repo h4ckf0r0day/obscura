@@ -721,6 +721,13 @@ pub(crate) fn computed_overflow_axes(style: &LayoutStyle) -> (u8, u8) {
     (computed_x, computed_y)
 }
 
+/// `overflow: scroll | auto` on either axis: the user can scroll clipped
+/// content into view, unlike `hidden` and `clip`.
+pub(crate) fn user_scrollable(style: &LayoutStyle) -> bool {
+    let (computed_x, computed_y) = computed_overflow_axes(style);
+    computed_x >= OVERFLOW_SCROLL || computed_y >= OVERFLOW_SCROLL
+}
+
 pub(crate) fn recompute_overflow(style: &mut LayoutStyle) {
     // CSS Overflow computed-value coupling: if exactly one axis is scrollable,
     // `visible` on the other computes to `auto` and `clip` computes to

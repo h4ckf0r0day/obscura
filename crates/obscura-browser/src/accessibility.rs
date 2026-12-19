@@ -252,6 +252,7 @@ pub struct AccessibilityContext {
     visibility: HashMap<NodeId, Visibility>,
     elements_by_id: HashMap<String, NodeId>,
     labels: HashMap<NodeId, Vec<NodeId>>,
+    reader_hidden: std::collections::HashSet<NodeId>,
 }
 
 impl AccessibilityContext {
@@ -280,6 +281,7 @@ impl AccessibilityContext {
             visibility: HashMap::new(),
             elements_by_id: HashMap::new(),
             labels: HashMap::new(),
+            reader_hidden: Default::default(),
         };
         for id in ids {
             let Some(node) = dom.get_node(*id) else {
@@ -337,6 +339,20 @@ impl AccessibilityContext {
             }
         }
         context
+    }
+
+    /// Also treat these nodes as invisible when extracting page text: laid
+    /// out but unseen (transparent, same colour as the background, clipped,
+    /// off-screen). Elements listed here cover their subtree; text nodes are
+    /// listed individually. The accessibility tree itself is unaffected.
+    pub fn with_reader_hidden(mut self, ids: std::collections::HashSet<NodeId>) -> Self {
+        self.reader_hidden = ids;
+        self
+    }
+
+    /// Whether a node's content is invisible for page-text extraction.
+    pub fn is_reader_hidden(&self, id: NodeId) -> bool {
+        self.is_hidden(id) || self.reader_hidden.contains(&id)
     }
 
     pub fn is_hidden(&self, id: NodeId) -> bool {

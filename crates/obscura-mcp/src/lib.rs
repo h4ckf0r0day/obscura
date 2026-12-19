@@ -1098,6 +1098,13 @@ fn tool_snapshot(args: &Value, state: &mut BrowserState) -> Result<String, Strin
     let title = truncate(&page.title, 256);
     if max_chars == 0 { return Ok(format!("URL: {url}\nTitle: {title}")); }
     let context = accessibility_context(page);
+    // Visible body text also drops text that is laid out but unseen, a
+    // prompt-injection channel; actionable references are unaffected.
+    #[cfg(feature = "render")]
+    let context = context.map(|context| {
+        let hidden = page.js.as_ref().map(|js| js.reader_hidden_nodes()).unwrap_or_default();
+        context.with_reader_hidden(hidden)
+    });
     let body_text = page.with_dom(|dom| {
         if let Ok(Some(body)) = dom.query_selector("body") {
             extract_text(dom, body, context.as_ref())
@@ -2112,7 +2119,7 @@ fn extract_text(dom: &obscura_dom::DomTree, node_id: obscura_dom::NodeId, contex
 
         match &node.data {
             NodeData::Text { contents } => {
-                if context.is_none_or(|context| !context.is_hidden(id)) {
+                if context.is_none_or(|context| !context.is_reader_hidden(id)) {
                     append_text_segment(&mut result, &mut pending_space, contents);
                 }
             }
@@ -2619,6 +2626,19 @@ mod tests {
             assert!(!content.contains(hidden), "hidden content must not be exposed as visible context: {content}");
         }
         assert!(content.contains("Visible"));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn snapshot_omits_laid_out_but_unseen_text_but_keeps_its_controls() {
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate("data:text/html,<body style='background:white'><p>Visible</p><p style='opacity:0'>Faded note</p><p style='color:white'>Blended note</p><p style='position:absolute;left:-9999px'>Offscreen note</p><label><input type=checkbox style='opacity:0'>Agree</label><details><summary>Terms</summary>Folded clause</details></body>").await.unwrap();
+        let snapshot = tool_snapshot(&json!({}), &mut state).unwrap();
+        let content = snapshot.split_once("\n\n").unwrap().1;
+        for hidden in ["Faded note", "Blended note", "Offscreen note", "Folded clause"] {
+            assert!(!content.contains(hidden), "unseen text must not reach the agent: {content}");
+        }
+        assert!(["Visible", "Agree", "Terms"].iter().all(|text| content.contains(text)), "{content}");
     }
 
     #[tokio::test(flavor = "current_thread")]

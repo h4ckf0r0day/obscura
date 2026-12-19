@@ -54,6 +54,28 @@ impl obscura_render::CanvasSurfaceSource for RuntimeCanvasSurfaceSource<'_> {
     }
 }
 
+/// Reader visibility skips building layout beyond this DOM depth: layout
+/// recursion overflows the stack on very deep trees.
+#[cfg(feature = "render")]
+const READER_LAYOUT_MAX_DEPTH: u32 = 512;
+
+#[cfg(feature = "render")]
+fn dom_deeper_than_reader_limit(dom: &obscura_dom::DomTree) -> bool {
+    let mut depth: HashMap<NodeId, u32> = HashMap::new();
+    for id in dom.descendants(dom.document()) {
+        let parent_depth = dom
+            .get_node(id)
+            .and_then(|node| node.parent)
+            .and_then(|parent| depth.get(&parent).copied())
+            .unwrap_or(0);
+        if parent_depth >= READER_LAYOUT_MAX_DEPTH {
+            return true;
+        }
+        depth.insert(id, parent_depth + 1);
+    }
+    false
+}
+
 static SNAPSHOT: &[u8] = include_bytes!(env!("OBSCURA_SNAPSHOT_PATH"));
 
 /// Serialize first initialization (#430), then allow two snapshot restorations
@@ -4838,6 +4860,43 @@ impl ObscuraJsRuntime {
             if let Some(value) = style.visibility_hidden { hidden = value; }
         }
         Some(!hidden)
+    }
+
+    /// Elements and text nodes that are laid out but invisible to a sighted
+    /// reader (see `DomLayout::reader_hidden`): hidden elements cover their
+    /// whole subtree, and text nodes are listed individually. Builds layout
+    /// when it is not current; documents deeper than
+    /// `READER_LAYOUT_MAX_DEPTH` return nothing rather than risk the stack in
+    /// layout.
+    #[cfg(feature = "render")]
+    pub fn reader_hidden_nodes(&self) -> std::collections::HashSet<NodeId> {
+        let mut state = self.state.borrow_mut();
+        if state.dom.as_ref().is_none_or(dom_deeper_than_reader_limit) {
+            return Default::default();
+        }
+        crate::ops::sample_live_document_animations(&mut state);
+        if crate::ops::ensure_prepared_render(&mut state).is_none() {
+            return Default::default();
+        }
+        let (Some(prepared), Some(dom)) = (state.prepared_render.as_ref(), state.dom.as_ref()) else {
+            return Default::default();
+        };
+        let hidden = prepared.layout().reader_hidden(dom);
+        if hidden.subtree.is_empty() && hidden.text.is_empty() {
+            return Default::default();
+        }
+        let mut nodes = hidden.subtree.clone();
+        for id in dom.descendants(dom.document()) {
+            let Some(node) = dom.get_node(id) else { continue };
+            if matches!(node.data, obscura_dom::NodeData::Text { .. })
+                && node.parent.is_some_and(|parent| {
+                    hidden.subtree.contains(&parent) || hidden.text.contains(&parent)
+                })
+            {
+                nodes.insert(id);
+            }
+        }
+        nodes
     }
 
     #[cfg(feature = "render")]
