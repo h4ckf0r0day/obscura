@@ -495,8 +495,11 @@ Start a CDP WebSocket server.
 | `--font-dir` | — | Recursively load fonts once per worker (repeatable; render build) |
 
 With multiple workers, exited children are reaped and restarted. New connections
-use ready workers only; if none are ready, the balancer returns HTTP 503. A crash
-still closes that worker's existing sessions, which clients must reconnect.
+use ready workers only. CDP connections prefer the worker with the fewest
+active CDP connections, with round robin for ties. Discovery requests still
+use round robin and do not count toward CDP load. A worker returns HTTP 503
+at its CDP connection limit, and the balancer returns HTTP 503 if no worker
+is ready. Clients must reconnect after a worker crash.
 
 The `--worker-max-*` options recycle workers gracefully: a replacement starts
 first, new connections go only to it, and the old worker keeps serving the
