@@ -689,6 +689,7 @@ struct Server {
     user_agent: Option<String>,
     storage_dir: Option<PathBuf>,
     allow_private_network: bool,
+    platform: obscura_net::StealthPlatform,
     session: Option<Session>,
 }
 
@@ -752,10 +753,12 @@ impl Server {
             }
             match_capabilities(&req.body)?;
             let id = Uuid::new_v4().to_string();
-            let context = Arc::new(BrowserContext::with_storage_and_network(
+            let mut context = BrowserContext::with_storage_and_network(
                 id.clone(), self.proxy.clone(), self.stealth, self.user_agent.clone(),
                 self.storage_dir.clone(), self.allow_private_network,
-            ));
+            );
+            context.stealth_platform = self.platform;
+            let context = Arc::new(context);
             self.session = Some(Session::new(id.clone(), context));
             return Ok(json!({"sessionId": id, "capabilities": {
                 "browserName": "obscura", "browserVersion": env!("CARGO_PKG_VERSION"),
@@ -865,11 +868,12 @@ async fn respond(stream: &mut TcpStream, status: u16, value: Value) -> std::io::
 pub async fn run(
     port: u16, proxy: Option<String>, stealth: bool, user_agent: Option<String>,
     storage_dir: Option<PathBuf>, allow_private_network: bool,
+    platform: obscura_net::StealthPlatform,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     tracing::info!("WebDriver listening on {}", listener.local_addr()?);
     let port = listener.local_addr()?.port();
-    let mut server = Server { proxy, stealth, user_agent, storage_dir, allow_private_network, session: None };
+    let mut server = Server { proxy, stealth, user_agent, storage_dir, allow_private_network, platform, session: None };
     let mut pump_armed = false;
     loop {
         if server.session.as_ref().is_some_and(|session| session.last_used.elapsed() >= SESSION_IDLE) {
@@ -937,7 +941,7 @@ mod tests {
     async fn server_with_markup(markup: &str) -> (Server, String) {
         let mut server = Server {
             proxy: None, stealth: false, user_agent: None, storage_dir: None,
-            allow_private_network: false, session: None,
+            allow_private_network: false, platform: Default::default(), session: None,
         };
         server.handle(Request {
             method: "POST".into(), path: "/session".into(),
@@ -1605,7 +1609,7 @@ mod tests {
         drop(listener);
         let local = tokio::task::LocalSet::new();
         local.run_until(async {
-            let server = tokio::task::spawn_local(run(port, None, false, None, None, false));
+            let server = tokio::task::spawn_local(run(port, None, false, None, None, false, Default::default()));
             tokio::time::sleep(Duration::from_millis(20)).await;
             let created = post(port, "/session", json!({
                 "capabilities": {"alwaysMatch": {"browserName": "obscura"}}
@@ -1694,7 +1698,7 @@ mod tests {
     async fn status_and_session_errors_use_w3c_envelope() {
         let mut server = Server {
             proxy: None, stealth: false, user_agent: None, storage_dir: None,
-            allow_private_network: false, session: None,
+            allow_private_network: false, platform: Default::default(), session: None,
         };
         let status = server.handle(Request { method: "GET".into(), path: "/status".into(), body: Value::Null }).await.unwrap();
         assert_eq!(status["ready"], true);
@@ -1746,7 +1750,7 @@ mod tests {
     async fn runaway_script_is_terminated_and_session_survives() {
         let mut server = Server {
             proxy: None, stealth: false, user_agent: None, storage_dir: None,
-            allow_private_network: false, session: None,
+            allow_private_network: false, platform: Default::default(), session: None,
         };
         server.handle(Request {
             method: "POST".into(), path: "/session".into(),
@@ -1769,7 +1773,7 @@ mod tests {
     async fn runaway_click_handler_is_terminated_and_session_survives() {
         let mut server = Server {
             proxy: None, stealth: false, user_agent: None, storage_dir: None,
-            allow_private_network: false, session: None,
+            allow_private_network: false, platform: Default::default(), session: None,
         };
         server.handle(Request {
             method: "POST".into(), path: "/session".into(),

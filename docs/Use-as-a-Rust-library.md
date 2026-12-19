@@ -51,7 +51,18 @@ async fn main() -> anyhow::Result<()> {
 
 ## API surface
 
-`Browser::builder()` configures the engine: `.stealth(bool)`, `.proxy(url)`, `.user_agent(ua)`, `.storage_dir(dir)`, then `.build()`. `Browser::new()` uses defaults.
+`Browser::builder()` configures the engine: `.stealth(bool)`, `.stealth_platform(platform)`, `.proxy(url)`, `.user_agent(ua)`, `.storage_dir(dir)`, then `.build()`. `Browser::new()` uses defaults.
+
+`.stealth_platform(StealthPlatform::Windows | MacOS | Linux)` picks the OS family the stealth identity claims (User-Agent, client hints, HTTP/2 fingerprint, `navigator`). Omitted, it is Windows (the historical identity); `StealthPlatform::host()` picks the host OS family. The identity is always x86_64. It only matters with `.stealth(true)` in a `stealth` build. A `.user_agent(ua)` override supplies the UA and determines the exposed client hints and navigator OS, but does not select the transport profile. Use `Browser::build_with_platform(config, platform)` if you construct `BrowserConfig` directly.
+
+```rust
+use obscura::{Browser, StealthPlatform};
+
+let browser = Browser::builder()
+    .stealth(true)
+    .stealth_platform(StealthPlatform::Windows)
+    .build()?;
+```
 
 `Page`:
 - `goto(url).await` navigate and wait for load

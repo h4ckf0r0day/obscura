@@ -17,8 +17,14 @@ struct Server(Child, u16);
 
 impl Server {
     fn start(extra: &[&str]) -> Server {
+        Self::start_with(extra, |_| {})
+    }
+
+    fn start_with(extra: &[&str], configure: impl FnOnce(&mut Command)) -> Server {
         let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
-        let child = Command::new(env!("CARGO_BIN_EXE_obscura"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_obscura"));
+        configure(&mut command);
+        let child = command
             .args(["serve", "--host", "127.0.0.1", "--port", &port.to_string(), "--workers", "2"])
             .args(extra)
             .process_group(0)
@@ -133,6 +139,36 @@ impl Session {
 }
 
 const PAGE: &str = "data:text/html,<title>recycle</title><body>ok</body>";
+
+#[cfg(feature = "stealth")]
+#[tokio::test(flavor = "multi_thread")]
+async fn replacement_workers_reuse_the_named_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("release-test");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("identity.json"),
+        r#"{"platform":"macos","stealth":true,"fingerprint_seed":2594132974}"#,
+    )
+    .unwrap();
+    let server = Server::start_with(
+        &["--identity", "release-test", "--worker-max-connections", "1"],
+        |command| {
+            command.env("OBSCURA_IDENTITIES_DIR", root.path())
+                .env("OBSCURA_FINGERPRINT_SEED", "123")
+                .env_remove("OBSCURA_PROXY");
+        },
+    );
+    let original = server.workers();
+    let expression = "[navigator.platform, screen.width, screen.height]";
+    for _ in 0..2 {
+        let mut session = Session::open(server.1, PAGE).await;
+        assert_eq!(session.eval(expression).await, json!(["MacIntel", 3840, 2160]));
+    }
+    server.settle(2, &original, Duration::from_secs(10));
+    let mut next = Session::open(server.1, PAGE).await;
+    assert_eq!(next.eval(expression).await, json!(["MacIntel", 3840, 2160]));
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn connection_limit_replaces_workers_without_failing_sessions() {

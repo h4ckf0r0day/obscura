@@ -78,6 +78,74 @@ pub(crate) fn custom_cert_store_requested(
     cert_file.is_some_and(|v| !v.is_empty()) || cert_dir.is_some_and(|v| !v.is_empty())
 }
 
+fn is_supported_proxy_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme,
+        "http" | "https" | "socks5" | "socks5h" | "socks4" | "socks4a"
+    )
+}
+
+fn parse_proxy_url(proxy: &str) -> Result<Url, ObscuraNetError> {
+    let proxy = proxy.trim();
+    let mut url = match Url::parse(proxy) {
+        Ok(url) if is_supported_proxy_scheme(url.scheme()) => Ok(url),
+        _ if !proxy.contains("://") => Url::parse(&format!("http://{proxy}")),
+        result => result,
+    }
+    .map_err(|_| ObscuraNetError::InvalidProxy("expected a proxy host and optional port"))?;
+    if !is_supported_proxy_scheme(url.scheme()) {
+        return Err(ObscuraNetError::InvalidProxy("expected an HTTP, HTTPS, or SOCKS proxy"));
+    }
+    if url.host().is_none() {
+        return Err(ObscuraNetError::InvalidProxy("missing proxy host"));
+    }
+    if url.scheme().starts_with("socks") && url.port().is_none() {
+        url.set_port(Some(1080))
+            .map_err(|_| ObscuraNetError::InvalidProxy("invalid SOCKS proxy port"))?;
+    }
+    // Proxy::all only parses a URL. Its matcher can still discard it later.
+    let matcher = hyper_util::client::proxy::matcher::Matcher::builder()
+        .all(url.as_str())
+        .build();
+    let destination = "http://example.invalid/".parse().expect("valid HTTP URI");
+    if matcher.intercept(&destination).is_none() {
+        return Err(ObscuraNetError::InvalidProxy("rejected by the HTTP proxy matcher"));
+    }
+    Ok(url)
+}
+
+fn reqwest_proxy_from_url(url: &Url) -> Result<reqwest::Proxy, ObscuraNetError> {
+    reqwest::Proxy::all(url.as_str())
+        .map_err(|_| ObscuraNetError::InvalidProxy("rejected by the HTTP transport"))
+}
+
+/// Install an explicit proxy without allowing a malformed rule to become a direct connection.
+pub fn reqwest_proxy(proxy: &str) -> Result<reqwest::Proxy, ObscuraNetError> {
+    reqwest_proxy_from_url(&parse_proxy_url(proxy)?)
+}
+
+#[cfg(feature = "stealth")]
+pub(crate) fn stealth_proxy(proxy: &str) -> Result<wreq::Proxy, ObscuraNetError> {
+    stealth_proxy_from_url(&parse_proxy_url(proxy)?)
+}
+
+#[cfg(feature = "stealth")]
+fn stealth_proxy_from_url(url: &Url) -> Result<wreq::Proxy, ObscuraNetError> {
+    wreq::Proxy::all(url.as_str())
+        .map_err(|_| ObscuraNetError::InvalidProxy("rejected by the stealth transport"))
+}
+
+/// Reject invalid explicit proxy configuration before starting a client or server.
+pub fn validate_proxy_url(proxy: &str) -> Result<(), ObscuraNetError> {
+    let url = parse_proxy_url(proxy)?;
+    reqwest_proxy_from_url(&url)?;
+    #[cfg(feature = "stealth")]
+    {
+        stealth_proxy_from_url(&url)?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct Response {
     pub url: Url,
@@ -1153,14 +1221,8 @@ pub(crate) fn chrome_client_hints(ua: &str) -> (String, String) {
         .map(|&i| format!("\"{}\";v=\"{}\"", brands[i].0, brands[i].1))
         .collect::<Vec<_>>()
         .join(", ");
-    let platform = if ua.contains("Windows NT") {
-        "\"Windows\""
-    } else if ua.contains("Macintosh") {
-        "\"macOS\""
-    } else {
-        "\"Linux\""
-    };
-    (sec_ch_ua, platform.to_string())
+    let platform = crate::StealthPlatform::from_user_agent(ua).ua_platform();
+    (sec_ch_ua, format!("\"{platform}\""))
 }
 
 impl ObscuraHttpClient {
@@ -1208,8 +1270,9 @@ impl ObscuraHttpClient {
         self.allow_file_access.store(allow, Ordering::Relaxed);
     }
 
-    async fn get_client(&self) -> &Client {
-        self.client.get_or_init(|| async {
+    async fn get_client(&self) -> Result<&Client, ObscuraNetError> {
+        self.client.get_or_try_init(|| async {
+            let proxy = self.proxy_url.as_deref().map(reqwest_proxy).transpose()?;
             let mut builder = Client::builder()
                 .redirect(Policy::none())
                 .timeout(self.timeout)
@@ -1218,8 +1281,7 @@ impl ObscuraHttpClient {
                 // failing the response.
                 .http1_allow_obsolete_multiline_headers_in_responses(true)
                 // SSRF guard: reject hostnames that resolve to a private/loopback IP.
-                .dns_resolver(Arc::new(SsrfGuardResolver::new(self.allow_private_network)))
-;
+                .dns_resolver(Arc::new(SsrfGuardResolver::new(self.allow_private_network)));
 
             if std::env::var_os("SSL_CERT_FILE").is_some()
                 || std::env::var_os("SSL_CERT_DIR").is_some()
@@ -1229,13 +1291,13 @@ impl ObscuraHttpClient {
                 }
             }
 
-            if let Some(ref proxy) = self.proxy_url {
-                if let Ok(p) = reqwest::Proxy::all(proxy.as_str()) {
-                    builder = builder.proxy(p);
-                }
+            if let Some(proxy) = proxy {
+                builder = builder.proxy(proxy);
             }
 
-            builder.build().expect("failed to build HTTP client")
+            builder
+                .build()
+                .map_err(|err| ObscuraNetError::Network(format!("failed to build HTTP client: {err}")))
         }).await
     }
 
@@ -1243,9 +1305,10 @@ impl ObscuraHttpClient {
     ///
     /// Scripted fetch/XHR uses the same pool as navigation instead of a
     /// process-global client. This keeps its async network state inside the
-    /// same ownership boundary as the V8 runtime (issue #453).
-    pub async fn request_client(&self) -> Client {
-        self.get_client().await.clone()
+    /// same ownership boundary as the V8 runtime (issue #453). Returns an
+    /// error if the configured proxy or the transport cannot be initialized.
+    pub async fn request_client(&self) -> Result<Client, ObscuraNetError> {
+        Ok(self.get_client().await?.clone())
     }
 
     /// Read-only accessor for the proxy URL the client was configured with
@@ -1753,7 +1816,7 @@ impl ObscuraHttpClient {
 
             drop(extra_headers);
             let default_form_type = method == Method::POST && !headers.contains_key(reqwest::header::CONTENT_TYPE);
-            let mut req_builder = self.get_client().await.request(method.clone(), current_url.as_str())
+            let mut req_builder = self.get_client().await?.request(method.clone(), current_url.as_str())
                 .headers(headers);
 
             if let Some(ref b) = body {
@@ -1919,7 +1982,7 @@ pub(crate) fn request_error(url: &Url, error: &(dyn std::error::Error + 'static)
     ObscuraNetError::Network(text)
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum ObscuraNetError {
     #[error("Network error: {0}")]
     Network(String),
@@ -1935,6 +1998,9 @@ pub enum ObscuraNetError {
 
     #[error("Response body exceeded {limit} byte limit: {url}")]
     ResponseTooLarge { url: String, limit: usize },
+
+    #[error("Invalid proxy URL: {0}")]
+    InvalidProxy(&'static str),
 }
 
 #[cfg(test)]
@@ -3699,5 +3765,67 @@ mod file_access_tests {
         assert_eq!(client.fetch(&url).await.unwrap().body, b"local-secret");
         client.set_allow_file_access(false);
         assert!(client.fetch(&url).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod proxy_validation_tests {
+    use super::*;
+
+    #[test]
+    fn proxy_validation_accepts_explicit_and_schemeless_addresses() {
+        for proxy in [
+            "http://proxy.example:8080",
+            "https://user:pass@[::1]:8443",
+            "socks5://127.0.0.1:1080",
+            "socks5h://user:p@ss@127.0.0.1",
+            "proxy.example:8080",
+            "user:pass@proxy.example:8080",
+        ] {
+            validate_proxy_url(proxy).unwrap_or_else(|err| panic!("{proxy}: {err}"));
+        }
+    }
+
+    #[test]
+    fn proxy_validation_never_echoes_malformed_input() {
+        for bad in [
+            "",
+            "   ",
+            "http://",
+            "http://user:topsecret@:badport",
+            "http://topsecret:badport",
+            "ftp://user:topsecret@proxy.example:21",
+            &format!("http://topsecret:{}@proxy.example:8080", "a".repeat(70_000)),
+        ] {
+            let err = validate_proxy_url(bad).expect_err("must reject invalid proxy");
+            assert!(matches!(err, ObscuraNetError::InvalidProxy(_)), "got {err:?}");
+            assert!(!err.to_string().contains("topsecret"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_proxy_never_connects_to_origin() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        for proxy in ["http://[broken", "ftp://proxy.example:21"] {
+            let jar = Arc::new(CookieJar::new());
+            let client = ObscuraHttpClient::with_full_options(jar.clone(), Some(proxy), true);
+            let requests = async {
+                assert!(matches!(client.request_client().await, Err(ObscuraNetError::InvalidProxy(_))));
+                assert!(matches!(client.fetch(&url).await, Err(ObscuraNetError::InvalidProxy(_))));
+
+                #[cfg(feature = "stealth")]
+                {
+                    let client = crate::StealthHttpClient::with_proxy(jar, Some(proxy), true);
+                    assert!(matches!(client.fetch(&url).await, Err(ObscuraNetError::InvalidProxy(_))));
+                    let result = client.send_single("GET", &url, &HashMap::new(), &[], false, false).await;
+                    assert!(matches!(result, Err(ObscuraNetError::InvalidProxy(_))));
+                }
+            };
+            tokio::select! {
+                _ = listener.accept() => panic!("origin was contacted despite invalid proxy"),
+                result = tokio::time::timeout(Duration::from_secs(2), requests) => result.unwrap(),
+            }
+        }
     }
 }

@@ -15,6 +15,13 @@ use tokio::sync::RwLock;
 use url::Url;
 
 #[cfg(feature = "stealth")]
+use crate::stealth_platform::StealthPlatform;
+
+pub const STEALTH_USER_AGENT: &str = StealthPlatform::Windows.user_agent();
+pub const STEALTH_NAVIGATOR_PLATFORM: &str = StealthPlatform::Windows.navigator_platform();
+pub const STEALTH_UA_PLATFORM: &str = StealthPlatform::Windows.ua_platform();
+pub const STEALTH_UA_PLATFORM_VERSION: &str = StealthPlatform::Windows.ua_platform_version();
+#[cfg(feature = "stealth")]
 use crate::client::{
     chrome_client_hints, cors_required, env_allows_private_network, error_chain, request_error, fetch_file_url, is_forbidden_ip,
     redirect_taints_origin, request_fetch_site, request_origin_header, request_referrer, response_too_large,
@@ -55,21 +62,6 @@ impl wreq::dns::Resolve for SsrfGuardResolver {
         })
     }
 }
-
-#[cfg(feature = "stealth")]
-pub const STEALTH_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36";
-
-// The wreq emulation (Profile::Chrome145, Platform::Windows) sends this exact
-// UA and sec-ch-ua-platform "Windows" on the wire. navigator has to report the
-// same identity, otherwise the TLS/HTTP layer and the JS layer disagree and a
-// site cross-checks the mismatch as a bot signal.
-#[cfg(feature = "stealth")]
-pub const STEALTH_NAVIGATOR_PLATFORM: &str = "Win32";
-#[cfg(feature = "stealth")]
-pub const STEALTH_UA_PLATFORM: &str = "Windows";
-#[cfg(feature = "stealth")]
-pub const STEALTH_UA_PLATFORM_VERSION: &str = "15.0.0";
 
 #[cfg(feature = "stealth")]
 fn tracker_blocking_enabled(value: Option<&str>) -> bool {
@@ -199,7 +191,7 @@ async fn send_get_with_connection_reset_retry(
 
 #[cfg(feature = "stealth")]
 pub struct StealthHttpClient {
-    client: wreq::Client,
+    client: Result<wreq::Client, ObscuraNetError>,
     allow_private_network: bool,
     /// Lets `fetch_file_url` read local files. Off by default.
     pub allow_file_access: bool,
@@ -207,6 +199,7 @@ pub struct StealthHttpClient {
     pub cookie_jar: Arc<CookieJar>,
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
+    platform: StealthPlatform,
     user_agent: Option<String>,
     user_agent_hints: Option<(String, String)>,
 }
@@ -225,14 +218,52 @@ impl StealthHttpClient {
         Self::with_proxy(cookie_jar, None, false)
     }
 
+    /// As [`Self::with_proxy_and_platform`] with the default (Windows) identity.
     pub fn with_proxy(
         cookie_jar: Arc<CookieJar>,
         proxy_url: Option<&str>,
         allow_private_network: bool,
     ) -> Self {
+        Self::with_proxy_and_platform(
+            cookie_jar,
+            proxy_url,
+            allow_private_network,
+            StealthPlatform::default(),
+        )
+    }
+
+    /// Builds the client with the Chrome145 emulation of `platform`.
+    pub fn with_proxy_and_platform(
+        cookie_jar: Arc<CookieJar>,
+        proxy_url: Option<&str>,
+        allow_private_network: bool,
+        platform: StealthPlatform,
+    ) -> Self {
+        Self {
+            client: Self::build_client(proxy_url, allow_private_network, platform),
+            allow_private_network,
+            allow_file_access: false,
+            block_trackers: tracker_blocking_enabled(
+                std::env::var("OBSCURA_BLOCK_TRACKERS").ok().as_deref(),
+            ),
+            cookie_jar,
+            extra_headers: RwLock::new(HashMap::new()),
+            in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            platform,
+            user_agent: None,
+            user_agent_hints: None,
+        }
+    }
+
+    fn build_client(
+        proxy_url: Option<&str>,
+        allow_private_network: bool,
+        platform: StealthPlatform,
+    ) -> Result<wreq::Client, ObscuraNetError> {
+        let proxy = proxy_url.map(crate::client::stealth_proxy).transpose()?;
         let emulation_opts = wreq_util::Emulation::builder()
             .profile(wreq_util::Profile::Chrome145)
-            .platform(wreq_util::Platform::Windows)
+            .platform(platform.wreq())
             .build();
 
         let mut builder = wreq::Client::builder()
@@ -287,31 +318,27 @@ impl StealthHttpClient {
             }
         }
 
-        if let Some(proxy) = proxy_url {
-            if let Ok(p) = wreq::Proxy::all(proxy) {
-                builder = builder.proxy(p);
-            }
+        if let Some(proxy) = proxy {
+            builder = builder.proxy(proxy);
         }
 
-        let client = builder.build().expect("failed to build wreq stealth client");
-
-        StealthHttpClient {
-            client,
-            allow_private_network,
-            allow_file_access: false,
-            block_trackers: tracker_blocking_enabled(
-                std::env::var("OBSCURA_BLOCK_TRACKERS").ok().as_deref(),
-            ),
-            cookie_jar,
-            extra_headers: RwLock::new(HashMap::new()),
-            in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            user_agent: None,
-            user_agent_hints: None,
-        }
+        builder
+            .build()
+            .map_err(|err| ObscuraNetError::Network(format!("failed to build wreq stealth client: {err}")))
     }
 
-    /// Overrides the emulation's User-Agent for every request (`--user-agent`).
-    /// `None` keeps the Chrome145/Windows emulation UA untouched.
+    fn client(&self) -> Result<&wreq::Client, ObscuraNetError> {
+        self.client.as_ref().map_err(Clone::clone)
+    }
+
+    /// The OS family the emulation profile claims.
+    pub fn platform(&self) -> StealthPlatform {
+        self.platform
+    }
+
+    /// Overrides the emulation's User-Agent for every request (`--user-agent`),
+    /// with `sec-ch-ua`/`sec-ch-ua-platform` derived from it. `None` keeps the
+    /// Chrome145 emulation UA and hints of the chosen platform untouched.
     pub fn with_user_agent(mut self, user_agent: Option<String>) -> Self {
         self.user_agent_hints = user_agent.as_deref().map(chrome_client_hints);
         self.user_agent = user_agent;
@@ -324,7 +351,7 @@ impl StealthHttpClient {
             .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
             .map(|(_, value)| value.as_str())
             .or(self.user_agent.as_deref())
-            .unwrap_or(STEALTH_USER_AGENT).to_string()
+            .unwrap_or(self.platform.user_agent()).to_string()
     }
 
     pub async fn fetch(&self, url: &Url) -> Result<Response, ObscuraNetError> {
@@ -421,7 +448,7 @@ impl StealthHttpClient {
         // 21 requests, so the 20th hop is followed and only the 21st fails.
         for _ in 0..=20 {
             validate_request_mode(&request, &current_url)?;
-            let mut req = self.client.request(method.clone(), current_url.as_str());
+            let mut req = self.client()?.request(method.clone(), current_url.as_str());
 
             req = req
                 .header("accept", request.accept())
@@ -662,7 +689,7 @@ impl StealthHttpClient {
         let req_method = method
             .parse::<wreq::Method>()
             .map_err(|e| ObscuraNetError::Network(format!("invalid method '{}': {}", method, e)))?;
-        let mut req = self.client.request(req_method, url.as_str());
+        let mut req = self.client()?.request(req_method, url.as_str());
 
         if let Some(context) = cookie_context {
             let cookie_header = self.cookie_jar.get_cookie_header_in_context(url, context);
@@ -757,6 +784,7 @@ mod tests {
     };
     use crate::client::{ObscuraNetError, SsrfGuardResolver};
     use crate::cookies::CookieJar;
+    use crate::stealth_platform::StealthPlatform;
     use wreq::dns::{Name, Resolve};
 
     #[tokio::test]
@@ -777,8 +805,8 @@ mod tests {
         }
         for blocked in [true, false] {
             let mut client = StealthHttpClient::new(Arc::new(CookieJar::new()));
-            client.client = wreq::Client::builder().no_proxy()
-                .dns_resolver(Arc::new(Resolver(blocked))).build().unwrap();
+            client.client = Ok(wreq::Client::builder().no_proxy()
+                .dns_resolver(Arc::new(Resolver(blocked))).build().unwrap());
             let error = client.fetch(&Url::parse("http://policy.example.test/").unwrap()).await.unwrap_err();
             assert_eq!(matches!(error, ObscuraNetError::Blocked(_)), blocked, "{error}");
         }
@@ -1097,13 +1125,14 @@ mod tests {
     async fn stealth_post_does_not_retry_connection_reset() {
         let (port, server) = reset_fixture(false);
         let client = StealthHttpClient {
-            client: wreq::Client::builder().no_proxy().build().unwrap(),
+            client: Ok(wreq::Client::builder().no_proxy().build().unwrap()),
             allow_private_network: true,
             allow_file_access: false,
             block_trackers: true,
             cookie_jar: Arc::new(CookieJar::new()),
             extra_headers: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            platform: StealthPlatform::Windows,
             user_agent: None,
             user_agent_hints: None,
         };

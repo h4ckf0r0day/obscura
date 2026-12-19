@@ -68,6 +68,16 @@ OBSCURA_MODULE_BUDGET_MS=10000 obscura serve
 
 This shorter budget applies when the document body already contains more than 50 descendant nodes, where modules are normally progressive enhancement and should not delay navigation indefinitely. For an unmounted SPA shell, Obscura instead gives each module the full `OBSCURA_SCRIPT_DEADLINE_MS` budget so the app has time to mount. Module network requests remain independently bounded by `OBSCURA_FETCH_TIMEOUT_MS`.
 
+### `OBSCURA_ISOLATE_STARTUP_CONCURRENCY`
+
+How many pages may start their JavaScript engine at the same time. Every navigation restores a fresh V8 isolate from the startup snapshot; this bounds how many of those restorations run at once across all CDP connections in the process.
+
+The default is half the logical CPUs, at least `2` and at most `4`. A higher value shortens the queue when many pages navigate together, at the cost of more CPU contention and a higher peak memory. A lower value does the opposite. Values that are not a positive integer are ignored.
+
+```bash
+OBSCURA_ISOLATE_STARTUP_CONCURRENCY=6 obscura serve
+```
+
 ### `OBSCURA_CDP_COMMAND_TIMEOUT_MS`
 
 Per-command V8 deadline for the CDP server. Default 60000 (60 seconds); `0`
@@ -117,6 +127,7 @@ OBSCURA_FETCH_TIMEOUT_MS=15000 obscura serve
 ### `OBSCURA_PROXY`
 
 Default proxy URL for `serve` and direct `obscura-worker` invocations.
+An invalid explicit proxy configuration is rejected rather than ignored.
 The `scrape` command passes its `--proxy` value to workers through this variable;
 an unset `--proxy` clears the inherited worker value. Use `--proxy` for `fetch`,
 `scrape`, and `mcp`.
@@ -216,7 +227,10 @@ OBSCURA_GEOLOCATION="40.7128,-74.0060" obscura serve
 
 ### `OBSCURA_PROFILE`
 
-Pin a specific browser profile from the built-in pool by index (`0`-based). Each profile keeps `navigator.platform`, `userAgentData`, and the UA string internally consistent. Without it a single stable profile is used.
+Pin a specific browser profile from the built-in pool by index (`0`-based).
+Each profile keeps `navigator.platform`, `userAgentData`, and the UA string
+internally consistent. The stealth HTTP transport uses its own profile.
+Neither profile selection pins randomized JavaScript fingerprint values.
 
 ```bash
 OBSCURA_PROFILE=2 obscura serve
@@ -228,6 +242,33 @@ Opt into picking a random profile per browser context instead of the stable defa
 
 ```bash
 OBSCURA_ROTATE_PROFILE=1 obscura serve
+```
+
+### `OBSCURA_FINGERPRINT_SEED`
+
+Set a process-wide seed for Obscura's randomized JavaScript fingerprint
+values. Use a decimal integer from `0` to `4294967295`. With the same seed,
+Obscura build and identity settings, seeded values are reproducible across
+navigations, pages, frames, workers, CDP connections, and restarts. This works
+with or without `--stealth` and does not require `--storage-dir`.
+
+Unset keeps per-document randomization. Invalid values log a warning and are
+ignored. The seed does not select a UA or TLS profile, change network settings,
+or override CDP emulation. Native rendering can still depend on host fonts and
+other inputs. Reuse a seed only for sessions you want to be linkable.
+
+```bash
+OBSCURA_FINGERPRINT_SEED=3742901571 obscura serve --stealth
+```
+
+### `OBSCURA_IDENTITIES_DIR`
+
+Directory holding saved identities. Defaults to
+`$XDG_CONFIG_HOME/obscura/identities`, `~/.config/obscura/identities`, or
+`%APPDATA%\obscura\identities` on Windows. See [Manage identities](Manage-identities.md).
+
+```bash
+OBSCURA_IDENTITIES_DIR=/srv/obscura/identities obscura --identity alice serve
 ```
 
 ## MCP

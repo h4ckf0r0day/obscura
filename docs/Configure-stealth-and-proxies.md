@@ -81,18 +81,39 @@ the User-Agent; it does not change the host operating system or TLS profile.
 ## Browser profile, timezone, and geolocation
 
 The built-in browser profiles set `navigator.platform`,
-`navigator.userAgentData`, and the User-Agent together. In standard builds,
+`navigator.userAgentData`, and the User-Agent together. The stealth HTTP
+transport uses its own profile instead of this pool (Windows by default;
+override with `--platform`). In standard builds,
 `canvas.getContext('webgl')` returns `null`. The opt-in Linux
 [WebGL preview](WebGL-preview.md) reports its actual software-renderer
 capabilities; choosing a browser profile does not make that renderer match a
 Windows or macOS GPU.
 
-A single stable profile is used by default. One IP cycling through different identities is itself a signal, so rotation is opt-in:
+The UA and platform profile stays fixed by default; choosing a profile does not
+pin randomized values such as the reported screen size and CPU count. Profile
+rotation is opt-in:
 
 ```bash
 OBSCURA_PROFILE=2 obscura serve          # pin a specific profile by index
 OBSCURA_ROTATE_PROFILE=1 obscura serve   # random profile per browser context
 ```
+
+For a persistent fingerprint, set `OBSCURA_FINGERPRINT_SEED` before starting
+Obscura and reuse the same value after a restart:
+
+```bash
+OBSCURA_FINGERPRINT_SEED=3742901571 obscura serve --stealth
+```
+
+You can also save a seed and an OS selection in a [named identity](Manage-identities.md).
+
+The seed applies to all pages, frames, and workers of the process. It stabilizes
+the engine's seeded values (including screen size, CPU count, device memory,
+and simulated audio), not the UA, TLS, or proxy settings. Keep the same build
+and other identity settings. If using the built-in profile pool, leave rotation
+off or pin a profile.
+Use a different seed and process for each identity you want to keep separate.
+Reusing a seed can let sites correlate otherwise separate sessions.
 
 Timezone is driven by the process zone so `Date` (`getTimezoneOffset`, `toString`) and `Intl.DateTimeFormat` report the same region. Default is `Europe/Berlin`; set it to match the exit IP:
 
