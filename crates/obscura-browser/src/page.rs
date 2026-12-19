@@ -686,7 +686,13 @@ fn css_resource_urls_with_relevance(
                     }
                 } else if matches!(first, '.' | '#') {
                     if let Some((prefix, length)) = css_required_prefix_resource_rule(rest) {
-                        if absent(prefix, true) {
+                        // :hover is a live DOM state. Query the required
+                        // prefix with that state so an idle page does not
+                        // request hover-only images before interaction.
+                        let selector = rest.get(..prefix.len() + 6)
+                            .filter(|selector| selector.ends_with(":hover"))
+                            .unwrap_or(prefix);
+                        if absent(selector, true) {
                             index += length;
                             rule_start = true;
                             continue;
@@ -4668,15 +4674,23 @@ impl Page {
                     if stylesheet && filter_simple_rules {
                         let mut checked = 0;
                         let mut compound_checked = 0;
-                let mut static_checked = 0;
+                        let mut static_checked = 0;
+                        let mut hover_checked = 0;
                         urls.extend(css_resource_urls_with_relevance(css, &base_url, filter_compound_rules, |selector, compound| {
                             if compound {
                                 if !filter_compound_rules { return false; }
-                        if matches!(selector.as_bytes().first(), Some(b'[' | b':')) {
-                            if static_checked == 2 { return false; }
-                            static_checked += 1;
-                            return dom.query_selector(selector).is_ok_and(|found| found.is_none());
-                        }
+                                if let Some(prefix) = selector.strip_suffix(":hover") {
+                                    let (classes, ids) = selector_token_index.get_or_insert_with(|| css_dom_class_id_index(dom, quirks));
+                                    if css_compound_selector_absent(prefix, classes, ids, quirks) { return true; }
+                                    if hover_checked == 2 { return false; }
+                                    hover_checked += 1;
+                                    return dom.query_selector(selector).is_ok_and(|found| found.is_none());
+                                }
+                                if matches!(selector.as_bytes().first(), Some(b'[' | b':')) {
+                                    if static_checked == 2 { return false; }
+                                    static_checked += 1;
+                                    return dom.query_selector(selector).is_ok_and(|found| found.is_none());
+                                }
                                 if compound_checked < 4 {
                                     compound_checked += 1;
                                     return dom.query_selector(selector).is_ok_and(|found| found.is_none());
@@ -6618,6 +6632,29 @@ mod tests {
                 "https://cdn.test/icon.svg".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn css_resource_warmup_follows_hover_state_without_dropping_selector_lists() {
+        let dom = parse_html("<!doctype html><div class=used>Hover me</div>");
+        let base = url::Url::parse("https://example.test/page").unwrap();
+        let css = ".used:hover{background:url('/hover.png')}\
+            .used:hover,.used{background:url('/list.png')}\
+            .used{background:url('/base.png')}";
+        let candidates = || super::css_resource_urls_with_relevance(css, &base, true,
+            |selector, _| dom.query_selector(selector).is_ok_and(|found| found.is_none()),
+            |_| true);
+        assert_eq!(candidates(), vec![
+            "https://example.test/list.png",
+            "https://example.test/base.png",
+        ]);
+        let node = dom.query_selector(".used").unwrap().unwrap();
+        dom.set_hovered(Some(node));
+        assert_eq!(candidates(), vec![
+            "https://example.test/hover.png",
+            "https://example.test/list.png",
+            "https://example.test/base.png",
+        ]);
     }
 
     #[test]
@@ -11732,7 +11769,26 @@ mod tests {
         let (loadable, rejected) = page.render_resource_candidates();
         assert!(rejected.is_empty());
         let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
-        assert_eq!(urls, vec!["https://example.test/used-hover.png", "https://example.test/used-list.png"]);
+        assert_eq!(urls, vec!["https://example.test/used-list.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_keeps_hover_budget_for_present_prefixes() {
+        let page = page_with_transport_and_body("hover-budget-css-images", "https://example.test/page",
+            r#"<style>
+                .missing0:hover{background-image:url('/missing0.png')}
+                .missing1:hover{background-image:url('/missing1.png')}
+                .missing2:hover{background-image:url('/missing2.png')}
+                .missing3:hover{background-image:url('/missing3.png')}
+                .missing4:hover{background-image:url('/missing4.png')}
+                .used:hover{background-image:url('/inactive.png')}
+                .used{background-image:url('/used.png')}
+            </style><div class=used>Visible</div>"#);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used.png"]);
     }
 
     #[cfg(feature = "render")]
