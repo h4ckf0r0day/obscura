@@ -48,16 +48,10 @@ cargo nextest run --release --features render --no-fail-fast
 single V8 isolate per process, so the runtime tests fail under it. `nextest`
 runs each test in its own process, which is the only supported way.
 
-The authoritative behavioral gate is the **obstacle course** in the companion
-repo `obscura-benchmark` (33 capability + speed stages, must stay 33/33):
-
-```bash
-OBSCURA_BIN=./target/release/obscura python3 obstacle-course/run.py --runs 1 --warmup 0
-```
-
-It serves local fixtures, so it is deterministic and offline. WPT conformance
-and the real-world render corpus also live in that repo; report WPT as subtest
-pass %, not whole-file pass.
+Run the [obstacle course](CONTRIBUTING.md#obstacle-course) against the render
+release. All 33 stages in the companion `obscura-benchmark` repo must pass.
+WPT conformance and the real-world render corpus also live in that repo.
+Report WPT as subtest pass %, not whole-file pass.
 
 ## Before you finish
 
@@ -78,7 +72,7 @@ edit instead.
 
 ## Architecture
 
-- **obscura-cli** — CLI: `fetch` (`--dump assets|html|text|links|markdown|original|cookies`, `--eval <JS>`, `--screenshot <PNG>`), `serve` (CDP server), `scrape`, `mcp`. `--proxy`, `--stealth`, and `--allow-private-network` are global flags: valid before or after the subcommand and applied to `fetch`, `serve`, `scrape`, and `mcp` (a `scrape` run forwards `--stealth` to each worker via `OBSCURA_STEALTH`).
+- **obscura-cli** — CLI: `fetch` (`--dump assets|html|text|links|markdown|original|cookies`, `--eval <JS>`, `--screenshot <PNG>`), `serve` (CDP server), `scrape`, `mcp`. `--proxy`, `--stealth`, `--platform`, and `--allow-private-network` are global flags: valid before or after the subcommand and applied to `fetch`, `serve`, `scrape`, and `mcp` (a `scrape` run forwards `--stealth` to each worker via `OBSCURA_STEALTH` and `--platform` via `OBSCURA_STEALTH_PLATFORM`).
 - **obscura-cdp** — Chrome DevTools Protocol server (WebSocket). Managed page
   sessions use `"{targetId}-session"`; explicit flattened attachments receive
   distinct session ids so Playwright and Puppeteer can open raw page sessions.

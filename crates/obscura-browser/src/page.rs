@@ -615,8 +615,23 @@ fn rebase_css_urls(css: &str, base: &url::Url) -> String {
 /// inline declarations are resolved against the document base here.
 #[cfg(any(feature = "render", test))]
 fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
+    css_resource_urls_with_relevance(css, base, false, |_, _| false, |_| true)
+}
+
+/// Omit a complete simple rule only when its selector is known not to match.
+/// The caller must use the current document and decline this shortcut for
+/// shadow trees. Complex and nested rules stay on the existing warmup path.
+#[cfg(any(feature = "render", test))]
+fn css_resource_urls_with_relevance(
+    css: &str,
+    base: &url::Url,
+    check_compound_rules: bool,
+    mut absent: impl FnMut(&str, bool) -> bool,
+    mut font_face_used: impl FnMut(&str) -> bool,
+) -> Vec<String> {
     let mut urls = Vec::new();
     let mut index = 0usize;
+    let mut rule_start = true;
     while index < css.len() {
         let rest = &css[index..];
         if rest.starts_with("/*") {
@@ -633,6 +648,7 @@ fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
         // the wrong ResourceType::Image classification.
         if let Some(length) = css_import_rule_len(rest) {
             index += length;
+            rule_start = true;
             continue;
         }
         // A `@font-face` `src` list is a priority order, not a set of
@@ -640,14 +656,59 @@ fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
         // descriptor; the renderer considers far fewer. `css_font_face_rule`
         // collects the ones it will consider and reports the whole block as
         // consumed, the same shape as the `@import` skip above.
-        if let Some((length, sources)) = css_font_face_rule(rest, base) {
-            urls.extend(sources);
+        if let Some((length, family, sources)) = css_font_face_rule(rest, base) {
+            if family.is_none_or(&mut font_face_used) {
+                urls.extend(sources);
+            }
             index += length;
+            rule_start = true;
             continue;
         }
         let Some(first) = rest.chars().next() else {
             break;
         };
+        if rule_start {
+            let simple = matches!(first, '.' | '#')
+                .then(|| css_simple_resource_rule(rest))
+                .flatten();
+            if let Some((selector, length)) = simple {
+                if absent(selector, false) {
+                    index += length;
+                    rule_start = true;
+                    continue;
+                }
+            } else if check_compound_rules && matches!(first, '.' | '#' | '*' | 'a'..='z' | 'A'..='Z') {
+                if let Some((selector, length)) = css_safe_compound_resource_rule(rest) {
+                    if absent(selector, true) {
+                        index += length;
+                        rule_start = true;
+                        continue;
+                    }
+                } else if matches!(first, '.' | '#') {
+                    if let Some((prefix, length)) = css_required_prefix_resource_rule(rest) {
+                        // :hover is a live DOM state. Query the required
+                        // prefix with that state so an idle page does not
+                        // request hover-only images before interaction.
+                        let selector = rest.get(..prefix.len() + 6)
+                            .filter(|selector| selector.ends_with(":hover"))
+                            .unwrap_or(prefix);
+                        if absent(selector, true) {
+                            index += length;
+                            rule_start = true;
+                            continue;
+                        }
+                    }
+                }
+            } else if check_compound_rules && matches!(first, '[' | ':') {
+                if let Some((prefix, length)) = css_required_prefix_resource_rule(rest) {
+                    if absent(prefix, true) {
+                        index += length;
+                        rule_start = true;
+                        continue;
+                    }
+                }
+            }
+        }
         if first == '"' || first == '\'' {
             let quote = first;
             let mut escaped = false;
@@ -663,6 +724,7 @@ fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
                 }
             }
             index += length;
+            rule_start = false;
             continue;
         }
         if !rest
@@ -670,6 +732,9 @@ fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("url("))
         {
             index += first.len_utf8();
+            if !first.is_whitespace() {
+                rule_start = matches!(first, '{' | '}' | ';');
+            }
             continue;
         }
         let mut quote = None;
@@ -698,8 +763,214 @@ fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
         let Some(end) = end else { break };
         push_css_url(&rest[4..end], base, &mut urls);
         index += end + 1;
+        rule_start = false;
     }
     urls
+}
+
+/// A single `.class` or `#id` declaration block containing a resource. A
+/// nested block, escaped selector, pseudo-class or malformed block is not
+/// enough evidence to skip a request.
+#[cfg(any(feature = "render", test))]
+fn css_simple_resource_rule(css: &str) -> Option<(&str, usize)> {
+    let bytes = css.as_bytes();
+    if !matches!(bytes.first(), Some(b'.' | b'#')) { return None; }
+    let mut end = 1;
+    while bytes.get(end).is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+        end += 1;
+    }
+    if end == 1 { return None; }
+    let selector = &css[..end];
+    let mut open = end;
+    while bytes.get(open).is_some_and(u8::is_ascii_whitespace) { open += 1; }
+    if bytes.get(open) != Some(&b'{') { return None; }
+    let close = open + css_block_end(&css[open..])?;
+    let body = &bytes[open + 1..close];
+    if body.contains(&b'{') || body.contains(&b'}')
+        || !body.windows(4).any(|part| part.eq_ignore_ascii_case(b"url(")) {
+        return None;
+    }
+    Some((selector, close + 1))
+}
+
+/// A complete resource rule with only ordinary type, class, ID and combinator
+/// selector syntax. Unknown selector features keep the normal warmup path.
+#[cfg(any(feature = "render", test))]
+fn css_safe_compound_resource_rule(css: &str) -> Option<(&str, usize)> {
+    let bytes = css.as_bytes();
+    if !matches!(bytes.first(), Some(b'.' | b'#' | b'*' | b'a'..=b'z' | b'A'..=b'Z')) {
+        return None;
+    }
+    let mut open = 0;
+    while open < bytes.len() && open < 256 && bytes[open] != b'{' {
+        let byte = bytes[open];
+        if !byte.is_ascii_alphanumeric()
+            && !matches!(byte, b'.' | b'#' | b'*' | b'-' | b'_' | b'>' | b'+' | b'~' | b','
+                | b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+            return None;
+        }
+        open += 1;
+    }
+    if bytes.get(open) != Some(&b'{') { return None; }
+    let selector = css[..open].trim();
+    // Bare words can be keyframe selectors (`from` and `to`) rather than DOM
+    // selectors. Require a class or ID token before applying a DOM query.
+    if !selector.bytes().any(|byte| matches!(byte, b'.' | b'#')) { return None; }
+    // The simple-rule scanner has already handled this shape, including its
+    // resource-free case. Do not scan the same declaration block again.
+    if selector.strip_prefix(['.', '#']).is_some_and(|name| {
+        !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    }) {
+        return None;
+    }
+    let close = open + css_block_end(&css[open..])?;
+    let body = &bytes[open + 1..close];
+    if body.contains(&b'{') || body.contains(&b'}')
+        || body.windows(2).any(|part| part == b"/*")
+        || !body.windows(4).any(|part| part.eq_ignore_ascii_case(b"url(")) {
+        return None;
+    }
+    Some((selector, close + 1))
+}
+
+/// An initial class, ID, simple attribute or single-arm :is/:where condition
+/// remains required even when the rest of the selector cannot be queried.
+/// Selector lists and ambiguous headers keep the existing warmup behavior.
+#[cfg(any(feature = "render", test))]
+fn css_required_prefix_resource_rule(css: &str) -> Option<(&str, usize)> {
+    let bytes = css.as_bytes();
+    let end = match bytes.first()? {
+        b'.' | b'#' => {
+            let mut end = 1;
+            while bytes.get(end).is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+                end += 1;
+            }
+            if end == 1 || !matches!(bytes.get(end), Some(b':' | b'[')) { return None; }
+            end
+        }
+        b'[' => {
+            let mut end = 1;
+            while bytes.get(end).is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+                end += 1;
+            }
+            if end == 1 || bytes.get(end) != Some(&b'=') { return None; }
+            end += 1;
+            let value_start = end;
+            while bytes.get(end).is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+                end += 1;
+            }
+            if end == value_start || bytes.get(end) != Some(&b']') { return None; }
+            end + 1
+        }
+        b':' => {
+            let start = if css.starts_with(":where(") { 7 } else if css.starts_with(":is(") { 4 } else { return None };
+            if !matches!(bytes.get(start), Some(b'.' | b'#')) { return None; }
+            let mut end = start + 1;
+            while bytes.get(end).is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+                end += 1;
+            }
+            if end == start + 1 || bytes.get(end) != Some(&b')') { return None; }
+            end + 1
+        }
+        _ => return None,
+    };
+    let mut open = end;
+    let mut parentheses = 0usize;
+    let mut brackets = 0usize;
+    while open < bytes.len() && open < 256 {
+        match bytes[open] {
+            b'{' if parentheses == 0 && brackets == 0 => break,
+            b'{' => return None,
+            b'(' => parentheses += 1,
+            b')' if parentheses > 0 => parentheses -= 1,
+            b')' => return None,
+            b'[' => brackets += 1,
+            b']' if brackets > 0 => brackets -= 1,
+            b']' => return None,
+            b',' if parentheses == 0 && brackets == 0 => return None,
+            b'\\' | b'\'' | b'"' | b'/' | b';' | b'}' => return None,
+            byte if !byte.is_ascii() => return None,
+            _ => {}
+        }
+        open += 1;
+    }
+    if bytes.get(open) != Some(&b'{') { return None; }
+    let close = open + css_block_end(&css[open..])?;
+    let body = &bytes[open + 1..close];
+    if body.contains(&b'{') || body.contains(&b'}')
+        || body.windows(2).any(|part| part == b"/*")
+        || !body.windows(4).any(|part| part.eq_ignore_ascii_case(b"url(")) {
+        return None;
+    }
+    Some((&css[..end], close + 1))
+}
+
+#[cfg(feature = "render")]
+fn css_dom_class_id_index(
+    dom: &DomTree,
+    quirks: bool,
+) -> (std::collections::HashSet<String>, std::collections::HashSet<String>) {
+    let mut classes = std::collections::HashSet::new();
+    let mut ids = std::collections::HashSet::new();
+    for node_id in dom.descendants(dom.document()) {
+        dom.with_node(node_id, |node| {
+            if let Some(value) = node.get_attribute("class") {
+                classes.extend(value.split_ascii_whitespace().map(|class| {
+                    if quirks { class.to_ascii_lowercase() } else { class.to_string() }
+                }));
+            }
+            if let Some(value) = node.get_attribute("id") {
+                ids.insert(if quirks { value.to_ascii_lowercase() } else { value.to_string() });
+            }
+        });
+    }
+    (classes, ids)
+}
+
+/// Every selector-list branch needs at least one absent class or ID for the
+/// complete rule to be safely skipped. Call only for the restricted syntax
+/// accepted by `css_safe_compound_resource_rule`.
+#[cfg(feature = "render")]
+fn css_compound_selector_absent(
+    selector: &str,
+    classes: &std::collections::HashSet<String>,
+    ids: &std::collections::HashSet<String>,
+    quirks: bool,
+) -> bool {
+    let bytes = selector.as_bytes();
+    let mut index = 0;
+    let mut branch_absent = false;
+    while index < bytes.len() {
+        match bytes[index] {
+            b',' => {
+                if !branch_absent { return false; }
+                branch_absent = false;
+                index += 1;
+            }
+            kind @ (b'.' | b'#') => {
+                index += 1;
+                let start = index;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'-' | b'_')) {
+                    index += 1;
+                }
+                if index == start { return false; }
+                let raw = &selector[start..index];
+                let normalized;
+                let name = if quirks {
+                    normalized = raw.to_ascii_lowercase();
+                    normalized.as_str()
+                } else { raw };
+                branch_absent |= if kind == b'.' {
+                    !classes.contains(name)
+                } else {
+                    !ids.contains(name)
+                };
+            }
+            _ => index += 1,
+        }
+    }
+    branch_absent
 }
 
 /// Record one `url(...)` value when it names a network resource.
@@ -746,7 +1017,7 @@ fn push_css_url(raw: &str, base: &url::Url, urls: &mut Vec<String>) {
 /// A malformed block is left to the normal scanner, so this cannot swallow the
 /// rules that follow it.
 #[cfg(any(feature = "render", test))]
-fn css_font_face_rule(css: &str, base: &url::Url) -> Option<(usize, Vec<String>)> {
+fn css_font_face_rule<'a>(css: &'a str, base: &url::Url) -> Option<(usize, Option<&'a str>, Vec<String>)> {
     if !css.get(..10)?.eq_ignore_ascii_case("@font-face") {
         return None;
     }
@@ -757,15 +1028,17 @@ fn css_font_face_rule(css: &str, base: &url::Url) -> Option<(usize, Vec<String>)
     let open = 10 + open_relative;
     let close = open + css_block_end(&css[open..])?;
 
+    let body = &css[open + 1..close];
+    let family = css_last_declaration(body, "font-family");
     let mut urls = Vec::new();
-    if let Some(src) = css_last_declaration(&css[open + 1..close], "src") {
+    if let Some(src) = css_last_declaration(body, "src") {
         for value in css_url_values(src) {
             if font_source_is_decodable(value) {
                 push_css_url(value, base, &mut urls);
             }
         }
     }
-    Some((close + 1, urls))
+    Some((close + 1, family, urls))
 }
 
 /// Byte offset of the brace closing the block that `css` opens, or `None` when
@@ -1118,10 +1391,11 @@ impl Page {
             // http://, which only works when the upstream happens to be a
             // Clash-style mixed-mode proxy and breaks plain SOCKS5 servers
             // like `ssh -ND` (#160).
-            let mut client = StealthHttpClient::with_proxy(
+            let mut client = StealthHttpClient::with_proxy_and_platform(
                 context.cookie_jar.clone(),
                 context.proxy_url.as_deref(),
                 context.allow_private_network,
+                context.stealth_platform,
             ).with_user_agent(context.user_agent_override.clone());
             client.allow_file_access = context.allow_file_access;
             Some(Arc::new(client))
@@ -2041,12 +2315,18 @@ impl Page {
 
         #[cfg(feature = "stealth")]
         if self.stealth_client.is_some() {
+            // A --user-agent override names its own OS; the wire hints are
+            // derived from it, so navigator must follow it too.
+            let override_ua = self.context.user_agent_override.as_deref();
+            let p = override_ua
+                .map(obscura_net::StealthPlatform::from_user_agent)
+                .unwrap_or(self.context.stealth_platform);
             rt.set_stealth(true);
-            rt.set_user_agent(self.context.user_agent_override.as_deref().unwrap_or(obscura_net::STEALTH_USER_AGENT));
+            rt.set_user_agent(override_ua.unwrap_or(p.user_agent()));
             rt.set_platform(
-                obscura_net::STEALTH_NAVIGATOR_PLATFORM,
-                obscura_net::STEALTH_UA_PLATFORM,
-                obscura_net::STEALTH_UA_PLATFORM_VERSION,
+                p.navigator_platform(),
+                p.ua_platform(),
+                p.ua_platform_version(),
             );
         } else {
             if let Ok(ua) = self.http_client.user_agent.try_read() {
@@ -2141,7 +2421,10 @@ impl Page {
             .flatten()
         });
         match base_href {
-            Some(href) => doc_url.join(&href).ok(),
+            Some(href) => match doc_url.join(&href) {
+                Ok(base) if base.scheme() != "data" && base.scheme() != "javascript" => Some(base),
+                _ => Some(doc_url.clone()),
+            },
             None => Some(doc_url.clone()),
         }
     }
@@ -3645,24 +3928,30 @@ impl Page {
         self.push_history_entry(url, false);
     }
 
-    pub(crate) fn apply_history_update(&mut self, update: HistoryUpdate) {
-        let HistoryUpdate::Entries { start, index, old_length, truncate_forward, first, urls, .. } = update else { return; };
-        let Some(end) = first.checked_add(urls.len()) else { return; };
+    pub(crate) fn apply_history_update(&mut self, update: HistoryUpdate) -> bool {
+        let HistoryUpdate::Entries { start, index, old_length, truncate_forward, first, urls, .. } = update else { return false; };
+        let Some(end) = first.checked_add(urls.len()) else { return false; };
         let length = if truncate_forward { end } else { old_length };
-        if first > old_length || index >= length || (!truncate_forward && end > old_length) { return; }
-        let current_url = self.url_string();
-        if urls.iter().any(|url| cross_scheme_to_file(&current_url, url)) { return; }
-        if self.history.is_empty() && start == 0 {
-            self.history.push(current_url);
+        if first > old_length || index >= length || (!truncate_forward && end > old_length) { return false; }
+        let Some(current) = self.url.as_ref() else { return false; };
+        if !urls.iter().all(|url| {
+            Url::parse(url).is_ok_and(|target| crate::fork_virtual_url::can_rewrite_document_url(current, &target))
+        }) {
+            return false;
         }
-        let Some(document_end) = start.checked_add(old_length).filter(|&end| end <= self.history.len()) else { return; };
-        let Some(changed_end) = start.checked_add(end) else { return; };
+        let effective_len = if self.history.is_empty() && start == 0 { 1 } else { self.history.len() };
+        let Some(document_end) = start.checked_add(old_length).filter(|&end| end <= effective_len) else { return false; };
+        let Some(changed_end) = start.checked_add(end) else { return false; };
+        if self.history.is_empty() && start == 0 {
+            self.history.push(current.to_string());
+        }
         self.history.splice(start + first..changed_end.min(document_end), urls);
         self.document_history_start = start;
         self.history_index = start + index;
         if truncate_forward {
             self.history.truncate(start + length);
         }
+        true
     }
 
     /// Traverse an entry belonging to the live document without replacing its runtime.
@@ -4372,9 +4661,80 @@ impl Page {
                 candidates.insert((url.to_string(), Some(profile), false));
             }
         }
-        let css_sources = js
+        let css_urls = js
             .with_dom(|dom| {
-                let mut sources = Vec::new();
+                let mut urls = Vec::new();
+                let filter_simple_rules = !dom.has_shadow_roots();
+                let filter_font_faces = filter_simple_rules && dom.len() <= 256;
+                let filter_compound_rules = filter_simple_rules && dom.len() <= 4096;
+                let quirks = dom.is_quirks();
+                let mut font_use = std::collections::HashMap::new();
+                let mut selector_token_index = None;
+                let mut scan = |css: &str, stylesheet: bool| {
+                    if stylesheet && filter_simple_rules {
+                        let mut checked = 0;
+                        let mut compound_checked = 0;
+                        let mut static_checked = 0;
+                        let mut hover_checked = 0;
+                        urls.extend(css_resource_urls_with_relevance(css, &base_url, filter_compound_rules, |selector, compound| {
+                            if compound {
+                                if !filter_compound_rules { return false; }
+                                if let Some(prefix) = selector.strip_suffix(":hover") {
+                                    let (classes, ids) = selector_token_index.get_or_insert_with(|| css_dom_class_id_index(dom, quirks));
+                                    if css_compound_selector_absent(prefix, classes, ids, quirks) { return true; }
+                                    if hover_checked == 2 { return false; }
+                                    hover_checked += 1;
+                                    return dom.query_selector(selector).is_ok_and(|found| found.is_none());
+                                }
+                                if matches!(selector.as_bytes().first(), Some(b'[' | b':')) {
+                                    if static_checked == 2 { return false; }
+                                    static_checked += 1;
+                                    return dom.query_selector(selector).is_ok_and(|found| found.is_none());
+                                }
+                                if compound_checked < 4 {
+                                    compound_checked += 1;
+                                    return dom.query_selector(selector).is_ok_and(|found| found.is_none());
+                                }
+                                let (classes, ids) = selector_token_index.get_or_insert_with(|| css_dom_class_id_index(dom, quirks));
+                                return css_compound_selector_absent(selector, classes, ids, quirks);
+                            }
+                            if checked < 8 {
+                                checked += 1;
+                                return dom.query_selector(selector).is_ok_and(|found| found.is_none());
+                            }
+                            // Repeated full-tree selector queries are too costly
+                            // on long sheets. For bounded documents, one index
+                            // answers the remaining simple class and ID checks.
+                            if dom.len() > 4096 { return false; }
+                            let (classes, ids) = selector_token_index.get_or_insert_with(|| css_dom_class_id_index(dom, quirks));
+                            let normalized;
+                            let name = if quirks {
+                                normalized = selector[1..].to_ascii_lowercase();
+                                normalized.as_str()
+                            } else {
+                                &selector[1..]
+                            };
+                            match selector.as_bytes()[0] {
+                                b'.' => !classes.contains(name),
+                                b'#' => !ids.contains(name),
+                                _ => false,
+                            }
+                        }, |raw_family| {
+                            if !filter_font_faces { return true; }
+                            let family = raw_family.trim().trim_matches(['\'', '"']).trim().to_ascii_lowercase();
+                            if let Some(&used) = font_use.get(&family) { return used; }
+                            // This scans author CSS. Bound it tightly on pages
+                            // with many faces; later faces keep prior warmup.
+                            if font_use.len() == 2 { return true; }
+                            let used = obscura_js::document_may_use_font_families(
+                                dom, std::slice::from_ref(&family));
+                            font_use.insert(family, used);
+                            used
+                        }));
+                    } else {
+                        urls.extend(css_resource_urls(css, &base_url));
+                    }
+                };
                 for id in dom.descendants(dom.document()) {
                     // Read in place: `get_node` clones the node, and this
                     // scan visits every node of the document on each warmup.
@@ -4392,24 +4752,22 @@ impl Page {
                         continue;
                     };
                     if is_style {
-                        sources.push(dom.text_content(id));
+                        scan(&dom.text_content(id), true);
                     }
-                    sources.extend(inline_style);
-                    sources.extend(use_href);
+                    if let Some(inline_style) = inline_style { scan(&inline_style, false); }
+                    if let Some(use_href) = use_href { scan(&use_href, false); }
                 }
                 for sheet in dom.external_stylesheets().values() {
-                    sources.extend(sheet.sources.iter().map(ToString::to_string));
+                    for css in &sheet.sources { scan(css, true); }
                 }
-                sources
+                urls
             })
             .unwrap_or_default();
-        for css in css_sources {
-            for raw in css_resource_urls(&css, &base_url) {
-                if let Ok(mut url) = url::Url::parse(&raw) {
-                    url.set_fragment(None);
-                    let is_font = render_resource_is_font(&url);
-                    candidates.insert((url.to_string(), None, is_font));
-                }
+        for raw in css_urls {
+            if let Ok(mut url) = url::Url::parse(&raw) {
+                url.set_fragment(None);
+                let is_font = render_resource_is_font(&url);
+                candidates.insert((url.to_string(), None, is_font));
             }
         }
         candidates.retain(|(url, profile, _)| match profile {
@@ -4685,6 +5043,65 @@ impl Page {
             .flatten()
     }
 
+    /// Rasterize the current DOM directly to straight 8-bit RGBA pixels at
+    /// `viewport` (CSS pixels), avoiding an intermediate PNG encode/decode when
+    /// callers re-encode to JPEG, WebP, or custom PNG settings.
+    #[cfg(feature = "render")]
+    pub fn screenshot_raster_with_animation_sample(
+        &self,
+        viewport: (f32, f32),
+        animation_sample: obscura_js::AnimationSample,
+    ) -> Option<image::RgbaImage> {
+        let base_url = self.resolve_base_url();
+        let base_url = base_url.as_ref().map(|u| u.as_str());
+        let surface_color = self.capture_surface_color();
+        if let Some(js) = &self.js {
+            if !js.set_animation_sample(animation_sample) {
+                return None;
+            }
+            if let Some((width, height, pixels)) =
+                js.screenshot_prepared_raster_with_surface_color(viewport, base_url, surface_color)
+            {
+                return image::RgbaImage::from_raw(width, height, pixels);
+            }
+        }
+        let scroll = self
+            .js
+            .as_ref()
+            .map(|js| js.scroll_offset())
+            .unwrap_or((0.0, 0.0));
+        if let Some(js) = &self.js {
+            if let Some((width, height, pixels)) = js
+                .screenshot_unprepared_raster_with_retained_resources(
+                    viewport,
+                    base_url,
+                    scroll,
+                    animation_sample.time,
+                    surface_color,
+                )
+            {
+                return image::RgbaImage::from_raw(width, height, pixels);
+            }
+        }
+        self.with_dom(|dom| {
+            let mut resources = obscura_js::RenderResourceCache::default();
+            resources.set_sync_loading_enabled(false);
+            let pixmap =
+                obscura_js::paint_dom_scrolled_at_animation_time_with_surface_color_and_resources(
+                    dom,
+                    viewport,
+                    base_url,
+                    scroll,
+                    animation_sample.time,
+                    surface_color,
+                    &mut resources,
+                )?;
+            let (width, height, pixels) = obscura_js::pixmap_into_rgba(pixmap);
+            image::RgbaImage::from_raw(width, height, pixels)
+        })
+        .flatten()
+    }
+
     /// Rasterize an immutable document-space rectangle from the page's retained
     /// layout. Unlike [`Self::screenshot`], this may address content outside the
     /// live viewport and scale the output without relayout or scripted scroll.
@@ -4805,6 +5222,22 @@ impl Page {
     pub fn screenshot_scroll_offset(&self) -> (f32, f32) {
         self.js
             .as_ref()
+            .map(|js| js.scroll_offset())
+            .unwrap_or((0.0, 0.0))
+    }
+
+    /// Renderer-owned root scroll offset clamped at `animation_sample` so a
+    /// screenshot or screencast capture at the same sample reuses the prepared
+    /// render instead of rebuilding once at the prior sample and again at the
+    /// capture sample.
+    #[cfg(feature = "render")]
+    pub fn screenshot_scroll_offset_with_animation_sample(
+        &self,
+        animation_sample: obscura_js::AnimationSample,
+    ) -> (f32, f32) {
+        self.js
+            .as_ref()
+            .filter(|js| js.set_animation_sample(animation_sample))
             .map(|js| js.scroll_offset())
             .unwrap_or((0.0, 0.0))
     }
@@ -6199,6 +6632,29 @@ mod tests {
                 "https://cdn.test/icon.svg".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn css_resource_warmup_follows_hover_state_without_dropping_selector_lists() {
+        let dom = parse_html("<!doctype html><div class=used>Hover me</div>");
+        let base = url::Url::parse("https://example.test/page").unwrap();
+        let css = ".used:hover{background:url('/hover.png')}\
+            .used:hover,.used{background:url('/list.png')}\
+            .used{background:url('/base.png')}";
+        let candidates = || super::css_resource_urls_with_relevance(css, &base, true,
+            |selector, _| dom.query_selector(selector).is_ok_and(|found| found.is_none()),
+            |_| true);
+        assert_eq!(candidates(), vec![
+            "https://example.test/list.png",
+            "https://example.test/base.png",
+        ]);
+        let node = dom.query_selector(".used").unwrap().unwrap();
+        dom.set_hovered(Some(node));
+        assert_eq!(candidates(), vec![
+            "https://example.test/hover.png",
+            "https://example.test/list.png",
+            "https://example.test/base.png",
+        ]);
     }
 
     #[test]
@@ -11186,6 +11642,221 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[test]
+    fn render_resource_warmup_skips_images_in_absent_simple_rules() {
+        let page = page_with_transport_and_body("unused-css-image", "https://example.test/page",
+            r#"<style>
+                .unused{background-image:url('/unused.png')}
+                @media screen{.also-unused{background-image:url('/nested-unused.png')}}
+                .used{background-image:url('/used.png')}
+            </style><div class=used>Visible</div>"#);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used.png"]);
+
+        let used = page_with_transport_and_body("now-used-css-image", "https://example.test/page",
+            r#"<style>.unused{background-image:url('/unused.png')}</style>
+                <div class=unused>Visible</div>"#);
+        let (loadable, _) = used.render_resource_candidates();
+        assert_eq!(loadable.len(), 1);
+        assert_eq!(loadable[0].0, "https://example.test/unused.png");
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_skips_late_absent_simple_rules() {
+        let mut css = String::from("<style>");
+        for index in 0..12 {
+            css.push_str(&format!(
+                ".absent{index}{{background-image:url('/absent{index}.png')}}"
+            ));
+        }
+        css.push_str(".used{background-image:url('/used.png')}</style><div class=used>Visible</div>");
+        let page = page_with_transport_and_body("many-unused-css-images", "https://example.test/page", &css);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_preserves_quirks_case_matching() {
+        let mut css = String::from("<style>");
+        for index in 0..8 {
+            css.push_str(&format!(
+                ".absent{index}{{background-image:url('/absent{index}.png')}}"
+            ));
+        }
+        css.push_str(".used{background-image:url('/class.png')}#target{background-image:url('/id.png')}</style><div class=USED id=TARGET>Visible</div>");
+        let page = page_with_transport_and_body("quirks-css-images", "https://example.test/page", &css);
+        assert!(page.with_dom(|dom| dom.is_quirks()).unwrap());
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/class.png", "https://example.test/id.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_skips_absent_compound_rules() {
+        let page = page_with_transport_and_body("compound-css-images", "https://example.test/page",
+            r#"<style>
+                .never .child{background-image:url('/descendant.png')}
+                div.never{background-image:url('/compound.png')}
+                .never .child, #missing .child{background-image:url('/list.png')}
+                .used .child{background-image:url('/used.png')}
+            </style><div class=used><span class=child>Visible</span></div>"#);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_skips_late_absent_compound_rules() {
+        let mut css = String::from("<style>");
+        for index in 0..12 {
+            css.push_str(&format!(
+                ".absent{index} .child{{background-image:url('/absent{index}.png')}}"
+            ));
+        }
+        css.push_str(".absent .child, #missing .child{background-image:url('/list.png')}");
+        css.push_str(".absent .child, div.used{background-image:url('/used-list.png')}");
+        css.push_str(".used .child{background-image:url('/used.png')}</style>");
+        css.push_str("<div class=used><span class=child>Visible</span></div>");
+        let page = page_with_transport_and_body("late-compound-css-images", "https://example.test/page", &css);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used-list.png", "https://example.test/used.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_preserves_late_quirks_compound_matches() {
+        let page = page_with_transport_and_body("quirks-compound-css-images", "https://example.test/page",
+            r#"<style>
+                .missing0 .child{background-image:url('/missing0.png')}
+                .missing1 .child{background-image:url('/missing1.png')}
+                .missing2 .child{background-image:url('/missing2.png')}
+                .missing3 .child{background-image:url('/missing3.png')}
+                .MISSING .CHILD{background-image:url('/missing.png')}
+                .USED .CHILD{background-image:url('/used.png')}
+            </style><div class=used><span class=child>Visible</span></div>"#);
+        assert!(page.with_dom(|dom| dom.is_quirks()).unwrap());
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_skips_rules_with_absent_required_prefixes() {
+        let page = page_with_transport_and_body("prefix-css-images", "https://example.test/page",
+            r#"<style>
+                .missing:hover{background-image:url('/hover.png')}
+                #missing:focus{background-image:url('/focus.png')}
+                .missing::before{background-image:url('/before.png')}
+                .missing[data-x=a]{background-image:url('/attribute.png')}
+                .missing:is(.used,.child){background-image:url('/is.png')}
+                .missing:not(.used){background-image:url('/not.png')}
+                .missing:hover, .used{background-image:url('/used-list.png')}
+                .used:hover{background-image:url('/used-hover.png')}
+            </style><div class=used><span class=child>Visible</span></div>"#);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used-list.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_keeps_hover_budget_for_present_prefixes() {
+        let page = page_with_transport_and_body("hover-budget-css-images", "https://example.test/page",
+            r#"<style>
+                .missing0:hover{background-image:url('/missing0.png')}
+                .missing1:hover{background-image:url('/missing1.png')}
+                .missing2:hover{background-image:url('/missing2.png')}
+                .missing3:hover{background-image:url('/missing3.png')}
+                .missing4:hover{background-image:url('/missing4.png')}
+                .used:hover{background-image:url('/inactive.png')}
+                .used{background-image:url('/used.png')}
+            </style><div class=used>Visible</div>"#);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_checks_static_required_prefixes() {
+        let page = page_with_transport_and_body("static-prefix-css-images", "https://example.test/page",
+            r#"<style>
+                [data-role=missing] .child{background-image:url('/absent-attribute.png')}
+                :where(.missing) .child{background-image:url('/absent-where.png')}
+                [data-role=used] .child{background-image:url('/used-attribute.png')}
+                :where(.used) .child{background-image:url('/used-where.png')}
+                :where(.missing,.used) .child{background-image:url('/selector-list.png')}
+            </style><div class=used data-role=used><span class=child>Visible</span></div>"#);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec![
+            "https://example.test/selector-list.png",
+            "https://example.test/used-attribute.png",
+            "https://example.test/used-where.png",
+        ]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_rechecks_static_prefixes_after_dom_mutation() {
+        let mut page = page_with_transport_and_body("dynamic-static-prefix-css-images", "https://example.test/page",
+            r#"<style>
+                [data-role=ready] .child{background-image:url('/attribute.png')}
+                :where(.ready) .child{background-image:url('/where.png')}
+            </style><div id=parent><span class=child>Visible</span></div>"#);
+        assert!(page.render_resource_candidates().0.is_empty());
+        page.evaluate("document.getElementById('parent').setAttribute('data-role', 'ready')");
+        page.evaluate("document.getElementById('parent').classList.add('ready')");
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/attribute.png", "https://example.test/where.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_keeps_keyframe_urls() {
+        let page = page_with_transport_and_body("keyframe-css-image", "https://example.test/page",
+            r#"<style>@keyframes blink{from{background-image:url('/frame.png')}}</style><div>Visible</div>"#);
+        let (loadable, _) = page.render_resource_candidates();
+        assert_eq!(loadable.len(), 1);
+        assert_eq!(loadable[0].0, "https://example.test/frame.png");
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_skips_provably_unused_font_faces() {
+        let page = page_with_transport_and_body("unused-css-font", "https://example.test/page",
+            r#"<style>
+                @font-face{font-family:Unused;src:url('/unused.ttf')}
+                @font-face{font-family:Used;src:url('/used.ttf')}
+                .never{font-family:Unused}
+                p{font-family:Used}
+            </style><p>Visible text</p>"#);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used.ttf"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
     fn render_resource_warmup_keeps_the_existing_candidate_bound() {
         let context = std::sync::Arc::new(crate::BrowserContext::with_storage_and_network(
             "warmup-bound".to_string(),
@@ -11719,6 +12390,342 @@ mod tests {
     /// Sans, so a paragraph changes width once the served font applies.
     #[cfg(feature = "render")]
     static LATE_FONT: &[u8] = include_bytes!("../../obscura-render/assets/dejavu-sans.ttf");
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn explicit_font_load_joins_requests_and_validates_bytes_before_resolving() {
+        let (address, wire) = spawn_delayed_bytes_server(30, 5, "font/ttf", LATE_FONT);
+        let (bad_address, bad_wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", b"broken");
+        let mut page = page_with_transport_and_body("explicit-font", &format!("http://{address}/page"),
+            r#"<link rel="stylesheet" href="/theme/font.css"><p>Other family</p>"#);
+        assert_eq!(page.prepare_screenshot_resources(1_000).await, 0);
+        // The page has completed its ordinary warmup before this stylesheet is
+        // installed. Only the explicit FontFace calls can start the fetch.
+        install_linked_stylesheet(page.js.as_mut().unwrap(), 0,
+            "@font-face{font-family:Unmatched;src:url(font)}", true, &format!("http://{address}/theme/font.css"));
+        assert!(!page.has_pending_render_resources());
+        assert!(wire.try_recv().is_err());
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const detached = new FontFace('Detached', 'url(data:font/ttf;base64,AA==), url(/theme/font)');
+            const [faces, face] = await Promise.all([document.fonts.load('16px Unmatched'), detached.load()]);
+            return [faces[0].family, faces[0].status, face === detached, await detached.loaded === face,
+                    document.fonts.check('16px Unmatched')];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["Unmatched", "loaded", true, true, true])));
+        let requests = wire.try_iter().collect::<Vec<_>>();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /theme/font "));
+        page.drain_render_resource_results();
+        let event = page.network_events.iter().find(|event| event.url.ends_with("/theme/font")).unwrap();
+        assert_eq!(event.resource_type, "Font");
+        assert_eq!(event.body_size, LATE_FONT.len());
+        assert_eq!(event.response_headers.get("content-type").map(String::as_str), Some("font/ttf"));
+
+        let mut page = page_with_transport_and_body("invalid-font", &format!("http://{bad_address}/page"),
+            r#"<style>@font-face{font-family:Broken;src:url('/bad')}</style>"#);
+        page.set_blocked_urls(vec!["*/denied?".to_string()]);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = Array.from(document.fonts)[0];
+            const load = document.fonts.load('16px Broken');
+            const failed = await load.then(() => 'unexpected', e => e.name);
+            const errors = new Promise(resolve => {
+                document.fonts.addEventListener('loadingerror', event => {
+                    resolve(event.fontfaces.length === 1 && event.fontfaces[0] === face);
+                }, {once:true});
+            });
+            const ready = await document.fonts.ready;
+            const binary = new FontFace('BadBinary', new Uint8Array([0,1,0,0]));
+            const binaryError = await binary.loaded.then(() => 'unexpected', e => e.name);
+            const blocked = new FontFace('Denied', 'url(/denied1)');
+            const denied = await blocked.load().then(() => 'unexpected', e => e.name);
+            return [failed, face.status, ready === document.fonts, await errors, binaryError, binary.status, denied];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["NetworkError", "error", true, true, "SyntaxError", "error", "NetworkError"])));
+        let requests = bad_wire.try_iter().collect::<Vec<_>>();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /bad "));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn rendered_font_load_updates_only_the_selected_face() {
+        let (address, _wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("selected-font", &format!("http://{address}/page"),
+            r#"<style>
+                @font-face{font-family:Chosen;src:url('/regular.ttf');font-weight:400}
+                @font-face{font-family:Chosen;src:url('/bold.ttf');font-weight:700}
+            </style><div id=sample style="font:400 20px Chosen">WWWW</div>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const faces = [...document.fonts].sort((a, b) => +a.weight - +b.weight);
+            const first = faces[0].loaded;
+            document.getElementById('sample').getBoundingClientRect();
+            const selected = await first;
+            await document.fonts.ready;
+            return [selected === faces[0], faces[0].status, faces[1].status];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!([true, "loaded", "unloaded"])));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn identical_css_font_rules_keep_distinct_faces_with_one_source_load() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("duplicate-css-fonts", &format!("http://{address}/page"),
+            r#"<style>
+                @font-face{font-family:Chosen;src:url('/shared.ttf')}
+                @font-face{font-family:Chosen;src:url('/shared.ttf')}
+            </style><p style='font-family:Chosen'>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const faces = [...document.fonts];
+            await document.fonts.ready;
+            return [faces.length, faces[0] !== faces[1], faces.map(face => face.status)];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!([2, true, ["loaded", "loaded"]])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn overlapping_font_rules_load_the_later_face_first() {
+        let (address, _wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("font-rule-priority", &format!("http://{address}/page"),
+            &format!(r#"<style>
+                @font-face{{font-family:Chosen;src:url('http://{address}/a.ttf')}}
+                @font-face{{font-family:Chosen;src:url('http://{address}/b.ttf')}}
+            </style><p id=sample style='font-family:Chosen'>Visible text</p>"#));
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const faces = [...document.fonts];
+            sample.getBoundingClientRect();
+            await document.fonts.ready;
+            return faces.map(face => face.status);
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["unloaded", "loaded"])));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_later_font_rule_loads_the_earlier_face() {
+        let (earlier, _earlier_wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("font-rule-fallback", &format!("http://{earlier}/page"),
+            &format!(r#"<style>
+                @font-face{{font-family:Chosen;src:url('http://{earlier}/a.ttf')}}
+                @font-face{{font-family:Chosen;src:url(data:font/ttf;base64,AA==)}}
+            </style><p id=sample style='font-family:Chosen'>Visible text</p>"#));
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const faces = [...document.fonts];
+            sample.getBoundingClientRect();
+            await document.fonts.ready;
+            return faces.map(face => face.status);
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["loaded", "error"])));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_css_font_transport_is_not_requested_twice() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (wire_tx, wire_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+                        let mut request = [0u8; 4096];
+                        let read = stream.read(&mut request).unwrap_or(0);
+                        let first = String::from_utf8_lossy(&request[..read]).lines().next()
+                            .unwrap_or_default().to_string();
+                        let _ = wire_tx.send(first);
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock =>
+                        std::thread::sleep(std::time::Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+        let mut page = page_with_transport_and_body("failed-font-once", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Missing;src:url('/missing.ttf')}</style>
+                <p id=sample style='font-family:Missing'>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            sample.getBoundingClientRect();
+            await face.loaded.catch(() => {});
+            await document.fonts.ready;
+            return face.status;
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!("error")));
+        let requests = wire_rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(requests.len(), 1, "font transport should share its failed response: {requests:?}");
+        assert!(requests[0].starts_with("GET /missing.ttf "));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cssom_font_insertion_keeps_the_existing_rule_face() {
+        let (address, _wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("cssom-font-identity", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Chosen;src:url('/shared.ttf')}</style><p>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(() => {
+            const set = document.fonts;
+            const original = [...set][0];
+            const sheet = document.styleSheets[0];
+            sheet.insertRule("@font-face{font-family:Chosen;src:url('/shared.ttf')}", 0);
+            const inserted = [...set];
+            sheet.deleteRule(0);
+            const remaining = [...set];
+            return [inserted.length, inserted[0] !== original, inserted[1] === original,
+                remaining.length, remaining[0] === original];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!([2, true, true, 1, true])));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn grouped_cssom_rule_can_start_an_existing_font_load() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("grouped-font-demand", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Chosen;src:url('/chosen.ttf')}@media screen{}</style><p id=sample>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            await document.fonts.ready;
+            if (face.status !== 'unloaded') return ['loaded too early'];
+            document.styleSheets[0].cssRules[1].insertRule('#sample{font-family:Chosen}', 0);
+            await face.loaded;
+            await document.fonts.ready;
+            return [face.status, document.fonts.status];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["loaded", "loaded"])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn unused_document_face_does_not_start_a_render_or_fetch() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("unused-font", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Unused;src:url('/unused.ttf')}.hidden{display:none;font-family:Unused}</style><p>Other family</p><p class=hidden>Hidden face</p><details><p style='font-family:Unused'>Closed content</p></details>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            await document.fonts.ready;
+            return [face.status, document.fonts.status];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["unloaded", "loaded"])));
+        assert!(!page.has_pending_render_resources());
+        assert!(wire.try_recv().is_err());
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn single_document_face_loads_without_geometry_read() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("single-font", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Chosen;src:url('/chosen.ttf')}</style><p style='font-family:Chosen'>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            const original = face.loaded;
+            await document.fonts.ready;
+            return [face.status, await original === face];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["loaded", true])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn document_face_loads_after_class_begins_using_it() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("late-class-font", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Chosen;src:url('/chosen.ttf')}.active{font-family:Chosen}</style><p id=sample>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            const original = face.loaded;
+            await document.fonts.ready;
+            if (face.status !== 'unloaded') return ['loaded too early'];
+            document.getElementById('sample').className = 'active';
+            await original;
+            return [face.status, document.fonts.status];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["loaded", "loaded"])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cssom_font_rule_loads_existing_face() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("cssom-font-rule", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Chosen;src:url('/chosen.ttf')}#sample{font-family:serif}</style><p id=sample>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            await document.fonts.ready;
+            if (face.status !== 'unloaded') return ['loaded too early'];
+            document.styleSheets[0].insertRule('#sample{font-family:Chosen}', 2);
+            await face.loaded;
+            await document.fonts.ready;
+            return [face.status, document.fonts.status];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["loaded", "loaded"])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cssom_style_change_loads_existing_face() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("cssom-font-style", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Chosen;src:url('/chosen.ttf')}#sample{font-family:serif}</style><p id=sample>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            await document.fonts.ready;
+            if (face.status !== 'unloaded') return ['loaded too early'];
+            document.styleSheets[0].cssRules[1].style.fontFamily = 'Chosen';
+            await face.loaded;
+            await document.fonts.ready;
+            return [face.status, document.fonts.status];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["loaded", "loaded"])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cssom_font_face_insertion_updates_ready() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("cssom-font-face", &format!("http://{address}/page"),
+            r#"<style>#sample{font-family:Chosen}</style><p id=sample>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const set = document.fonts;
+            await set.ready;
+            const before = set.size;
+            document.styleSheets[0].insertRule('@font-face{font-family:Chosen;src:url(/chosen.ttf)}', 1);
+            await set.ready;
+            return [before, [...set].map(face => face.status)];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!([0, ["loaded"]])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stopping_explicit_font_requests_settles_waiters_without_navigation() {
+        let (address, wire) = spawn_delayed_bytes_server(1_200, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("stop-font", &format!("http://{address}/page"), "<body/>");
+        assert_eq!(page.evaluate_script(r#"globalThis.outcome = new FontFace('Slow', 'url(/slow)').load()
+            .then(() => 'loaded', e => e.name); true"#).unwrap(), serde_json::json!(true));
+        let js = page.js.as_mut().unwrap();
+        js.run_event_loop_bounded(100).await.unwrap();
+        assert!(js.has_pending_render_resources());
+        js.stop_render_resource_loading();
+        let value = page.evaluate_for_cdp_with_timeout("outcome", true, true, 500).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!("NetworkError")));
+        assert!(!page.has_pending_render_resources());
+        assert!(wire.try_iter().count() <= 1);
+    }
 
     /// A single awaited CDP expression creates the miss (a script-added
     /// `@font-face`), and nothing but the runtime's own promise wait runs
@@ -12777,6 +13784,24 @@ mod tests {
             Some("print"),
             "the fetched sheet must remain available for PDF print selection"
         );
+    }
+
+    #[test]
+    fn readable_linked_faces_follow_stylesheet_lifetime_in_document_fonts() {
+        let mut rt = obscura_js::runtime::ObscuraJsRuntime::new();
+        rt.set_dom(parse_html(r#"<link id=first rel=stylesheet href="face.css">
+            <style>@font-face{font-family:Inline;src:url(i.ttf)}</style>
+            <link id=other rel=stylesheet href="other.css">"#));
+        rt.set_url("https://example.test/");
+        rt.run_page_init();
+        install_linked_stylesheet(&mut rt, 0, "@font-face{font-family:Linked;src:url(a.ttf)}",
+            true, "https://example.test/face.css");
+        install_linked_stylesheet(&mut rt, 1, "@font-face{font-family:Other;src:url(b.ttf)}",
+            false, "https://other.test/other.css");
+        let names = "Array.from(document.fonts, f => f.family)";
+        assert_eq!(rt.evaluate(names).unwrap(), serde_json::json!(["Linked", "Inline"]));
+        rt.evaluate("first.sheet.deleteRule(0)").unwrap();
+        assert_eq!(rt.evaluate(names).unwrap(), serde_json::json!(["Inline"]));
     }
 
     #[test]

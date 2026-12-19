@@ -44,4 +44,4 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-See `examples/basic.rs` for a runnable version (`cargo run --example basic`).
+See `examples/basic.rs` for a runnable version (`cargo run -p obscura --example basic --features stealth`).

@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use deno_core::Extension;
@@ -1405,6 +1405,7 @@ pub struct RealmStates {
     frame_contexts: HashMap<u32, FrameContext>,
     frame_context_owners: HashMap<(*const RefCell<ObscuraState>, NodeId, u64), u32>,
     frame_context_children: HashMap<u32, Vec<u32>>,
+    cdp_frame_owners: HashMap<i32, u32>,
     last_frame_context: u32,
     pub(crate) frame_preload_scripts: Vec<String>,
 }
@@ -1420,7 +1421,12 @@ struct FrameContext {
     parent: Option<u32>,
     frame_id: Option<u32>,
     name: String,
+    cdp_owner_id: Option<i32>,
 }
+
+// Document arenas use unsigned ids. Reserve negative protocol ids for nested
+// owners and never recycle one onto another document or target.
+static NEXT_CDP_FRAME_OWNER: AtomicI32 = AtomicI32::new(-1);
 
 impl RealmStates {
     #[cfg(all(feature = "native-webgl", target_os = "linux"))]
@@ -1468,7 +1474,7 @@ impl RealmStates {
             .or_else(|| {
                 let parent = self.context_for_frame(state.borrow().parent_frame_id);
                 self.allocate_frame_context(FrameContext {
-                    owner: None, parent, frame_id: Some(frame_id), name: String::new(),
+                    owner: None, parent, frame_id: Some(frame_id), name: String::new(), cdp_owner_id: None,
                 })
             });
         self.frame_timers.entry(frame_id).or_insert_with(|| FrameTimers {
@@ -1549,7 +1555,7 @@ impl RealmStates {
             node.get_attribute("name").unwrap_or("").to_owned()).unwrap_or_default();
         let id = self.allocate_frame_context(FrameContext {
             owner: Some((Rc::downgrade(parent), node, state.document_generation)),
-            parent: Some(parent_context), frame_id: None, name,
+            parent: Some(parent_context), frame_id: None, name, cdp_owner_id: None,
         })?;
         self.frame_context_owners.insert(key, id);
         Some(id)
@@ -1623,6 +1629,9 @@ impl RealmStates {
                 }
                 if let Some((owner, node, generation)) = context.owner {
                     self.frame_context_owners.remove(&(owner.as_ptr(), node, generation));
+                }
+                if let Some(id) = context.cdp_owner_id {
+                    self.cdp_frame_owners.remove(&id);
                 }
                 self.frame_context_children.remove(id);
             }
@@ -1735,6 +1744,30 @@ impl RealmStates {
                 && *owner_generation == generation && self.frame_timers_active(*id) == Some(true))
                 .then_some(*id)
         })
+    }
+
+    pub(crate) fn frame_owner(&self, frame_id: u32) -> Option<(u32, NodeId)> {
+        if self.frame_timers_active(frame_id) != Some(true) { return None; }
+        let (parent, node, _) = self.frame_timers.get(&frame_id)?.owner.as_ref()?;
+        Some((parent.upgrade()?.try_borrow().ok()?.frame_id, *node))
+    }
+
+    pub(crate) fn cdp_nested_frame_owner_id(&mut self, frame_id: u32) -> Option<i32> {
+        let context_id = self.context_for_frame(frame_id)?;
+        let context = self.frame_contexts.get_mut(&context_id)?;
+        if let Some(id) = context.cdp_owner_id { return Some(id); }
+        let id = NEXT_CDP_FRAME_OWNER.fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed,
+            |id| id.checked_sub(1)).ok()?;
+        context.cdp_owner_id = Some(id);
+        self.cdp_frame_owners.insert(id, context_id);
+        Some(id)
+    }
+
+    pub(crate) fn cdp_nested_frame_owner(&self, owner_id: i32) -> Option<(SharedState, NodeId)> {
+        let context_id = *self.cdp_frame_owners.get(&owner_id)?;
+        if self.frame_context_active(context_id) != Some(true) { return None; }
+        let (parent, node, _) = self.frame_contexts.get(&context_id)?.owner.as_ref()?;
+        Some((parent.upgrade()?, *node))
     }
 }
 
@@ -2822,6 +2855,15 @@ fn op_form_cache_buffer<'s, 'i>(
     }
 }
 
+#[op2(fast)]
+fn op_dom_mutation_generation(state: &OpState, frame_id: u32) -> f64 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        frame_state(state, frame_id).try_borrow().ok()
+            .and_then(|gs| gs.dom.as_ref().map(|dom| dom.mutation_generation() as f64))
+            .unwrap_or(f64::NAN)
+    })).unwrap_or(f64::NAN)
+}
+
 /// `op_dom`'s "parent_node", "first_child", "last_child", "next_sibling" and
 /// "prev_sibling", in that order, for a caller that holds a node index. Tree
 /// walks read these links per node; the generic command path converts three
@@ -3277,29 +3319,9 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             }
             "null".into()
         }
-        "get_element_by_id" => {
-            // Verify the indexed node is in the live document. The id_index is best-effort:
-            // it only registers nodes at creation time and doesn't update on reparent, so
-            // it can point to a detached clone while the live node is elsewhere in the tree.
-            let doc = dom.document();
-            let nid = dom.get_element_by_id(&arg1);
-            let live = nid.filter(|&n| n != doc && dom.is_inclusive_ancestor(doc, n));
-            match live {
-                Some(n) => n.index().to_string(),
-                None => {
-                    // Fall back to full scan for the live document.
-                    let sel = format!(
-                        "[id=\"{}\"]",
-                        arg1.replace('\\', "\\\\").replace('"', "\\\"")
-                    );
-                    dom.query_selector(&sel)
-                        .ok()
-                        .flatten()
-                        .map(|id| id.index().to_string())
-                        .unwrap_or("-1".into())
-                }
-            }
-        }
+        "get_element_by_id" => dom.document_element_by_id(&arg1)
+            .map(|id| id.index().to_string())
+            .unwrap_or("-1".into()),
         "query_selector" => dom
             .query_selector(&arg1)
             .ok()
@@ -3415,6 +3437,22 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 .map(|id| id.index() as i32)
                 .collect();
             serde_json::to_string(&ids).unwrap_or("[]".into())
+        }
+        "assigned_slot" => {
+            let node = NodeId::new(arg1.parse::<u32>().unwrap_or(u32::MAX));
+            let valid = dom.with_node(node, |n| match arg2.as_str() {
+                "element" => n.is_element(),
+                "text" => matches!(n.data, NodeData::Text { .. }),
+                _ => false,
+            }).unwrap_or(false);
+            if !valid {
+                return "-2".into();
+            }
+            dom.assigned_slot(node)
+                .filter(|slot| dom.containing_shadow_root(*slot)
+                    .and_then(|root| dom.shadow_root_info(root))
+                    .is_some_and(|info| info.mode == ShadowRootMode::Open))
+                .map_or_else(|| "-1".into(), |slot| slot.index().to_string())
         }
         // Nodes directly assigned to an HTML <slot> (named slot assignment; the
         // first same-name slot in the shadow tree wins). `null` when the node is
@@ -4004,6 +4042,11 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 .unwrap_or_default();
             serde_json::to_string(&val).unwrap_or("\"\"".into())
         }
+        "first_element_child" | "last_element_child" => {
+            arg1.parse::<u32>().ok()
+                .and_then(|nid| dom.element_child_from_edge(NodeId::new(nid), cmd == "last_element_child"))
+                .map_or_else(|| "-1".into(), |id| id.index().to_string())
+        }
         "element_children" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             let ids: Vec<i32> = dom
@@ -4145,6 +4188,24 @@ fn op_runtime_events_enabled(state: &OpState) -> bool {
         .borrow::<SharedState>()
         .borrow()
         .runtime_events_enabled
+}
+
+#[op2(fast)]
+fn op_fingerprint_seed() -> f64 {
+    static SEED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    SEED.get_or_init(|| {
+        match std::env::var("OBSCURA_FINGERPRINT_SEED") {
+            Ok(value) => {
+                if let Ok(seed) = value.trim().parse::<u32>() {
+                    return Some(seed);
+                }
+            }
+            Err(std::env::VarError::NotPresent) => return None,
+            Err(std::env::VarError::NotUnicode(_)) => {}
+        }
+        tracing::warn!("Ignoring invalid OBSCURA_FINGERPRINT_SEED; expected an unsigned 32-bit decimal integer");
+        None
+    }).map_or(-1.0, f64::from)
 }
 
 pub(crate) fn record_uncaught_exception(
@@ -4308,8 +4369,7 @@ fn build_request_client(proxy_url: Option<&str>) -> Result<reqwest::Client, Stri
         .pool_idle_timeout(std::time::Duration::from_secs(300))
         .tcp_keepalive(std::time::Duration::from_secs(60));
     if let Some(proxy) = proxy_url {
-        let p = reqwest::Proxy::all(proxy)
-            .map_err(|e| format!("Invalid op_fetch_url proxy '{}': {}", proxy, e))?;
+        let p = obscura_net::reqwest_proxy(proxy).map_err(|e| e.to_string())?;
         builder = builder.proxy(p);
     }
     builder
@@ -5024,7 +5084,10 @@ async fn fetch_url_inner(
     let body = override_body.unwrap_or(body);
 
     let client = match &http_client {
-        Some(client) => client.request_client().await,
+        Some(client) => client
+            .request_client()
+            .await
+            .map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))?,
         None => {
             cached_request_client(proxy_url.as_deref()).map_err(deno_error::JsErrorBox::generic)?
         }
@@ -9083,12 +9146,135 @@ struct DynamicFontFaceInput {
     unicode_range: String,
 }
 
+#[cfg(feature = "render")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FontFaceCandidateInput {
+    family: String,
+    style: String,
+    weight: String,
+    unicode_range: String,
+}
+
+/// Selection is based on prepared layout, not on which font resources happened
+/// to be prefetched. Return set indices so JS retains the exact FontFace object.
+#[cfg(feature = "render")]
+#[op2]
+#[string]
+fn op_selected_font_faces(state: &OpState, #[string] registrations: &str, frame_id: u32) -> String {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Ok(inputs) = serde_json::from_str::<Vec<FontFaceCandidateInput>>(registrations) else {
+            return "[]".to_string();
+        };
+        if inputs.len() > 256 || registrations.len() > 256 * 1024 { return "[]".to_string(); }
+        let candidates = inputs.into_iter().map(|face| obscura_render::FontFaceCandidate {
+            family: face.family,
+            style: face.style,
+            weight: face.weight,
+            unicode_range: face.unicode_range,
+        }).collect::<Vec<_>>();
+        let shared = frame_state(state, frame_id);
+        let mut gs = shared.borrow_mut();
+        let families = candidates.iter().map(|face| face.family.trim().trim_matches(['\'', '"'])
+            .to_ascii_lowercase()).collect::<std::collections::HashSet<_>>();
+        if gs.dom.as_ref().is_some_and(|dom| {
+            !obscura_render::dom::document_may_use_font_families(
+                dom, &families.iter().cloned().collect::<Vec<_>>())
+        }) {
+            return "[]".to_string();
+        }
+        let base_url = document_base_url_for_javascript_task(&gs);
+        if let Some(mut cache) = take_cascade_style_cache(&mut gs, "display", base_url.as_deref()) {
+            let mut possible = false;
+            let mut uncertain = false;
+            let mut certain_single_face = false;
+            let single_full_range = candidates.len() == 1
+                && candidates[0].unicode_range.eq_ignore_ascii_case("U+0-10FFFF");
+            if let Some(dom) = gs.dom.as_ref() {
+                for node in dom.descendants(dom.document()) {
+                    let (parent, text_has_glyph) = dom.with_node(node, |entry| match &entry.data {
+                        obscura_dom::tree::NodeData::Text { contents } if !contents.trim().is_empty() =>
+                            (entry.parent, contents.chars().any(char::is_alphanumeric)),
+                        _ => (None, false),
+                    }).unwrap_or((None, false));
+                    let Some(parent) = parent else { continue };
+                    match cache.cascade.visible_font_family(dom, parent) {
+                        Some(Some(stack)) => {
+                            if stack.split(',').any(|name| families.contains(
+                                &name.trim().trim_matches(['\'', '"']).to_ascii_lowercase())) {
+                                possible = true;
+                                let special_ancestor = dom.ancestors(parent).into_iter()
+                                    .chain(std::iter::once(parent)).any(|id| dom.with_node(id, |node| {
+                                        node.as_element().is_some_and(|element| matches!(element.local.as_ref(),
+                                            "details" | "select" | "option" | "textarea" | "template" | "script" | "style" | "title"))
+                                    }).unwrap_or(false));
+                                if single_full_range && text_has_glyph && !special_ancestor
+                                    && stack.split(',').next().is_some_and(|name| {
+                                    families.contains(&name.trim().trim_matches(['\'', '"']).to_ascii_lowercase())
+                                }) {
+                                    certain_single_face = true;
+                                }
+                                break;
+                            }
+                        }
+                        Some(None) => {}
+                        None => uncertain = true,
+                    }
+                }
+            }
+            gs.style_query_cache = Some(cache);
+            // shortcut: one full-range face used by visible text needs no
+            // per-run layout selection; ambiguous faces still use layout.
+            if certain_single_face { return "[[0]]".to_string(); }
+            if !possible && !uncertain { return "[]".to_string(); }
+        }
+        if ensure_prepared_render(&mut gs).is_none() { return "[]".to_string(); }
+        let Some(dom) = gs.dom.as_ref() else { return "[]".to_string() };
+        let Some(prepared) = gs.prepared_render.as_ref() else { return "[]".to_string() };
+        serde_json::to_string(&obscura_render::selected_font_face_groups(dom, prepared, &candidates))
+            .unwrap_or_else(|_| "[]".to_string())
+    })).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Explicit CSS Font Loading API request, including faces outside document.fonts.
+#[cfg(feature = "render")]
+#[op2]
+async fn op_load_font_face(state: Rc<RefCell<OpState>>, #[string] source: String, #[string] base: String, frame_id: u32) -> bool {
+    let (shared, parent, cancel) = {
+        let state = state.borrow();
+        if frame_id == 0 {
+            (state.borrow::<SharedState>().clone(), None, None)
+        } else {
+            let registry = state.borrow::<Rc<RefCell<RealmStates>>>().borrow();
+            if registry.frame_timers_active(frame_id) != Some(true) { return false; }
+            let Some(shared) = registry.by_frame_id(frame_id) else { return false };
+            let Some(timers) = registry.frame_timers.get(&frame_id) else { return false };
+            (shared, Some(state.borrow::<SharedState>().clone()), Some(timers.cancel.clone()))
+        }
+    };
+    let document = shared.borrow().render_resource_tx.clone();
+    let load = crate::runtime::ObscuraJsRuntime::load_font_face(&shared, parent.as_ref(), &source, &base);
+    match cancel {
+        Some(cancel) => match load.or_cancel(cancel).await {
+            Ok(loaded) => loaded,
+            Err(_) => {
+                let mut state = shared.borrow_mut();
+                if state.render_resource_tx.same_channel(&document) {
+                    crate::runtime::ObscuraJsRuntime::abandon_shared_render_resources(&mut state);
+                }
+                false
+            }
+        },
+        None => load.await,
+    }
+}
+
 /// Replace the native snapshot of `document.fonts`. The JS implementation
 /// remains the source of truth for set semantics; this narrow bridge only
 /// supplies resource descriptors to the render preparation path.
 #[cfg(feature = "render")]
 #[op2(fast)]
-fn op_set_dynamic_fonts(state: &OpState, #[string] registrations: &str) -> bool {
+fn op_set_dynamic_fonts(state: &OpState, #[string] registrations: &str, frame_id: u32) -> bool {
     let Ok(inputs) = serde_json::from_str::<Vec<DynamicFontFaceInput>>(registrations) else {
         return false;
     };
@@ -9122,7 +9308,14 @@ fn op_set_dynamic_fonts(state: &OpState, #[string] registrations: &str) -> bool 
             unicode_range: face.unicode_range,
         })
         .collect::<Vec<_>>();
-    let shared = state.borrow::<SharedState>().clone();
+    let shared = if frame_id == 0 {
+        state.borrow::<SharedState>().clone()
+    } else {
+        let registry = state.borrow::<Rc<RefCell<RealmStates>>>().borrow();
+        if registry.frame_timers_active(frame_id) != Some(true) { return false; }
+        let Some(shared) = registry.by_frame_id(frame_id) else { return false };
+        shared
+    };
     let mut state = shared.borrow_mut();
     if state.dynamic_fonts != fonts {
         state.dynamic_fonts = fonts;
@@ -9346,6 +9539,7 @@ fn op_frame_name(state: &OpState, context_id: u32, #[string] value: Option<Strin
 pub fn build_extension() -> Extension {
     let mut ops = vec![
         op_dom(),
+        op_dom_mutation_generation(),
         op_dom_link(),
         op_dom_text_content(),
         op_dom_contains(),
@@ -9365,6 +9559,7 @@ pub fn build_extension() -> Extension {
         op_cssom_stylesheet_update(),
         op_cssom_stylesheet_clear(),
         op_runtime_events_enabled(),
+        op_fingerprint_seed(),
         op_console_msg(),
         op_report_browser_exception(),
         op_fetch_url(),
@@ -9429,12 +9624,16 @@ pub fn build_extension() -> Extension {
     #[cfg(feature = "render")]
     {
         ops.push(op_set_dynamic_fonts());
+        ops.push(op_load_font_face());
+        ops.push(op_selected_font_faces());
         ops.push(op_canvas_register_surface());
         ops.push(op_canvas_paint_damage());
         ops.push(op_image_metadata());
         ops.push(op_load_image_metadata());
         ops.push(op_layout_geometry());
         ops.push(op_layout_box_metrics());
+        ops.push(op_layout_offset());
+        ops.push(op_fixed_offset_reference());
         ops.push(op_layout_hit_test());
         ops.push(op_layout_caret());
         ops.push(op_layout_caret_rect());
@@ -10608,6 +10807,104 @@ fn op_layout_box_metrics(state: &OpState, #[string] nid_str: String, frame_id: u
     .to_string()
 }
 
+// Called after the box and its computed fixed position have been resolved.
+#[cfg(feature = "render")]
+#[op2(fast)]
+fn op_fixed_offset_reference(state: &OpState, nid: u32, want_parent: bool, horizontal: bool, frame_id: u32) -> f64 {
+    let shared = frame_state(state, frame_id);
+    let gs = shared.borrow();
+    let absent = if want_parent { -1.0 } else { 0.0 };
+    let (Some(prepared), Some(dom)) = (&gs.prepared_render, &gs.dom) else { return absent };
+    let id = NodeId::new(nid);
+    let layout = prepared.layout();
+    let Some(rect) = layout.rects.get(&id) else { return absent };
+    let coordinate = |r: &obscura_render::Rect| if horizontal { r.x } else { r.y };
+    let viewport_value = if want_parent { -1.0 } else { f64::from(coordinate(rect)) };
+
+    let mut parent = obscura_render::dom::rendered_parent(dom, id);
+    let fixed = prepared.viewport_fixed_nodes();
+    if fixed.contains(&id) && parent.is_none_or(|p| !fixed.contains(&p)) {
+        return viewport_value;
+    }
+
+    let mut position = "fixed";
+    let mut offset = coordinate(rect);
+    for _ in 0..dom.len() {
+        let Some(ancestor) = parent else { break };
+        parent = obscura_render::dom::rendered_parent(dom, ancestor);
+        let (Some(style), Some(reference)) = (layout.styles.get(&ancestor), layout.rects.get(&ancestor)) else { continue };
+        let captures = style.establishes_positioning_containing_block();
+        if position == "fixed" && !captures { continue }
+        let body = dom.with_node(ancestor, |n| n.as_element().is_some_and(|name| tag_name_is(name, "BODY"))).unwrap_or(false);
+        let positioned = style.computed_position_name() != "static";
+        let table_parent = position == "static" && dom.with_node(ancestor, |n| n.as_element()
+            .is_some_and(|name| matches!(name.local.as_ref(), "table" | "td" | "th"))).unwrap_or(false);
+        if !captures && !body && !positioned && !table_parent { continue }
+        let border = if horizontal { style.border.left } else { style.border.top };
+        // When a slot introduces an offset parent outside the child's tree
+        // scope, accumulate that hop in padding-edge coordinates.
+        if dom.has_shadow_roots() && !dom.is_host_including_inclusive_ancestor(ancestor, id) {
+            offset -= border;
+            position = style.computed_position_name();
+            continue;
+        }
+        if want_parent { return f64::from(ancestor.raw()) }
+        let origin = if body && !captures && !positioned {
+            0.0
+        } else if body {
+            coordinate(reference)
+        } else {
+            coordinate(reference) + border
+        };
+        return f64::from(offset - origin);
+    }
+    if want_parent { -1.0 } else { f64::from(offset) }
+}
+
+/// Offset coordinates use the first untransformed fragment. Inline parents
+/// use the border edge, block containers the padding edge, and a static body
+/// that does not position the child the initial containing block.
+#[cfg(feature = "render")]
+#[op2(fast)]
+fn op_layout_offset(state: &OpState, nid: u32, parent: u32, body: bool, horizontal: bool, frame_id: u32) -> f64 {
+    let shared = frame_state(state, frame_id);
+    let mut gs = shared.borrow_mut();
+    sample_live_document_animations(&mut gs);
+    let id = NodeId::new(nid);
+    let Some(prepared) = ensure_prepared_box_metrics(&mut gs, id) else { return 0.0 };
+    let layout = prepared.layout();
+    let first_rect = |id| layout.inline_fragments.get(&id).and_then(|r| r.first())
+        .or_else(|| layout.rects.get(&id));
+    let Some(rect) = first_rect(id) else { return 0.0 };
+    let coordinate = |r: &obscura_render::Rect| if horizontal { r.x } else { r.y };
+    let parent = NodeId::new(parent);
+    let origin = match (layout.styles.get(&parent), first_rect(parent)) {
+        (Some(style), Some(rect)) if body => {
+            let positions_child = style.computed_position_name() != "static"
+                || (style.establishes_positioning_containing_block()
+                    && layout.styles.get(&id).is_some_and(|child| child.computed_position_name() == "absolute"));
+            if positions_child { coordinate(rect) } else { 0.0 }
+        }
+        (Some(style), Some(rect)) => {
+            let inline = style.display == obscura_render::Display::Inline && !style.is_inline_block;
+            let border = if inline { 0.0 } else if horizontal { style.border.left } else { style.border.top };
+            coordinate(rect) + border
+        }
+        _ => 0.0,
+    };
+    let mut offset = coordinate(rect) - origin;
+    if layout.styles.get(&id).is_some_and(|style| style.position_sticky)
+        && ensure_resolved_scroll_for_geometry(&mut gs).is_some()
+    {
+        if let (Some(prepared), Some((_, scroll))) = (&gs.prepared_render, &gs.resolved_scroll) {
+            let (x, y) = prepared.sticky_displacement(id, scroll);
+            let (px, py) = prepared.sticky_displacement(parent, scroll);
+            offset += if horizontal { x - px } else { y - py };
+        }
+    }
+    f64::from(offset)
+}
+
 /// Renderer-backed CSSOM hit test. Returns the native node id or -1 when the
 /// point is outside the viewport or no rendered element contains it.
 #[cfg(feature = "render")]
@@ -10778,29 +11075,43 @@ fn op_intersection_observer_measurements(state: &OpState, #[string] nids_json: S
             .unwrap_or_else(|_| "[]".to_string());
     };
 
-    let style_value = |snapshot: &std::collections::HashMap<&'static str, String>,
-                       name: &'static str| {
-            snapshot.get(name).cloned().unwrap_or_default()
-        };
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Measurement {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        client_width: f64,
+        client_height: f64,
+        border_top_width: f32,
+        border_left_width: f32,
+        overflow_x: &'static str,
+        overflow_y: &'static str,
+        position: &'static str,
+        contains_positioned: bool,
+    }
     let measurements = nids
         .into_iter()
         .map(|nid| {
             let nid = obscura_dom::tree::NodeId::new(nid);
             let rect = prepared.viewport_rect_with_scroll(nid, scroll)?;
             let (client_width, client_height) = prepared.client_size(nid)?;
-            let snapshot = prepared.computed_style(nid)?;
-            Some(serde_json::json!({
-                "x": rect.x,
-                "y": rect.y,
-                "width": rect.width,
-                "height": rect.height,
-                "clientWidth": client_width,
-                "clientHeight": client_height,
-                "borderTopWidth": style_value(&snapshot, "border-top-width"),
-                "borderLeftWidth": style_value(&snapshot, "border-left-width"),
-                "overflowX": style_value(&snapshot, "overflow-x"),
-                "overflowY": style_value(&snapshot, "overflow-y"),
-            }))
+            let style = prepared.layout().styles.get(&nid)?;
+            let (overflow_x, overflow_y) = style.computed_overflow_names();
+            Some(Measurement {
+                x: rect.x.into(),
+                y: rect.y.into(),
+                width: rect.width.into(),
+                height: rect.height.into(),
+                client_width: client_width.into(),
+                client_height: client_height.into(),
+                border_top_width: style.border.top,
+                border_left_width: style.border.left,
+                overflow_x, overflow_y,
+                position: style.computed_position_name(),
+                contains_positioned: style.establishes_positioning_containing_block(),
+            })
         })
         .collect::<Vec<_>>();
     serde_json::to_string(&measurements).unwrap_or_else(|_| "[]".to_string())
@@ -11205,7 +11516,7 @@ fn op_set_focused(state: &OpState, nid: u32, frame_id: u32) {
 
 #[cfg(feature = "render")]
 #[op2(fast)]
-fn op_set_hovered(state: &OpState, nid: u32, frame_id: u32) {
+fn op_set_hovered(state: &OpState, nid: u32, frame_id: u32) -> bool {
     let shared = frame_state(state, frame_id);
     let mut state = shared.borrow_mut();
     let changed = state.dom.as_ref().is_some_and(|dom| {
@@ -11217,6 +11528,7 @@ fn op_set_hovered(state: &OpState, nid: u32, frame_id: u32) {
         state.pending_style_mutations.clear();
         state.resolved_scroll = None;
     }
+    changed
 }
 
 /// `Element.checkVisibility()` in one native call. Walking ancestors through

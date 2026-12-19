@@ -137,6 +137,18 @@ screencasting, and current output limits.
 
 ## Raw CDP node queries
 
+Playwright's `Frame.frameElement()` uses `DOM.getFrameOwner` to find the
+element hosting a live child frame. `DOM.resolveNode` resolves the returned
+backend node ID in the owner's document, including for nested frames.
+`DOM.getFrameOwner` includes a frontend `nodeId` only if the session can
+publish the owner through its requested top-level light DOM.
+
+With rendering enabled, `Input.dispatchMouseEvent` takes top-level viewport
+coordinates and routes trusted mouse and wheel events into the hit frame,
+including nested cross-origin frames. Event coordinates are local to the
+receiving frame. This does not change `document.elementFromPoint()` or give
+page scripts access to cross-origin documents.
+
 `DOM.getAttributes`, `DOM.requestNode`, `DOM.requestChildNodes`, and
 `DOM.getNodeForLocation` support the top-level light DOM. Request the document
 with `DOM.getDocument` before publishing frontend node IDs. Ancestors and

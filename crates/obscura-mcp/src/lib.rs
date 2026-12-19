@@ -14,6 +14,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use obscura_browser::{BrowserContext, Page};
 use obscura_browser::page::PendingNavigationOutcome;
 use obscura_dom::NodeId;
+use obscura_net::StealthPlatform;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -76,7 +77,6 @@ pub struct BrowserState {
     active_tab: Option<String>,
     tab_counter: u32,
     context: Arc<BrowserContext>,
-    user_agent: Option<String>,
     slim_tools: bool,
     operator_network_hints: bool,
     console_messages: Vec<String>,
@@ -90,25 +90,38 @@ pub struct BrowserState {
 }
 
 impl BrowserState {
-    pub fn new(proxy: Option<String>, user_agent: Option<String>, stealth: bool) -> Self {
+    pub fn new(
+        proxy: Option<String>,
+        user_agent: Option<String>,
+        stealth: bool,
+    ) -> Self {
+        Self::with_platform(proxy, user_agent, stealth, StealthPlatform::default())
+    }
+
+    pub fn with_platform(
+        proxy: Option<String>,
+        user_agent: Option<String>,
+        stealth: bool,
+        platform: StealthPlatform,
+    ) -> Self {
         // `--storage-dir` is a global flag, so the profile arrives through the
         // environment rather than through every constructor call. Without this
         // the MCP path silently ignored the flag and persisted nothing, cookies
         // included.
         let storage_dir = std::env::var_os("OBSCURA_STORAGE_DIR").map(std::path::PathBuf::from);
-        let context = BrowserContext::with_storage_full(
+        let mut context = BrowserContext::with_storage_full(
             "mcp".to_string(),
             proxy,
             stealth,
-            None,
+            user_agent,
             storage_dir,
         );
+        context.stealth_platform = platform;
         BrowserState {
             tabs: std::collections::BTreeMap::new(),
             active_tab: None,
             tab_counter: 0,
             context: Arc::new(context),
-            user_agent,
             slim_tools: false,
             operator_network_hints: false,
             console_messages: Vec::new(),
@@ -265,17 +278,36 @@ pub(crate) async fn dispatch(method: &str, id: Value, params: &Value, state: &mu
     }
 }
 
-pub async fn run(proxy: Option<String>, user_agent: Option<String>, stealth: bool) -> Result<()> {
+pub async fn run(
+    proxy: Option<String>,
+    user_agent: Option<String>,
+    stealth: bool,
+) -> Result<()> {
     run_with_slim(proxy, user_agent, stealth, false).await
 }
 
-pub async fn run_with_slim(proxy: Option<String>, user_agent: Option<String>, stealth: bool, slim: bool) -> Result<()> {
+pub async fn run_with_slim(
+    proxy: Option<String>,
+    user_agent: Option<String>,
+    stealth: bool,
+    slim: bool,
+) -> Result<()> {
+    run_with_platform(proxy, user_agent, stealth, StealthPlatform::default(), slim).await
+}
+
+pub async fn run_with_platform(
+    proxy: Option<String>,
+    user_agent: Option<String>,
+    stealth: bool,
+    platform: StealthPlatform,
+    slim: bool,
+) -> Result<()> {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
     let mut writer = stdout;
 
-    let mut state = BrowserState::new(proxy, user_agent, stealth);
+    let mut state = BrowserState::with_platform(proxy, user_agent, stealth, platform);
     state.slim_tools = slim;
     state.operator_network_hints = true;
     // Cookies and Web Storage are written on every navigation; this covers the
@@ -1039,12 +1071,8 @@ async fn tool_navigate(args: &Value, state: &mut BrowserState) -> Result<String,
     let condition = obscura_browser::lifecycle::WaitUntil::from_str(wait_until);
     // A timed-out load can already have replaced the document's arena.
     state.interactive_refs.clear();
-    let ua = state.user_agent.clone();
     let operator_hints = state.operator_network_hints;
     let page = state.page_mut();
-    if let Some(ref ua) = ua {
-        page.http_client.set_user_agent(ua).await;
-    }
 
     page.navigate_with_wait(url, condition).await
         .map_err(|e| {
@@ -1971,11 +1999,7 @@ async fn tool_tab_new(args: &Value, state: &mut BrowserState) -> Result<String, 
     let url = args.get("url").and_then(Value::as_str);
     let id = state.new_tab();
     if let Some(u) = url {
-        let ua = state.user_agent.clone();
         let page = state.page_mut();
-        if let Some(ref ua) = ua {
-            page.http_client.set_user_agent(ua).await;
-        }
         page.navigate_with_wait(u, obscura_browser::lifecycle::WaitUntil::DomContentLoaded)
             .await.map_err(|e| e.to_string())?;
         Ok(format!("Opened {id} and navigated to {}", page.url_string()))
@@ -2294,7 +2318,12 @@ async fn fetch_web_search(
     keyless: bool,
 ) -> Result<Value, String> {
     // The context's client carries the configured proxy, CA roots and SSRF guard.
-    let client = state.context.http_client.request_client().await;
+    let client = state
+        .context
+        .http_client
+        .request_client()
+        .await
+        .map_err(|error| format!("web search client error: {error}"))?;
     let mut builder = client.post(request.url).body(request.body);
     for (name, value) in request.headers {
         builder = builder.header(name, value);
@@ -2461,6 +2490,21 @@ fn tool_set_storage_state(args: &Value, state: &mut BrowserState) -> Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test]
+    async fn stealth_identity_respects_mcp_user_agent_override() {
+        let ua = StealthPlatform::MacOS.user_agent();
+        let mut state = BrowserState::with_platform(
+            None, Some(ua.into()), true, StealthPlatform::Linux,
+        );
+        tool_tab_new(&json!({"url": "data:text/html,<title>MCP</title>"}), &mut state)
+            .await
+            .unwrap();
+        let result = evaluate_tool_script(state.page_mut(), "[navigator.userAgent, navigator.platform]")
+            .unwrap();
+        assert_eq!(result, json!([ua, "MacIntel"]));
+    }
 
     #[test]
     fn cookie_tools_restore_public_suffix_host_sessions() {

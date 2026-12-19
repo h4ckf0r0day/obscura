@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 pub(crate) fn user_agent(context: &obscura_browser::BrowserContext) -> &str {
     #[cfg(feature = "stealth")]
     if context.stealth && context.user_agent_override.is_none() {
-        return obscura_net::STEALTH_USER_AGENT;
+        return context.stealth_platform.user_agent();
     }
     &context.user_agent
 }
@@ -61,13 +61,27 @@ pub async fn handle(method: &str, _params: &Value, user_agent: &str) -> Result<V
 
 #[cfg(all(test, feature = "stealth"))]
 mod tests {
+    use obscura_net::StealthPlatform;
+
     #[test]
     fn default_stealth_identity_matches_the_page_user_agent() {
-        let context = obscura_browser::BrowserContext::with_full_options(
-            "default".into(), None, true, None,
+        for platform in [StealthPlatform::Windows, StealthPlatform::MacOS, StealthPlatform::Linux] {
+            let mut context = obscura_browser::BrowserContext::with_full_options(
+                "default".into(), None, true, None,
+            );
+            context.stealth_platform = platform;
+            assert_eq!(super::user_agent(&context), platform.user_agent());
+            assert_eq!(super::version(super::user_agent(&context))["userAgent"],
+                platform.user_agent());
+        }
+    }
+
+    #[test]
+    fn user_agent_override_wins_over_the_stealth_platform() {
+        let mut context = obscura_browser::BrowserContext::with_full_options(
+            "default".into(), None, true, Some("Custom/1".into()),
         );
-        assert_eq!(super::user_agent(&context), obscura_net::STEALTH_USER_AGENT);
-        assert_eq!(super::version(super::user_agent(&context))["userAgent"],
-            obscura_net::STEALTH_USER_AGENT);
+        context.stealth_platform = StealthPlatform::Linux;
+        assert_eq!(super::user_agent(&context), "Custom/1");
     }
 }

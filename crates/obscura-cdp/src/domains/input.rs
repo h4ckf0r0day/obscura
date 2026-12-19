@@ -164,12 +164,10 @@ async fn handle_with_hit_source(
 ) -> Result<Value, String> {
     match method {
         "dispatchMouseEvent" => {
-            let point_lookup = if native_hit {
-                "__obscura_deepElementFromPoint"
-            } else {
-                "__obscura_inputElementFromPoint"
-            };
             let event_type = params.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if !matches!(event_type, "mouseMoved" | "mousePressed" | "mouseReleased" | "mouseWheel") {
+                return Ok(json!({}));
+            }
             let x = params.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let y = params.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let button = params.get("button").and_then(|v| v.as_str()).unwrap_or("left");
@@ -182,40 +180,95 @@ async fn handle_with_hit_source(
             let modifiers = params.get("modifiers").and_then(|v| v.as_u64()).unwrap_or(0);
             let (alt_key, ctrl_key, meta_key, shift_key) = modifier_flags(modifiers);
 
+            // A release in another document consumes the original press.
+            let previous_press = if matches!(event_type, "mousePressed" | "mouseReleased") {
+                let Some(page) = ctx.get_session_page(session_id) else { return Ok(json!({})) };
+                let id = page.id.clone();
+                ctx.pressed_mouse_frames.remove(&id)
+            } else { None };
+            let previous_hover = if event_type == "mouseMoved" && !ctx.hovered_mouse_frames.is_empty() {
+                let Some(page) = ctx.get_session_page(session_id) else { return Ok(json!({})) };
+                let id = page.id.clone();
+                ctx.hovered_mouse_frames.remove(&id)
+            } else { None };
+            let Some(page) = ctx.get_session_page_mut(session_id) else { return Ok(json!({})) };
+            #[cfg(feature = "render")]
+            let mut ancestors = Vec::new();
+            #[cfg(not(feature = "render"))]
+            let ancestors: Vec<(u32, f64, f64, obscura_dom::NodeId)> = Vec::new();
+            #[cfg(feature = "render")]
+            let hit = if page.frames.is_empty() { None }
+                else { page.js.as_mut().map(|js|
+                    js.frame_mouse_target(x, y, (event_type == "mouseMoved").then_some(&mut ancestors))) };
+            #[cfg(not(feature = "render"))]
+            let hit: Option<(u32, f64, f64, Option<obscura_dom::NodeId>)> = None;
+            let (frame, x, y, node) = hit.unwrap_or((0, x, y, None));
+            let native_hit = native_hit && event_type != "mouseWheel";
+            let target = match (hit, frame, native_hit) {
+                (None, _, true) => format!("globalThis.__obscura_deepElementFromPoint({x},{y})"),
+                (None, _, false) => format!("globalThis.__obscura_inputElementFromPoint({x},{y})"),
+                (Some(_), 0, false) => {
+                    let id = node.map_or_else(|| "null".into(), |id| id.raw().to_string());
+                    format!("globalThis.__obscura_inputElementFromPoint({x},{y},{id})")
+                }
+                (Some(_), _, _) => node.map_or_else(|| "null".into(), |id|
+                    format!("globalThis.__obscura_wrapNode({})", id.raw())),
+            };
+            let js = page.js.as_mut().ok_or("No JS runtime")?;
+            if let Some(previous) = previous_press.filter(|previous| *previous != frame) {
+                if previous == 0 || js.frame_is_active(previous) {
+                    js.dispatch_mouse_script(previous, "globalThis.__obscura_mouse_down = null;")?;
+                }
+            }
+
             if event_type == "mouseMoved" {
-                if let Some(page) = ctx.get_session_page_mut(session_id) {
-                    let code = format!(
+                let movement = |target: &str, x: f64, y: f64, through: bool| {
+                    format!(
                         "(function() {{\
-                            var target = globalThis.{point_lookup}({x},{y}) || document.body;\
+                            var target = {target} || document.body;\
                             if (!target) return;\
                             var old = globalThis.__obscura_hover_target || null;\
                             globalThis.__obscura_hover_target = target;\
-                            globalThis.__obscura_setHovered(target);\
+                            globalThis.__obscura_setHovered({through} ? null : target);\
                             var init = {{bubbles:true,cancelable:true,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:{buttons},detail:0,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}};\
                             if (old !== target) {{\
                                 if (old) globalThis.__obscura_dispatchDomEvent(old, globalThis.__obscura_markTrusted(new MouseEvent('mouseout', Object.assign({{}}, init, {{relatedTarget:target}}))));\
                                 globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mouseover', Object.assign({{}}, init, {{relatedTarget:old}}))));\
                                 globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mouseenter', Object.assign({{}}, init, {{bubbles:false,relatedTarget:old}}))));\
                             }}\
-                            globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mousemove', init)));\
-                        }})()",
-                        x = x,
-                        y = y,
-                        point_lookup = point_lookup,
-                        button_code = button_code,
-                        buttons = buttons,
-                        alt_key = alt_key,
-                        ctrl_key = ctrl_key,
-                        meta_key = meta_key,
-                        shift_key = shift_key,
-                    );
-                    page.evaluate(&code);
+                            if (!{through}) globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mousemove', init)));\
+                        }})()"
+                    )
+                };
+                let previous = previous_hover.as_deref().unwrap_or_default();
+                for &old in previous.iter().rev() {
+                    if old != frame && !ancestors.iter().any(|(id, ..)| *id == old)
+                        && js.frame_is_active(old)
+                    {
+                        js.dispatch_mouse_script(old, "globalThis.__obscura_hover_target = null; globalThis.__obscura_setHovered(null);")?;
+                    }
                 }
-            } else if event_type == "mousePressed" {
-                if let Some(page) = ctx.get_session_page_mut(session_id) {
-                    let code = format!(
+                // The owner gets boundary events, not the child's mousemove.
+                for (index, &(parent, x, y, owner)) in ancestors.iter().enumerate() {
+                    let child = ancestors.get(index + 1).map_or(frame, |(id, ..)| *id);
+                    if previous.get(index) == Some(&child) { continue; }
+                    let owner = format!("globalThis.__obscura_wrapNode({})", owner.raw());
+                    js.dispatch_mouse_script(parent, &movement(&owner, x, y, true))?;
+                }
+                js.dispatch_mouse_script(frame, &movement(&target, x, y, false))?;
+                if frame != 0 {
+                    let path = ancestors.into_iter().map(|(id, ..)| id)
+                        .filter(|id| *id != 0).chain(std::iter::once(frame)).collect();
+                    let id = page.id.clone();
+                    ctx.hovered_mouse_frames.insert(id, path);
+                }
+                return Ok(json!({}));
+            }
+
+            let code = if event_type == "mousePressed" {
+                    format!(
                         "(function() {{\
-                            var target = globalThis.{point_lookup}({x},{y}) || globalThis.__obscura_click_target || document.activeElement || document.body;\
+                            var target = {target} || globalThis.__obscura_click_target || document.activeElement || document.body;\
                             if (!target) return;\
                             globalThis.__obscura_click_target = target;\
                             globalThis.__obscura_mouse_down = {{target:target,button:{button_code},clickCount:{click_count}}};\
@@ -252,7 +305,6 @@ async fn handle_with_hit_source(
                         }})()",
                         x = x,
                         y = y,
-                        point_lookup = point_lookup,
                         button_code = button_code,
                         buttons = buttons,
                         click_count = click_count,
@@ -261,14 +313,12 @@ async fn handle_with_hit_source(
                         meta_key = meta_key,
                         shift_key = shift_key,
                         pointer_pressure = if buttons == 0 { 0.0 } else { 0.5 },
-                    );
-                    page.evaluate(&code);
-                }
+                    )
             } else if event_type == "mouseReleased" {
-                let moved_frame = if let Some(page) = ctx.get_session_page_mut(session_id) {
-                    let code = format!(
+                let matched_press = previous_press == Some(frame);
+                    format!(
                         "(function() {{\
-                            var target = globalThis.{point_lookup}({x},{y}) || globalThis.__obscura_click_target || document.activeElement || document.body;\
+                            var target = {target} || globalThis.__obscura_click_target || document.activeElement || document.body;\
                             if (!target) return;\
                             var down = globalThis.__obscura_mouse_down;\
                             globalThis.__obscura_mouse_down = null;\
@@ -276,7 +326,7 @@ async fn handle_with_hit_source(
                             globalThis.__obscura_dispatchDomEvent(target, pointer);\
                             var evt = globalThis.__obscura_markTrusted(new MouseEvent('mouseup', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:{button_code},buttons:0,detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
                             globalThis.__obscura_dispatchDomEvent(target, evt);\
-                            if (!down || down.button !== {button_code} || {button_code} !== 0) return;\
+                            if (!{matched_press} || !down || down.button !== {button_code} || {button_code} !== 0) return;\
                             var clickTarget = down.target;\
                             while (clickTarget && clickTarget !== target && !(clickTarget.contains && clickTarget.contains(target))) {{\
                                 clickTarget = clickTarget.parentElement;\
@@ -354,35 +404,19 @@ async fn handle_with_hit_source(
                         }})()",
                         x = x,
                         y = y,
-                        point_lookup = point_lookup,
                         button_code = button_code,
                         click_count = click_count,
                         alt_key = alt_key,
                         ctrl_key = ctrl_key,
                         meta_key = meta_key,
                         shift_key = shift_key,
-                    );
-                    page.evaluate(&code);
-                    // Document navigation runs after the input acknowledgement.
-                    // Same-document routing still needs a frame notification.
-                    if !page.has_pending_navigation() && page.sync_virtual_url() {
-                        Some((page.frame_id.clone(), page.url_string()))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some((frame_id, url)) = moved_frame {
-                    crate::domains::page::emit_same_document_navigation(ctx, session_id, &frame_id, &url);
-                }
-            } else if event_type == "mouseWheel" {
+                    )
+            } else {
                 let delta_x = params.get("deltaX").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let delta_y = params.get("deltaY").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                if let Some(page) = ctx.get_session_page_mut(session_id) {
-                    let code = format!(
+                    format!(
                         "(function() {{\
-                            var target = globalThis.__obscura_inputElementFromPoint({x},{y}) || document.body || document.documentElement;\
+                            var target = {target} || document.body || document.documentElement;\
                             if (!target) return;\
                             var wheel = globalThis.__obscura_markTrusted(new WheelEvent('wheel', {{bubbles:true,cancelable:true,view:globalThis,clientX:{x},clientY:{y},deltaX:{delta_x},deltaY:{delta_y},deltaMode:0,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
                             if (!globalThis.__obscura_dispatchDomEvent(target, wheel)) return;\
@@ -422,8 +456,18 @@ async fn handle_with_hit_source(
                         ctrl_key = ctrl_key,
                         meta_key = meta_key,
                         shift_key = shift_key,
-                    );
-                    page.evaluate(&code);
+                    )
+            };
+            js.dispatch_mouse_script(frame, &code)?;
+            if event_type == "mousePressed" {
+                let id = page.id.clone();
+                ctx.pressed_mouse_frames.insert(id, frame);
+            } else if event_type == "mouseReleased" {
+                // Document navigation runs after the input acknowledgement.
+                // Same-document routing still needs a frame notification.
+                if !page.has_pending_navigation() && page.sync_virtual_url() {
+                    let (frame_id, url) = (page.frame_id.clone(), page.url_string());
+                    crate::domains::page::emit_same_document_navigation(ctx, session_id, &frame_id, &url);
                 }
             }
 

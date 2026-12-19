@@ -663,10 +663,7 @@ pub(super) fn validate_context(
         if owner == Some(&record.page_id) {
             let page = ctx.get_session_page(session_id).ok_or("No page")?;
             if record.frame_id == page.frame_id { return Ok((None, record.id)); }
-            if let Some(frame_id) = record.frame_id.strip_prefix(&page.frame_id)
-                .and_then(|suffix| suffix.strip_prefix("-frame-"))
-                .and_then(|id| id.parse::<u32>().ok())
-            {
+            if let Some(frame_id) = super::page::parse_child_frame_id(&page.frame_id, &record.frame_id) {
                 if page.frames.iter().any(|frame| frame.frame_id() == frame_id) {
                     return Ok((Some(frame_id), record.id));
                 }

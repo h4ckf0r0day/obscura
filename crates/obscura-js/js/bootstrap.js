@@ -151,6 +151,8 @@ globalThis.dispatchEvent = function(event) {
 
 let _domMutationEpoch = 0;
 let _treeMutationEpoch = 0;
+let _activeFontDemandSet = null;
+let _fontFaceIdentitySheets = null;
 const _DOM_MUTATION_COMMANDS = new Set([
   "append_child", "insert_before", "remove_child",
   "set_attribute", "remove_attribute", "set_attribute_ns", "remove_attribute_ns",
@@ -182,6 +184,8 @@ const _dom = (cmd, a1, a2) => {
   }
   if (_DOM_MUTATION_COMMANDS.has(cmd)) {
     _domMutationEpoch++;
+    if (_activeFontDemandSet?._hasUnloadedFaces && !_activeFontDemandSet._demandDirty)
+      _activeFontDemandSet._scheduleDemand();
     // Resize observation is tied to rendering-invalidating DOM work. The
     // hook is installed later in bootstrap, before page script can run.
     if (typeof globalThis.__obscura_recompute_resizes === "function") {
@@ -734,7 +738,7 @@ function _fpRand(salt) {
   let h = (_fpSeed ^ (salt || 0)) | 0;
   h = Math.imul(h ^ (h >>> 16), 0x45d9f3b);
   h = Math.imul(h ^ (h >>> 13), 0x45d9f3b);
-  return ((h ^ (h >>> 16)) >>> 0) / 0xFFFFFFFF;
+  return ((h ^ (h >>> 16)) >>> 0) / 0x100000000;
 }
 function _fpNoise(x, y, channel) {
   return (_fpRand(x * 7919 + y * 6271 + channel * 8923) - 0.5) * 4;
@@ -829,6 +833,14 @@ const _LINK_COMMANDS = ["parent_node", "first_child", "last_child", "next_siblin
 const _domLink = (nid, link) => _isNodeIndex(nid)
   ? __obscuraCore.ops.op_dom_link(nid, link, _realmFrameId)
   : +_dom(_LINK_COMMANDS[link], nid);
+function _elementChildFromEdge(parent, last) {
+  const nid = parent._nid;
+  if (_isNodeIndex(nid) && _nodeCacheGet(nid) === parent)
+    return _wrapEl(+_dom(last ? "last_element_child" : "first_element_child", nid));
+  // Borrowed getters must resolve children in the receiver's realm.
+  const children = parent.children;
+  return children[last ? children.length - 1 : 0] || null;
+}
 const _domTextContent = (nid) => _isNodeIndex(nid)
   ? __obscuraCore.ops.op_dom_text_content(nid, _realmFrameId)
   : (_domParse("text_content", nid) ?? "");
@@ -3066,6 +3078,7 @@ class Node {
   static DOCUMENT_POSITION_CONTAINED_BY = 16;
   static DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32;
 
+  #childList;
   constructor(nid) { this._nid = nid; }
   get nodeType() { return +_dom("node_type", this._nid); }
   get nodeName() { return _domParse("node_name", this._nid) || ""; }
@@ -3140,8 +3153,19 @@ class Node {
   }
   get parentElement() { const p = this.parentNode; return p && p.nodeType === 1 ? p : null; }
   get childNodes() {
-    const ids = _domParse("child_nodes", this._nid) || [];
-    return _nodeList(ids.map(_wrap).filter(Boolean));
+    if (#childList in this && this.#childList) return this.#childList;
+    const nid = this._nid;
+    if (_nodeCacheGet(nid) !== this) {
+      const member = _documentRealmMember(this, 'childNodes');
+      if (member) return Reflect.apply(member, this, []);
+    }
+    if (#childList in this) return this.#childList = _newChildNodes(nid);
+    // Indexed platform objects such as selects expose a proxy around the Node.
+    const existing = _childListGet(_proxyChildLists, this);
+    if (existing) return existing;
+    const list = _newChildNodes(nid);
+    _childListSet(_proxyChildLists, this, list);
+    return list;
   }
   get firstChild() { return _wrap(_domLink(this._nid, 1)); }
   get lastChild() { return _wrap(_domLink(this._nid, 2)); }
@@ -3402,7 +3426,18 @@ class CharacterData extends Node {
   }
 }
 
+const _textNodeKey = Symbol();
 class Text extends CharacterData {
+  constructor(data = '', key = undefined) {
+    if (key === _textNodeKey) {
+      super(data);
+      return;
+    }
+    super(+_dom("create_text_node", `${data}`));
+    _seedDetachedTreeState(this);
+    _cache.set(this._nid, this);
+  }
+  get assignedSlot() { return _assignedSlot(this, 'text', 'textAssignedSlot'); }
   get nodeName() { return "#text"; }
   get nodeType() { return 3; }
   get wholeText() { return this.data; }
@@ -3547,11 +3582,17 @@ class DOMStringMap {
 // Extends Text so data/length/textContent/childNodes reuse the working text
 // node machinery; only the type-identifying getters differ.
 class CDATASection extends Text {
+  constructor(nid, key) {
+    if (key !== _textNodeKey) throw new TypeError('Illegal constructor');
+    super(nid, key);
+    _seedDetachedTreeState(this);
+    _cache.set(nid, this);
+  }
   get nodeName() { return "#cdata-section"; }
   get nodeType() { return 4; }
   get nodeValue() { return this.data; }
   set nodeValue(v) { this.data = v; }
-  cloneNode() { return new CDATASection(+_dom("create_text_node", this.data)); }
+  cloneNode() { return _stampNodeDocument(new CDATASection(+_dom("create_text_node", this.data), _textNodeKey), this.ownerDocument); }
 }
 
 // ProcessingInstruction: nodeType 7, nodeName === target. Extends CharacterData
@@ -4371,7 +4412,33 @@ function _elementStyle(element) {
   return style;
 }
 
+function _offsetReference(element, horizontal) {
+  if (!element.isConnected || element._renderBoxGeometry() === null) return null;
+  // CSSOM View: null for the root element and the body element. Returning
+  // document.body here made body.offsetParent === body, so the common
+  // `while (el) { x += el.offsetLeft; el = el.offsetParent; }` never ended.
+  if (element === document.documentElement || element === document.body) return null;
+  const ownStyle = globalThis.getComputedStyle(element);
+  if (ownStyle.position === 'fixed') {
+    if (!__obscuraCore.ops.op_fixed_offset_reference) return null;
+    const value = __obscuraCore.ops.op_fixed_offset_reference(element._nid, horizontal === null, horizontal === true, _realmFrameId);
+    return horizontal === null ? _wrap(value) : Math.round(value);
+  }
+
+  for (let ancestor = element.parentElement; ancestor; ancestor = ancestor.parentElement) {
+    if (ancestor.tagName === 'HTML') break;
+    const style = globalThis.getComputedStyle(ancestor);
+    if (style.display === 'none') return null;
+    if (ancestor.tagName === 'BODY' || style.position !== 'static'
+        || style.display === 'table-cell' || style.display === 'table') {
+      return ancestor;
+    }
+  }
+  return document.body || null;
+}
+
 class Element extends Node {
+  get assignedSlot() { return _assignedSlot(this, 'element', 'elementAssignedSlot'); }
   constructor(nid) {
     const entry = _customElementConstructionStack[_customElementConstructionStack.length - 1];
     const matchesUpgrade = entry && new.target === entry.constructor;
@@ -4540,8 +4607,8 @@ class Element extends Node {
     }
   }
   get childElementCount() { return this.children.length; }
-  get firstElementChild() { return this.children[0] || null; }
-  get lastElementChild() { const ch = this.children; return ch[ch.length-1] || null; }
+  get firstElementChild() { return _elementChildFromEdge(this, false); }
+  get lastElementChild() { return _elementChildFromEdge(this, true); }
   get nextElementSibling() { let s = this.nextSibling; while(s && s.nodeType !== 1) s = s.nextSibling; return s; }
   get previousElementSibling() { let s = this.previousSibling; while(s && s.nodeType !== 1) s = s.previousSibling; return s; }
   get classList() {
@@ -5890,39 +5957,30 @@ class Element extends Node {
     const metrics = this._renderBoxMetrics();
     return metrics ? metrics.offsetHeight : this.getBoundingClientRect().height;
   }
-  get offsetParent() {
-    if (!this.isConnected || this._renderBoxGeometry() === null) return null;
-    // CSSOM View: null for the root element and the body element. Returning
-    // document.body here made body.offsetParent === body, so the common
-    // `while (el) { x += el.offsetLeft; el = el.offsetParent; }` never ended.
-    if (this === document.documentElement || this === document.body) return null;
-    const ownStyle = globalThis.getComputedStyle(this);
-    if (ownStyle.position === 'fixed') return null;
-
-    for (let ancestor = this.parentElement; ancestor; ancestor = ancestor.parentElement) {
-      if (ancestor.tagName === 'HTML') break;
-      const style = globalThis.getComputedStyle(ancestor);
-      if (style.display === 'none') return null;
-      if (ancestor.tagName === 'BODY' || style.position !== 'static'
-          || style.display === 'table-cell' || style.display === 'table') {
-        return ancestor;
-      }
-    }
-    return document.body || null;
-  }
+  get offsetParent() { return _offsetReference(this, null); }
   get offsetTop() {
-    if (!this.isConnected || this._renderBoxGeometry() === null) return 0;
+    if (!this.isConnected || this === document.body) return 0;
+    const parent = _offsetReference(this, false);
+    if (typeof parent === "number") return parent;
+    if (parent && __obscuraCore.ops.op_layout_offset) {
+      return Math.round(__obscuraCore.ops.op_layout_offset(this._nid, parent._nid, parent.tagName === 'BODY', false, _realmFrameId));
+    }
+    if (this._renderBoxGeometry() === null) return 0;
     const rect = this.getBoundingClientRect();
-    const parent = this.offsetParent;
     const value = parent
       ? rect.top - parent.getBoundingClientRect().top - parent.clientTop
       : rect.top + (globalThis.scrollY || 0);
     return Math.round(value);
   }
   get offsetLeft() {
-    if (!this.isConnected || this._renderBoxGeometry() === null) return 0;
+    if (!this.isConnected || this === document.body) return 0;
+    const parent = _offsetReference(this, true);
+    if (typeof parent === "number") return parent;
+    if (parent && __obscuraCore.ops.op_layout_offset) {
+      return Math.round(__obscuraCore.ops.op_layout_offset(this._nid, parent._nid, parent.tagName === 'BODY', true, _realmFrameId));
+    }
+    if (this._renderBoxGeometry() === null) return 0;
     const rect = this.getBoundingClientRect();
-    const parent = this.offsetParent;
     const value = parent
       ? rect.left - parent.getBoundingClientRect().left - parent.clientLeft
       : rect.left + (globalThis.scrollX || 0);
@@ -7011,7 +7069,7 @@ class Document extends Node {
   }
   createTextNode(t) {
     const nid = +_dom("create_text_node", String(t));
-    const n = new Text(nid);
+    const n = new Text(nid, _textNodeKey);
     _seedDetachedTreeState(n);
     _cache.set(nid, n);
     return _stampNodeDocument(n, this);
@@ -7034,9 +7092,7 @@ class Document extends Node {
       throw new DOMException("CDATA section data must not contain ']]>'", "InvalidCharacterError");
     }
     const nid = +_dom("create_text_node", str);
-    const n = new CDATASection(nid);
-    _seedDetachedTreeState(n);
-    _cache.set(nid, n);
+    const n = new CDATASection(nid, _textNodeKey);
     return _stampNodeDocument(n, this);
   }
   createProcessingInstruction(target, data) {
@@ -7512,8 +7568,8 @@ class DocumentFragment extends Node {
     const ids = _domParse("element_children", this._nid) || [];
     return HTMLCollection._from(ids.map(_wrapEl).filter(Boolean));
   }
-  get firstElementChild() { return this.children[0] || null; }
-  get lastElementChild() { const ch = this.children; return ch[ch.length - 1] || null; }
+  get firstElementChild() { return _elementChildFromEdge(this, false); }
+  get lastElementChild() { return _elementChildFromEdge(this, true); }
   getElementById(id) {
     const needle = String(id);
     const stack = Array.from(this.childNodes || []).reverse();
@@ -8182,7 +8238,7 @@ const _wrap = (function _wrap(nid) {
   const t = +_dom("node_type", nid);
   let n;
   if (t === 1) { const C = _elementClassFor(nid); n = new C(nid, _htmlInterfaceToken); }
-  else if (t === 3) n = new Text(nid);
+  else if (t === 3) n = new Text(nid, _textNodeKey);
   else if (t === 8) n = new Comment(nid);
   else if (t === 9) n = new Document(nid);
   else if (t === 10) {
@@ -10516,21 +10572,22 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
   // width/height from the synthesized bounding rect makes those libraries
   // actually render content.
   const dimensionFor = (name) => {
+    let axis;
+    switch (name) {
+      case 'width': case 'inline-size': case 'client-width': case 'offset-width':
+        axis = 'width';
+        break;
+      case 'height': case 'block-size': case 'client-height': case 'offset-height':
+        axis = 'height';
+        break;
+      default:
+        return null;
+    }
     try {
-      const r = el.getBoundingClientRect && el.getBoundingClientRect();
-      if (!r) return null;
-      switch (name) {
-        case 'width': case 'inline-size':
-          return r.width != null ? `${r.width}px` : null;
-        case 'height': case 'block-size':
-          return r.height != null ? `${r.height}px` : null;
-        case 'client-width': case 'offset-width':
-          return r.width != null ? `${r.width}px` : null;
-        case 'client-height': case 'offset-height':
-          return r.height != null ? `${r.height}px` : null;
-      }
-    } catch (e) {}
-    return null;
+      const rect = el.getBoundingClientRect?.();
+      const value = rect?.[axis];
+      return value != null ? `${value}px` : null;
+    } catch (e) { return null; }
   };
 
   const defaultsKebab = {
@@ -10712,7 +10769,7 @@ class CSSStyleRule extends CSSRule {
   set cssText(_value) {}
   _changed() {
     const sheet = this.parentStyleSheet;
-    if (sheet) sheet._ruleChanged();
+    if (sheet) sheet._ruleChanged(undefined, false);
   }
 }
 
@@ -10838,29 +10895,39 @@ class CSSGroupingRule extends CSSRule {
     if (!parsed.valid || parsed.rules.length !== 1) throw new DOMException("The rule could not be parsed", "SyntaxError");
     const child = _cssRuleFromText(parsed.rules[0]);
     if (!child) throw new DOMException("The rule could not be parsed", "SyntaxError");
+    const fontFacesChanged = /@font-face\b/i.test(child.cssText);
+    if (_activeFontDemandSet && fontFacesChanged) {
+      if (this.parentStyleSheet) (_fontFaceIdentitySheets ||= new WeakSet()).add(this.parentStyleSheet);
+      _activeFontDemandSet._discoverCssFaces();
+    }
     child._parentRule = this;
     this._rules.splice(idx, 0, child);
-    _groupingRuleChanged(this);
+    _groupingRuleChanged(this, fontFacesChanged);
     return idx;
   }
   deleteRule(index) {
     const idx = Number(index) >>> 0;
     if (idx >= this._rules.length) throw new DOMException("Rule index is out of range", "IndexSizeError");
+    const fontFacesChanged = /@font-face\b/i.test(this._rules[idx].cssText);
+    if (_activeFontDemandSet && fontFacesChanged) {
+      if (this.parentStyleSheet) (_fontFaceIdentitySheets ||= new WeakSet()).add(this.parentStyleSheet);
+      _activeFontDemandSet._discoverCssFaces();
+    }
     const [removed] = this._rules.splice(idx, 1);
     if (removed) removed._parentRule = null;
-    _groupingRuleChanged(this);
+    _groupingRuleChanged(this, fontFacesChanged);
   }
 }
 // A nested rule changes its top-level rule's text: replace that one rule in
 // the sheet, the same incremental path as CSSStyleSheet.insertRule.
-function _groupingRuleChanged(rule) {
+function _groupingRuleChanged(rule, fontFacesChanged) {
   let top = rule;
   while (top._parentRule) top = top._parentRule;
   const sheet = top.parentStyleSheet;
   if (!sheet) return;
   const index = sheet._rules.indexOf(top);
-  if (index < 0) sheet._ruleChanged();
-  else sheet._ruleChanged({ index, deleteCount: 1, rules: [top.cssText] });
+  if (index < 0) sheet._ruleChanged(undefined, fontFacesChanged);
+  else sheet._ruleChanged({ index, deleteCount: 1, rules: [top.cssText] }, fontFacesChanged);
 }
 
 // @media and @supports expose their nested rules; other at-rules stay opaque.
@@ -11029,7 +11096,7 @@ class CSSStyleSheet extends StyleSheet {
     for (const rule of this._rules) rule._parentStyleSheet = this;
   }
   _serializeText() { return this._rules.map(rule => rule.cssText).join("\n"); }
-  _ruleChanged(change) {
+  _ruleChanged(change, fontFacesChanged = true) {
     // A rule change restyles like a DOM mutation: computed-style snapshots
     // taken before it must not be reused.
     _domMutationEpoch++;
@@ -11060,6 +11127,10 @@ class CSSStyleSheet extends StyleSheet {
     if (state && (state.linked || this._sourceNode)) {
       state.generation = __obscuraCore.ops.op_stylesheet_generation(_realmFrameId, state.linked);
     }
+    if (_activeFontDemandSet) {
+      if (fontFacesChanged) _activeFontDemandSet._discoverCssFaces();
+      if (_activeFontDemandSet._hasUnloadedFaces) _activeFontDemandSet._scheduleDemand();
+    }
   }
   insertRule(rule, index = 0) {
     if (arguments.length < 1) throw new TypeError("CSSStyleSheet.insertRule requires a rule");
@@ -11073,9 +11144,14 @@ class CSSStyleSheet extends StyleSheet {
     }
     const cssRule = _cssRuleFromText(parsed.rules[0]);
     if (!cssRule) throw new DOMException("The rule could not be parsed", "SyntaxError");
+    if (_activeFontDemandSet && /@font-face\b/i.test(cssRule.cssText)) {
+      (_fontFaceIdentitySheets ||= new WeakSet()).add(this);
+      _activeFontDemandSet._discoverCssFaces();
+    }
     cssRule._parentStyleSheet = this;
     this._rules.splice(idx, 0, cssRule);
-    this._ruleChanged({index: idx, deleteCount: 0, rules: [cssRule.cssText]});
+    this._ruleChanged({index: idx, deleteCount: 0, rules: [cssRule.cssText]},
+      /@font-face\b/i.test(cssRule.cssText));
     return idx;
   }
   deleteRule(index) {
@@ -11084,9 +11160,14 @@ class CSSStyleSheet extends StyleSheet {
     this._refreshFromOwner();
     const idx = Number(index) >>> 0;
     if (idx >= this._rules.length) throw new DOMException("Rule index is out of range", "IndexSizeError");
+    if (_activeFontDemandSet && /@font-face\b/i.test(this._rules[idx].cssText)) {
+      (_fontFaceIdentitySheets ||= new WeakSet()).add(this);
+      _activeFontDemandSet._discoverCssFaces();
+    }
     const [removed] = this._rules.splice(idx, 1);
     if (removed) removed._parentStyleSheet = null;
-    this._ruleChanged({index: idx, deleteCount: 1, rules: []});
+    this._ruleChanged({index: idx, deleteCount: 1, rules: []},
+      !!removed && /@font-face\b/i.test(removed.cssText));
   }
   addRule(selector, style, index) {
     this.insertRule(String(selector) + "{" + String(style) + "}", index ?? this._rules.length);
@@ -11097,8 +11178,15 @@ class CSSStyleSheet extends StyleSheet {
   replaceSync(text) {
     this._assertOriginClean();
     const parsed = _splitTopLevelCssRules(String(text));
+    const fontFacesChanged = !!_activeFontDemandSet &&
+      (this._rules.some(rule => /@font-face\b/i.test(rule.cssText)) ||
+        parsed.rules.some(rule => /@font-face\b/i.test(rule)));
+    if (fontFacesChanged) {
+      (_fontFaceIdentitySheets ||= new WeakSet()).add(this);
+      _activeFontDemandSet._discoverCssFaces();
+    }
     this._setRules(parsed.rules.map(_cssRuleFromText).filter(Boolean));
-    this._ruleChanged();
+    this._ruleChanged(undefined, fontFacesChanged);
   }
 }
 
@@ -11897,6 +11985,21 @@ function _ioMargins(value) {
 function _ioClipsOverflow(value) {
   return /^(?:auto|clip|hidden|overlay|scroll)$/.test(String(value || ""));
 }
+// Overflow clips only the boxes an ancestor contains. A fixed target is
+// contained by an ancestor that establishes a fixed containing block, an
+// absolute target by a positioned ancestor, and an in-flow target by every
+// ancestor. `containsPositioned` comes from layout's own trigger bitset so the
+// observer cannot disagree with where layout placed the box.
+function _ioEstablishesContainingBlock(style) {
+  if (style.containsPositioned != null) return !!style.containsPositioned;
+  const value = (name) => String(style[name] || "none");
+  return value("transform") !== "none"
+    || value("perspective") !== "none"
+    || value("filter") !== "none"
+    || value("backdropFilter") !== "none"
+    || /(?:paint|layout|strict|content)/.test(value("contain"))
+    || /(?:transform|perspective|filter|contain)/.test(value("willChange"));
+}
 function _ioMeasurements(elements) {
   const measurements = new Map();
   if (!elements.length) return measurements;
@@ -12048,22 +12151,36 @@ globalThis.IntersectionObserver = class IntersectionObserver {
     // exposes offscreen children of nested carousels, virtual lists, and lazy
     // loading viewports. Use each ancestor's padding box, independently by
     // axis, matching Chromium's rectangular overflow clip chain.
+    let position = _ioElementStyle(target, measurements).position;
     let ancestor = target.parentNode || target.host || null;
-    while (inRootTree && ancestor && ancestor !== this._root && ancestor.nodeType !== 9) {
+    while (inRootTree && ancestor && ancestor.nodeType !== 9) {
       if (ancestor instanceof Element) {
         const style = _ioElementStyle(ancestor, measurements);
-        const clipX = _ioClipsOverflow(style.overflowX);
-        const clipY = _ioClipsOverflow(style.overflowY);
-        if (clipX || clipY) {
-          const clip = _ioElementPaddingBox(ancestor, style, measurements);
-          if (clipX) {
-            left = Math.max(left, clip.left);
-            right = Math.min(right, clip.right);
+        const escapes = (position === "fixed" || position === "absolute") &&
+          !_ioEstablishesContainingBlock(style) &&
+          !(position === "absolute" && style.position && style.position !== "static");
+        if (ancestor === this._root) {
+          // The root must be on the containing-block chain. Its padding box
+          // and rootMargin have already been applied in _rootBounds.
+          if (escapes) inRootTree = false;
+          break;
+        }
+        if (!escapes) {
+          const clipX = _ioClipsOverflow(style.overflowX);
+          const clipY = _ioClipsOverflow(style.overflowY);
+          if (clipX || clipY) {
+            const clip = _ioElementPaddingBox(ancestor, style, measurements);
+            if (clipX) {
+              left = Math.max(left, clip.left);
+              right = Math.min(right, clip.right);
+            }
+            if (clipY) {
+              top = Math.max(top, clip.top);
+              bottom = Math.min(bottom, clip.bottom);
+            }
           }
-          if (clipY) {
-            top = Math.max(top, clip.top);
-            bottom = Math.min(bottom, clip.bottom);
-          }
+          // This ancestor can itself be positioned outside an outer clip.
+          position = style.position;
         }
       }
       ancestor = ancestor.parentNode || ancestor.host || null;
@@ -12251,8 +12368,8 @@ globalThis.__obscura_setFieldValue = function(el, field, value) {
   el[field] = value;
 };
 globalThis.__obscura_setHovered = function(el) {
-  if (typeof __obscuraCore.ops.op_set_hovered === 'function') {
-    __obscuraCore.ops.op_set_hovered(el?._nid | 0, 0);
+  if (__obscuraCore.ops.op_set_hovered?.(el?._nid | 0, _realmFrameId)) {
+    _domMutationEpoch++;
   }
 };
 
@@ -13251,7 +13368,7 @@ globalThis.DOMParser = class DOMParser {
         if (mimeType === "text/html") throw new DOMException("createCDATASection is not supported in HTML documents", "NotSupportedError");
         const s = String(data);
         if (s.indexOf("]]>") !== -1) throw new DOMException("CDATA section data must not contain ']]>'", "InvalidCharacterError");
-        return _stampNodeDocument(new CDATASection(+_dom("create_text_node", s)), docNode);
+        return _stampNodeDocument(new CDATASection(+_dom("create_text_node", s), _textNodeKey), docNode);
       },
       createProcessingInstruction: (target, data) => {
         const t = String(target), s = String(data);
@@ -13993,21 +14110,39 @@ globalThis.atob = globalThis.atob || ((s) => {
         "SecurityError"
       );
     }
-    // Same-origin restriction (HTML spec): pushState/replaceState may only
-    // rewrite the URL within the document's origin. Without this a page could
-    // spoof its own URL to a cross-origin or file:// value, which the host then
-    // adopts as page.url via sync_virtual_url (#1055). Opaque-origin documents
-    // (about:blank, file:) have no comparable origin, so they are left as-is.
+    // HTML Living Standard "can have its URL rewritten": match scheme,
+    // userinfo, host, and port; allow path/query changes only for http(s),
+    // query/fragment changes for file:, and fragment-only changes for opaque
+    // schemes (data:, about:, blob:).
     let baseUrl = null;
     try { baseUrl = new URL(base); } catch (e) {}
-    if (baseUrl && baseUrl.origin && baseUrl.origin !== "null" && target.origin !== baseUrl.origin) {
+    const sameBaseParts = baseUrl
+      && baseUrl.protocol === target.protocol
+      && baseUrl.username === target.username
+      && baseUrl.password === target.password
+      && baseUrl.host === target.host;
+    const canRewrite = sameBaseParts && (
+      target.protocol === "http:" || target.protocol === "https:"
+        ? true
+        : target.protocol === "file:"
+          ? baseUrl.pathname === target.pathname
+          // URL.search hides the difference between an empty and an absent query.
+          : baseUrl.href.split("#", 1)[0] === target.href.split("#", 1)[0]
+    );
+    if (!canRewrite) {
       throw new DOMException(
         "Failed to execute '" + method + "' on 'History': A history state object with URL '" +
-          target.href + "' cannot be created in a document with origin '" + baseUrl.origin + "'.",
+          target.href + "' cannot be created in a document with origin '" +
+          (baseUrl ? baseUrl.origin : "null") + "'.",
         "SecurityError"
       );
     }
     return target.href;
+  };
+  const ensureInitialUrlCaptured = () => {
+    if (stack[0].url === undefined) {
+      stack[0].url = _domParse("document_url") || "about:blank";
+    }
   };
   const applyVirtual = (action) => {
     const entry = stack[idx];
@@ -14030,6 +14165,7 @@ globalThis.atob = globalThis.atob || ((s) => {
     value: (url, replace) => {
       const prevUrl = __currentUrl();
       if (prevUrl === url) return;
+      ensureInitialUrlCaptured();
       if (replace) {
         stack[idx] = {state: null, url};
       } else {
@@ -14078,6 +14214,7 @@ globalThis.atob = globalThis.atob || ((s) => {
     pushState(state, _title, url) {
       const prevUrl = __currentUrl();
       const resolved = resolveHistoryUrl(url, 'pushState');
+      ensureInitialUrlCaptured();
       // Truncate forward entries (real Chrome drops the forward stack on a
       // new push) then append + advance.
       stack.length = idx + 1;
@@ -14090,6 +14227,7 @@ globalThis.atob = globalThis.atob || ((s) => {
     replaceState(state, _title, url) {
       const prevUrl = __currentUrl();
       const resolved = resolveHistoryUrl(url, 'replaceState');
+      ensureInitialUrlCaptured();
       stack[idx] = {state: state ?? null, url: resolved};
       applyVirtual('replace');
       fireHashChangeIfNeeded(prevUrl);
@@ -14128,6 +14266,7 @@ globalThis.atob = globalThis.atob || ((s) => {
     value: Object.freeze({
       take() {
         if (!dirty) return null;
+        ensureInitialUrlCaptured();
         const urls = setPrototypeOf([], null);
         const first = changedEnd ? changedStart : syncedLength;
         for (let i = first; i < changedEnd; i++) urls[i - first] = stack[i].url ?? _domParse('document_url');
@@ -15034,6 +15173,25 @@ globalThis.HTMLTemplateElement = Element;
 // nested slots with a work list and falls back to a slot's own slottable
 // children. Limits: manual slot assignment (`slotAssignment: "manual"`,
 // `slot.assign()`) assigns nothing (fallback only); no `slotchange` events.
+let _manualSlotHosts;
+function _assignedSlot(receiver, kind, memberName) {
+  if (!receiver || typeof receiver !== 'object') throw new TypeError('Illegal invocation');
+  const nid = receiver._nid;
+  if (_nodeCacheGet(nid) !== receiver) {
+    const member = _documentRealmMember(receiver, memberName);
+    if (member) return Reflect.apply(member, receiver, []);
+    throw new TypeError('Illegal invocation');
+  }
+  const slot = +_dom("assigned_slot", nid, kind);
+  if (slot === -2) throw new TypeError('Illegal invocation');
+  if (slot < 0) return null;
+  if (_manualSlotHosts && _manualSlotHosts.has(_nodeCacheGet(_domLink(nid, 0)))) return null;
+  return _wrap(slot);
+}
+for (const proto of [Element.prototype, Text.prototype]) {
+  Object.defineProperty(proto, 'assignedSlot', {enumerable: true});
+}
+
 function _slotDirectAssigned(slot) {
   const ids = _domParse("assigned_nodes", slot._nid);
   if (ids === null || ids === undefined) return null; // not an HTML slot in a shadow tree
@@ -15826,7 +15984,8 @@ function _tableRowsGetter() {
   if (!this || _cache.get(this._nid) !== this) {
     return _tableMemberReceiver(this, 'HTMLTableElement', 'rows', 'get').call(this);
   }
-  if (_tableRowCollections.has(this)) return _tableRowCollections.get(this);
+  const cached = _tableRowCollections.get(this);
+  if (cached !== undefined) return cached;
   const collection = _createLiveCollection(this, 'table_rows');
   _tableRowCollections.set(this, collection);
   return collection;
@@ -15843,21 +16002,26 @@ function _createLiveCollection(owner, source) {
     }
     return elements;
   };
-  const index = key => typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key)
-    && Number(key) < 4294967295;
+  const arrayIndex = key => {
+    if (typeof key !== 'string') return -1;
+    const index = key >>> 0;
+    return index !== 4294967295 && `${index}` === key ? index : -1;
+  };
   const target = Object.create(HTMLCollection.prototype);
   const collection = new Proxy(target, {
     get(t, key, receiver) {
       const rows = refresh();
       if (key === 'length') return rows.length;
       if (key === Symbol.toStringTag && !Reflect.has(t, key)) return 'HTMLCollection';
-      if (index(key)) return rows[Number(key)];
+      const index = arrayIndex(key);
+      if (index >= 0) return rows[index];
       const value = Reflect.get(t, key, receiver);
       if (value !== undefined || typeof key !== 'string') return value;
       return HTMLCollection.prototype.namedItem.call(receiver, key) || undefined;
     },
     has(t, key) {
-      if (index(key)) return Number(key) < refresh().length;
+      const index = arrayIndex(key);
+      if (index >= 0) return index < refresh().length;
       return Reflect.has(t, key) || (typeof key === 'string'
         && !!HTMLCollection.prototype.namedItem.call(collection, key));
     },
@@ -15874,8 +16038,9 @@ function _createLiveCollection(owner, source) {
       return [...keys];
     },
     getOwnPropertyDescriptor(t, key) {
-      if (index(key)) {
-        const row = refresh()[Number(key)];
+      const index = arrayIndex(key);
+      if (index >= 0) {
+        const row = refresh()[index];
         return row ? {value: row, writable: false, enumerable: true, configurable: true} : undefined;
       }
       const descriptor = Reflect.getOwnPropertyDescriptor(t, key);
@@ -15884,19 +16049,20 @@ function _createLiveCollection(owner, source) {
       return row ? {value: row, writable: false, enumerable: false, configurable: true} : undefined;
     },
     set(t, key, value, receiver) {
-      if (key === 'length' || index(key)
+      if (key === 'length' || arrayIndex(key) >= 0
           || (typeof key === 'string' && !Reflect.has(t, key)
             && HTMLCollection.prototype.namedItem.call(collection, key))) return false;
       return Reflect.set(t, key, value, receiver);
     },
     defineProperty(t, key, descriptor) {
-      if (key === 'length' || index(key)
+      if (key === 'length' || arrayIndex(key) >= 0
           || (typeof key === 'string' && !Reflect.has(t, key)
             && HTMLCollection.prototype.namedItem.call(collection, key))) return false;
       return Reflect.defineProperty(t, key, descriptor);
     },
     deleteProperty(t, key) {
-      if (index(key)) return Number(key) >= refresh().length;
+      const index = arrayIndex(key);
+      if (index >= 0) return index >= refresh().length;
       if (typeof key === 'string' && !Reflect.has(t, key)
           && HTMLCollection.prototype.namedItem.call(collection, key)) return false;
       return Reflect.deleteProperty(t, key);
@@ -16153,6 +16319,67 @@ function _nodeList(els) {
   return nl;
 }
 
+// childNodes has stable identity and stays live across native and script edits.
+const _proxyChildLists = new WeakMap();
+const _childListOwner = new WeakMap();
+const _childListGet = Function.prototype.call.bind(WeakMap.prototype.get);
+const _childListSet = Function.prototype.call.bind(WeakMap.prototype.set);
+const _childListIndex = key => typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key) && +key < 4294967295;
+const _emptyChildIds = [];
+// Keep recently traversed sibling lists across recursive walks. The list object
+// retains its owner ID, so an evicted entry can always be read from the tree.
+const _childListSlots = Object.create(null);
+function _childListIds(nid) {
+  if (nid == null) return _emptyChildIds;
+  const generation = __obscuraCore.ops.op_dom_mutation_generation(_realmFrameId);
+  const slot = nid & 63;
+  const entry = _childListSlots[slot];
+  if (entry && entry.nid === nid && entry.generation === generation) return entry.ids;
+  const ids = _domParse("child_nodes", nid) || _emptyChildIds;
+  _childListSlots[slot] = {nid, generation, ids};
+  return ids;
+}
+const _constructChildList = Reflect.construct;
+class _ChildListTarget {
+  #owner;
+  constructor(owner) { this.#owner = owner; }
+  static owner(target) { return target.#owner; }
+}
+const _childListHandler = {
+  get(t, key, receiver) {
+    if (!_childListIndex(key)) return Reflect.get(t, key, receiver);
+    const id = _childListIds(_ChildListTarget.owner(t))[key];
+    return id === undefined ? undefined : _wrap(id);
+  },
+  has(t, key) {
+    return _childListIndex(key) ? +key < _childListIds(_ChildListTarget.owner(t)).length : Reflect.has(t, key);
+  },
+  ownKeys(t) { return _childListIds(_ChildListTarget.owner(t)).map((_, i) => String(i)).concat(Reflect.ownKeys(t)); },
+  getOwnPropertyDescriptor(t, key) {
+    if (!_childListIndex(key)) return Reflect.getOwnPropertyDescriptor(t, key);
+    const id = _childListIds(_ChildListTarget.owner(t))[key];
+    return id === undefined ? undefined :
+      {value: _wrap(id), enumerable: true, configurable: true, writable: false};
+  },
+  set(t, key, value, receiver) {
+    return !_childListIndex(key) && Reflect.set(t, key, value, receiver);
+  },
+  defineProperty(t, key, desc) {
+    return !_childListIndex(key) && Reflect.defineProperty(t, key, desc);
+  },
+  deleteProperty(t, key) {
+    return _childListIndex(key) ? +key >= _childListIds(_ChildListTarget.owner(t)).length : Reflect.deleteProperty(t, key);
+  },
+  preventExtensions() { return false; },
+};
+function _newChildNodes(nid) {
+  const owner = nid ?? null;
+  const target = _constructChildList(_ChildListTarget, [owner], _nativeNodeList);
+  const list = new Proxy(target, _childListHandler);
+  _childListSet(_childListOwner, list, owner);
+  return list;
+}
+
 // Window named access. HTML exposes every element id, plus the name of a
 // small legacy set of HTML elements, as properties of the WindowProxy. V8's
 // global object cannot be replaced with a WindowProxy after snapshot startup,
@@ -16254,10 +16481,17 @@ globalThis.DOMTokenList = DOMTokenList;
 // item(), forEach(), entries/keys/values, and iteration (so spread and for..of
 // work).
 globalThis.NodeList = class NodeList {
-  constructor() { this.length = 0; }
+  length = 0;
+  get length() {
+    const owner = _childListGet(_childListOwner, this);
+    if (owner !== undefined) return _childListIds(owner).length;
+    const own = Object.getOwnPropertyDescriptor(this, 'length');
+    if (own && typeof own.value === 'number') return own.value;
+    throw new TypeError('Illegal invocation');
+  }
   item(i) { i = i >>> 0; return this[i] != null ? this[i] : null; }
   forEach(cb, thisArg) {
-    for (let i = 0; i < this.length; i++) cb.call(thisArg, this[i], i, this);
+    Array.prototype.forEach.call(this, cb, thisArg);
   }
   *[Symbol.iterator]() { for (let i = 0; i < this.length; i++) yield this[i]; }
   *entries() { for (let i = 0; i < this.length; i++) yield [i, this[i]]; }
@@ -16265,6 +16499,7 @@ globalThis.NodeList = class NodeList {
   *values() { for (let i = 0; i < this.length; i++) yield this[i]; }
   get [Symbol.toStringTag]() { return 'NodeList'; }
 };
+const _nativeNodeList = NodeList;
 _markNative(NodeList);
 _markNative(NodeList.prototype.item);
 _markNative(NodeList.prototype.forEach);
@@ -17671,6 +17906,86 @@ const _canvasBlendPixel = (buf, idx, r, g, b, alpha, multiply) => {
   buf[idx+2] = Math.round((b * alpha + buf[idx+2] * dstWeight) / outAlpha);
   buf[idx+3] = Math.round(outAlpha * 255);
 };
+const _canvasPixelEdge = value => Math.ceil(value - 0.5);
+function _canvasPathGeometry(path) {
+  const edges = [], circles = [];
+  let top = Infinity, bottom = -Infinity;
+  let first = null, last = null;
+  const edge = (from, to) => {
+    if (from.y === to.y) return;
+    const down = from.y < to.y;
+    const a = down ? from : to, b = down ? to : from;
+    top = Math.min(top, a.y);
+    bottom = Math.max(bottom, b.y);
+    edges.push({a, b, winding: down ? 1 : -1});
+  };
+  const close = () => { if (last && first) edge(last, first); last = first; };
+  for (const seg of path) {
+    if (seg.t === 'M') {
+      close();
+      first = last = seg;
+    } else if (seg.t === 'L') {
+      if (last) edge(last, seg);
+      else first = seg;
+      last = seg;
+    } else if (seg.t === 'Z') {
+      close();
+    } else if (seg.t === 'R') {
+      close();
+      edge({x: seg.right, y: seg.y}, {x: seg.right, y: seg.bottom});
+      edge({x: seg.x, y: seg.bottom}, seg);
+      first = last = seg;
+    } else if (seg.t === 'A' && seg.r > 0) {
+      top = Math.min(top, seg.y - seg.r);
+      bottom = Math.max(bottom, seg.y + seg.r);
+      circles.push(seg);
+    }
+  }
+  close();
+  return {edges, circles, top: _canvasPixelEdge(top), bottom: _canvasPixelEdge(bottom)};
+}
+function _canvasPathSpans(shape, row, left, right) {
+  if (row < shape.top || row >= shape.bottom) return [];
+  const y = row + 0.5, crossings = [];
+  for (const {a, b, winding} of shape.edges) {
+    if (y >= a.y && y < b.y) {
+      const t = (y - a.y) / (b.y - a.y);
+      crossings.push([a.x * (1 - t) + b.x * t, winding]);
+    }
+  }
+  for (const {x, y: cy, r} of shape.circles) {
+    const dy = (y - cy) / r;
+    if (Math.abs(dy) < 1) {
+      const dx = r * Math.sqrt(1 - dy * dy);
+      crossings.push([x - dx, -1], [x + dx, 1]);
+    }
+  }
+  crossings.sort((a, b) => a[0] - b[0]);
+  const spans = [];
+  let winding = 0, start = 0;
+  for (const [x, direction] of crossings) {
+    const inside = shape.evenOdd ? (winding & 1) !== 0 : winding !== 0;
+    winding += direction;
+    const nextInside = shape.evenOdd ? (winding & 1) !== 0 : winding !== 0;
+    if (!inside && nextInside) {
+      start = Math.max(left, _canvasPixelEdge(x));
+    } else if (inside && !nextInside) {
+      const end = Math.min(right, _canvasPixelEdge(x));
+      if (start < end) spans.push(start, end);
+    }
+  }
+  return spans;
+}
+function _canvasIntersectSpans(a, b) {
+  const result = [];
+  for (let i = 0, j = 0; i < a.length && j < b.length;) {
+    const start = Math.max(a[i], b[j]), end = Math.min(a[i+1], b[j+1]);
+    if (start < end) result.push(start, end);
+    if (a[i+1] < b[j+1]) i += 2;
+    else j += 2;
+  }
+  return result;
+}
 class _Canvas2D {
   constructor(canvas) {
     this.canvas = canvas;
@@ -17690,6 +18005,8 @@ class _Canvas2D {
     this.globalAlpha = 1;
     this.globalCompositeOperation = 'source-over';
     this._stateStack = [];
+    this._path = [];
+    this._clip = null;
   }
   _resizeFromCanvas() {
     const requestedWidth = this._canvasDimension('width', 300);
@@ -17752,8 +18069,50 @@ class _Canvas2D {
   _setPixel(x, y, r, g, b, a) {
     x = Math.round(x); y = Math.round(y);
     if (x < 0 || x >= this._w || y < 0 || y >= this._h) return;
+    const clip = this._clip;
+    if (clip) {
+      if (x < clip.left || x >= clip.right || y < clip.top || y >= clip.bottom) return;
+      if (clip.shapes) {
+        const spans = this._clipSpans(clip, y);
+        let i = 0;
+        while (i < spans.length && x >= spans[i+1]) i += 2;
+        if (i === spans.length || x < spans[i]) return;
+      }
+    }
     _canvasBlendPixel(this._buf, (y * this._w + x) * 4, r, g, b, (a / 255) * this.globalAlpha,
       this.globalCompositeOperation === 'multiply');
+  }
+  _clipSpans(clip, y) {
+    if (clip.row === y) return clip.spans;
+    let spans = [clip.left, clip.right];
+    for (let shape = clip.shapes; shape && spans.length; shape = shape.previous) {
+      spans = _canvasIntersectSpans(spans, _canvasPathSpans(shape, y, clip.left, clip.right));
+    }
+    clip.row = y;
+    return (clip.spans = spans);
+  }
+  _paintRows(left, top, right, bottom, paint, shape = null) {
+    const clip = this._clip;
+    left = Math.max(left, clip ? clip.left : 0);
+    right = Math.min(right, clip ? clip.right : this._w);
+    if (!(left < right)) return;
+    top = Math.max(top, clip ? clip.top : 0);
+    bottom = Math.min(bottom, clip ? clip.bottom : this._h);
+    const shapedClip = clip && clip.shapes;
+    if (!shape && !shapedClip) {
+      for (let y = top; y < bottom; y++) paint(y, left, right);
+      return;
+    }
+    for (let y = top; y < bottom; y++) {
+      let spans = shape ? _canvasPathSpans(shape, y, left, right) : this._clipSpans(clip, y);
+      if (shape && shapedClip && spans.length) {
+        spans = _canvasIntersectSpans(spans, this._clipSpans(clip, y));
+      }
+      for (let i = 0; i < spans.length; i += 2) {
+        const start = Math.max(left, spans[i]), end = Math.min(right, spans[i+1]);
+        if (start < end) paint(y, start, end);
+      }
+    }
   }
   fillRect(x, y, w, h) {
     const paint = this.fillStyle;
@@ -17763,23 +18122,21 @@ class _Canvas2D {
     const globalAlpha = this.globalAlpha;
     const sourceAlpha = solid ? (solid[3] / 255) * globalAlpha : 0;
     const multiply = this.globalCompositeOperation === 'multiply';
-    for (let py = Math.max(0,y); py < Math.min(this._h, y+h); py++) {
-      let idx = (py * this._w + Math.max(0,x)) * 4;
-      for (let px = Math.max(0,x); px < Math.min(this._w, x+w); px++, idx+=4) {
+    this._paintRows(x, y, x+w, y+h, (py, start, end) => {
+      let idx = (py * this._w + start) * 4;
+      for (let px = start; px < end; px++, idx+=4) {
         const c = solid || style.at(px, py);
         _canvasBlendPixel(this._buf, idx, c[0], c[1], c[2], solid ? sourceAlpha : (c[3] / 255) * globalAlpha, multiply);
       }
-    }
+    });
     this._markPaintDamage();
   }
   clearRect(x, y, w, h) {
     x=Math.round(x); y=Math.round(y); w=Math.round(w); h=Math.round(h);
-    for (let py = Math.max(0,y); py < Math.min(this._h, y+h); py++) {
-      for (let px = Math.max(0,x); px < Math.min(this._w, x+w); px++) {
-        const idx = (py * this._w + px) * 4;
-        this._buf[idx] = this._buf[idx+1] = this._buf[idx+2] = this._buf[idx+3] = 0;
-      }
-    }
+    this._paintRows(x, y, x+w, y+h, (py, start, end) => {
+      const offset = py * this._w;
+      this._buf.fill(0, (offset + start) * 4, (offset + end) * 4);
+    });
     this._markPaintDamage();
   }
   strokeRect(x, y, w, h) {
@@ -17884,56 +18241,55 @@ class _Canvas2D {
     this._markPaintDamage();
   }
   beginPath() { this._path = []; }
-  closePath() { if (this._path && this._path.length) this._path.push({t:'Z'}); }
-  moveTo(x, y) { if (this._path) this._path.push({t:'M',x,y}); }
-  lineTo(x, y) { if (this._path) this._path.push({t:'L',x,y}); }
+  closePath() { if (this._path.length) this._path.push({t:'Z'}); }
+  moveTo(x, y) {
+    x = +x; y = +y;
+    if (Number.isFinite(x) && Number.isFinite(y)) this._path.push({t:'M',x,y});
+  }
+  lineTo(x, y) {
+    x = +x; y = +y;
+    if (Number.isFinite(x) && Number.isFinite(y)) this._path.push({t:'L',x,y});
+  }
   bezierCurveTo() {} quadraticCurveTo() {}
-  arc(x, y, r, s, e) { if (this._path) this._path.push({t:'A',x,y,r}); }
+  arc(x, y, r, s, e) {
+    x = +x; y = +y; r = +r;
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(r) && r >= 0) {
+      this._path.push({t:'A',x,y,r});
+    }
+  }
   arcTo() {}
-  rect(x, y, w, h) { this.fillRect(x, y, w, h); }
-  fill() {
-    if (!this._path) return;
+  rect(x, y, w, h) {
+    x = +x; y = +y;
+    const right = x + +w, bottom = y + +h;
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(right) && Number.isFinite(bottom)) {
+      this._path.push({t:'R',x,y,right,bottom});
+    }
+  }
+  fill(rule = 'nonzero') {
+    if (typeof rule !== 'string') return;
+    if (rule !== 'nonzero' && rule !== 'evenodd') throw new TypeError('Invalid CanvasFillRule');
+    if (!this._path.length) return;
+    const rect = this._path.length === 1 && this._path[0];
+    if (rect && rect.t === 'R') {
+      const x = _canvasPixelEdge(Math.min(rect.x, rect.right));
+      const y = _canvasPixelEdge(Math.min(rect.y, rect.bottom));
+      const right = _canvasPixelEdge(Math.max(rect.x, rect.right));
+      const bottom = _canvasPixelEdge(Math.max(rect.y, rect.bottom));
+      this.fillRect(x, y, right - x, bottom - y);
+      return;
+    }
+    const shape = _canvasPathGeometry(this._path);
+    shape.evenOdd = rule === 'evenodd';
     const style = this._resolvePaint(this.fillStyle);
-    const put = (px, py) => {
-      const c = style.at(px, py);
-      this._setPixel(px, py, c[0], c[1], c[2], c[3]);
-    };
-    // Polygon fill: the old code only handled arcs, so a path built from
-    // moveTo/lineTo (area charts, wedges, any closed shape) filled nothing.
-    // Even-odd scanline over the M/L vertices, arcs still handled below.
-    const poly = this._path.filter((s) => s.t === 'M' || s.t === 'L');
-    if (poly.length >= 3) {
-      let minY = Infinity, maxY = -Infinity;
-      for (const p of poly) { if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y; }
-      minY = Math.max(0, Math.round(minY)); maxY = Math.min(this._h - 1, Math.round(maxY));
-      for (let py = minY; py <= maxY; py++) {
-        const xs = [];
-        for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-          const a = poly[i], b = poly[j];
-          if ((a.y > py) !== (b.y > py)) {
-            xs.push(a.x + ((py - a.y) / (b.y - a.y)) * (b.x - a.x));
-          }
-        }
-        xs.sort((m, n) => m - n);
-        for (let k = 0; k + 1 < xs.length; k += 2) {
-          const from = Math.max(0, Math.round(xs[k]));
-          const to = Math.min(this._w - 1, Math.round(xs[k+1]));
-          for (let px = from; px <= to; px++) put(px, py);
-        }
+    const alpha = this.globalAlpha;
+    const multiply = this.globalCompositeOperation === 'multiply';
+    this._paintRows(0, shape.top, this._w, shape.bottom, (py, left, right) => {
+      let idx = (py * this._w + left) * 4;
+      for (let px = left; px < right; px++, idx += 4) {
+        const c = style.at(px, py);
+        _canvasBlendPixel(this._buf, idx, c[0], c[1], c[2], (c[3] / 255) * alpha, multiply);
       }
-    }
-    for (const seg of this._path) {
-      if (seg.t === 'A') {
-        const cx = Math.round(seg.x), cy = Math.round(seg.y), rad = seg.r;
-        const r2 = rad * rad;
-        for (let py = Math.max(0, cy - rad); py <= Math.min(this._h - 1, cy + rad); py++) {
-          for (let px = Math.max(0, cx - rad); px <= Math.min(this._w - 1, cx + rad); px++) {
-            if ((px-cx)*(px-cx) + (py-cy)*(py-cy) <= r2) put(px, py);
-          }
-        }
-      }
-    }
-    this._path = [];
+    }, shape);
     this._markPaintDamage();
   }
   // Draw the accumulated path. Was a no-op, so every line chart, sparkline and
@@ -17957,6 +18313,16 @@ class _Canvas2D {
     };
     const segment = (x0, y0, x1, y1) => {
       x0 = Math.round(x0); y0 = Math.round(y0); x1 = Math.round(x1); y1 = Math.round(y1);
+      if (y0 === y1) {
+        const end = Math.min(this._w - 1, Math.max(x0, x1));
+        for (let x = Math.max(0, Math.min(x0, x1)); x <= end; x++) thick(x, y0, false);
+        return;
+      }
+      if (x0 === x1) {
+        const end = Math.min(this._h - 1, Math.max(y0, y1));
+        for (let y = Math.max(0, Math.min(y0, y1)); y <= end; y++) thick(x0, y, true);
+        return;
+      }
       const dx = Math.abs(x1 - x0), dy = Math.abs(y1 - y0);
       const steep = dy > dx;
       const sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
@@ -17972,7 +18338,18 @@ class _Canvas2D {
     let cur = null, sub = null;
     for (const seg of this._path) {
       if (seg.t === 'M') { cur = seg; sub = seg; }
-      else if (seg.t === 'L') { if (cur) segment(cur.x, cur.y, seg.x, seg.y); cur = seg; }
+      else if (seg.t === 'L') {
+        if (cur) segment(cur.x, cur.y, seg.x, seg.y);
+        else sub = seg;
+        cur = seg;
+      }
+      else if (seg.t === 'R') {
+        segment(seg.x, seg.y, seg.right, seg.y);
+        segment(seg.right, seg.y, seg.right, seg.bottom);
+        segment(seg.right, seg.bottom, seg.x, seg.bottom);
+        segment(seg.x, seg.bottom, seg.x, seg.y);
+        cur = sub = seg;
+      }
       else if (seg.t === 'A') {
         const steps = Math.max(24, Math.round(seg.r * 8));
         let prev = null;
@@ -17987,8 +18364,31 @@ class _Canvas2D {
     }
     this._markPaintDamage();
   }
-  clip() {}
-  save() { this._stateStack.push({fillStyle: this.fillStyle, strokeStyle: this.strokeStyle, globalAlpha: this.globalAlpha, font: this.font, lineWidth: this.lineWidth}); }
+  clip(rule = 'nonzero') {
+    if (typeof rule !== 'string') return;
+    if (rule !== 'nonzero' && rule !== 'evenodd') throw new TypeError('Invalid CanvasFillRule');
+    const current = this._clip;
+    if (current && (current.left >= current.right || current.top >= current.bottom)) return;
+    let {left, top, right, bottom, shapes} = current
+      || {left: 0, top: 0, right: this._w, bottom: this._h, shapes: null};
+    const rect = this._path.length === 1 && this._path[0];
+    if (rect && rect.t === 'R') {
+      left = Math.max(left, _canvasPixelEdge(Math.min(rect.x, rect.right)));
+      right = Math.min(right, _canvasPixelEdge(Math.max(rect.x, rect.right)));
+      top = Math.max(top, _canvasPixelEdge(Math.min(rect.y, rect.bottom)));
+      bottom = Math.min(bottom, _canvasPixelEdge(Math.max(rect.y, rect.bottom)));
+    } else {
+      const shape = _canvasPathGeometry(this._path);
+      top = Math.max(top, shape.top);
+      bottom = Math.min(bottom, shape.bottom);
+      shape.evenOdd = rule === 'evenodd';
+      shape.previous = shapes;
+      shapes = shape;
+    }
+    if (left >= right || top >= bottom) shapes = null;
+    this._clip = {left, top, right, bottom, shapes, row: -1, spans: null};
+  }
+  save() { this._stateStack.push({fillStyle: this.fillStyle, strokeStyle: this.strokeStyle, globalAlpha: this.globalAlpha, font: this.font, lineWidth: this.lineWidth, _clip: this._clip}); }
   restore() { const s = this._stateStack.pop(); if (s) Object.assign(this, s); }
   translate() {} rotate() {} scale() {}
   setTransform() {} resetTransform() {} transform() {}
@@ -18244,6 +18644,7 @@ Element.prototype.attachShadow = function attachShadow(opts) {
     throw new DOMException('Failed to execute attachShadow on Element: this element does not support attachShadow', 'NotSupportedError');
   }
   const shadow = new ShadowRoot(rootNid, this, opts);
+  if (shadow._slotAssignment === 'manual') (_manualSlotHosts ??= new WeakSet()).add(this);
   _treeMutationEpoch++;
   shadow._treeDetachedExact = false;
   shadow._treeParent = null;
@@ -18467,6 +18868,7 @@ const WORKER_GLOBALS = [
   'queueMicrotask', 'structuredClone', 'URL', 'URLSearchParams', 'Blob', 'File', 'FormData', 'Headers',
   'Request', 'Response', 'AbortController', 'AbortSignal', 'Event', 'CustomEvent', 'EventTarget',
   'MessageChannel', 'MessagePort', 'BroadcastChannel', 'ReadableStream', 'WritableStream',
+  'ByteLengthQueuingStrategy', 'CountQueuingStrategy',
   'TransformStream', 'XMLHttpRequest', 'WebSocket', 'indexedDB', 'navigator', 'DOMException',
 ];
 
@@ -18783,6 +19185,34 @@ globalThis.postMessage = function(data, targetOrigin, transfer) {
 _markNative(globalThis.postMessage);
 globalThis.requestIdleCallback = globalThis.requestIdleCallback || function(cb) { return setTimeout(cb, 0); };
 globalThis.cancelIdleCallback = globalThis.cancelIdleCallback || function(id) { clearTimeout(id); };
+function installQueuingStrategy(name, size) {
+  if (typeof globalThis[name] !== 'undefined') return;
+  _markNative(size);
+  class Strategy {
+    #highWaterMark;
+    constructor(init) {
+      if (Object(init) !== init) throw new TypeError(name + ' requires a strategy initializer');
+      const mark = init.highWaterMark;
+      if (mark === undefined) throw new TypeError('highWaterMark is required');
+      this.#highWaterMark = +mark;
+    }
+    get highWaterMark() { return this.#highWaterMark; }
+    get size() {
+      if (!(#highWaterMark in this)) throw new TypeError('Illegal invocation');
+      return size;
+    }
+  }
+  Object.defineProperty(Strategy, 'name', { value: name, configurable: true });
+  Object.defineProperties(Strategy.prototype, {
+    highWaterMark: { enumerable: true },
+    size: { enumerable: true },
+    [Symbol.toStringTag]: { value: name, configurable: true },
+  });
+  Object.defineProperty(globalThis, name, { value: Strategy, writable: true, configurable: true });
+}
+installQueuingStrategy('ByteLengthQueuingStrategy', { size(chunk) { return chunk.byteLength; } }.size);
+installQueuingStrategy('CountQueuingStrategy', { size() { return 1; } }.size);
+
 if (typeof ReadableStream === 'undefined') {
   globalThis.ReadableStream = class ReadableStream {
     constructor(source = {}, strategy = {}) {
@@ -19937,20 +20367,58 @@ if (typeof FontFace === 'undefined') {
     }
     return declarations;
   };
+  let _fontFaceRuleParts = null;
+  const _fontFaceRuleIdentity = (rule, index) => {
+    if (index === 0) return rule;
+    const groups = _fontFaceRuleParts ||= new WeakMap();
+    let parts = groups.get(rule);
+    if (!parts) { parts = []; groups.set(rule, parts); }
+    return parts[index - 1] ||= {};
+  };
   const _fontFaceAuthoredRules = doc => {
     const out = [];
-    for (const style of doc.querySelectorAll('style')) {
-      const css = style.textContent || '';
+    for (const owner of doc.querySelectorAll('style, link[rel]')) {
+      const media = owner.getAttribute('media');
+      if (media && !globalThis.matchMedia(media).matches) continue;
+      let css, sheet, base = _nativeNodeBaseUri(doc);
+      if (owner.localName === 'link') {
+        if (owner.disabled) continue;
+        sheet = _sheetForLinkElement(owner);
+        if (!sheet) continue;
+        sheet._refreshFromOwner();
+        const state = _cssStyleSheetPrivate.get(sheet);
+        if (!state.originClean) continue;
+        css = state.sourceText;
+        base = state.href || base;
+      } else {
+        sheet = _styleElementSheets.get(owner);
+        if (sheet) sheet._refreshFromOwner();
+        css = sheet && _cssStyleSheetPrivate.get(sheet).cssom ? sheet._serializeText() : owner.textContent || '';
+      }
+      const identities = [];
+      const visit = rule => {
+        if (rule._rules) {
+          for (const child of rule._rules) visit(child);
+        } else {
+          const count = [...rule.cssText.matchAll(/@font-face\s*\{/gi)].length;
+          for (let index = 0; index < count; index++) identities.push(_fontFaceRuleIdentity(rule, index));
+        }
+      };
+      if (sheet && _fontFaceIdentitySheets?.has(sheet))
+        for (const rule of sheet._rules) visit(rule);
       const pattern = /@font-face\s*\{([\s\S]*?)\}/gi;
-      let match;
+      let match, ruleIndex = 0;
       while ((match = pattern.exec(css))) {
+        const identity = identities[ruleIndex++];
         const declarations = _fontFaceDeclarations(match[1]);
         const family = (declarations['font-family'] || '').trim().replace(/^(['"])(.*)\1$/, '$2');
         const source = declarations.src || '';
         if (!family || !source) continue;
         out.push({
+          identity,
           family,
           source,
+          base,
           descriptors: {
             style: declarations['font-style'] || 'normal',
             weight: declarations['font-weight'] || 'normal',
@@ -19978,6 +20446,7 @@ if (typeof FontFace === 'undefined') {
       if (!this._family.trim()) throw new DOMException('The font family is empty', 'SyntaxError');
       const normalizedSource = _fontFaceSource(source);
       this._source = normalizedSource.css;
+      this._sourceBase = _nativeNodeBaseUri(globalThis.document);
       this._style = _fontFaceDescriptor(descriptors, 'style', 'normal');
       this._weight = _fontFaceDescriptor(descriptors, 'weight', 'normal');
       this._stretch = _fontFaceDescriptor(descriptors, 'stretch', 'normal');
@@ -19989,8 +20458,16 @@ if (typeof FontFace === 'undefined') {
       this._ascentOverride = _fontFaceDescriptor(descriptors, 'ascentOverride', 'normal');
       this._descentOverride = _fontFaceDescriptor(descriptors, 'descentOverride', 'normal');
       this._lineGapOverride = _fontFaceDescriptor(descriptors, 'lineGapOverride', 'normal');
-      this._status = normalizedSource.binary ? 'loaded' : 'unloaded';
-      this._loadedPromise = normalizedSource.binary ? Promise.resolve(this) : null;
+      this._binary = normalizedSource.binary;
+      this._status = 'unloaded';
+      this._loadedPromise = null;
+      if (this._binary) {
+        if (typeof __obscuraCore.ops.op_load_font_face === 'function') this.load().catch(() => {});
+        else {
+          this._status = 'loaded';
+          this._loadedPromise = Promise.resolve(this);
+        }
+      }
     }
     _changed() { for (const set of this._sets) set._faceChanged(this); }
     _setDescriptor(slot, value) {
@@ -20032,20 +20509,24 @@ if (typeof FontFace === 'undefined') {
       return this._loadedPromise;
     }
     load() {
-      if (this._status === 'loaded') return this.loaded;
-      if (this._status === 'loading') return this.loaded;
+      if (this._status !== 'unloaded') return this.loaded;
+      const loaded = this.loaded;
       this._status = 'loading';
       this._changed();
-      const loaded = this.loaded;
-      Promise.resolve().then(() => {
-        if (this._status !== 'loading') return;
-        this._status = 'loaded';
-        this._resolveLoaded?.(this);
+      // Non-render builds keep their existing lightweight FontFaceSet behavior.
+      const op = __obscuraCore.ops.op_load_font_face;
+      const pending = typeof op === 'function' ? op(this._source, this._sourceBase, _realmFrameId) : Promise.resolve(true);
+      const finish = success => {
+        this._status = success ? 'loaded' : 'error';
+        if (success) this._resolveLoaded(this);
+        else this._rejectLoaded(new DOMException('The font could not be loaded', this._binary ? 'SyntaxError' : 'NetworkError'));
         this._changed();
-      });
+      };
+      pending.then(finish, () => finish(false));
       return loaded;
     }
   };
+  const _loadFontFace = FontFace.prototype.load;
 
   const _fontFaceSelection = font => {
     const value = String(font);
@@ -20065,6 +20546,33 @@ if (typeof FontFace === 'undefined') {
     return Math.abs(faceWeight - selection.weight) < 350 && italic === (selection.style !== 'normal');
   };
 
+  const _fontFaceCoversText = (face, text) => {
+    if (!text) return false;
+    for (const part of face.unicodeRange.split(',')) {
+      const token = part.trim();
+      const range = /^U\+([0-9A-F]{1,6})(?:-([0-9A-F]{1,6}))?$/i.exec(token);
+      const wildcard = !range && /^U\+([0-9A-F]*)(\?+)$/i.exec(token);
+      let first, last;
+      if (range) {
+        first = parseInt(range[1], 16);
+        last = range[2] ? parseInt(range[2], 16) : first;
+      } else if (wildcard && wildcard[1].length + wildcard[2].length <= 6) {
+        first = parseInt((wildcard[1] + wildcard[2]).replace(/\?/g, '0'), 16);
+        last = parseInt((wildcard[1] + wildcard[2]).replace(/\?/g, 'F'), 16);
+      } else {
+        return true;
+      }
+      // Invalid descriptors are handled by FontFace parsing. Until then,
+      // avoid claiming an unloaded face cannot affect the sample.
+      if (first > last || last > 0x10FFFF) return true;
+      for (const character of text) {
+        const codepoint = character.codePointAt(0);
+        if (codepoint >= first && codepoint <= last) return true;
+      }
+    }
+    return false;
+  };
+
   globalThis.FontFaceSet = class FontFaceSet extends EventTarget {
     constructor(initialFaces=[], ownerDocument=null) {
       super();
@@ -20073,27 +20581,57 @@ if (typeof FontFace === 'undefined') {
       this._cssFaces = new Map();
       this._status = 'loaded';
       this._readyPromise = Promise.resolve(this);
+      this._loadingFaces = new Set();
+      this._loadedFaces = [];
+      this._failedFaces = [];
+      this._demandDirty = false;
+      this._demandScheduled = false;
+      this._hasUnloadedFaces = false;
+      this._pendingDemandGroups = 0;
+      this._afterParseDemand = false;
       this.onloading = null;
       this.onloadingdone = null;
       this.onloadingerror = null;
       if (initialFaces != null) for (const face of initialFaces) this.add(face);
     }
     get status() { return this._status; }
-    get ready() { return this._readyPromise; }
+    get ready() {
+      if (this._demandDirty) this._refreshDemand();
+      return this._readyPromise;
+    }
     get size() { this._discoverCssFaces(); return this._faces.size; }
     _discoverCssFaces() {
       if (!this._ownerDocument) return;
       const retained = new Set();
+      const occurrences = new Map();
+      let added = false;
+      let removed = false;
+      const orderedCssFaces = [];
       for (const rule of _fontFaceAuthoredRules(this._ownerDocument)) {
-        const key = JSON.stringify([rule.family, rule.source, rule.descriptors]);
+        const signature = JSON.stringify([rule.family, rule.source, rule.base, rule.descriptors]);
+        const ordinal = occurrences.get(signature) || 0;
+        occurrences.set(signature, ordinal + 1);
+        const previousKey = `${signature}\0${ordinal}`;
+        const key = rule.identity || previousKey;
+        if (rule.identity && !this._cssFaces.has(key) && this._cssFaces.has(previousKey)) {
+          const prior = this._cssFaces.get(previousKey);
+          this._cssFaces.delete(previousKey);
+          this._cssFaces.set(key, prior);
+        }
         retained.add(key);
-        if (this._cssFaces.has(key)) continue;
+        if (this._cssFaces.has(key)) {
+          orderedCssFaces.push(this._cssFaces.get(key));
+          continue;
+        }
         try {
           const face = new FontFace(rule.family, rule.source, rule.descriptors);
+          face._sourceBase = rule.base || '';
           face._cssConnected = true;
           face._sets.add(this);
           this._cssFaces.set(key, face);
           this._faces.add(face);
+          orderedCssFaces.push(face);
+          added = true;
         } catch (_) {}
       }
       for (const [key, face] of this._cssFaces) {
@@ -20101,6 +20639,95 @@ if (typeof FontFace === 'undefined') {
         face._sets.delete(this);
         this._faces.delete(face);
         this._cssFaces.delete(key);
+        this._loadingFaces.delete(face);
+        removed = true;
+      }
+      if (added || removed) {
+        this._faces = new Set([...orderedCssFaces, ...Array.from(this._faces).filter(face => !face._cssConnected)]);
+      }
+      this._finishLoading();
+      if (added) {
+        this._hasUnloadedFaces = true;
+        this._scheduleDemand();
+      }
+    }
+    _scheduleDemand() {
+      if (!this._ownerDocument || typeof __obscuraCore.ops.op_selected_font_faces !== 'function') return;
+      this._demandDirty = true;
+      if (!this._afterParseDemand && this._ownerDocument.readyState === 'loading') {
+        this._afterParseDemand = true;
+        this._ownerDocument.addEventListener('DOMContentLoaded', () => this._scheduleDemand(), {once:true});
+      }
+      if (this._demandScheduled) return;
+      this._demandScheduled = true;
+      _scheduleAfter(0, () => {
+        this._demandScheduled = false;
+        if (this._demandDirty) this._refreshDemand();
+      });
+    }
+    _refreshDemand() {
+      if (!this._demandDirty || this._pendingDemandGroups) return;
+      this._demandDirty = false;
+      const faces = Array.from(this._faces);
+      if (!faces.some(face => face._status === 'unloaded')) {
+        this._hasUnloadedFaces = false;
+        return;
+      }
+      const candidates = faces.map((face, index) => {
+        let sourceGroup = index;
+        for (let prior = 0; prior < index; prior++) {
+          if (faces[prior]._source === face._source && faces[prior]._sourceBase === face._sourceBase) {
+            sourceGroup = prior;
+            break;
+          }
+        }
+        return {
+          family: face._family, style: face._style, weight: face._weight,
+          unicodeRange: face._unicodeRange, sourceGroup
+        };
+      });
+      let groups;
+      try {
+        groups = JSON.parse(__obscuraCore.ops.op_selected_font_faces(JSON.stringify(candidates), _realmFrameId));
+      } catch (_) { return; }
+      if (!Array.isArray(groups)) return;
+      for (const indices of groups) {
+        if (!Array.isArray(indices)) continue;
+        if (indices.length === 1) {
+          const face = faces[indices[0]];
+          if (face && this._faces.has(face) && face._status === 'unloaded')
+            _loadFontFace.call(face).catch(() => {});
+          continue;
+        }
+        const bySource = new Map();
+        for (const index of indices) {
+          const face = faces[index];
+          if (!face || !this._faces.has(face)) continue;
+          const key = candidates[index].sourceGroup;
+          if (!bySource.has(key)) bySource.set(key, []);
+          bySource.get(key).push(face);
+        }
+        const choices = [...bySource.values()].reverse();
+        if (choices.length === 1) {
+          for (const face of choices[0])
+            if (face._status === 'unloaded') _loadFontFace.call(face).catch(() => {});
+          continue;
+        }
+        if (!choices.some(bucket => bucket.some(face => face._status === 'unloaded'))) continue;
+        this._pendingDemandGroups++;
+        const loadFallback = async () => {
+          for (const bucket of choices) {
+            if (bucket.some(face => face._status === 'loaded')) return;
+            const loads = bucket.filter(face => face._status !== 'error').map(face =>
+              _loadFontFace.call(face).then(() => true, () => false));
+            if (loads.length && (await Promise.all(loads)).some(Boolean)) return;
+          }
+        };
+        loadFallback().catch(() => {}).finally(() => {
+          this._pendingDemandGroups--;
+          this._finishLoading();
+          if (this._demandDirty) this._scheduleDemand();
+        });
       }
     }
     _dispatch(type, faces) {
@@ -20123,21 +20750,33 @@ if (typeof FontFace === 'undefined') {
         weight: face.weight,
         unicodeRange: face.unicodeRange
       });
-      __obscuraCore.ops.op_set_dynamic_fonts(JSON.stringify(registrations.filter(face => !face.skip)));
+      __obscuraCore.ops.op_set_dynamic_fonts(JSON.stringify(registrations.filter(face => !face.skip)), _realmFrameId);
       _scheduleResizeRenderCheckpoint();
     }
     _faceChanged(face) {
       this._syncNative();
-      if (face.status === 'loading' && this._status !== 'loading') {
-        this._status = 'loading';
-        const pending = Array.from(this._faces).filter(candidate => candidate.status === 'loading');
-        this._readyPromise = Promise.all(pending.map(candidate => candidate.loaded)).then(() => {
-          this._status = 'loaded';
-          this._dispatch('loadingdone', Array.from(this._faces));
-          return this;
-        });
-        this._dispatch('loading', [face]);
+      if (face.status === 'loading') {
+        this._loadingFaces.add(face);
+        if (this._status === 'loaded') {
+          this._status = 'loading';
+          this._readyPromise = new Promise(resolve => { this._resolveReady = resolve; });
+          if (_scheduleAfter(0, () => this._dispatch('loading', [face])) === undefined)
+            this._dispatch('loading', [face]);
+        }
+      } else if (this._loadingFaces.delete(face)) {
+        (face.status === 'loaded' ? this._loadedFaces : this._failedFaces).push(face);
+        this._finishLoading();
       }
+    }
+    _finishLoading() {
+      if (this._status !== 'loading' || this._loadingFaces.size || this._pendingDemandGroups) return;
+      this._status = 'loaded';
+      this._resolveReady(this);
+      _scheduleAfter(0, () => {
+        const loaded = this._loadedFaces.splice(0), failed = this._failedFaces.splice(0);
+        this._dispatch('loadingdone', loaded.filter(face => this._faces.has(face)));
+        if (failed.length) this._dispatch('loadingerror', failed.filter(face => this._faces.has(face)));
+      });
     }
     add(face) {
       if (!(face instanceof FontFace)) throw new TypeError('FontFaceSet.add requires a FontFace');
@@ -20145,37 +20784,45 @@ if (typeof FontFace === 'undefined') {
       if (!this._faces.has(face)) {
         this._faces.add(face);
         face._sets.add(this);
-        this._syncNative();
+        if (face._status === 'unloaded') this._hasUnloadedFaces = true;
+        this._faceChanged(face);
+        this._scheduleDemand();
       }
       return this;
     }
     check(font, text=' ') {
-      void String(text);
+      const sample = String(text);
       this._discoverCssFaces();
       const selection = _fontFaceSelection(font);
       const matches = Array.from(this._faces).filter(face => _fontFaceMatches(face, selection));
-      return matches.length === 0 || matches.every(face => face.status === 'loaded');
+      return matches.length === 0 || matches.every(face =>
+        face.status === 'loaded' || !_fontFaceCoversText(face, sample));
     }
     clear() {
       for (const face of Array.from(this._faces)) {
         if (face._cssConnected) continue;
         face._sets.delete(this);
         this._faces.delete(face);
+        this._loadingFaces.delete(face);
       }
+      this._finishLoading();
       this._syncNative();
     }
     delete(face) {
       this._discoverCssFaces();
       if (!(face instanceof FontFace) || face._cssConnected || !this._faces.delete(face)) return false;
       face._sets.delete(this);
+      this._loadingFaces.delete(face);
+      this._finishLoading();
       this._syncNative();
       return true;
     }
     load(font, text=' ') {
-      void String(text);
+      const sample = String(text);
       this._discoverCssFaces();
       const selection = _fontFaceSelection(font);
-      const matches = Array.from(this._faces).filter(face => _fontFaceMatches(face, selection));
+      const matches = Array.from(this._faces).filter(face =>
+        _fontFaceMatches(face, selection) && _fontFaceCoversText(face, sample));
       return Promise.all(matches.map(face => face.load())).then(() => matches);
     }
     forEach(callback, thisArg=undefined) {
@@ -20192,6 +20839,8 @@ if (typeof FontFace === 'undefined') {
   Object.defineProperty(Document.prototype, 'fonts', {
     get() {
       if (!this._fonts) this._fonts = new FontFaceSet([], this);
+      if (this === _document && typeof __obscuraCore.ops.op_selected_font_faces === 'function')
+        _activeFontDemandSet = this._fonts;
       return this._fonts;
     },
     configurable: true
@@ -20391,10 +21040,15 @@ if (typeof ShadowRoot !== 'undefined' && !ShadowRoot.prototype.elementFromPoint)
 }
 const _nativeDocumentElementFromPoint = Document.prototype.elementFromPoint;
 Object.defineProperty(globalThis, '__obscura_inputElementFromPoint', {
-  value(x, y) {
+  value(x, y, nativeId) {
     const publicHit = document.elementFromPoint;
     if (publicHit !== _nativeDocumentElementFromPoint) {
       return typeof publicHit === 'function' ? publicHit.call(document, x, y) : null;
+    }
+    if (nativeId !== undefined) {
+      if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) return null;
+      const hit = nativeId === null ? null : _wrapEl(nativeId);
+      return !hit || hit === document.documentElement ? document.body || document.documentElement : hit;
     }
     const hit = globalThis.__obscura_deepElementFromPoint(x, y);
     return hit === document.documentElement && document.body ? document.body :
@@ -20522,6 +21176,9 @@ const _documentMembers = Object.freeze(Object.fromEntries([
   }],
   ['dispatchDomEvent', function(event, authorDispatch) { return _domEventDispatch(this, event, authorDispatch); }],
   ['checkVisibility', Element.prototype.checkVisibility],
+  ['elementAssignedSlot', Object.getOwnPropertyDescriptor(Element.prototype, 'assignedSlot').get],
+  ['textAssignedSlot', Object.getOwnPropertyDescriptor(Text.prototype, 'assignedSlot').get],
+  ['childNodes', Object.getOwnPropertyDescriptor(Node.prototype, 'childNodes').get],
   ['elementStyle', function() { return _elementStyle(this); }],
   ['selectOptions', _selectOptionsMember],
   ['formOwner', _formOwnerMember],
@@ -20587,7 +21244,8 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
     _realmFrameId);
   _browserPostedTaskWakePending = false;
   for (const queue of _browserPostedTaskQueues) _browserPostedTaskDiscardQueue(queue);
-  _fpSeed = Date.now() ^ (Math.random() * 0xFFFFFFFF >>> 0);
+  const seed = __obscuraCore.ops.op_fingerprint_seed();
+  _fpSeed = seed < 0 ? (Date.now() ^ (Math.random() * 0xFFFFFFFF >>> 0)) : seed;
   _fpCache = null;
   // A real navigation just completed (this runs after set_url), so drop any
   // URL a location setter previewed synchronously and let document_url drive
@@ -20598,6 +21256,7 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   const documentNid = +_dom("document_node_id");
   const document = new Document(documentNid);
   _document = document;
+  _activeFontDemandSet = null;
   if (onWrittenLoad) _documentRootState(_documentInstances, document).onWrittenLoad = onWrittenLoad;
   // parentNode on <html> reaches the backing document node. Keep that wrapper
   // canonical so getRootNode(), isConnected, and identity comparisons return
@@ -20841,7 +21500,7 @@ if (!globalThis.Attr) {
     // Attributes have no arena node or tree children.
     get parentNode() { return null; }
     get parentElement() { return null; }
-    get childNodes() { return _nodeList([]); }
+    get childNodes() { return super.childNodes; }
     get firstChild() { return null; }
     get lastChild() { return null; }
     get nextSibling() { return null; }

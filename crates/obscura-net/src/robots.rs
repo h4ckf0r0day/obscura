@@ -122,8 +122,8 @@ fn parse_robots_txt(body: &str, our_agent: &str) -> RobotsRules {
 
     let mut groups: Vec<Group> = Vec::new();
     for line in body.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let line = line.split_once('#').map_or(line, |(rule, _)| rule).trim();
+        if line.is_empty() {
             continue;
         }
         let Some((key, value)) = line.split_once(':') else {

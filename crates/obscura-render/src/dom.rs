@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use obscura_dom::tree::{DomTree, NodeId};
+use obscura_dom::tree::{DomTree, Node, NodeId};
 use taffy::prelude::*;
 
 use crate::{Rect, to_taffy_style};
@@ -1990,6 +1990,16 @@ fn sync_resolved_percentage_padding(
     );
 }
 
+fn inline_percentage_height_to_repair(style: &crate::LayoutStyle) -> Option<f32> {
+    let crate::Dimension::Percent(percent) = style.height else {
+        return None;
+    };
+    (style.size_expressions[1].is_none()
+        && !style.ignores_used_box_sizes()
+        && !matches!(style.position, Some(taffy::Position::Absolute)))
+    .then_some(percent)
+}
+
 /// Taffy's flex stand-in for an inline formatting context can lose the
 /// block-axis percentage basis of its real containing block. Anonymous
 /// inline-run and float-placement wrappers have indefinite block sizes, so a
@@ -2009,6 +2019,14 @@ fn resolve_inline_percentage_heights(
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     definite_height_nodes: &HashSet<NodeId>,
 ) -> bool {
+    if definite_height_nodes.is_empty()
+        || !styles
+            .values()
+            .any(|style| inline_percentage_height_to_repair(style).is_some())
+    {
+        return false;
+    }
+
     fn visit(
         tree: &DomTree,
         taffy_tree: &mut TaffyTree<usize>,
@@ -2026,18 +2044,13 @@ fn resolve_inline_percentage_heights(
         let own_content_height = layout.content_box_height().max(0.0);
         let dom_id = id_map.get(&node).copied();
 
-        if let (Some(dom_id), Some(parent_id)) = (dom_id, nearest_dom_parent) {
+        let percent = dom_id
+            .and_then(|id| styles.get(&id))
+            .and_then(inline_percentage_height_to_repair);
+        if let (Some(dom_id), Some(parent_id), Some(percent)) =
+            (dom_id, nearest_dom_parent, percent)
+        {
             let is_direct_dom_child = rendered_parent(tree, dom_id) == Some(parent_id);
-            let child_percent = styles.get(&dom_id).and_then(|style| {
-                (style.size_expressions[1].is_none()
-                    && !style.ignores_used_box_sizes()
-                    && !matches!(style.position, Some(taffy::Position::Absolute)))
-                .then_some(style.height)
-                .and_then(|height| match height {
-                    crate::Dimension::Percent(percent) => Some(percent),
-                    _ => None,
-                })
-            });
             let parent_is_definite = styles.get(&parent_id).is_some_and(|style| {
                 (style.float.is_some() || style.is_inline_block
                     || (style.display == crate::Display::Block
@@ -2050,14 +2063,12 @@ fn resolve_inline_percentage_heights(
                 && parent_is_definite
                 && containing_block_height.is_finite()
             {
-                if let Some(percent) = child_percent {
-                    if let Ok(current) = taffy_tree.style(node) {
-                        let mut resolved = current.clone();
-                        resolved.size.height =
-                            taffy::Dimension::length((percent * containing_block_height).max(0.0));
-                        if taffy_tree.set_style(node, resolved).is_ok() {
-                            *changed = true;
-                        }
+                if let Ok(current) = taffy_tree.style(node) {
+                    let mut resolved = current.clone();
+                    resolved.size.height =
+                        taffy::Dimension::length((percent * containing_block_height).max(0.0));
+                    if taffy_tree.set_style(node, resolved).is_ok() {
+                        *changed = true;
                     }
                 }
             }
@@ -4707,6 +4718,21 @@ impl NonGeometricStyleCache {
             .map(|style| (crate::paint::computed_display(style), crate::paint::computed_visibility(style)))
     }
 
+    /// A style-only preflight for font demand. `None` means the cascade could
+    /// not resolve this node, so the caller must fall back to full layout.
+    pub fn visible_font_family(&mut self, tree: &DomTree, id: NodeId) -> Option<Option<&str>> {
+        self.resolve_style(tree, id, "display")?;
+        if self.ancestors.get(&id).is_some_and(|(_, _, hidden, _)| *hidden)
+            || self.styles.get(&id)?.computed_visibility_hidden
+            || std::iter::once(id).chain(tree.ancestors(id)).any(|node| {
+                unrendered_child_of_closed_details(tree, node)
+            }) {
+            return Some(None);
+        }
+        if self.styles.get(&id)?.font_size == Some(0.0) { return None; }
+        Some(self.styles.get(&id)?.font_family.as_deref())
+    }
+
     fn resolve_style(
         &mut self, tree: &DomTree, id: NodeId, property: &str,
     ) -> Option<&crate::LayoutStyle> {
@@ -4824,11 +4850,7 @@ impl NonGeometricStyleCache {
 #[cfg(feature = "paint")]
 fn unrendered_child_of_closed_details(tree: &DomTree, node: NodeId) -> bool {
     let Some(parent) = tree.with_node(node, |node| node.parent).flatten() else { return false };
-    let closed_details = tree.with_node(parent, |parent| {
-        parent.as_element().is_some_and(|name| {
-            name.ns.as_ref() == "http://www.w3.org/1999/xhtml" && name.local.as_ref() == "details"
-        }) && parent.get_attribute("open").is_none()
-    }).unwrap_or(false);
+    let closed_details = tree.with_node(parent, is_closed_html_details).unwrap_or(false);
     closed_details && !rendered_children(tree, parent).contains(&node)
 }
 
@@ -4927,6 +4949,173 @@ fn document_stylesheet_sources(
     css_sources
 }
 
+/// A conservative rejection before constructing the style cascade for an
+/// observed FontFaceSet. Unknown syntax and unobserved linked sheets fall
+/// through to the normal cascade path.
+#[cfg(feature = "paint")]
+pub fn document_may_use_font_families(tree: &DomTree, families: &[String]) -> bool {
+    if tree.has_shadow_roots() || families.len() > 8 || families.iter().any(|family| {
+        family.is_empty() || family.starts_with(' ') || family.ends_with(' ')
+            || family.contains("  ")
+            || !family.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b' '))
+            || matches!(family.to_ascii_lowercase().as_str(),
+                "serif" | "sans-serif" | "monospace" | "system-ui" | "cursive" | "fantasy" | "arial")
+    }) {
+        return true;
+    }
+    let needles = families.iter().map(|family| family.as_bytes()).collect::<Vec<_>>();
+    for id in tree.descendants(tree.document()) {
+        let (is_style, is_link, inline) = tree.with_node(id, |node| {
+            let tag = node.as_element().map(|element| element.local.as_ref());
+            let linked = tag == Some("link") && node.get_attribute("rel").is_some_and(|rel| {
+                rel.split_ascii_whitespace().any(|part| part.eq_ignore_ascii_case("stylesheet"))
+            }) && node.get_attribute("disabled").is_none();
+            (tag == Some("style"), linked, node.get_attribute("style").map(str::to_owned))
+        }).unwrap_or((false, false, None));
+        if inline.as_deref().is_some_and(|css| css_may_use_font_families(tree, css, &needles)) {
+            return true;
+        }
+        if !is_style && !is_link { continue; }
+        if let Some(sheet) = tree.external_stylesheet(id) {
+            if sheet.sources.iter().any(|css| css_may_use_font_families(tree, css, &needles))
+                || sheet.cssom_rules.as_ref().is_some_and(|rules| rules.iter().any(|css| {
+                    css_may_use_font_families(tree, css, &needles)
+                })) {
+                return true;
+            }
+            if is_link && sheet.sources.is_empty() && sheet.cssom_rules.is_none() { return true; }
+        } else if is_link {
+            return true;
+        }
+        if is_style && css_may_use_font_families(tree, &tree.text_content(id), &needles) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "paint")]
+fn css_may_use_font_families(tree: &DomTree, css: &str, families: &[&[u8]]) -> bool {
+    let bytes = css.as_bytes();
+    // An escaped identifier can spell a family without containing its raw
+    // bytes. Never use this fast rejection for such a stylesheet.
+    if bytes.contains(&b'\\') { return true; }
+    let spaced = families.iter().any(|family| family.contains(&b' '));
+    let mut at = 0;
+    let mut quote = None;
+    let mut absent_rule_checks = 0;
+    while at < bytes.len() {
+        if bytes[at..].starts_with(b"/*") {
+            // Comments may separate the identifiers of an unquoted family.
+            if spaced { return true; }
+            let Some(end) = bytes[at + 2..].windows(2).position(|pair| pair == b"*/") else {
+                return true;
+            };
+            at += end + 4;
+            continue;
+        }
+        if bytes[at] == b'\'' || bytes[at] == b'"' {
+            if quote == Some(bytes[at]) { quote = None; }
+            else if quote.is_none() { quote = Some(bytes[at]); }
+        }
+        if quote.is_none() && bytes[at] == b'@' {
+            if bytes[at..].get(..7).is_some_and(|part| part.eq_ignore_ascii_case(b"@import")) {
+                return true;
+            }
+            if bytes[at..].get(..10).is_some_and(|part| part.eq_ignore_ascii_case(b"@font-face")) {
+                let mut open = at + 10;
+                while bytes.get(open).is_some_and(u8::is_ascii_whitespace) { open += 1; }
+                if bytes.get(open) != Some(&b'{') { return true; }
+                let mut depth = 1;
+                let mut cursor = open + 1;
+                let mut inside_quote = None;
+                while cursor < bytes.len() && depth != 0 {
+                    if bytes[cursor] == b'\'' || bytes[cursor] == b'"' {
+                        if inside_quote == Some(bytes[cursor]) { inside_quote = None; }
+                        else if inside_quote.is_none() { inside_quote = Some(bytes[cursor]); }
+                    } else if inside_quote.is_none() {
+                        if bytes[cursor] == b'{' { depth += 1; }
+                        if bytes[cursor] == b'}' { depth -= 1; }
+                    }
+                    cursor += 1;
+                }
+                if depth != 0 { return true; }
+                at = cursor;
+                continue;
+            }
+        }
+        if families.iter().any(|family| css_family_matches_at(&bytes[at..], family)) {
+            // A matching identifier in a selector does not select a font.
+            // Continue scanning the declarations: they may still use it.
+            if css_family_match_is_in_selector(bytes, at, quote) {
+                at += 1;
+                continue;
+            }
+            if absent_rule_checks == 8 { return true; }
+            absent_rule_checks += 1;
+            if !css_family_is_in_absent_simple_rule(tree, bytes, at) { return true; }
+        }
+        at += 1;
+    }
+    quote.is_some()
+}
+
+#[cfg(feature = "paint")]
+fn css_family_match_is_in_selector(css: &[u8], at: usize, mut quote: Option<u8>) -> bool {
+    let mut index = at;
+    while index < css.len() {
+        if quote.is_none() && css[index..].starts_with(b"/*") {
+            let Some(end) = css[index + 2..].windows(2).position(|part| part == b"*/") else {
+                return false;
+            };
+            index += end + 4;
+            continue;
+        }
+        if matches!(css[index], b'\'' | b'"') {
+            if quote == Some(css[index]) { quote = None; }
+            else if quote.is_none() { quote = Some(css[index]); }
+        } else if quote.is_none() {
+            match css[index] {
+                b'{' => return true,
+                b'}' | b';' => return false,
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
+#[cfg(feature = "paint")]
+fn css_family_is_in_absent_simple_rule(tree: &DomTree, css: &[u8], at: usize) -> bool {
+    let Some(open) = css[..at].iter().rposition(|byte| *byte == b'{') else { return false };
+    if css[open + 1..at].contains(&b'}') { return false; }
+    let start = css[..open].iter().rposition(|byte| matches!(*byte, b'{' | b'}'))
+        .map_or(0, |index| index + 1);
+    let Ok(selector) = std::str::from_utf8(&css[start..open]) else { return false };
+    let selector = selector.trim();
+    let Some(name) = selector.strip_prefix(['.', '#']) else { return false };
+    if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+        return false;
+    }
+    tree.query_selector(selector).is_ok_and(|match_| match_.is_none())
+}
+
+#[cfg(feature = "paint")]
+fn css_family_matches_at(mut css: &[u8], family: &[u8]) -> bool {
+    for (index, word) in family.split(|byte| *byte == b' ').enumerate() {
+        if index != 0 {
+            let rest = css.trim_ascii_start();
+            if rest.len() == css.len() { return false; }
+            css = rest;
+        }
+        let Some(prefix) = css.get(..word.len()) else { return false };
+        if !prefix.eq_ignore_ascii_case(word) { return false; }
+        css = &css[word.len()..];
+    }
+    true
+}
+
 fn layout_dom_with_web_fonts_pass_limit_at_animation_time(
     tree: &DomTree,
     viewport: (f32, f32),
@@ -4941,16 +5130,21 @@ fn layout_dom_with_web_fonts_pass_limit_at_animation_time(
     animation_timeline: &mut crate::AnimationTimelineState,
 ) -> (DomLayout, ContainerLayoutTelemetry) {
     layout_dom_with_web_fonts_pass_limit_and_query_seed(
-        tree, viewport, intrinsic, fonts, pass_limit, stylesheet_cache, retained,
+        tree, viewport, intrinsic,
+        &mut |_, emoji| crate::inline::TextEngine::new_with_web_fonts_and_emoji(fonts, emoji),
+        pass_limit, stylesheet_cache, retained,
         mutations, media_type, animation_sample, animation_timeline, None,
     )
 }
+
+pub(crate) type LayoutTextEngine<'a> = dyn FnMut(&HashMap<NodeId, crate::LayoutStyle>, bool)
+    -> crate::inline::TextEngine + 'a;
 
 pub(crate) fn layout_dom_with_query_seed(
     tree: &DomTree,
     viewport: (f32, f32),
     intrinsic: &ReplacedIntrinsicMap,
-    fonts: &[crate::inline::WebFont],
+    make_text_engine: &mut LayoutTextEngine<'_>,
     stylesheet_cache: &mut crate::css::StylesheetCache,
     retained: Option<RetainedStyleMaps>,
     mutations: &[RetainedStyleMutation],
@@ -4960,7 +5154,7 @@ pub(crate) fn layout_dom_with_query_seed(
     query_seed: &mut Option<RetainedStyleMaps>,
 ) -> DomLayout {
     layout_dom_with_web_fonts_pass_limit_and_query_seed(
-        tree, viewport, intrinsic, fonts, None, Some(stylesheet_cache), retained,
+        tree, viewport, intrinsic, make_text_engine, None, Some(stylesheet_cache), retained,
         mutations, media_type, animation_sample, animation_timeline, Some(query_seed),
     ).0
 }
@@ -4969,7 +5163,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
     tree: &DomTree,
     viewport: (f32, f32),
     intrinsic: &ReplacedIntrinsicMap,
-    fonts: &[crate::inline::WebFont],
+    make_text_engine: &mut LayoutTextEngine<'_>,
     pass_limit: Option<usize>,
     mut stylesheet_cache: Option<&mut crate::css::StylesheetCache>,
     retained: Option<RetainedStyleMaps>,
@@ -5104,7 +5298,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
             tree,
             viewport,
             intrinsic,
-            fonts,
+            make_text_engine,
             &sheet,
             &shadow_sheets,
             None,
@@ -5234,7 +5428,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
                 tree,
                 viewport,
                 intrinsic,
-                fonts,
+                make_text_engine,
                 &sheet,
                 &shadow_sheets,
                 Some(&snapshot),
@@ -5308,7 +5502,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
                 tree,
                 viewport,
                 intrinsic,
-                fonts,
+                make_text_engine,
                 &sheet,
                 &shadow_sheets,
                 None,
@@ -5364,7 +5558,7 @@ fn layout_dom_once(
     tree: &DomTree,
     viewport: (f32, f32),
     intrinsic: &ReplacedIntrinsicMap,
-    fonts: &[crate::inline::WebFont],
+    make_text_engine: &mut LayoutTextEngine<'_>,
     sheet: &crate::css::Stylesheet,
     shadow_sheets: &HashMap<NodeId, std::sync::Arc<crate::css::Stylesheet>>,
     snapshot: Option<&crate::css::ContainerSnapshot>,
@@ -5454,8 +5648,7 @@ fn layout_dom_once(
     let mut taffy_tree: TaffyTree<usize> = crate::new_taffy_tree();
     let mut id_map: HashMap<taffy::NodeId, NodeId> = HashMap::new();
     let mut words: HashMap<taffy::NodeId, (NodeId, String)> = HashMap::new();
-    let mut engine =
-        crate::inline::TextEngine::new_with_web_fonts_and_emoji(fonts, needs_emoji_font);
+    let mut engine = make_text_engine(&styles, needs_emoji_font);
     let mut ifc_items = IfcRegistry::default();
 
     // The document node itself is not an element; lay out from the first
@@ -8880,8 +9073,7 @@ fn apply_full_span_column_subgrids<F>(
 where
     F: FnMut(&mut TaffyTree<usize>, taffy::NodeId) -> Option<f32>,
 {
-    let taffy_by_dom: HashMap<NodeId, taffy::NodeId> =
-        id_map.iter().map(|(taffy, dom)| (*dom, *taffy)).collect();
+    let mut taffy_by_dom: Option<HashMap<NodeId, taffy::NodeId>> = None;
     let mut plans = Vec::new();
 
     for (&dom, style) in styles {
@@ -8926,6 +9118,9 @@ where
         {
             continue;
         }
+        let taffy_by_dom = taffy_by_dom.get_or_insert_with(|| {
+            id_map.iter().map(|(&taffy, &dom)| (dom, taffy)).collect()
+        });
         let Some(&parent) = taffy_by_dom.get(&dom) else {
             continue;
         };
@@ -8936,7 +9131,7 @@ where
                 tree,
                 child,
                 track_count,
-                &taffy_by_dom,
+                taffy_by_dom,
                 styles,
                 0.0,
                 0.0,
@@ -9493,6 +9688,9 @@ fn apply_float_continuations(
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     ifc_items: &IfcRegistry,
 ) -> bool {
+    if ifc_items.float_continuations.is_empty() {
+        return false;
+    }
     let reverse: HashMap<NodeId, taffy::NodeId> =
         id_map.iter().map(|(&taffy, &dom)| (dom, taffy)).collect();
     let Some(root) = id_map
@@ -10116,38 +10314,72 @@ pub(crate) fn rendered_children(tree: &DomTree, id: NodeId) -> Vec<NodeId> {
 
     // Box-tree traversal needs only this predicate, not an owned copy of the
     // node's text and attributes.
-    let Some(is_closed_html_details) = tree.with_node(id, |node| {
-        node.as_element().is_some_and(|name| {
-            name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
-                && name.local.as_ref() == "details"
-                && node.get_attribute("open").is_none()
-        })
-    }) else {
+    let Some(closed_details) = tree.with_node(id, is_closed_html_details) else {
         return Vec::new();
     };
-    if !is_closed_html_details {
+    if !closed_details {
         return tree.children(id);
     }
+    first_html_summary_child(tree, id).into_iter().collect()
+}
 
-    // HTML gives a closed <details> a rendered child list containing only its
-    // first direct <summary> element child. Source text before that summary,
-    // non-summary elements, later summaries, and all of their descendants
-    // remain in the DOM but generate no boxes until the `open` attribute is
-    // present. Filtering at the box-tree boundary keeps both layout
-    // classification and paint/text-run construction from observing the
-    // hidden subtree.
-    tree.children(id)
-        .into_iter()
-        .find(|child| {
-            tree.with_node(*child, |child| {
-                child.as_element().is_some_and(|name| {
-                    name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
-                        && name.local.as_ref() == "summary"
-                })
-            }).unwrap_or(false)
-        })
-        .into_iter()
-        .collect()
+fn is_closed_html_details(node: &Node) -> bool {
+    node.as_element().is_some_and(|name| {
+        name.local.as_ref() == "details"
+            && name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
+            && node.get_attribute("open").is_none()
+    })
+}
+
+fn first_html_summary_child(tree: &DomTree, id: NodeId) -> Option<NodeId> {
+    // A closed <details> renders only its first direct HTML <summary>.
+    tree.children(id).into_iter().find(|child| {
+        tree.with_node(*child, |node| {
+            node.as_element().is_some_and(|name| {
+                name.local.as_ref() == "summary"
+                    && name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
+            })
+        }).unwrap_or(false)
+    })
+}
+
+fn rendered_descendants_without_shadow(tree: &DomTree, root: NodeId, limit: usize) -> Vec<NodeId> {
+    // Ordinary children already have preorder links. Keep only deferred
+    // siblings, rather than building a child list for each visited node.
+    let links = |id| {
+        tree.with_node(id, |node| {
+            (node.first_child, node.next_sibling, is_closed_html_details(node))
+        }).unwrap_or_default()
+    };
+    let first_rendered_child = |id, child: Option<NodeId>, closed_details| {
+        if closed_details {
+            // Do not follow the summary's siblings, even after its subtree.
+            first_html_summary_child(tree, id).map(|summary| (summary, false))
+        } else {
+            child.map(|child| (child, true))
+        }
+    };
+    let (child, _, closed_details) = links(root);
+    let mut next = first_rendered_child(root, child, closed_details);
+    let mut result = Vec::new();
+    let mut deferred_siblings = Vec::new();
+    while let Some((id, follow_siblings)) = next {
+        result.push(id);
+        if result.len() >= limit {
+            break;
+        }
+        let (child, sibling, closed_details) = links(id);
+        let sibling = sibling.filter(|_| follow_siblings);
+        if let Some(child) = first_rendered_child(id, child, closed_details) {
+            if let Some(sibling) = sibling {
+                deferred_siblings.push(sibling);
+            }
+            next = Some(child);
+        } else {
+            next = sibling.or_else(|| deferred_siblings.pop()).map(|id| (id, true));
+        }
+    }
+    result
 }
 
 /// The parent of `id` in the flattened rendering tree.
@@ -10176,12 +10408,15 @@ pub fn rendered_parent(tree: &DomTree, id: NodeId) -> Option<NodeId> {
 /// Slot assignment can revisit nodes, so shadow documents also track visits.
 pub(crate) fn rendered_descendants(tree: &DomTree, root: NodeId) -> Vec<NodeId> {
     let limit = tree.len();
+    if !tree.has_shadow_roots() {
+        return rendered_descendants_without_shadow(tree, root, limit);
+    }
     let mut result = Vec::new();
-    let mut visited = tree.has_shadow_roots().then(HashSet::new);
+    let mut visited = HashSet::new();
     let mut stack = rendered_children(tree, root);
     stack.reverse();
     while let Some(id) = stack.pop() {
-        if visited.as_mut().is_some_and(|visited| !visited.insert(id)) {
+        if !visited.insert(id) {
             continue;
         }
         result.push(id);
@@ -15897,6 +16132,53 @@ mod tests {
 
     #[cfg(feature = "paint")]
     #[test]
+    fn font_demand_style_preflight_resolves_family_and_hidden_ancestors() {
+        let tree = parse_html("<!doctype html><style>.used{font-family:Selected}.hidden{display:none}</style><div class=used id=used>text</div><div class='used hidden'><span id=hidden>text</span></div><details><p class=used id=closed>Hidden</p></details>");
+        let mut sheets = crate::StylesheetCache::default();
+        let mut cache = NonGeometricStyleCache::new_cold(
+            &tree, (400.0, 200.0), crate::CssMediaType::Screen, &mut sheets,
+        );
+        assert_eq!(cache.visible_font_family(&tree, tree.get_element_by_id("used").unwrap()), Some(Some("selected")));
+        assert_eq!(cache.visible_font_family(&tree, tree.get_element_by_id("hidden").unwrap()), Some(None));
+        assert_eq!(cache.visible_font_family(&tree, tree.get_element_by_id("closed").unwrap()), Some(None));
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn font_demand_raw_preflight_rejects_only_provably_unused_families() {
+        let family = vec!["unusedface".to_string()];
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:UnusedFace;src:url(/font.ttf)}p{font-family:serif}</style><p>text</p>");
+        assert!(!document_may_use_font_families(&tree, &family));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:UnusedFace;src:url(/font.ttf)}p{font-family:UnusedFace}</style><p>text</p>");
+        assert!(document_may_use_font_families(&tree, &family));
+        let spaced = vec!["open sans".to_string()];
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:Open Sans;src:url(/font.ttf)}p{font-family:serif}</style><p>text</p>");
+        assert!(!document_may_use_font_families(&tree, &spaced));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:Open Sans;src:url(/font.ttf)}p{font-family:Open  Sans}</style><p>text</p>");
+        assert!(document_may_use_font_families(&tree, &spaced));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:Open Sans;src:url(/font.ttf)}p{font-family:'Open Sans'}</style><p>text</p>");
+        assert!(document_may_use_font_families(&tree, &spaced));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:Open Sans;src:url(/font.ttf)}@media all{.never{font-family:Open Sans}}</style><p>text</p>");
+        assert!(!document_may_use_font_families(&tree, &spaced));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:Open Sans;src:url(/font.ttf)}.never{font-family:Open Sans}</style><p class=never>text</p>");
+        assert!(document_may_use_font_families(&tree, &spaced));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:Open Sans;src:url(/font.ttf)}.never, p{font-family:Open Sans}</style><p>text</p>");
+        assert!(document_may_use_font_families(&tree, &spaced));
+        let many = (0..9).map(|index| format!(".never{index}{{font-family:Open Sans}}")).collect::<String>();
+        let tree = parse_html(&format!("<!doctype html><style>@font-face{{font-family:Open Sans;src:url(/font.ttf)}}{many}</style><p>text</p>"));
+        assert!(document_may_use_font_families(&tree, &spaced));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:UnusedFace;src:url(/font.ttf)}</style><p style='font-family:UnusedFace'>text</p>");
+        assert!(document_may_use_font_families(&tree, &family));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:UnusedFace;src:url(/font.ttf)}@import url(/later.css)</style><p>text</p>");
+        assert!(document_may_use_font_families(&tree, &family));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:UnusedFace;src:url(/font.ttf)}p{font-family:Un\\75sedFace}</style><p>text</p>");
+        assert!(document_may_use_font_families(&tree, &family));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:UnusedFace;src:url(/font.ttf)}.UnusedFace{background:url(/UnusedFace.png)}</style><p>text</p>");
+        assert!(!document_may_use_font_families(&tree, &family));
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
     fn accessibility_style_reads_preserve_visibility_and_the_retained_cache_key() {
         let tree = parse_html("<!doctype html><style>body{--conceal:hidden}.hidden{visibility:var(--conceal)}.shown{visibility:visible}.gone{display:none}</style><div class=hidden id=hidden><span class=shown id=shown>shown</span></div><div class=gone id=gone>gone</div>");
         let sheets = crate::StylesheetCache::default();
@@ -16188,6 +16470,25 @@ mod tests {
         assert_eq!(rendered_children(&tree, details), vec![first]);
         tree.remove(first);
         assert!(rendered_children(&tree, details).is_empty());
+    }
+
+    #[test]
+    fn rendered_preorder_resumes_after_closed_details_subtree() {
+        let tree = parse_html(concat!(
+            "<main id=scope><div id=before></div><article id=branch><details id=details>",
+            "<p id=hidden></p><summary id=summary><b id=inside></b><i id=also-inside></i></summary>",
+            "<summary id=hidden-summary></summary></details><p id=next></p></article>",
+            "<slot id=ordinary-slot><span id=fallback></span></slot></main><x-shadow id=host></x-shadow>",
+        ));
+        let node = |id| tree.get_element_by_id(id).unwrap();
+        let expected = ["before", "branch", "details", "summary", "inside", "also-inside", "next",
+            "ordinary-slot", "fallback"].map(node);
+        assert_eq!(rendered_descendants(&tree, node("scope")), expected);
+        assert_eq!(rendered_descendants(&tree, node("details")),
+            ["summary", "inside", "also-inside"].map(node));
+
+        tree.attach_shadow_root(node("host"), ShadowRootMode::Open).unwrap();
+        assert_eq!(rendered_descendants(&tree, node("scope")), expected);
     }
 
     #[test]

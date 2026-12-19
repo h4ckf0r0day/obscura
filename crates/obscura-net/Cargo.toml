@@ -12,6 +12,7 @@ stealth = ["wreq", "wreq-util", "futures-util"]
 [dependencies]
 obscura-ssrf = { workspace = true }
 reqwest = { workspace = true }
+hyper-util = { version = "0.1", features = ["client-proxy"] }
 # Keep embedded consumers above the vulnerable transitive zstd requirements.
 compression-codecs = { version = "0.4.46", default-features = false }
 tokio = { workspace = true }
