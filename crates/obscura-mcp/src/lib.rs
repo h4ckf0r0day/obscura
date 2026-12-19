@@ -761,6 +761,21 @@ fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
                 }
             },
             {
+                "name": "browser_add_spki_ignore",
+                "description": "Add Base64-encoded SHA-256 SPKI fingerprint(s) to this session's certificate-error allowlist (Chrome --ignore-certificate-errors-spki-list semantics). A matching certificate in the server-presented chain bypasses TLS validation errors for that connection; other hosts stay verified. Applies immediately to existing and new tabs on both default and stealth transports.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "fingerprints": {
+                            "type": "string",
+                            "description": "One Base64-encoded SHA-256 SPKI fingerprint, or a comma-separated list"
+                        }
+                    },
+                    "required": ["fingerprints"],
+                    "additionalProperties": false
+                }
+            },
+            {
                 "name": "browser_storage_state",
                 "description": "Export the full authentication / session state (cookies + localStorage + sessionStorage) as a JSON object. Save this to skip a login on a subsequent run via browser_set_storage_state.",
                 "inputSchema": { "type": "object", "properties": {} }
@@ -905,6 +920,7 @@ async fn handle_tool_call(id: Value, params: &Value, state: &mut BrowserState) -
         "browser_tab_switch" => tool_tab_switch(args, state),
         "browser_tab_close" => tool_tab_close(args, state),
         "browser_search" => tool_search(args, state),
+        "browser_add_spki_ignore" => tool_add_spki_ignore(args, state),
         "browser_storage_state" => tool_storage_state(state),
         "browser_set_storage_state" => tool_set_storage_state(args, state),
         "web_search" if web_search_enabled() => tool_web_search(args, state).await,
@@ -1668,6 +1684,33 @@ fn tool_set_cookie(args: &Value, state: &BrowserState) -> Result<String, String>
 fn tool_clear_cookies(state: &BrowserState) -> Result<String, String> {
     state.context.cookie_jar.clear();
     Ok("Cleared all cookies.".to_string())
+}
+
+fn spki_list_argument(args: &Value) -> Result<String, String> {
+    let value = args
+        .get("fingerprints")
+        .ok_or("Missing fingerprints parameter")?;
+    value
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| "fingerprints must be a string".to_string())
+}
+
+fn tool_add_spki_ignore(args: &Value, state: &BrowserState) -> Result<String, String> {
+    let raw = spki_list_argument(args)?;
+    if !raw.split(',').map(str::trim).any(|entry| !entry.is_empty()) {
+        return Err("fingerprints must contain at least one SPKI fingerprint".to_string());
+    }
+    let allow_list = state.context.http_client.spki_allow_list();
+    let added = allow_list
+        .add_fingerprints(&raw)
+        .map_err(|error| format!("Invalid SPKI fingerprint: {error}"))?;
+    Ok(format!(
+        "Added {} SPKI fingerprint{}; {} allowlisted for this session",
+        added,
+        if added == 1 { "" } else { "s" },
+        allow_list.len()
+    ))
 }
 
 async fn tool_wait_for_text(args: &Value, state: &mut BrowserState) -> Result<String, String> {

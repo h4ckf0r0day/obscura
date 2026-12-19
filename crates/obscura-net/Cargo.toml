@@ -13,6 +13,13 @@ stealth = ["wreq", "wreq-util", "futures-util"]
 obscura-ssrf = { workspace = true }
 reqwest = { workspace = true }
 hyper-util = { version = "0.1", features = ["client-proxy"] }
+base64 = { workspace = true }
+sha2 = "0.10"
+# Direct rustls dependency for the SPKI allowlist verifier. Reqwest already
+# builds with rustls 0.23 and ring through its `rustls-tls` feature; keep the
+# feature set aligned so cargo unifies a single rustls build.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0.10"
 # Keep embedded consumers above the vulnerable transitive zstd requirements.
 compression-codecs = { version = "0.4.46", default-features = false }
 tokio = { workspace = true }
@@ -47,8 +54,12 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 # but the renaming is only correct on Linux and Android (per wreq's README).
 # Enabling it on other platforms produces unresolved `build_script_main_*`
 # symbols at link time (see issue #39).
+# Local wreq carries the certificate verification callback hook needed for
+# Chrome's --ignore-certificate-errors-spki-list on the stealth transport.
+# Keep it a path dependency so external consumers of the obscura library get
+# the same patched crate a workspace checkout gets.
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-wreq = { version = "=6.0.0-rc.29", optional = true, features = ["prefix-symbols", "socks", "stream", "gzip", "brotli", "deflate", "zstd"] }
+wreq = { path = "../../vendor/wreq", version = "=6.0.0-rc.29", optional = true, features = ["prefix-symbols", "socks", "stream", "gzip", "brotli", "deflate", "zstd"] }
 
 [target.'cfg(not(any(target_os = "linux", target_os = "android")))'.dependencies]
-wreq = { version = "=6.0.0-rc.29", optional = true, features = ["socks", "stream", "gzip", "brotli", "deflate", "zstd"] }
+wreq = { path = "../../vendor/wreq", version = "=6.0.0-rc.29", optional = true, features = ["socks", "stream", "gzip", "brotli", "deflate", "zstd"] }

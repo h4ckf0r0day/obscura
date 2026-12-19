@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use obscura_js::ops::OriginStorage;
-use obscura_net::{CookieJar, ObscuraHttpClient, RobotsCache, StealthPlatform};
+use obscura_net::{CookieJar, ObscuraHttpClient, RobotsCache, SpkiAllowList, StealthPlatform};
 
 pub struct BrowserContext {
     pub id: String,
@@ -178,10 +178,12 @@ impl BrowserContext {
             }
         }
 
-        let mut client = ObscuraHttpClient::with_full_options(
+        let ignore_certificate_errors_spki_list = SpkiAllowList::from_env_or_warn();
+        let mut client = ObscuraHttpClient::with_full_options_and_spki(
             cookie_jar.clone(),
             proxy_url.as_deref(),
             allow_private_network,
+            ignore_certificate_errors_spki_list,
         );
         if stealth {
             client.block_trackers = true;
@@ -270,10 +272,11 @@ impl BrowserContext {
             cookie_jar.copy_from(&self.cookie_jar);
         }
 
-        let mut client = ObscuraHttpClient::with_full_options(
+        let mut client = ObscuraHttpClient::with_full_options_and_spki(
             cookie_jar.clone(),
             self.proxy_url.as_deref(),
             self.allow_private_network,
+            self.http_client.spki_allow_list().clone(),
         );
         if self.stealth {
             client.block_trackers = true;

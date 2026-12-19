@@ -1,7 +1,8 @@
 ## `obscura`
 
 `--verbose`, `--proxy`, `--stealth`, `--platform`, `--obey-robots`,
-`--user-agent`, and `--allow-private-network` work before or after a
+`--user-agent`, `--allow-private-network`, and
+`--ignore-certificate-errors-spki-list` work before or after a
 subcommand. `--obey-robots`
 applies to `fetch` and `scrape`. Pass `--port` after `serve`, `webdriver`, or `mcp`; the
 top-level port selects CDP when no subcommand is given.
@@ -24,10 +25,21 @@ subcommand.
     --storage-dir <DIR>      Persistent cookies and localStorage
     --identity <NAME>        Use a saved identity (global)
     --allow-private-network  Permit loopback / RFC1918 / link-local
+    --ignore-certificate-errors-spki-list <SPKI,...>
+                             Ignore certificate errors when a chain certificate
+                             matches one of these Base64 SHA-256 SPKI hashes
     --v8-flags <FLAGS>       Raw V8 flags, applied at startup
 -h, --help                   Help
 -V, --version                Version
 ```
+
+`--ignore-certificate-errors-spki-list` matches Chrome's flag of the same name:
+comma-separated Base64-encoded SHA-256 SPKI fingerprints (RFC 7469 section 2.4).
+If any certificate in the chain presented by the server matches, certificate
+validation errors on that connection are ignored. Unmatched hosts keep normal
+verification. The same list can be supplied with
+`OBSCURA_IGNORE_CERTIFICATE_ERRORS_SPKI_LIST`, and works with the default and
+`--stealth` transports, including scripted `fetch()`.
 
 `--platform` picks the OS family the `--stealth` identity claims: User-Agent,
 client hints, HTTP/2 fingerprint, and `navigator` all agree on it. It applies
@@ -108,6 +120,8 @@ Run the CDP server. Puppeteer and Playwright connect over WebSocket.
     --allow-file-access      Permit CDP clients to navigate to file:// URLs
     --storage-dir <DIR>      Persistent cookies and localStorage
     --allow-private-network  Permit loopback / RFC1918 / link-local
+    --ignore-certificate-errors-spki-list <SPKI,...>
+                             Ignore certificate errors matching SPKI hashes
     --quiet                  Suppress logs unless overridden by --verbose or RUST_LOG
 -v, --verbose                Enable debug logging
 ```
@@ -159,7 +173,7 @@ Run a JS expression across many URLs in parallel.
 -v, --verbose                Enable debug logging
 ```
 
-`--stealth`, `--platform`, `--proxy`, and `--allow-private-network` are global flags: they work before or after any subcommand, so each worker in a `scrape` run inherits stealth and its platform too.
+`--stealth`, `--platform`, `--proxy`, `--allow-private-network`, and `--ignore-certificate-errors-spki-list` are global flags: they work before or after any subcommand, so each worker in a `scrape` run inherits stealth, its platform, and the SPKI allowlist too.
 
 `scrape` takes URLs as arguments and does not read them from stdin. To scrape
 a URL list file, pass it through `xargs`:
@@ -184,6 +198,8 @@ Run obscura as an MCP server.
     --user-agent <UA>        Override the User-Agent
     --stealth                Consistent browser fingerprint + tracker blocking (global)
     --allow-private-network  Permit loopback / RFC1918 / link-local
+    --ignore-certificate-errors-spki-list <SPKI,...>
+                             Ignore certificate errors matching SPKI hashes
 -v, --verbose                Enable debug logging
 ```
 

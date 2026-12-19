@@ -6,6 +6,7 @@ pub mod encoding;
 pub mod interceptor;
 pub mod robots;
 pub mod blocklist;
+pub mod spki;
 pub mod stealth_platform;
 #[cfg(feature = "stealth")]
 pub mod wreq_client;
@@ -25,6 +26,10 @@ pub use encoding::{
 };
 pub use robots::RobotsCache;
 pub use blocklist::is_blocked as is_tracker_blocked;
+pub use spki::{
+    apply_spki_allow_list_to_reqwest_builder, spki_der_from_cert_der, spki_hash_from_cert_der,
+    SpkiAllowList, SpkiListError, IGNORE_CERTIFICATE_ERRORS_SPKI_LIST_ENV,
+};
 pub use stealth_platform::StealthPlatform;
 #[cfg(feature = "stealth")]
 pub use wreq_client::{
