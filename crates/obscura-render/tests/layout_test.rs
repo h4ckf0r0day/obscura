@@ -2582,6 +2582,40 @@ fn stretched_row_flex_item_is_a_definite_percentage_height_basis() {
 }
 
 #[test]
+fn auto_height_column_flex_item_with_min_height_contributes_content_size() {
+    // The zero-basis rescue for auto-height column flex containers must also
+    // cover items with a definite min-height: the min-height only floors the
+    // item, so its content still sizes the ancestor chain. Without the rescue
+    // the item contributes zero and every level collapses to nothing, which is
+    // the shape of a scrolling table body (`flex: 1; overflow: hidden;
+    // min-height: <rows>px`).
+    let tree = parse_html(include_str!(
+        "../../../render-repros/auto-height-column-flex-min-height-basis.html"
+    ));
+    let layout = layout_dom(&tree, (900.0, 1000.0));
+    for (id, expected_height) in [
+        // Content taller than the floor: the chain follows the content.
+        ("r1-panel", 200.0),
+        ("r1-inner", 200.0),
+        ("r1-body", 200.0),
+        // Content shorter than the floor: the floor wins.
+        ("r2-panel", 60.0),
+        ("r2-inner", 60.0),
+        ("r2-body", 60.0),
+        // A definite container height keeps the authored zero basis and clips.
+        ("r3-panel", 120.0),
+        ("r3-inner", 120.0),
+        ("r3-body", 120.0),
+    ] {
+        let rect = layout.rects[&tree.get_element_by_id(id).unwrap()];
+        assert!(
+            (rect.height - expected_height).abs() < 0.01,
+            "{id}: {rect:?}, expected height {expected_height}"
+        );
+    }
+}
+
+#[test]
 fn item_self_alignment_places_flex_and_grid_items() {
     let tree = parse_html(include_str!("../../../render-repros/item-self-alignment.html"));
     let layout = layout_dom(&tree, (900.0, 1000.0));
