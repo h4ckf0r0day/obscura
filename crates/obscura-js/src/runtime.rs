@@ -85,6 +85,7 @@ fn isolate_create_concurrency(cores: usize, configured: Option<&str>) -> usize {
 struct IsolateCreateSlot;
 
 impl IsolateCreateSlot {
+    #[inline(never)]
     fn pool() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
         ISOLATE_CREATE_SLOTS.get_or_init(|| {
             let cores = std::thread::available_parallelism().map_or(1, usize::from);
@@ -94,6 +95,7 @@ impl IsolateCreateSlot {
         })
     }
 
+    #[inline(never)]
     fn acquire() -> Self {
         let (free, released) = Self::pool();
         let mut free = free.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -801,11 +803,20 @@ impl ObscuraJsRuntime {
             // captures the current tokio handle at `JsRuntime::new` time and
             // aborts if a V8 delayed task is posted without one.
             let _tokio_guard = enter_tokio_context();
-            // Until one isolate exists every constructor queues on the lock;
-            // after that only the slots bound them.
-            let _first_guard = (!ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Acquire))
-                .then(|| ISOLATE_CREATE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-            let _create_slot = IsolateCreateSlot::acquire();
+            // The first isolate only needs the initialization lock. Avoid
+            // discovering the slot pool on a one-page process. Constructors
+            // that waited for the first lock recheck before taking a slot.
+            let _first_guard = if !ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Acquire) {
+                let guard = ISOLATE_CREATE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Acquire) {
+                    None
+                } else {
+                    Some(guard)
+                }
+            } else {
+                None
+            };
+            let _create_slot = _first_guard.is_none().then(IsolateCreateSlot::acquire);
 
             // ICU falls back to the host OS locale when no default is set,
             // so Intl.* formats and resolvedOptions().locale leaked the
@@ -6636,6 +6647,13 @@ mod tests {
         for ignored in ["0", "-3", "", "many", "2.5"] {
             assert_eq!(isolate_create_concurrency(6, Some(ignored)), 3, "{ignored:?}");
         }
+    }
+
+    #[test]
+    fn first_isolate_does_not_initialize_the_concurrency_pool() {
+        assert!(ISOLATE_CREATE_SLOTS.get().is_none());
+        let _runtime = ObscuraJsRuntime::new();
+        assert!(ISOLATE_CREATE_SLOTS.get().is_none());
     }
 
     // The bound is real: with every slot held, a constructor waits, and it
