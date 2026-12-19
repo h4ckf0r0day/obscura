@@ -18869,7 +18869,7 @@ const WORKER_GLOBALS = [
   'Request', 'Response', 'AbortController', 'AbortSignal', 'Event', 'CustomEvent', 'EventTarget',
   'MessageChannel', 'MessagePort', 'BroadcastChannel', 'ReadableStream', 'WritableStream',
   'ByteLengthQueuingStrategy', 'CountQueuingStrategy',
-  'TransformStream', 'XMLHttpRequest', 'WebSocket', 'indexedDB', 'navigator', 'DOMException',
+  'TransformStream', 'CompressionStream', 'DecompressionStream', 'XMLHttpRequest', 'WebSocket', 'indexedDB', 'navigator', 'DOMException',
 ];
 
 globalThis.Worker = class Worker {
@@ -19443,8 +19443,17 @@ if (typeof TransformStream === 'undefined') {
   globalThis.TransformStream = class TransformStream {
     constructor(transformer = {}) {
       let controller;
+      // The transformer's cancel() runs once, when either side is torn down
+      // before the stream finishes, so it can release what it holds.
+      let cancelled = false;
+      const cancel = (reason) => {
+        if (cancelled) return undefined;
+        cancelled = true;
+        return transformer.cancel?.(reason);
+      };
       this.readable = new ReadableStream({
         start(readableController) { controller = readableController; },
+        cancel,
       });
       this.writable = new WritableStream({
         async write(chunk) {
@@ -19452,10 +19461,14 @@ if (typeof TransformStream === 'undefined') {
           else controller.enqueue(chunk);
         },
         async close() {
+          cancelled = true;
           if (transformer.flush) await transformer.flush(controller);
           controller.close();
         },
-        abort(reason) { controller.error(reason); },
+        async abort(reason) {
+          try { await cancel(reason); }
+          finally { controller.error(reason); }
+        },
       });
       try { transformer.start?.(controller); }
       catch (error) { controller.error(error); }
@@ -19498,6 +19511,95 @@ if (typeof TextDecoderStream === 'undefined') {
     get fatal() { return this._decoder.fatal; }
     get ignoreBOM() { return this._decoder.ignoreBOM; }
   };
+}
+
+// CompressionStream and DecompressionStream (Compression Standard). The codec
+// runs in Rust one chunk at a time (src/compression.rs), so each write hands
+// on the output it makes available instead of buffering the whole body.
+{
+  const formats = ['deflate', 'deflate-raw', 'gzip'];
+  const empty = new Uint8Array(0);
+  const toBytes = (chunk) => {
+    if (Object.prototype.toString.call(chunk) === '[object ArrayBuffer]') return new Uint8Array(chunk);
+    if (ArrayBuffer.isView(chunk)
+        && Object.prototype.toString.call(chunk.buffer) !== '[object SharedArrayBuffer]') {
+      return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    }
+    throw new TypeError("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.");
+  };
+  const install = (name, decompress) => {
+    if (typeof globalThis[name] !== 'undefined') return;
+    class CodecStream {
+      #readable;
+      #writable;
+      constructor(format) {
+        if (arguments.length === 0) {
+          throw new TypeError(`Failed to construct '${name}': 1 argument required, but only 0 present.`);
+        }
+        format = `${format}`;
+        if (!formats.includes(format)) {
+          throw new TypeError(`Failed to construct '${name}': Unsupported compression format: '${format}'`);
+        }
+        const rid = __obscuraCore.ops.op_compression_open(format, decompress);
+        let open = true;
+        // The op closes the codec on the last chunk and on its first error.
+        const run = (controller, bytes, last) => {
+          let output;
+          try {
+            output = __obscuraCore.ops.op_compression_write(rid, bytes, last);
+          } catch (error) {
+            open = false;
+            throw new TypeError(error && error.message || String(error));
+          } finally {
+            if (last) open = false;
+          }
+          if (output.byteLength) controller.enqueue(output);
+        };
+        // Releases the codec when the stream ends early: an error, an abort
+        // of the writable side or a cancel of the readable side.
+        const release = () => {
+          if (!open) return;
+          open = false;
+          try { __obscuraCore.ops.op_compression_write(rid, empty, true); } catch (e) {}
+        };
+        const fail = (controller, error) => {
+          release();
+          controller.error(error);
+          throw error;
+        };
+        const transform = new TransformStream({
+          transform(chunk, controller) {
+            try { run(controller, toBytes(chunk), false); }
+            catch (error) { fail(controller, error); }
+          },
+          flush(controller) {
+            try { run(controller, empty, true); }
+            catch (error) { fail(controller, error); }
+          },
+          cancel() { release(); },
+        });
+        this.#readable = transform.readable;
+        this.#writable = transform.writable;
+      }
+      get readable() {
+        if (!(#readable in this)) throw new TypeError('Illegal invocation');
+        return this.#readable;
+      }
+      get writable() {
+        if (!(#writable in this)) throw new TypeError('Illegal invocation');
+        return this.#writable;
+      }
+    }
+    Object.defineProperty(CodecStream, 'name', { value: name, configurable: true });
+    Object.defineProperties(CodecStream.prototype, {
+      readable: { enumerable: true },
+      writable: { enumerable: true },
+      [Symbol.toStringTag]: { value: name, configurable: true },
+    });
+    Object.defineProperty(globalThis, name, { value: CodecStream, writable: true, configurable: true });
+  };
+  install('CompressionStream', false);
+  install('DecompressionStream', true);
 }
 
 if (!globalThis.crypto) globalThis.crypto = {};

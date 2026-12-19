@@ -8840,6 +8840,56 @@ fn random_bytes(len: u32) -> Result<Vec<u8>, deno_error::JsErrorBox> {
     Ok(buf)
 }
 
+/// One `CompressionStream` / `DecompressionStream` codec. Taken out on the
+/// last chunk or the first error, so a finished stream holds no codec.
+struct CompressionResource(RefCell<Option<crate::compression::Codec>>);
+
+impl Resource for CompressionResource {}
+
+/// Opens a codec for `format` ("deflate", "deflate-raw" or "gzip"). The JS
+/// classes validate the name first; anything else is a TypeError here too.
+#[op2(fast)]
+fn op_compression_open(
+    state: &mut OpState,
+    #[string] format: &str,
+    decompress: bool,
+) -> Result<u32, deno_error::JsErrorBox> {
+    let format = crate::compression::Format::parse(format)
+        .ok_or_else(|| deno_error::JsErrorBox::type_error(crate::compression::UNSUPPORTED_FORMAT))?;
+    let codec = crate::compression::Codec::new(format, decompress);
+    Ok(state.resource_table.add(CompressionResource(RefCell::new(Some(codec)))))
+}
+
+/// Feeds one chunk, or ends the stream when `last` is set, and returns the
+/// output now available. Errors are TypeErrors, as the spec requires.
+#[op2]
+#[buffer]
+fn op_compression_write(
+    state: &mut OpState,
+    rid: u32,
+    #[buffer] data: &[u8],
+    last: bool,
+) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+    let resource = state.resource_table.get::<CompressionResource>(rid)
+        .map_err(|_| deno_error::JsErrorBox::type_error("The stream is closed"))?;
+    let codec = resource.0.borrow_mut().take();
+    let result = match codec {
+        Some(codec) if last => codec.finish(),
+        Some(mut codec) => {
+            let output = codec.push(data);
+            if output.is_ok() {
+                *resource.0.borrow_mut() = Some(codec);
+            }
+            output
+        }
+        None => Err("The stream is closed"),
+    };
+    if result.is_err() || last {
+        let _ = state.resource_table.take_any(rid);
+    }
+    result.map_err(deno_error::JsErrorBox::type_error)
+}
+
 /// Fill `len` bytes from the OS CSPRNG. Backs `crypto.getRandomValues`,
 /// `crypto.randomUUID`, and `generateKey`, replacing the old Math.random shim
 /// (which was neither uniform across typed-array widths nor cryptographically
@@ -9606,6 +9656,8 @@ pub fn build_extension() -> Extension {
         op_subtle_pbkdf2(),
         op_subtle_hkdf(),
         op_random_bytes(),
+        op_compression_open(),
+        op_compression_write(),
         op_url_parse(),
         op_url_set(),
         op_url_resolve(),
