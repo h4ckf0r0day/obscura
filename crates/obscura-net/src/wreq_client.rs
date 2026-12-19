@@ -202,6 +202,32 @@ pub struct StealthHttpClient {
     platform: StealthPlatform,
     user_agent: Option<String>,
     user_agent_hints: Option<(String, String)>,
+    spki_allow_list: crate::SpkiAllowList,
+}
+
+/// True when any certificate in the verification context's presented chain
+/// matches the SPKI allowlist.
+fn spki_matches_store_context(
+    allow_list: &crate::SpkiAllowList,
+    ctx: &wreq::tls::X509StoreContextRef,
+) -> bool {
+    if allow_list.is_empty() {
+        return false;
+    }
+    fn cert_matches(allow_list: &crate::SpkiAllowList, cert: &wreq::tls::X509Ref) -> bool {
+        cert.to_der()
+            .ok()
+            .is_some_and(|der| allow_list.matches_cert_der(&der))
+    }
+    if ctx.cert().is_some_and(|cert| cert_matches(allow_list, cert))
+        || ctx.current_cert().is_some_and(|cert| cert_matches(allow_list, cert))
+    {
+        return true;
+    }
+    [ctx.untrusted(), ctx.chain()]
+        .into_iter()
+        .flatten()
+        .any(|stack| stack.iter().any(|cert| cert_matches(allow_list, cert)))
 }
 
 /// Scripted fetch exposes these headers before consuming the bounded body.
@@ -239,8 +265,31 @@ impl StealthHttpClient {
         allow_private_network: bool,
         platform: StealthPlatform,
     ) -> Self {
+        Self::with_proxy_platform_and_spki(
+            cookie_jar,
+            proxy_url,
+            allow_private_network,
+            platform,
+            crate::SpkiAllowList::from_env_or_warn(),
+        )
+    }
+
+    /// Builds the client with a shared SPKI allowlist so entries added at
+    /// runtime apply to already-built stealth clients.
+    pub fn with_proxy_platform_and_spki(
+        cookie_jar: Arc<CookieJar>,
+        proxy_url: Option<&str>,
+        allow_private_network: bool,
+        platform: StealthPlatform,
+        spki_allow_list: crate::SpkiAllowList,
+    ) -> Self {
         Self {
-            client: Self::build_client(proxy_url, allow_private_network, platform),
+            client: Self::build_client(
+                proxy_url,
+                allow_private_network,
+                platform,
+                spki_allow_list.clone(),
+            ),
             allow_private_network,
             allow_file_access: false,
             block_trackers: tracker_blocking_enabled(
@@ -252,13 +301,20 @@ impl StealthHttpClient {
             platform,
             user_agent: None,
             user_agent_hints: None,
+            spki_allow_list,
         }
+    }
+
+    /// Shared certificate-error SPKI allowlist for this client.
+    pub fn spki_allow_list(&self) -> &crate::SpkiAllowList {
+        &self.spki_allow_list
     }
 
     fn build_client(
         proxy_url: Option<&str>,
         allow_private_network: bool,
         platform: StealthPlatform,
+        spki_allow_list: crate::SpkiAllowList,
     ) -> Result<wreq::Client, ObscuraNetError> {
         let proxy = proxy_url.map(crate::client::stealth_proxy).transpose()?;
         let emulation_opts = wreq_util::Emulation::builder()
@@ -317,6 +373,13 @@ impl StealthHttpClient {
                 ),
             }
         }
+
+        // Always install the callback so entries added after the client is
+        // built (for example by an MCP tool) apply to later handshakes. With
+        // an empty allowlist it preserves BoringSSL's normal result.
+        builder = builder.tls_verify_callback(move |preverify_ok, ctx| {
+            preverify_ok || spki_matches_store_context(&spki_allow_list, ctx)
+        });
 
         if let Some(proxy) = proxy {
             builder = builder.proxy(proxy);
@@ -1135,6 +1198,7 @@ mod tests {
             platform: StealthPlatform::Windows,
             user_agent: None,
             user_agent_hints: None,
+            spki_allow_list: crate::SpkiAllowList::default(),
         };
         let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
         let error = client
@@ -1249,5 +1313,147 @@ mod tests {
             .await
             .expect("loopback hostname must be reachable with the opt-in");
         assert_eq!(resp.status, 200);
+    }
+
+    fn spki_fingerprint(public_key_der: &[u8]) -> String {
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(public_key_der))
+    }
+
+    async fn https_fixture_leaf_spki() -> (u16, String) {
+        let (port, leaf_spki, _ca_spki) = https_fixture_spkis_for_san("127.0.0.1").await;
+        (port, leaf_spki)
+    }
+
+    async fn https_fixture_spkis_for_san(san: &str) -> (u16, String, String) {
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_params = rcgen::CertificateParams::new(vec![san.to_string()]).unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+        let leaf_spki = spki_fingerprint(&leaf_key.public_key_der());
+        let ca_spki = spki_fingerprint(&ca_key.public_key_der());
+
+        let certs = vec![
+            tokio_rustls::rustls::pki_types::CertificateDer::from(leaf_cert.der().to_vec()),
+            tokio_rustls::rustls::pki_types::CertificateDer::from(ca_cert.der().to_vec()),
+        ];
+        let key = tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
+            tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(
+                leaf_key.serialize_der(),
+            ),
+        );
+        let config = tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let mut buf = [0u8; 1024];
+                    let _ = tls.read(&mut buf).await;
+                    let body = "stealth spki ok";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        (port, leaf_spki, ca_spki)
+    }
+
+    #[tokio::test]
+    async fn stealth_ignore_certificate_errors_spki_list_trusts_matching_leaf() {
+        let (port, leaf_spki) = https_fixture_leaf_spki().await;
+        std::env::set_var(crate::IGNORE_CERTIFICATE_ERRORS_SPKI_LIST_ENV, leaf_spki);
+        let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true);
+        let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
+        let resp = client
+            .fetch(&url)
+            .await
+            .expect("matching leaf SPKI must ignore certificate errors in stealth mode");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.text(), "stealth spki ok");
+    }
+
+    #[tokio::test]
+    async fn stealth_ignore_certificate_errors_spki_list_trusts_matching_intermediate() {
+        let (port, _leaf_spki, ca_spki) = https_fixture_spkis_for_san("127.0.0.1").await;
+        std::env::set_var(crate::IGNORE_CERTIFICATE_ERRORS_SPKI_LIST_ENV, ca_spki);
+        let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true);
+        let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
+        let resp = client
+            .fetch(&url)
+            .await
+            .expect("matching intermediate SPKI must ignore certificate errors in stealth mode");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.text(), "stealth spki ok");
+    }
+
+    #[tokio::test]
+    async fn stealth_ignore_certificate_errors_spki_list_overrides_hostname_mismatch() {
+        std::env::remove_var(crate::IGNORE_CERTIFICATE_ERRORS_SPKI_LIST_ENV);
+        let (port, leaf_spki, _ca_spki) = https_fixture_spkis_for_san("other.example").await;
+        let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true);
+        let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
+        client
+            .fetch(&url)
+            .await
+            .expect_err("hostname mismatch must be rejected before allowlisting");
+        assert_eq!(client.spki_allow_list().add_fingerprints(&leaf_spki).unwrap(), 1);
+        let resp = client
+            .fetch(&url)
+            .await
+            .expect("matching SPKI must override a hostname mismatch in stealth mode");
+        assert_eq!(resp.status, 200);
+    }
+
+    #[tokio::test]
+    async fn stealth_adding_spki_after_client_construction_applies() {
+        std::env::remove_var(crate::IGNORE_CERTIFICATE_ERRORS_SPKI_LIST_ENV);
+        let (port, leaf_spki) = https_fixture_leaf_spki().await;
+        let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true);
+        let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
+        client
+            .fetch(&url)
+            .await
+            .expect_err("untrusted CA must be rejected before allowlisting");
+        assert_eq!(client.spki_allow_list().add_fingerprints(&leaf_spki).unwrap(), 1);
+        let resp = client
+            .fetch(&url)
+            .await
+            .expect("newly added SPKI must apply to the already-built stealth client");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.text(), "stealth spki ok");
+    }
+
+    #[tokio::test]
+    async fn stealth_ignore_certificate_errors_spki_list_rejects_unrelated_spki() {
+        let (port, _leaf_spki) = https_fixture_leaf_spki().await;
+        use base64::Engine as _;
+        let unrelated = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
+        std::env::set_var(crate::IGNORE_CERTIFICATE_ERRORS_SPKI_LIST_ENV, unrelated);
+        let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true);
+        let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
+        let error = client
+            .fetch(&url)
+            .await
+            .expect_err("unrelated SPKI must not ignore certificate errors in stealth mode");
+        assert!(!format!("{error}").is_empty());
     }
 }

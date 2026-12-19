@@ -25,6 +25,10 @@ cargo build --release -p obscura-cli --bins --features render,stealth
 
 Omit rendering with `cargo build --release -p obscura-cli --bins --no-default-features --features stealth`.
 
+For a self-signed or internal TLS endpoint, `--ignore-certificate-errors-spki-list`
+(or `OBSCURA_IGNORE_CERTIFICATE_ERRORS_SPKI_LIST`) works on both the default and
+stealth transports.
+
 ## What stealth handles
 
 - Basic bot detection that checks TLS fingerprint or User-Agent.

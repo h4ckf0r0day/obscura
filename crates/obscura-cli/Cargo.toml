@@ -46,3 +46,7 @@ libc = "0.2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 tokio-tungstenite = { workspace = true }
 futures-util = "0.3"
+base64 = { workspace = true }
+rcgen = "0.13"
+sha2 = "0.10"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }

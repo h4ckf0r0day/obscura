@@ -13,7 +13,7 @@ members = [
     "crates/obscura-webgl",
     "crates/obscura",
 ]
-exclude = ["vendor/taffy", "vendor/cosmic-text", "vendor/wreq-util"]
+exclude = ["vendor/taffy", "vendor/cosmic-text", "vendor/wreq-util", "vendor/wreq"]
 
 [workspace.package]
 version = "0.1.0"

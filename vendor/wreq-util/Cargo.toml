@@ -131,6 +131,7 @@ version = "0.23.2"
 optional = true
 
 [dependencies.wreq]
+path = "../wreq"
 version = "6.0.0-rc"
 default-features = false
 
@@ -164,4 +165,5 @@ version = "1.48.0"
 features = ["full"]
 
 [dev-dependencies.wreq]
+path = "../wreq"
 version = "6.0.0-rc"

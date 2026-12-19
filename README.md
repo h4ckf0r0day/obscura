@@ -288,6 +288,15 @@ obscura fetch http://127.0.0.1:3000 --allow-private-network --dump text
 obscura serve --port 9222 --allow-private-network
 ```
 
+For a self-signed or internal HTTPS endpoint, pass its Base64-encoded SHA-256
+SPKI fingerprint with Chrome's `--ignore-certificate-errors-spki-list` (or
+`OBSCURA_IGNORE_CERTIFICATE_ERRORS_SPKI_LIST`):
+
+```bash
+obscura fetch https://127.0.0.1:8443 --allow-private-network \
+  --ignore-certificate-errors-spki-list "<base64-spki>"
+```
+
 See [docs/Environment-variables.md](docs/Environment-variables.md) for the
 full allow/deny rules (DNS-resolution-time checks included).
 

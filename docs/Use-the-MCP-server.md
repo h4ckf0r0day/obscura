@@ -45,6 +45,15 @@ With stealth and proxy:
 obscura mcp --stealth --proxy http://proxy.example.com:8080
 ```
 
+To ignore certificate errors for a self-signed or internal service without
+disabling verification for other hosts, pass its Base64 SHA-256 SPKI
+fingerprint (Chrome's `--ignore-certificate-errors-spki-list`) or set
+`OBSCURA_IGNORE_CERTIFICATE_ERRORS_SPKI_LIST`:
+
+```bash
+obscura mcp --ignore-certificate-errors-spki-list "<base64-spki>"
+```
+
 ## Security
 
 The HTTP transport exposes a privileged browser session. Its guards are:
@@ -142,6 +151,16 @@ Origins must be canonical HTTP(S) origins, and storage entries are `[key, value]
 string pairs. Invalid input is rejected before mutation. A quota failure returns
 a tool error and reports that preceding writes may already have been applied.
 Cookie entries pass through the browser's existing cookie validation.
+
+TLS certificate errors:
+
+- `browser_add_spki_ignore`: add one or more Base64-encoded SHA-256 SPKI
+  fingerprints (RFC 7469 section 2.4), matching Chrome's
+  `--ignore-certificate-errors-spki-list` semantics. Pass `fingerprints` as a
+  single fingerprint or a comma-separated list. The allowlist is scoped to the
+  running MCP session and applies immediately to open and new tabs on both the
+  default and `--stealth` transports. Invalid fingerprints return a tool error
+  without changing the list.
 
 Tabs:
 

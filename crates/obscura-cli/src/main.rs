@@ -75,6 +75,13 @@ struct Args {
     #[arg(long, global = true)]
     allow_private_network: bool,
 
+    /// Ignore certificate validation errors when a certificate in the server's
+    /// presented chain has a matching Base64-encoded SHA-256 SPKI fingerprint
+    /// (RFC 7469 section 2.4). Comma-separated, matching Chrome's
+    /// --ignore-certificate-errors-spki-list. Global.
+    #[arg(long, global = true, value_name = "SPKI,...")]
+    ignore_certificate_errors_spki_list: Option<String>,
+
     /// Pass raw flags to V8, in the same form V8/Chromium/Node accept
     /// (e.g. `"--max-old-space-size=4096 --max-semi-space-size=64 --expose-gc"`).
     /// Applied once at startup before any isolate is created.
@@ -702,6 +709,29 @@ async fn run_cli() -> anyhow::Result<()> {
         unsafe {
             std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
         }
+    }
+
+    // The HTTP clients read the SPKI allowlist from the environment, so mirror
+    // the CLI flag (and validate an environment-only value) before any client
+    // or worker starts. Invalid fingerprints are rejected up front.
+    if let Some(raw) = args.ignore_certificate_errors_spki_list.clone() {
+        obscura_net::SpkiAllowList::parse(&raw).map_err(|error| {
+            anyhow::anyhow!("invalid --ignore-certificate-errors-spki-list: {error}")
+        })?;
+        // SAFETY: runs before any V8 isolate or worker thread starts.
+        unsafe {
+            std::env::set_var(
+                obscura_net::IGNORE_CERTIFICATE_ERRORS_SPKI_LIST_ENV,
+                raw,
+            );
+        }
+    } else {
+        obscura_net::SpkiAllowList::from_env().map_err(|error| {
+            anyhow::anyhow!(
+                "invalid {}: {error}",
+                obscura_net::IGNORE_CERTIFICATE_ERRORS_SPKI_LIST_ENV
+            )
+        })?;
     }
 
     let global_proxy = args.proxy.clone();

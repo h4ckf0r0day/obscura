@@ -2087,10 +2087,13 @@ dependencies = [
  "obscura-js",
  "obscura-mcp",
  "obscura-net",
+ "rcgen",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
@@ -2168,6 +2171,7 @@ name = "obscura-net"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64",
  "compression-codecs",
  "encoding_rs",
  "futures-util",
@@ -2176,8 +2180,10 @@ dependencies = [
  "psl",
  "rcgen",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "socket2",
  "tempfile",
  "thiserror 2.0.18",
@@ -2185,6 +2191,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "url",
+ "webpki-roots 1.0.10",
  "wreq",
  "wreq-util",
 ]
@@ -4627,8 +4634,6 @@ dependencies = [
 [[package]]
 name = "wreq"
 version = "6.0.0-rc.29"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f0eba5f5814a94e5f1a99156f187133464e525b66bdbc69a9627d46530af2e1"
 dependencies = [
  "btls",
  "btls-sys",
