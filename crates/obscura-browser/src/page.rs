@@ -382,6 +382,18 @@ const DEFAULT_NAVIGATION_TIMEOUT_MS: u64 = 30_000;
 /// `location` on every load.
 const DEFAULT_NAVIGATION_CHAIN_LIMIT: usize = 10;
 
+/// Longest `<meta http-equiv="Refresh">` delay, in seconds, that a navigation
+/// still follows. A declarative refresh is a redirect for a fetcher: the stub
+/// document carries nothing to render, so a delay at or below this limit is
+/// followed as soon as the document is parsed and a longer one is left alone
+/// as an interstitial. A refresh without a delay counts as 0.
+pub const MAX_META_REFRESH_DELAY_SECONDS: u64 = 5;
+
+/// Maximum number of `<meta http-equiv="Refresh">` hops one navigation
+/// follows. A refresh loop (A refreshes to B, B refreshes back to A) stops
+/// here and keeps the last document instead of spinning forever.
+pub const MAX_META_REFRESH_HOPS: usize = 5;
+
 fn default_navigation_timeout() -> std::time::Duration {
     navigation_timeout_from_env_value(std::env::var("OBSCURA_NAV_TIMEOUT_MS").ok().as_deref())
 }
@@ -4395,6 +4407,7 @@ impl Page {
         let mut document_referrer = initial_referrer.to_string();
         let mut document_initiator = initial_initiator.cloned();
         let chain_limit = self.navigation_chain_limit();
+        let mut refresh_hops = 0usize;
         for chain in 0..chain_limit {
             self.navigate_single(
                 &current_url,
@@ -4452,9 +4465,88 @@ impl Page {
                 }
                 continue;
             }
+            // A declarative `<meta http-equiv="Refresh">` is a document-level
+            // redirect: once the document is parsed, a browser resolves the
+            // target against the document URL and navigates to it. Follow it
+            // here, after the page's own queued navigation, so the chain keeps
+            // its single source of truth for the current URL and method.
+            if let Some(refresh_url) = self.meta_refresh_target() {
+                if refresh_hops >= MAX_META_REFRESH_HOPS || chain + 1 >= chain_limit {
+                    // A refresh loop keeps a usable document, so stop and
+                    // return it instead of failing the navigation.
+                    tracing::warn!(
+                        "stopped following meta refresh after {} hop(s), next target {}",
+                        refresh_hops,
+                        refresh_url
+                    );
+                    break;
+                }
+                refresh_hops += 1;
+                tracing::info!(
+                    "meta refresh navigation: {} -> {}",
+                    self.url_string(),
+                    refresh_url
+                );
+                // A declarative refresh is an ordinary document navigation:
+                // no body, no content type, and the document it came from is
+                // the referrer.
+                document_initiator = None;
+                document_referrer = self
+                    .url
+                    .as_ref()
+                    .and_then(|source| {
+                        Url::parse(&refresh_url)
+                            .ok()
+                            .map(|target| navigation_referrer(source, &target))
+                    })
+                    .unwrap_or_default();
+                current_url = refresh_url;
+                current_method = "GET".to_string();
+                current_body.clear();
+                current_content_type = None;
+                continue;
+            }
             break;
         }
         Ok(())
+    }
+
+    /// The `<meta http-equiv="Refresh">` target of the committed document,
+    /// resolved against the document base URL, or `None` when the document has
+    /// no refresh worth following.
+    ///
+    /// A browser runs the shared declarative refresh steps after parsing, so
+    /// the target is resolved here once the document is committed: relative and
+    /// quoted URLs join the document URL, only `http`/`https` targets are
+    /// followed, and a refresh whose delay is longer than
+    /// [`MAX_META_REFRESH_DELAY_SECONDS`] is left alone.
+    fn meta_refresh_target(&self) -> Option<String> {
+        // Only an HTML document carries a declarative refresh.
+        if !matches!(
+            self.content_type.as_str(),
+            "text/html" | "application/xhtml+xml"
+        ) {
+            return None;
+        }
+        let content = self
+            .with_dom(|dom| {
+                dom.query_selector_all("meta[http-equiv]")
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|nid| dom.get_node(nid))
+                    .find(|node| {
+                        node.get_attribute("http-equiv")
+                            .is_some_and(|value| value.trim().eq_ignore_ascii_case("refresh"))
+                    })
+                    .and_then(|node| node.get_attribute("content").map(str::to_string))
+            })
+            .flatten()?;
+        let (delay_seconds, raw_url) = parse_meta_refresh_content(&content)?;
+        if delay_seconds > MAX_META_REFRESH_DELAY_SECONDS as f64 {
+            return None;
+        }
+        let target = self.resolve_base_url()?.join(raw_url).ok()?;
+        matches!(target.scheme(), "http" | "https").then(|| target.to_string())
     }
 
     async fn navigate_single(
@@ -14465,6 +14557,45 @@ impl From<ObscuraNetError> for PageError {
     fn from(e: ObscuraNetError) -> Self {
         PageError::NetworkError(e.to_string())
     }
+}
+
+/// Parse a `<meta http-equiv="Refresh">` `content` value into its delay in
+/// seconds and its target URL, following the HTML shared declarative refresh
+/// steps: an optional delay of ASCII digits, an optional `,` or `;` separator,
+/// the `url` keyword with an optional `=`, and a target that may be wrapped in
+/// matching quotes.
+///
+/// A missing delay is 0. Returns `None` when the value carries no target URL,
+/// because a refresh without one is a reload of the same document.
+fn parse_meta_refresh_content(content: &str) -> Option<(f64, &str)> {
+    let input = content.trim();
+    let delay_len = input
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit() || *byte == b'.')
+        .count();
+    // A missing or unreadable delay is 0.
+    let delay = input[..delay_len].parse::<f64>().unwrap_or(0.0);
+    let mut rest = input[delay_len..].trim_start();
+    rest = rest
+        .strip_prefix(',')
+        .or_else(|| rest.strip_prefix(';'))
+        .unwrap_or(rest)
+        .trim_start();
+    // The `url` keyword is required: without it the refresh has no target.
+    if !rest.get(..3)?.eq_ignore_ascii_case("url") {
+        return None;
+    }
+    rest = rest[3..].trim_start();
+    rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+    let url = match rest.chars().next() {
+        Some(quote @ ('\'' | '"')) => {
+            let inner = &rest[quote.len_utf8()..];
+            let end = inner.find(quote).unwrap_or(inner.len());
+            inner[..end].trim()
+        }
+        _ => rest.split_ascii_whitespace().next().unwrap_or(""),
+    };
+    (!url.is_empty()).then_some((delay, url))
 }
 
 /// Lowercased MIME type of a Content-Type header, without parameters.
