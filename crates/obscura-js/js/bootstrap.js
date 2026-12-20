@@ -11778,9 +11778,7 @@ class CustomElementRegistry {
     // this, lit / MusicKit / Polymer components never wire up their
     // shadow DOM or render, leaving heavy chunks of YouTube,
     // music.apple.com, and any web-component site as empty shells.
-    // The upgrade runs outside the defining window: browsers enqueue it, so
-    // a constructor may define another element, and AMP's runtime aborted on
-    // dictionary.cambridge.org while the flag was still set.
+    // Upgrade outside the defining window so a constructor can define another element.
     try {
       const matches = globalThis.document?.querySelectorAll(name) || [];
       for (const el of matches) this._upgradeElement(el, cls);

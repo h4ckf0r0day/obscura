@@ -31103,19 +31103,17 @@ mod tests {
         );
     }
 
-    // A constructor may define another element. Browsers enqueue the upgrade of
-    // existing elements, so the constructor never runs inside the registry's
-    // defining window; upgrading inside it made AMP's runtime abort on
-    // dictionary.cambridge.org.
+    // Existing elements upgrade after the registry's defining window closes.
     #[tokio::test(flavor = "current_thread")]
     async fn a_custom_element_constructor_may_define_another_element() {
-        let mut rt = setup_runtime("<html><body><x-outer></x-outer></body></html>");
+        let mut rt = setup_runtime("<html><body><x-outer></x-outer><x-inner></x-inner></body></html>");
         rt.execute_script(
             "custom-element-nested-define",
             r#"
             globalThis.__order = [];
             globalThis.Inner = class Inner extends HTMLElement {
               constructor() { super(); __order.push('inner'); }
+              connectedCallback() { __order.push('inner-connected'); }
             };
             globalThis.Outer = class Outer extends HTMLElement {
               constructor() {
@@ -31132,11 +31130,15 @@ mod tests {
         rt.run_event_loop_bounded(10).await.unwrap();
         assert_eq!(
             rt.evaluate("__order").unwrap(),
-            serde_json::json!(["outer", "outer-connected"])
+            serde_json::json!(["outer", "inner", "inner-connected", "outer-connected"])
         );
         assert_eq!(
             rt.evaluate("customElements.get('x-inner') === globalThis.Inner")
                 .unwrap(),
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            rt.evaluate("document.querySelector('x-inner') instanceof globalThis.Inner").unwrap(),
             serde_json::json!(true)
         );
     }
