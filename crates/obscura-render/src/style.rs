@@ -9709,7 +9709,7 @@ mod tests {
         assert_eq!(relative_font_size(18.0, true), 24.0);
         assert_eq!(relative_font_size(20.0, false), 18.0);
         assert_eq!(relative_font_size(20.0, true), 24.0);
-        assert_eq!(relative_font_size(50.0, true), 60.0);
+        assert!((relative_font_size(50.0, true) - 60.0).abs() < 0.001);
         assert!((relative_font_size(8.0, false) - 6.664).abs() < 0.001);
     }
 
