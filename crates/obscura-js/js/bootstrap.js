@@ -957,10 +957,14 @@ const _consoleRemoteObject = (value) => {
   const remote = { type, className, description: type === "function" ? String(value) : className };
   if (Array.isArray(value)) {
     remote.subtype = "array";
-    remote.description = "Array(" + value.length + ")";
+    remote.description = (className === "HTMLCollection" ? className : "Array") + "(" + value.length + ")";
   } else if (type === "object" && typeof value._nid === "number") {
     remote.subtype = "node";
     remote.description = value.tagName ? value.tagName.toLowerCase() : (value.nodeName || "node");
+  } else if (type === "object" && value &&
+      (className === "NodeList" || className === "DOMTokenList")) {
+    remote.subtype = "array";
+    remote.description = className + "(" + value.length + ")";
   }
   remote.objectId = _consoleObjectId(value);
   return remote;
@@ -15973,6 +15977,7 @@ globalThis.HTMLCollection = class HTMLCollection extends Array {
     return new Proxy(c, _htmlCollectionProxy);
   }
 };
+Object.defineProperty(HTMLCollection.prototype, Symbol.toStringTag, {value: 'HTMLCollection', configurable: true});
 _markNative(HTMLCollection.prototype.item);
 _markNative(HTMLCollection.prototype.namedItem);
 // Shared (allocated once) Proxy traps for HTMLCollection named access. Indices,
