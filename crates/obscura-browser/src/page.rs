@@ -365,6 +365,11 @@ pub struct Page {
     /// #408): they fire only for requests this page drives and die with it.
     /// Arc because the JS runtime state holds a second handle for fetch()/XHR.
     callbacks: Arc<CallbackRegistry>,
+    /// One-shot observer fired when a navigation commits a new document,
+    /// before that document's scripts run. CDP installs it to answer
+    /// `Page.navigate` at commit time, as Chrome does, instead of after the
+    /// full load.
+    navigation_commit_notifier: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(feature = "stealth")]
     pub stealth_client: Option<Arc<StealthHttpClient>>,
 }
@@ -1501,6 +1506,7 @@ impl Page {
             suspended_cdp_object_state: obscura_js::runtime::CdpObjectState::default(),
             suspended_console_messages: Vec::new(),
             callbacks: Arc::new(CallbackRegistry::new()),
+            navigation_commit_notifier: None,
             #[cfg(feature = "stealth")]
             stealth_client,
         }
@@ -4646,6 +4652,12 @@ impl Page {
         self.referrer = referrer.to_string();
         self.dom = Some(dom);
         self.init_js();
+        // The new document is installed: this is the commit point. Run any
+        // one-shot observer now, before parser-blocking scripts and
+        // subresources, so CDP can answer Page.navigate as Chrome does.
+        if let Some(notify) = self.navigation_commit_notifier.take() {
+            notify();
+        }
         // Overlap initial stylesheet fetches with initial external classic
         // script fetches, matching browser preload scanners. Stylesheets are
         // still installed before any script runs, and execute_scripts re-scans
@@ -6169,6 +6181,20 @@ impl Page {
             *traversal = js.take_pending_history_traversal();
         }
         Some((navigation.url, navigation.method, navigation.body, navigation.content_type))
+    }
+
+    /// Install a one-shot observer for the next committed document. It runs
+    /// once, at commit, before that document's scripts; a navigation that
+    /// never commits leaves it installed until
+    /// [`Self::clear_navigation_commit_notifier`] drops it.
+    pub fn set_navigation_commit_notifier(&mut self, notifier: impl FnOnce() + Send + 'static) {
+        self.navigation_commit_notifier = Some(Box::new(notifier));
+    }
+
+    /// Drop a commit observer that no navigation consumed (same-document
+    /// navigation, network error, or a reply already sent).
+    pub fn clear_navigation_commit_notifier(&mut self) {
+        self.navigation_commit_notifier = None;
     }
 
     pub fn has_pending_navigation(&self) -> bool {

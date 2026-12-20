@@ -2244,6 +2244,34 @@ async fn process_with_interception(
     let mut cancel_tx = Some(cancel_tx);
     let (nav_done_tx, mut nav_done_rx) = mpsc::channel::<(obscura_browser::Page, Result<(), String>, bool)>(1);
     let nav_v8_lock = ctx.v8_lock.clone();
+    // Issue #1515: answer Page.navigate at commit, as Chrome does, instead of
+    // after the whole load. The observer runs from navigate_single once the new
+    // document is installed and before its scripts; the loader id is shared
+    // because an intercepted document request can still change it.
+    let commit_loader_id = std::sync::Arc::new(std::sync::Mutex::new(initial_loader_id.clone()));
+    let commit_reply_sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let commit_loader_id_for_events = commit_loader_id.clone();
+    if send_command_response {
+        let reply_tx = reply_tx.clone();
+        let session_id = req.session_id.clone();
+        let request_id = req.id;
+        let frame_id = frame_id.clone();
+        let loader_id = commit_loader_id.clone();
+        let reply_sent = commit_reply_sent.clone();
+        page.set_navigation_commit_notifier(move || {
+            let loader_id = loader_id.lock().map(|value| value.clone()).unwrap_or_default();
+            let result = if is_reload {
+                json!({})
+            } else {
+                json!({"frameId": frame_id, "loaderId": loader_id})
+            };
+            let response = crate::types::CdpResponse::success(request_id, result, session_id);
+            if let Ok(text) = serde_json::to_string(&response) {
+                let _ = reply_tx.send(text);
+            }
+            reply_sent.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
 
     tokio::task::spawn_local(async move {
         // Issue #19: serialize this connection's V8 work across its pages. This
@@ -2317,6 +2345,9 @@ async fn process_with_interception(
             }, if has_irx => {
                 if is_main_document_intercept(&intercepted, &page_id) {
                     loader_id = intercepted.request_id.clone();
+                    if let Ok(mut shared) = commit_loader_id_for_events.lock() {
+                        *shared = loader_id.clone();
+                    }
                     document_request_started = true;
                 }
                 emit_intercepted_request(
@@ -2418,6 +2449,7 @@ async fn process_with_interception(
     // (it drains `deferred` before pulling the next message off `rx`).
 
     let mut page = page_back.expect("navigation task should return the page");
+    page.clear_navigation_commit_notifier();
     if fetch_changed_pages.remove(&page.id) { ctx.fetch_intercept.sync_page(&mut page); }
     for page_id in fetch_changed_pages {
         if let Some(idle_page) = ctx.pages.iter_mut().find(|page| page.id == page_id) {
@@ -2473,7 +2505,7 @@ async fn process_with_interception(
         Err(e) => crate::types::CdpResponse::error(req.id, -32000, e, req.session_id.clone()),
     }};
 
-    if send_command_response {
+    if send_command_response && !commit_reply_sent.load(std::sync::atomic::Ordering::SeqCst) {
         if let Ok(json) = serde_json::to_string(&response) {
             let _ = reply_tx.send(json);
         }
@@ -5642,5 +5674,127 @@ mod tests {
             initial_data,
             "RAF-driven paint must capture the updated visible state"
         );
+    }
+}
+
+#[cfg(test)]
+mod navigate_commit_reply_tests {
+    use super::*;
+    use crate::dispatch::CdpContext;
+    use serde_json::json;
+    use std::collections::{HashMap, VecDeque};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Issue #1515: Page.navigate answers once the new document commits, like
+    // Chrome, instead of waiting for its blocking scripts. The fixture holds
+    // /slow.js until the test releases it; by the time that request reaches the
+    // server the reply must already be queued on the client channel.
+    #[tokio::test(flavor = "current_thread")]
+    async fn page_navigate_replies_at_commit_before_blocking_scripts() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let (script_requested_tx, script_requested_rx) = tokio::sync::oneshot::channel();
+                let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+                let fixture = tokio::task::spawn_local(async move {
+                    let mut script_requested_tx = Some(script_requested_tx);
+                    let mut release_rx = Some(release_rx);
+                    loop {
+                        let Ok((mut stream, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let mut buffer = [0u8; 2048];
+                        let count = stream.read(&mut buffer).await.unwrap_or(0);
+                        let request = String::from_utf8_lossy(&buffer[..count]).to_string();
+                        let path = request.split_whitespace().nth(1).unwrap_or("/");
+                        let (head, body) = if path == "/slow.js" {
+                            if let Some(tx) = script_requested_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = release_rx.take() {
+                                let _ = rx.await;
+                            }
+                            (
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: 24\r\nConnection: close\r\n\r\n".to_string(),
+                                "window.__slowLoaded = 1;".to_string(),
+                            )
+                        } else {
+                            let body = "<!doctype html><title>commit</title><p>x</p><script src=\"/slow.js\"></script>".to_string();
+                            (
+                                format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()),
+                                body,
+                            )
+                        };
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(body.as_bytes()).await;
+                    }
+                });
+
+                let context = obscura_browser::context::BrowserContext::with_storage_and_network(
+                    "commit-reply-test".into(), None, false, None, None, true,
+                );
+                let mut ctx =
+                    CdpContext::new_with_shared_context(std::sync::Arc::new(context));
+                let page_id = ctx.create_page();
+                let session_id = format!("{page_id}-session");
+                ctx.sessions.insert(session_id.clone(), page_id);
+                let (_server_tx, mut server_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<ServerMessage>();
+                let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                let command = json!({
+                    "id": 1,
+                    "method": "Page.navigate",
+                    "sessionId": session_id,
+                    "params": {"url": format!("http://{address}/")},
+                })
+                .to_string();
+                let reply_for_nav = reply_tx.clone();
+                let navigation = tokio::task::spawn_local(async move {
+                    let mut intercept_rx = None;
+                    let mut paused = HashMap::new();
+                    let mut deferred = VecDeque::new();
+                    process_with_interception(
+                        &command,
+                        &mut ctx,
+                        &reply_for_nav,
+                        &mut server_rx,
+                        &mut intercept_rx,
+                        &mut paused,
+                        &mut deferred,
+                        true,
+                    )
+                    .await;
+                    ctx
+                });
+
+                tokio::time::timeout(std::time::Duration::from_secs(5), script_requested_rx)
+                    .await
+                    .expect("navigation must request the blocking script")
+                    .unwrap();
+
+                let mut navigate_reply = None;
+                while let Ok(message) = reply_rx.try_recv() {
+                    let value: serde_json::Value = serde_json::from_str(&message).unwrap();
+                    if value["id"] == 1 {
+                        navigate_reply = Some(value);
+                    }
+                }
+                assert!(
+                    navigate_reply.is_some(),
+                    "Page.navigate must reply at commit, before a blocking script finishes"
+                );
+
+                let _ = release_tx.send(());
+                let mut ctx = navigation.await.unwrap();
+                fixture.abort();
+                let page = ctx.get_session_page_mut(&Some(session_id)).unwrap();
+                assert_eq!(
+                    page.evaluate("window.__slowLoaded"),
+                    json!(1.0),
+                    "the document must still finish loading after the early reply"
+                );
+            })
+            .await;
     }
 }
