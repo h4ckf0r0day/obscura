@@ -9323,6 +9323,71 @@ mod tests {
     }
 
     #[test]
+    fn performance_now_survives_a_date_now_built_on_it() {
+        // Fake-timer libraries (Playwright's page.clock, @sinonjs/fake-timers)
+        // keep the original performance.now and install a Date.now that reads
+        // it. performance.now must not read the replaced Date.now back.
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .evaluate(
+                r#"(function() {
+                    const realNow = performance.now.bind(performance);
+                    const before = realNow();
+                    Date.now = () => performance.timeOrigin + realNow();
+                    const fake = Date.now();
+                    // A frozen Date.now must not freeze performance.now either.
+                    Date.now = () => 0;
+                    let advanced = false;
+                    for (let i = 0; i < 5e6 && !advanced; i++) advanced = realNow() > before;
+                    return [typeof fake, advanced];
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(result, serde_json::json!(["number", true]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn timers_survive_a_performance_now_built_on_them() {
+        // Playwright's page.clock keeps the native setTimeout and replaces
+        // globalThis.performance with one whose now() schedules through it.
+        // setTimeout must not read the replaced performance back.
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .evaluate(
+                r#"(function() {
+                    const realSetTimeout = setTimeout;
+                    globalThis.performance = { now() { realSetTimeout(() => {}, 1000); return 0; } };
+                    return typeof setTimeout(() => {}, 0);
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(result, serde_json::json!("number"));
+    }
+
+    #[test]
+    fn event_time_stamp_is_a_read_only_prototype_accessor() {
+        // Playwright's page.clock redefines Event.prototype.timeStamp with a
+        // getter; constructing an event afterwards must not throw.
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .evaluate(
+                r#"(function() {
+                    const desc = Object.getOwnPropertyDescriptor(Event.prototype, 'timeStamp');
+                    const before = [Object.hasOwn(new Event('x'), 'timeStamp'),
+                        typeof desc.get, desc.set === undefined,
+                        typeof new CustomEvent('x').timeStamp];
+                    Object.defineProperty(Event.prototype, 'timeStamp', { get() { return 42; } });
+                    return [before, new Event('x').timeStamp, new CustomEvent('x').timeStamp];
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([[false, "function", true, "number"], 42, 42])
+        );
+    }
+
+    #[test]
     fn time_origin_never_lands_in_the_future() {
         // __obscura_init deletes itself, so a realm yields one draw of the
         // origin jitter. Build a fresh runtime per draw, do not hoist this out.

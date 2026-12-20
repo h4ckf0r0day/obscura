@@ -1005,6 +1005,27 @@ globalThis.console = {
   assert: (c, ...a) => { if (!c) _consoleFn("error", ["Assertion failed:", ...a]); },
 };
 
+// performance.now. Monotonically non-decreasing: return the wall-clock offset,
+// but never a value below the last one. Equal readings are allowed, and
+// avoiding a synthetic per-call increment keeps tight loops from advancing the
+// clock faster than real elapsed time.
+//
+// Fake-timer libraries (Playwright's page.clock, @sinonjs/fake-timers) keep
+// this function and the native timers, then install a Date.now and a
+// performance.now that call them. So this reads the Date.now captured here,
+// and timer bookkeeping calls _performanceNow directly, never the globals a
+// page can replace; either would recurse.
+const _performanceNow = (function() {
+  var _dateNow = Date.now;
+  var _last = -Infinity;
+  return function() {
+    var ms = _dateNow() - (globalThis.performance.timeOrigin || 0);
+    if (ms < _last) return _last;
+    _last = ms;
+    return _last;
+  };
+})();
+
 let _tid = 0;
 const _intervals = new Set();
 const _nativeTimerIds = new Map();
@@ -1013,7 +1034,7 @@ const _frameTimerStates = new Map();
 const __obscuraPendingTimeoutDeadlines = new Map();
 Object.defineProperty(globalThis, '__obscura_nextPendingTimeoutDelay', {
   value: function() {
-    const now = performance.now();
+    const now = _performanceNow();
     let nearest = Infinity;
     for (const deadline of __obscuraPendingTimeoutDeadlines.values()) {
       nearest = Math.min(nearest, Math.max(0, deadline - now));
@@ -1154,7 +1175,7 @@ globalThis.setTimeout = (fn, delay = 0, ...args) => {
   if (nativeId !== undefined) {
     _timerStates.set(id, state);
     _nativeTimerIds.set(id, nativeId);
-    __obscuraPendingTimeoutDeadlines.set(id, performance.now() + scheduledDelay);
+    __obscuraPendingTimeoutDeadlines.set(id, _performanceNow() + scheduledDelay);
   }
   return id;
 };
@@ -12412,8 +12433,11 @@ globalThis.__obscura_setInputFiles = function(el, specs, validateOnly = false) {
   return true;
 };
 globalThis.Event = class Event {
-  constructor(t,o={}) { if (arguments.length < 1) throw new TypeError("Failed to construct 'Event': 1 argument required, but only 0 present."); this.type=String(t);this.bubbles=!!o.bubbles;this.cancelable=!!o.cancelable;this.composed=!!o.composed;this.defaultPrevented=false;this.target=null;this.currentTarget=null;this.eventPhase=0;this.timeStamp=performance.now();this._dispatching=false;this._propagationStopped=false;this._immediatePropagationStopped=false; }
+  constructor(t,o={}) { if (arguments.length < 1) throw new TypeError("Failed to construct 'Event': 1 argument required, but only 0 present."); this.type=String(t);this.bubbles=!!o.bubbles;this.cancelable=!!o.cancelable;this.composed=!!o.composed;this.defaultPrevented=false;this.target=null;this.currentTarget=null;this.eventPhase=0;this._timeStamp=performance.now();this._dispatching=false;this._propagationStopped=false;this._immediatePropagationStopped=false; }
   get isTrusted() { return _eventSetHas(__obscuraCore.ops.__obscura_eventTrust, this); }
+  // A read-only prototype accessor, as in browsers, so a page (or Playwright's
+  // page.clock) can redefine Event.prototype.timeStamp.
+  get timeStamp() { return this._timeStamp; }
   preventDefault() { if (this.cancelable) this.defaultPrevented=true; } stopPropagation(){ this._propagationStopped=true; } stopImmediatePropagation(){ this._propagationStopped=true; this._immediatePropagationStopped=true; }
   initEvent(type,bubbles,cancelable) {
     if (arguments.length < 1) throw new TypeError("Failed to execute 'initEvent' on 'Event': 1 argument required, but only 0 present.");
@@ -13426,19 +13450,7 @@ globalThis.XMLSerializer = class XMLSerializer {
   }
 };
 globalThis.performance = globalThis.performance || {
-  now: (function() {
-    // Monotonically non-decreasing: return the wall-clock offset, but never a
-    // value below the last one. Equal readings are allowed, and avoiding a
-    // synthetic per-call increment keeps tight loops from advancing the clock
-    // faster than real elapsed time.
-    var _last = -Infinity;
-    return function() {
-      var ms = Date.now() - (globalThis.performance.timeOrigin || 0);
-      if (ms < _last) return _last;
-      _last = ms;
-      return _last;
-    };
-  })(),
+  now: _performanceNow,
   clearResourceTimings(){},
   setResourceTimingBufferSize(){},
   timeOrigin: 0,
