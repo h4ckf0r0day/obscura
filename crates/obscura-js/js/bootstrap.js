@@ -2431,15 +2431,12 @@ function __prepareInsertedScript(script) {
     && !isModule
     && (!src || (!script.hasAttribute('async') && !script.hasAttribute('defer')));
   if (src) {
-    let baseHref;
-    try {
-      const baseEl = globalThis.document?.querySelector('base[href]');
-      baseHref = baseEl ? baseEl.getAttribute('href') : null;
-    } catch(e) { baseHref = null; }
-    const docUrl = globalThis.location?.href || 'http://localhost/';
+    // The document base URL already folds in <base href>. A frame realm reports
+    // the base it inherited there while its own location is about:blank, and an
+    // opaque base cannot resolve a protocol-relative source.
     let baseUrl;
-    try { baseUrl = baseHref ? new URL(baseHref, docUrl).href : docUrl; }
-    catch(e) { baseUrl = docUrl; }
+    try { baseUrl = globalThis.document?.baseURI || globalThis.location?.href || 'http://localhost/'; }
+    catch(e) { baseUrl = globalThis.location?.href || 'http://localhost/'; }
     let fullUrl;
     try {
       fullUrl = src.startsWith('http') || src.startsWith('data:')
@@ -15361,6 +15358,24 @@ _markNative(HTMLScriptElement.supports);
     enumerable: true,
     configurable: true,
   });
+}
+
+{
+  // Anti-adblock detectors read the native accessor of
+  // `HTMLIFrameElement.prototype.contentWindow` through
+  // `Object.getOwnPropertyDescriptor` and call its getter. Inherited members
+  // gave them `undefined`, so the detector threw on `.get` and the site
+  // replaced the document with an error modal. Own accessors keep the same
+  // behaviour the members already have on Element.prototype.
+  for (const name of ['contentWindow', 'contentDocument', 'src']) {
+    const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, name);
+    if (!descriptor) continue;
+    Object.defineProperty(HTMLIFrameElement.prototype, name, {
+      ...descriptor,
+      enumerable: true,
+      configurable: true,
+    });
+  }
 }
 
 let _formOwnerSnapshots = new WeakMap();
