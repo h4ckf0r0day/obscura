@@ -5025,7 +5025,8 @@ impl ObscuraJsRuntime {
                 else if (v === undefined) {{ t = 'undefined'; }}
                 else if (Array.isArray(v)) {{
                     st = 'array'; cn = 'Array';
-                    desc = 'Array(' + v.length + ')';
+                    try {{ if (Object.prototype.toString.call(v) === '[object HTMLCollection]') cn = 'HTMLCollection'; }} catch (_) {{}}
+                    desc = cn + '(' + v.length + ')';
                 }}
                 else if (t === 'object' && typeof v._nid === 'number') {{
                     st = 'node';
@@ -5046,7 +5047,10 @@ impl ObscuraJsRuntime {
                 }}
                 else if (t === 'object') {{
                     cn = (v.constructor && v.constructor.name) || 'Object';
-                    desc = cn;
+                    if ((cn === 'NodeList' || cn === 'DOMTokenList') &&
+                        (v.length | 0) === v.length) {{
+                        st = 'array'; desc = cn + '(' + v.length + ')';
+                    }} else {{ desc = cn; }}
                 }}
                 else {{ desc = String(v); }}
                 return JSON.stringify({{type:t,subtype:st,className:cn,description:desc}});
@@ -23137,6 +23141,43 @@ mod tests {
         let result = rt.evaluate_for_cdp("document", false, false).await.unwrap();
         assert_eq!(result.subtype.as_deref(), Some("node"));
         assert_eq!(result.class_name, "HTMLDocument");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_evaluate_for_cdp_describes_dom_collections_as_arrays() {
+        let mut rt = setup_runtime(
+            "<html><body><a href=\"/f\">one</a><a href=\"/g\">two</a></body></html>",
+        );
+        let node_list = rt
+            .evaluate_for_cdp("document.querySelectorAll('a')", false, false)
+            .await
+            .unwrap();
+        assert_eq!(node_list.subtype.as_deref(), Some("array"));
+        assert_eq!(node_list.class_name, "NodeList");
+        assert_eq!(node_list.description, "NodeList(2)");
+        assert!(node_list.object_id.is_some());
+
+        let tokens = rt
+            .evaluate_for_cdp("document.body.classList", false, false)
+            .await
+            .unwrap();
+        assert_eq!(tokens.subtype.as_deref(), Some("array"));
+        assert_eq!(tokens.class_name, "DOMTokenList");
+
+        let collection = rt
+            .evaluate_for_cdp("document.children", false, false)
+            .await
+            .unwrap();
+        assert_eq!(collection.subtype.as_deref(), Some("array"));
+        assert_eq!(collection.class_name, "HTMLCollection");
+        assert_eq!(collection.description, "HTMLCollection(1)");
+
+        let array = rt
+            .evaluate_for_cdp("(() => { const a = []; Object.defineProperty(a, 'constructor', { get() { throw Error('poison'); } }); return a; })()", false, false)
+            .await
+            .unwrap();
+        assert_eq!(array.subtype.as_deref(), Some("array"));
+        assert_eq!(array.class_name, "Array");
     }
 
     #[tokio::test(flavor = "current_thread")]
