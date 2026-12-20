@@ -26512,6 +26512,137 @@ mod tests {
         assert_eq!(rt.get_network_response_body(&request_id).unwrap().body, "arrived");
     }
 
+    async fn assert_fetch_redirect_hop_pauses_each_redirect_target(stealth: bool) {
+        let mut rt = redirect_chain_runtime(2);
+        #[cfg(feature = "stealth")]
+        if stealth {
+            rt.set_stealth_client(std::sync::Arc::new(obscura_net::StealthHttpClient::new(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+            )));
+        }
+        #[cfg(not(feature = "stealth"))]
+        assert!(!stealth);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.set_intercept_tx(tx);
+        rt.set_intercept_enabled(true);
+        let fetch = rt.call_function_on_for_cdp(
+            "async () => (await fetch('/hop/1')).text()", None, &[], true, true,
+        );
+        let resolve = async {
+            let mut paused = Vec::new();
+            for _ in 0..2 {
+                let request = rx.recv().await.expect("intercepted redirect hop");
+                paused.push((request.url, request.request_id));
+                request.resolver.send(crate::ops::InterceptResolution::Continue {
+                    url: None, method: None, headers: None, body: None,
+                }).unwrap();
+            }
+            paused
+        };
+        let (result, paused) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            async { tokio::join!(fetch, resolve) },
+        ).await.expect("redirect hops complete");
+        assert_eq!(result.unwrap().value.unwrap(), serde_json::json!("arrived"));
+        assert_eq!(paused.len(), 2);
+        assert!(paused[0].0.ends_with("/hop/1"), "first pause was {}", paused[0].0);
+        assert!(paused[1].0.ends_with("/hop/0"), "second pause was {}", paused[1].0);
+        assert_eq!(paused[0].1, paused[1].1, "redirect hops share one request id");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_hop_pauses_each_redirect_target() {
+        assert_fetch_redirect_hop_pauses_each_redirect_target(false).await;
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_hop_pauses_each_redirect_target_in_stealth() {
+        assert_fetch_redirect_hop_pauses_each_redirect_target(true).await;
+    }
+
+    async fn assert_fetch_redirect_hop_fail_blocks_the_redirect_target(stealth: bool) {
+        let (mut rt, wire_requests) = redirect_method_runtime(302);
+        #[cfg(feature = "stealth")]
+        if stealth {
+            rt.set_stealth_client(std::sync::Arc::new(obscura_net::StealthHttpClient::new(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+            )));
+        }
+        #[cfg(not(feature = "stealth"))]
+        assert!(!stealth);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.set_intercept_tx(tx);
+        rt.set_intercept_enabled(true);
+        let fetch = rt.call_function_on_for_cdp(
+            r#"async () => {
+                try {
+                    const text = await (await fetch("/start", { method: "POST", body: "payload" })).text();
+                    return { rejected: false, text };
+                } catch (error) {
+                    return { rejected: true, error: String(error) };
+                }
+            }"#, None, &[], true, true,
+        );
+        let resolve = async {
+            let first = rx.recv().await.expect("first intercepted request");
+            first.resolver.send(crate::ops::InterceptResolution::Continue {
+                url: None, method: None, headers: None, body: None,
+            }).unwrap();
+            let second = rx.recv().await.expect("intercepted redirect hop");
+            assert!(second.url.ends_with("/final"), "second pause was {}", second.url);
+            second.resolver.send(crate::ops::InterceptResolution::Fail {
+                reason: "blocked by test".into(),
+            }).unwrap();
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            async { tokio::join!(fetch, resolve) },
+        ).await.expect("redirect hop fails").0.unwrap();
+        assert_eq!(result.value.unwrap()["rejected"], serde_json::json!(true));
+        assert_eq!(wire_requests.lock().unwrap().len(), 1, "second request must not reach the server");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_hop_fail_blocks_the_redirect_target() {
+        assert_fetch_redirect_hop_fail_blocks_the_redirect_target(false).await;
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_hop_fail_blocks_the_redirect_target_in_stealth() {
+        assert_fetch_redirect_hop_fail_blocks_the_redirect_target(true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_hop_preserves_post_method_for_307() {
+        let (mut rt, _wire_requests) = redirect_method_runtime(307);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.set_intercept_tx(tx);
+        rt.set_intercept_enabled(true);
+        let fetch = rt.call_function_on_for_cdp(
+            r#"async () => (await fetch("/start", { method: "POST", body: "payload" })).text()"#,
+            None, &[], true, true,
+        );
+        let resolve = async {
+            let mut methods = Vec::new();
+            for _ in 0..2 {
+                let request = rx.recv().await.expect("intercepted redirect hop");
+                methods.push(request.method);
+                request.resolver.send(crate::ops::InterceptResolution::Continue {
+                    url: None, method: None, headers: None, body: None,
+                }).unwrap();
+            }
+            methods
+        };
+        let (result, methods) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            async { tokio::join!(fetch, resolve) },
+        ).await.expect("redirect hops complete");
+        assert_eq!(result.unwrap().value.unwrap(), serde_json::json!("ok"));
+        assert_eq!(methods, vec!["POST".to_string(), "POST".to_string()]);
+    }
+
     async fn assert_script_fetch_xhr_destinations(fulfilled: bool, stealth: bool) {
         const BODY: &str = "globalThis.destinationLoaded = 1;";
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
