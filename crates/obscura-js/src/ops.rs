@@ -4832,6 +4832,88 @@ enum FetchOptions {
     Cancelable { cancel_rid: u32, destination: String },
 }
 
+/// The document URL a script subresource's `Referer` and `Sec-Fetch-Site`
+/// come from. An initial about:blank/srcdoc document keeps its creator's base,
+/// which is the referrer source a browser uses for it too; a document that is
+/// neither http nor https yields nothing, so no script header is derived from
+/// it.
+fn script_document_url(url: &str, about_base_url: Option<&str>) -> Option<url::Url> {
+    let document = url::Url::parse(url).ok()?;
+    if matches!(document.scheme(), "http" | "https") {
+        Some(document)
+    } else if document.scheme() == "about" && matches!(document.path(), "blank" | "srcdoc") {
+        about_base_url
+            .and_then(|base| url::Url::parse(base).ok())
+            .filter(|document| matches!(document.scheme(), "http" | "https"))
+    } else {
+        None
+    }
+}
+
+/// `Sec-Fetch-Site` keeps the least trusted site relationship seen across a
+/// script request's redirect chain.
+fn script_fetch_site(
+    document: &url::Url,
+    target: &url::Url,
+    prior_site: &'static str,
+) -> &'static str {
+    if prior_site == "cross-site" || !same_site(document, target) {
+        "cross-site"
+    } else if prior_site == "same-site" || document.origin() != target.origin() {
+        "same-site"
+    } else {
+        "same-origin"
+    }
+}
+
+/// `Referer` for a script subresource under the browser's default
+/// `strict-origin-when-cross-origin` policy: the document URL for a same-origin
+/// request, only the document origin for a cross-origin one, and nothing when
+/// the policy withholds it (a non-HTTP document, or an https document
+/// requesting an http script). Mirrors the rule obscura-net already applies to
+/// the subresources the page scheduler fetches.
+fn script_referer(document: &url::Url, target: &url::Url, prior_site: &'static str) -> Option<String> {
+    if !matches!(document.scheme(), "http" | "https")
+        || !matches!(target.scheme(), "http" | "https")
+        || (document.scheme() == "https" && target.scheme() == "http")
+    {
+        return None;
+    }
+    if prior_site == "same-origin" && document.origin() == target.origin() {
+        let mut value = document.clone();
+        let _ = value.set_username("");
+        let _ = value.set_password(None);
+        value.set_fragment(None);
+        Some(value.to_string())
+    } else {
+        Some(format!("{}/", document.origin().ascii_serialization()))
+    }
+}
+
+/// The request headers a browser sends for a script subresource (issue #40):
+/// several CDNs answer HTTP 403 to a script request that carries no `Accept`,
+/// no `Referer` and no `Sec-Fetch-*` metadata. The `User-Agent` is not here:
+/// the caller already sends the one the main navigation uses.
+fn script_subresource_headers(
+    document: &url::Url,
+    target: &url::Url,
+    prior_site: &'static str,
+) -> Vec<(&'static str, String)> {
+    let mut headers = vec![
+        ("Accept", "*/*".to_string()),
+        ("Sec-Fetch-Dest", "script".to_string()),
+        ("Sec-Fetch-Mode", "no-cors".to_string()),
+        (
+            "Sec-Fetch-Site",
+            script_fetch_site(document, target, prior_site).to_string(),
+        ),
+    ];
+    if let Some(referer) = script_referer(document, target, prior_site) {
+        headers.push(("Referer", referer));
+    }
+    headers
+}
+
 async fn fetch_url_inner(
     state: Rc<RefCell<OpState>>, url: String, method: String, headers_json: String,
     body: JsBuffer, origin: String, mode: String, credentials: String,
@@ -4853,7 +4935,7 @@ async fn fetch_url_inner(
         url
     );
 
-    let (cookie_jar, in_flight, page_in_flight, intercept_tx, page_id, request_id, proxy_url, callbacks, http_client) = {
+    let (cookie_jar, in_flight, page_in_flight, intercept_tx, page_id, request_id, proxy_url, callbacks, http_client, document_url) = {
         let state_borrow = state.borrow();
         let gs = state_borrow.borrow::<SharedState>().clone();
         let mut gs = gs.borrow_mut();
@@ -4897,6 +4979,8 @@ async fn fetch_url_inner(
         } else {
             None
         };
+        let document_url = (resource_type == ResourceType::Script)
+            .then(|| script_document_url(&gs.url, gs.about_base_url.as_deref())).flatten();
         (
             jar,
             in_flight,
@@ -4907,6 +4991,7 @@ async fn fetch_url_inner(
             proxy_url,
             gs.callbacks.clone(),
             gs.http_client.clone(),
+            document_url,
         )
     };
     // The private-network opt-in is a BrowserContext policy, not only a
@@ -5255,6 +5340,7 @@ async fn fetch_url_inner(
                 cancel,
                 network_guard,
                 resource_type,
+                document_url.clone(),
             )
             .await;
         }
@@ -5274,6 +5360,7 @@ async fn fetch_url_inner(
     let mut redirected_from = Vec::new();
     let mut crossed_origin = is_cross_origin;
     let cookie_initiator = url::Url::parse(&page_origin).ok();
+    let mut script_redirect_site = "same-origin";
     let response = loop {
         let mut req = client
             .request(current_method.clone(), &current_url)
@@ -5285,6 +5372,27 @@ async fn fetch_url_inner(
         crossed_origin |= current_is_cross_origin;
         if sends_origin_header(current_method.as_str(), current_is_cross_origin) {
             req = req.header("Origin", &page_origin);
+        }
+
+        // A script destination is fetched with the headers a browser sends for
+        // a script subresource (issue #40). Every other destination keeps
+        // sending exactly what it sent before, and a header the caller set
+        // explicitly always wins.
+        if resource_type == ResourceType::Script {
+            if let (Some(document), Ok(target)) =
+                (document_url.as_ref(), url::Url::parse(&current_url))
+            {
+                for (name, value) in
+                    script_subresource_headers(document, &target, script_redirect_site)
+                {
+                    if !current_headers
+                        .keys()
+                        .any(|key| key.eq_ignore_ascii_case(name))
+                    {
+                        req = req.header(name, value);
+                    }
+                }
+            }
         }
 
         let credentials_allowed = credentials.allows(&page_origin, &current_url);
@@ -5433,6 +5541,9 @@ async fn fetch_url_inner(
         let crosses_origin = base.origin() != next_url.origin();
         sanitize_redirect_headers(&mut current_headers, crosses_origin, downgraded_to_get);
 
+        if let Some(document) = document_url.as_ref() {
+            script_redirect_site = script_fetch_site(document, &base, script_redirect_site);
+        }
         redirected_from.push(base);
         current_url = next_url.to_string();
     };
@@ -5576,6 +5687,7 @@ async fn stealth_fetch_all(
     cancel: Option<Rc<CancelHandle>>,
     network_guard: FetchNetworkGuard,
     resource_type: ResourceType,
+    document_url: Option<url::Url>,
 ) -> Result<String, deno_error::JsErrorBox> {
     let mut current_url = url.clone();
     let mut current_method = method;
@@ -5589,6 +5701,7 @@ async fn stealth_fetch_all(
         .map(|request_origin| request_origin != page_origin)
         .unwrap_or(false);
     let cookie_initiator = url::Url::parse(&page_origin).ok();
+    let mut script_redirect_site = "same-origin";
 
     let response = loop {
         let parsed_current = match url::Url::parse(&current_url) {
@@ -5609,6 +5722,20 @@ async fn stealth_fetch_all(
         }
         for (k, v) in &current_headers {
             req_headers.insert(k.to_lowercase(), v.clone());
+        }
+        // A script destination is fetched with the headers a browser sends for
+        // a script subresource (issue #40); other destinations are untouched.
+        if resource_type == ResourceType::Script {
+            if let Some(document) = document_url.as_ref() {
+                for (name, value) in
+                    script_subresource_headers(document, &parsed_current, script_redirect_site)
+                {
+                    let key = name.to_ascii_lowercase();
+                    if !req_headers.contains_key(&key) {
+                        req_headers.insert(key, value);
+                    }
+                }
+            }
         }
 
         let credentials_allowed = credentials.allows(&page_origin, &current_url);
@@ -5698,6 +5825,9 @@ async fn stealth_fetch_all(
         // Do not forward credentials to a different origin (#967).
         let crosses_origin = parsed_current.origin() != next_url.origin();
         sanitize_redirect_headers(&mut current_headers, crosses_origin, downgraded_to_get);
+        if let Some(document) = document_url.as_ref() {
+            script_redirect_site = script_fetch_site(document, &parsed_current, script_redirect_site);
+        }
         redirected_from.push(parsed_current);
         current_url = next_url.to_string();
     };
@@ -5825,10 +5955,19 @@ mod tests {
         cors_unsafe_request_header_names,
         glob_match, is_cors_safelisted_content_type, is_cors_safelisted_request_header,
         parse_cors_header_list, preflight_allows_header, preflight_allows_method,
-        sanitize_redirect_headers, validate_fetch_url,
+        sanitize_redirect_headers, script_document_url, validate_fetch_url,
     };
     use crate::runtime::ObscuraJsRuntime;
     use obscura_dom::parse_html;
+
+    #[test]
+    fn script_referrer_source_inherits_only_for_about_documents() {
+        let base = Some("https://parent.example/path?private=1");
+        assert_eq!(script_document_url("about:blank", base).unwrap().as_str(), base.unwrap());
+        assert_eq!(script_document_url("about:srcdoc", base).unwrap().as_str(), base.unwrap());
+        assert_eq!(script_document_url("data:text/html,child", base), None);
+        assert_eq!(script_document_url("blob:https://parent.example/id", base), None);
+    }
 
     #[test]
     fn dropping_undelivered_frame_message_releases_transfer_token() {
