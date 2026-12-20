@@ -11767,16 +11767,16 @@ class CustomElementRegistry {
       const observed = _observedAttributesOf(cls);
       this._byCtor.set(cls, name);
       if (observed) this._observedAttributes.set(name, observed);
-      this._defineInner(name, cls, opts);
+      this._registry.set(name, cls);
     } finally { this._defining = false; }
-  }
-  _defineInner(name, cls, opts) {
-    this._registry.set(name, cls);
     // Upgrade existing matching elements: instantiate the class on each,
     // fire connectedCallback if the element is in the document. Without
     // this, lit / MusicKit / Polymer components never wire up their
     // shadow DOM or render, leaving heavy chunks of YouTube,
     // music.apple.com, and any web-component site as empty shells.
+    // The upgrade runs outside the defining window: browsers enqueue it, so
+    // a constructor may define another element, and AMP's runtime aborted on
+    // dictionary.cambridge.org while the flag was still set.
     try {
       const matches = globalThis.document?.querySelectorAll(name) || [];
       for (const el of matches) this._upgradeElement(el, cls);
