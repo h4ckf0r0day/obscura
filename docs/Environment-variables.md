@@ -68,6 +68,16 @@ OBSCURA_MODULE_BUDGET_MS=10000 obscura serve
 
 This shorter budget applies when the document body already contains more than 50 descendant nodes, where modules are normally progressive enhancement and should not delay navigation indefinitely. For an unmounted SPA shell, Obscura instead gives each module the full `OBSCURA_SCRIPT_DEADLINE_MS` budget so the app has time to mount. Module network requests remain independently bounded by `OBSCURA_FETCH_TIMEOUT_MS`.
 
+### `OBSCURA_ISOLATE_STARTUP_CONCURRENCY`
+
+How many pages may start their JavaScript engine at the same time. Every navigation restores a fresh V8 isolate from the startup snapshot; this bounds how many of those restorations run at once across all CDP connections in the process.
+
+The default is half the logical CPUs, at least `2` and at most `4`. A higher value shortens the queue when many pages navigate together, at the cost of more CPU contention and a higher peak memory. A lower value does the opposite. Values that are not a positive integer are ignored.
+
+```bash
+OBSCURA_ISOLATE_STARTUP_CONCURRENCY=6 obscura serve
+```
+
 ### `OBSCURA_CDP_COMMAND_TIMEOUT_MS`
 
 Per-command V8 deadline for the CDP server. Default 60000 (60 seconds); `0`
