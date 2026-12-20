@@ -458,14 +458,14 @@ pub async fn handle(
                             }} else if (Array.isArray(v)) {{\
                                 item.subtype = 'array';\
                                 item.className = 'Array';\
-                                item.description = 'Array(' + v.length + ')';\
-                            }} else if (v && v.constructor && (v.constructor.name === 'NodeList' || v.constructor.name === 'HTMLCollection' || v.constructor.name === 'DOMTokenList' || v.constructor.name === 'HTMLAllCollection') && typeof v.length === 'number') {{\
-                                item.subtype = 'array';\
-                                item.className = v.constructor.name;\
-                                item.description = v.constructor.name + '(' + v.length + ')';\
+                                try {{ if (Object.prototype.toString.call(v) === '[object HTMLCollection]') item.className = 'HTMLCollection'; }} catch (_) {{}}\
+                                item.description = item.className + '(' + v.length + ')';\
                             }} else {{\
                                 item.className = (v.constructor && v.constructor.name) || 'Object';\
-                                item.description = item.className;\
+                                if ((item.className === 'NodeList' || item.className === 'DOMTokenList') && typeof v.length === 'number') {{\
+                                    item.subtype = 'array';\
+                                    item.description = item.className + '(' + v.length + ')';\
+                                }} else {{ item.description = item.className; }}\
                             }}\
                             return item;\
                         }});\
@@ -810,7 +810,7 @@ mod tests {
         let (_page, session) = object_page(&mut ctx);
         let value = handle(
             "evaluate",
-            &json!({"expression":"({list: document.querySelectorAll(\"a\")})"}),
+            &json!({"expression":"({list: document.querySelectorAll(\"a\"), html: document.children})"}),
             &mut ctx,
             &session,
         )
@@ -834,6 +834,14 @@ mod tests {
         assert_eq!(list["value"]["subtype"], json!("array"));
         assert_eq!(list["value"]["className"], json!("NodeList"));
         assert_eq!(list["value"]["description"], json!("NodeList(0)"));
+        let html = props["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|property| property["name"] == "html")
+            .expect("html collection property");
+        assert_eq!(html["value"]["subtype"], json!("array"));
+        assert_eq!(html["value"]["className"], json!("HTMLCollection"));
     }
 
     #[tokio::test(flavor = "current_thread")]

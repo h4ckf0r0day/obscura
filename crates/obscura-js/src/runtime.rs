@@ -5021,12 +5021,12 @@ impl ObscuraJsRuntime {
             r#"(function(v) {{
                 var t = typeof v;
                 var st = null, cn = '', desc = '';
-                var ccn = (v && v.constructor && v.constructor.name) || '';
                 if (v === null) {{ t = 'object'; st = 'null'; }}
                 else if (v === undefined) {{ t = 'undefined'; }}
                 else if (Array.isArray(v)) {{
                     st = 'array'; cn = 'Array';
-                    desc = 'Array(' + v.length + ')';
+                    try {{ if (Object.prototype.toString.call(v) === '[object HTMLCollection]') cn = 'HTMLCollection'; }} catch (_) {{}}
+                    desc = cn + '(' + v.length + ')';
                 }}
                 else if (t === 'object' && typeof v._nid === 'number') {{
                     st = 'node';
@@ -5045,18 +5045,12 @@ impl ObscuraJsRuntime {
                     desc = (typeof v.stack === 'string' && v.stack) ? v.stack
                          : (cn + (v.message ? ': ' + v.message : ''));
                 }}
-                else if (t === 'object' &&
-                    (ccn === 'NodeList' || ccn === 'HTMLCollection' ||
-                     ccn === 'DOMTokenList' || ccn === 'HTMLAllCollection') &&
-                    (v.length | 0) === v.length) {{
-                    // Chrome gives these DOM collections the array subtype.
-                    // go-rod gates element listing on it (#1539).
-                    st = 'array'; cn = ccn;
-                    desc = ccn + '(' + v.length + ')';
-                }}
                 else if (t === 'object') {{
-                    cn = ccn || 'Object';
-                    desc = cn;
+                    cn = (v.constructor && v.constructor.name) || 'Object';
+                    if ((cn === 'NodeList' || cn === 'DOMTokenList') &&
+                        (v.length | 0) === v.length) {{
+                        st = 'array'; desc = cn + '(' + v.length + ')';
+                    }} else {{ desc = cn; }}
                 }}
                 else {{ desc = String(v); }}
                 return JSON.stringify({{type:t,subtype:st,className:cn,description:desc}});
@@ -23169,6 +23163,21 @@ mod tests {
             .unwrap();
         assert_eq!(tokens.subtype.as_deref(), Some("array"));
         assert_eq!(tokens.class_name, "DOMTokenList");
+
+        let collection = rt
+            .evaluate_for_cdp("document.children", false, false)
+            .await
+            .unwrap();
+        assert_eq!(collection.subtype.as_deref(), Some("array"));
+        assert_eq!(collection.class_name, "HTMLCollection");
+        assert_eq!(collection.description, "HTMLCollection(1)");
+
+        let array = rt
+            .evaluate_for_cdp("(() => { const a = []; Object.defineProperty(a, 'constructor', { get() { throw Error('poison'); } }); return a; })()", false, false)
+            .await
+            .unwrap();
+        assert_eq!(array.subtype.as_deref(), Some("array"));
+        assert_eq!(array.class_name, "Array");
     }
 
     #[tokio::test(flavor = "current_thread")]
