@@ -8,6 +8,30 @@ use obscura_render::{layout_dom, layout_dom_with_images};
 use std::collections::HashMap;
 
 #[test]
+fn descendant_width_math_uses_constrained_containing_width() {
+    let tree = parse_html(r#"
+        <style>
+          * { box-sizing: border-box }
+          #overlay { position: fixed; inset: 0; display: flex; justify-content: center; align-items: center }
+          #modal { width: 1128px; max-width: 360px; padding: 8px; border: 2px solid }
+          #column { display: flex; flex-direction: column; width: 100% }
+          #header { width: calc(100% - 48px); margin-inline: 24px; height: 40px }
+          #minimum { box-sizing: content-box; width: 60px; min-width: 120px; max-width: 100px; padding: 8px }
+          #child { width: calc(100% - 20px); height: 10px }
+        </style>
+        <div id="overlay"><section id="modal"><div id="column"><div id="header"></div></div></section></div>
+        <div id="minimum"><div id="child"></div></div>
+    "#);
+    let layout = layout_dom(&tree, (1280.0, 720.0));
+    let width = |id| layout.rects[&tree.get_element_by_id(id).unwrap()].width;
+    assert_eq!(width("modal"), 360.0);
+    assert_eq!(width("column"), 340.0);
+    assert_eq!(width("header"), 292.0);
+    assert_eq!(width("minimum"), 136.0);
+    assert_eq!(width("child"), 100.0);
+}
+
+#[test]
 fn word_spacing_changes_intrinsic_width() {
     let tree = parse_html(r#"<style>
         span { display:inline-block; font:40px/60px monospace; white-space:nowrap }
