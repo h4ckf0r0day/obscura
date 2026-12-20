@@ -9323,6 +9323,29 @@ mod tests {
     }
 
     #[test]
+    fn performance_now_keeps_a_native_clock_when_page_scripts_replace_date() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        // Playwright's clock and sinon keep the original performance.now and
+        // replace Date. If performance.now reads the replaced Date.now, the two
+        // call each other until the stack overflows (issue #1938).
+        let result = rt
+            .evaluate(
+                r#"(function(){
+                    const realNow = performance.now;
+                    let depth = 0;
+                    Date.now = function() {
+                        if (++depth > 200) throw new RangeError('fake clock recursion');
+                        return realNow();
+                    };
+                    try { return ['ok', typeof performance.now()]; }
+                    catch (error) { return ['threw', error.name]; }
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(result, serde_json::json!(["ok", "number"]));
+    }
+
+    #[test]
     fn time_origin_never_lands_in_the_future() {
         // __obscura_init deletes itself, so a realm yields one draw of the
         // origin jitter. Build a fresh runtime per draw, do not hoist this out.

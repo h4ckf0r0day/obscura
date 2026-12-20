@@ -13431,9 +13431,14 @@ globalThis.performance = globalThis.performance || {
     // value below the last one. Equal readings are allowed, and avoiding a
     // synthetic per-call increment keeps tight loops from advancing the clock
     // faster than real elapsed time.
+    // Capture the real clock once. Fake-timer libraries (Playwright's clock,
+    // sinon) replace globalThis.Date but keep the original performance.now, so
+    // looking up Date.now here would recurse: fake Date.now -> real
+    // performance.now -> fake Date.now -> ...
+    var _nativeNow = Date.now.bind(Date);
     var _last = -Infinity;
     return function() {
-      var ms = Date.now() - (globalThis.performance.timeOrigin || 0);
+      var ms = _nativeNow() - (globalThis.performance.timeOrigin || 0);
       if (ms < _last) return _last;
       _last = ms;
       return _last;
