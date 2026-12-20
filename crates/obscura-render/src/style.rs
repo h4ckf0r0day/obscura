@@ -516,15 +516,14 @@ pub(crate) fn split_declarations(css: &str) -> Vec<&str> {
 /// Declarations that cannot change CSSOM View box metrics. `transform` is
 /// here because it moves visual rectangles only; the rest are paint-only (or
 /// stacking/blending) properties that never resize or reposition a box.
-/// `filter` and `backdrop-filter` are deliberately absent: both establish a
-/// containing block for fixed descendants, which can move other boxes.
+/// `filter` and `backdrop-filter` establish containing blocks for fixed
+/// descendants; `visibility: collapse` can change table and flex layout.
 fn is_paint_only_property(name: &str) -> bool {
     [
         "transform",
         "-webkit-transform",
         "opacity",
         "color",
-        "visibility",
         "background-color",
         "background-image",
         "background-position",
@@ -11328,7 +11327,6 @@ mod tests {
             ("opacity:0.5", "opacity:0.25"),
             ("color:red", "color:blue"),
             ("background-color:#fff", "background-color:#000"),
-            ("visibility:visible", "visibility:hidden"),
             ("box-shadow:0 0 2px #000", "box-shadow:0 2px 8px #000"),
             ("opacity:0.5;color:red", "opacity:0.9;color:blue"),
         ] {
@@ -11346,6 +11344,7 @@ mod tests {
             ("color:red", "color:red;width:1px"),
             ("opacity:0.5", "width:1px"),
             ("padding:1px", "padding:2px"),
+            ("visibility:visible", "visibility:collapse"),
         ] {
             assert!(
                 !inline_style_change_preserves_box_metrics(Some(old), Some(new)),
