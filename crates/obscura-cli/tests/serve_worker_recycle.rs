@@ -138,6 +138,43 @@ impl Session {
     }
 }
 
+async fn discovery(port: u16) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let request = format!("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    response
+}
+
+#[tokio::test]
+async fn new_session_uses_the_worker_with_capacity() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let server = Server::start(&["--max-connections", "1"]);
+        let url = format!("ws://127.0.0.1:{}/devtools/browser", server.1);
+        let (_first, _) = connect_async(&url).await.expect("first worker");
+
+        // Discovery advances round robin without using a CDP slot, so the
+        // old picker revisits the first, already full worker on the next upgrade.
+        let response = discovery(server.1).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let (_second, _) = connect_async(&url).await.expect("route to free worker");
+
+        let Err(tokio_tungstenite::tungstenite::Error::Http(response)) = connect_async(&url).await else {
+            panic!("expected an HTTP refusal with both workers full");
+        };
+        assert_eq!(response.status(), 503);
+        assert_eq!(response.headers()["x-obscura-reason"], "max-connections");
+
+        let response = discovery(server.1).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    })
+    .await
+    .expect("CDP routing timed out");
+}
+
 const PAGE: &str = "data:text/html,<title>recycle</title><body>ok</body>";
 
 #[cfg(feature = "stealth")]
@@ -176,8 +213,7 @@ async fn connection_limit_replaces_workers_without_failing_sessions() {
     let original = server.workers();
     let mut seen: HashSet<u32> = original.iter().copied().collect();
 
-    // A long-lived session on one worker: it must survive that worker being
-    // recycled underneath it.
+    // A long-lived session stays usable while other workers are recycled.
     let mut held = Session::open(server.1, PAGE).await;
 
     // Sessions arrive faster than a replacement starts, so keep going until
@@ -194,13 +230,15 @@ async fn connection_limit_replaces_workers_without_failing_sessions() {
     }
     assert_eq!(held.eval("document.title").await, json!("recycle"), "held session survived");
 
-    // The worker that carried `held` outlives its replacement until it closes.
+    // Least-loaded routing can leave the held worker below its recycle limit.
+    // Another original must have retired while pool capacity remains intact.
     let now = server.workers();
-    let draining: Vec<u32> = original.iter().copied().filter(|pid| now.contains(pid)).collect();
-    assert!(!draining.is_empty(), "the held session's worker was killed: {now:?}");
+    assert!(original.iter().any(|pid| now.contains(pid)), "the held session's worker was killed: {now:?}");
     drop(held);
-    // Pool capacity is unchanged and the replaced originals are gone.
-    server.settle(2, &original, Duration::from_secs(5));
+    server.settle(2, &[], Duration::from_secs(5));
+    let remaining = server.workers();
+    assert!(original.iter().filter(|pid| remaining.contains(pid)).count() < 2,
+        "no original worker retired: {remaining:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

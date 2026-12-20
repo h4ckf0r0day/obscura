@@ -4718,6 +4718,21 @@ impl NonGeometricStyleCache {
             .map(|style| (crate::paint::computed_display(style), crate::paint::computed_visibility(style)))
     }
 
+    /// A style-only preflight for font demand. `None` means the cascade could
+    /// not resolve this node, so the caller must fall back to full layout.
+    pub fn visible_font_family(&mut self, tree: &DomTree, id: NodeId) -> Option<Option<&str>> {
+        self.resolve_style(tree, id, "display")?;
+        if self.ancestors.get(&id).is_some_and(|(_, _, hidden, _)| *hidden)
+            || self.styles.get(&id)?.computed_visibility_hidden
+            || std::iter::once(id).chain(tree.ancestors(id)).any(|node| {
+                unrendered_child_of_closed_details(tree, node)
+            }) {
+            return Some(None);
+        }
+        if self.styles.get(&id)?.font_size == Some(0.0) { return None; }
+        Some(self.styles.get(&id)?.font_family.as_deref())
+    }
+
     fn resolve_style(
         &mut self, tree: &DomTree, id: NodeId, property: &str,
     ) -> Option<&crate::LayoutStyle> {
@@ -4932,6 +4947,173 @@ fn document_stylesheet_sources(
         }
     }
     css_sources
+}
+
+/// A conservative rejection before constructing the style cascade for an
+/// observed FontFaceSet. Unknown syntax and unobserved linked sheets fall
+/// through to the normal cascade path.
+#[cfg(feature = "paint")]
+pub fn document_may_use_font_families(tree: &DomTree, families: &[String]) -> bool {
+    if tree.has_shadow_roots() || families.len() > 8 || families.iter().any(|family| {
+        family.is_empty() || family.starts_with(' ') || family.ends_with(' ')
+            || family.contains("  ")
+            || !family.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b' '))
+            || matches!(family.to_ascii_lowercase().as_str(),
+                "serif" | "sans-serif" | "monospace" | "system-ui" | "cursive" | "fantasy" | "arial")
+    }) {
+        return true;
+    }
+    let needles = families.iter().map(|family| family.as_bytes()).collect::<Vec<_>>();
+    for id in tree.descendants(tree.document()) {
+        let (is_style, is_link, inline) = tree.with_node(id, |node| {
+            let tag = node.as_element().map(|element| element.local.as_ref());
+            let linked = tag == Some("link") && node.get_attribute("rel").is_some_and(|rel| {
+                rel.split_ascii_whitespace().any(|part| part.eq_ignore_ascii_case("stylesheet"))
+            }) && node.get_attribute("disabled").is_none();
+            (tag == Some("style"), linked, node.get_attribute("style").map(str::to_owned))
+        }).unwrap_or((false, false, None));
+        if inline.as_deref().is_some_and(|css| css_may_use_font_families(tree, css, &needles)) {
+            return true;
+        }
+        if !is_style && !is_link { continue; }
+        if let Some(sheet) = tree.external_stylesheet(id) {
+            if sheet.sources.iter().any(|css| css_may_use_font_families(tree, css, &needles))
+                || sheet.cssom_rules.as_ref().is_some_and(|rules| rules.iter().any(|css| {
+                    css_may_use_font_families(tree, css, &needles)
+                })) {
+                return true;
+            }
+            if is_link && sheet.sources.is_empty() && sheet.cssom_rules.is_none() { return true; }
+        } else if is_link {
+            return true;
+        }
+        if is_style && css_may_use_font_families(tree, &tree.text_content(id), &needles) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "paint")]
+fn css_may_use_font_families(tree: &DomTree, css: &str, families: &[&[u8]]) -> bool {
+    let bytes = css.as_bytes();
+    // An escaped identifier can spell a family without containing its raw
+    // bytes. Never use this fast rejection for such a stylesheet.
+    if bytes.contains(&b'\\') { return true; }
+    let spaced = families.iter().any(|family| family.contains(&b' '));
+    let mut at = 0;
+    let mut quote = None;
+    let mut absent_rule_checks = 0;
+    while at < bytes.len() {
+        if bytes[at..].starts_with(b"/*") {
+            // Comments may separate the identifiers of an unquoted family.
+            if spaced { return true; }
+            let Some(end) = bytes[at + 2..].windows(2).position(|pair| pair == b"*/") else {
+                return true;
+            };
+            at += end + 4;
+            continue;
+        }
+        if bytes[at] == b'\'' || bytes[at] == b'"' {
+            if quote == Some(bytes[at]) { quote = None; }
+            else if quote.is_none() { quote = Some(bytes[at]); }
+        }
+        if quote.is_none() && bytes[at] == b'@' {
+            if bytes[at..].get(..7).is_some_and(|part| part.eq_ignore_ascii_case(b"@import")) {
+                return true;
+            }
+            if bytes[at..].get(..10).is_some_and(|part| part.eq_ignore_ascii_case(b"@font-face")) {
+                let mut open = at + 10;
+                while bytes.get(open).is_some_and(u8::is_ascii_whitespace) { open += 1; }
+                if bytes.get(open) != Some(&b'{') { return true; }
+                let mut depth = 1;
+                let mut cursor = open + 1;
+                let mut inside_quote = None;
+                while cursor < bytes.len() && depth != 0 {
+                    if bytes[cursor] == b'\'' || bytes[cursor] == b'"' {
+                        if inside_quote == Some(bytes[cursor]) { inside_quote = None; }
+                        else if inside_quote.is_none() { inside_quote = Some(bytes[cursor]); }
+                    } else if inside_quote.is_none() {
+                        if bytes[cursor] == b'{' { depth += 1; }
+                        if bytes[cursor] == b'}' { depth -= 1; }
+                    }
+                    cursor += 1;
+                }
+                if depth != 0 { return true; }
+                at = cursor;
+                continue;
+            }
+        }
+        if families.iter().any(|family| css_family_matches_at(&bytes[at..], family)) {
+            // A matching identifier in a selector does not select a font.
+            // Continue scanning the declarations: they may still use it.
+            if css_family_match_is_in_selector(bytes, at, quote) {
+                at += 1;
+                continue;
+            }
+            if absent_rule_checks == 8 { return true; }
+            absent_rule_checks += 1;
+            if !css_family_is_in_absent_simple_rule(tree, bytes, at) { return true; }
+        }
+        at += 1;
+    }
+    quote.is_some()
+}
+
+#[cfg(feature = "paint")]
+fn css_family_match_is_in_selector(css: &[u8], at: usize, mut quote: Option<u8>) -> bool {
+    let mut index = at;
+    while index < css.len() {
+        if quote.is_none() && css[index..].starts_with(b"/*") {
+            let Some(end) = css[index + 2..].windows(2).position(|part| part == b"*/") else {
+                return false;
+            };
+            index += end + 4;
+            continue;
+        }
+        if matches!(css[index], b'\'' | b'"') {
+            if quote == Some(css[index]) { quote = None; }
+            else if quote.is_none() { quote = Some(css[index]); }
+        } else if quote.is_none() {
+            match css[index] {
+                b'{' => return true,
+                b'}' | b';' => return false,
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
+#[cfg(feature = "paint")]
+fn css_family_is_in_absent_simple_rule(tree: &DomTree, css: &[u8], at: usize) -> bool {
+    let Some(open) = css[..at].iter().rposition(|byte| *byte == b'{') else { return false };
+    if css[open + 1..at].contains(&b'}') { return false; }
+    let start = css[..open].iter().rposition(|byte| matches!(*byte, b'{' | b'}'))
+        .map_or(0, |index| index + 1);
+    let Ok(selector) = std::str::from_utf8(&css[start..open]) else { return false };
+    let selector = selector.trim();
+    let Some(name) = selector.strip_prefix(['.', '#']) else { return false };
+    if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+        return false;
+    }
+    tree.query_selector(selector).is_ok_and(|match_| match_.is_none())
+}
+
+#[cfg(feature = "paint")]
+fn css_family_matches_at(mut css: &[u8], family: &[u8]) -> bool {
+    for (index, word) in family.split(|byte| *byte == b' ').enumerate() {
+        if index != 0 {
+            let rest = css.trim_ascii_start();
+            if rest.len() == css.len() { return false; }
+            css = rest;
+        }
+        let Some(prefix) = css.get(..word.len()) else { return false };
+        if !prefix.eq_ignore_ascii_case(word) { return false; }
+        css = &css[word.len()..];
+    }
+    true
 }
 
 fn layout_dom_with_web_fonts_pass_limit_at_animation_time(
@@ -15946,6 +16128,53 @@ mod tests {
             cold.resolve_style(&tree, input, "display").unwrap().box_sizing,
             crate::BoxSizing::BorderBox,
         );
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn font_demand_style_preflight_resolves_family_and_hidden_ancestors() {
+        let tree = parse_html("<!doctype html><style>.used{font-family:Selected}.hidden{display:none}</style><div class=used id=used>text</div><div class='used hidden'><span id=hidden>text</span></div><details><p class=used id=closed>Hidden</p></details>");
+        let mut sheets = crate::StylesheetCache::default();
+        let mut cache = NonGeometricStyleCache::new_cold(
+            &tree, (400.0, 200.0), crate::CssMediaType::Screen, &mut sheets,
+        );
+        assert_eq!(cache.visible_font_family(&tree, tree.get_element_by_id("used").unwrap()), Some(Some("selected")));
+        assert_eq!(cache.visible_font_family(&tree, tree.get_element_by_id("hidden").unwrap()), Some(None));
+        assert_eq!(cache.visible_font_family(&tree, tree.get_element_by_id("closed").unwrap()), Some(None));
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn font_demand_raw_preflight_rejects_only_provably_unused_families() {
+        let family = vec!["unusedface".to_string()];
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:UnusedFace;src:url(/font.ttf)}p{font-family:serif}</style><p>text</p>");
+        assert!(!document_may_use_font_families(&tree, &family));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:UnusedFace;src:url(/font.ttf)}p{font-family:UnusedFace}</style><p>text</p>");
+        assert!(document_may_use_font_families(&tree, &family));
+        let spaced = vec!["open sans".to_string()];
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:Open Sans;src:url(/font.ttf)}p{font-family:serif}</style><p>text</p>");
+        assert!(!document_may_use_font_families(&tree, &spaced));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:Open Sans;src:url(/font.ttf)}p{font-family:Open  Sans}</style><p>text</p>");
+        assert!(document_may_use_font_families(&tree, &spaced));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:Open Sans;src:url(/font.ttf)}p{font-family:'Open Sans'}</style><p>text</p>");
+        assert!(document_may_use_font_families(&tree, &spaced));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:Open Sans;src:url(/font.ttf)}@media all{.never{font-family:Open Sans}}</style><p>text</p>");
+        assert!(!document_may_use_font_families(&tree, &spaced));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:Open Sans;src:url(/font.ttf)}.never{font-family:Open Sans}</style><p class=never>text</p>");
+        assert!(document_may_use_font_families(&tree, &spaced));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:Open Sans;src:url(/font.ttf)}.never, p{font-family:Open Sans}</style><p>text</p>");
+        assert!(document_may_use_font_families(&tree, &spaced));
+        let many = (0..9).map(|index| format!(".never{index}{{font-family:Open Sans}}")).collect::<String>();
+        let tree = parse_html(&format!("<!doctype html><style>@font-face{{font-family:Open Sans;src:url(/font.ttf)}}{many}</style><p>text</p>"));
+        assert!(document_may_use_font_families(&tree, &spaced));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:UnusedFace;src:url(/font.ttf)}</style><p style='font-family:UnusedFace'>text</p>");
+        assert!(document_may_use_font_families(&tree, &family));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:UnusedFace;src:url(/font.ttf)}@import url(/later.css)</style><p>text</p>");
+        assert!(document_may_use_font_families(&tree, &family));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:UnusedFace;src:url(/font.ttf)}p{font-family:Un\\75sedFace}</style><p>text</p>");
+        assert!(document_may_use_font_families(&tree, &family));
+        let tree = parse_html("<!doctype html><style>@font-face{font-family:UnusedFace;src:url(/font.ttf)}.UnusedFace{background:url(/UnusedFace.png)}</style><p>text</p>");
+        assert!(!document_may_use_font_families(&tree, &family));
     }
 
     #[cfg(feature = "paint")]
