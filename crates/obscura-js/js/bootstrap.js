@@ -530,19 +530,16 @@ async function __processParserBlockingScriptQueue() {
     __parserBlockingScriptBusy = false;
   }
 }
-// Resolve a resource URL (script src / link href) against <base href> or the
-// document URL, the way the inline dynamic-script path does. Guarded so a bad
-// base or href never throws into appendChild.
+// Resolve a resource URL (script src / link href) against the document base
+// URL, the way the inline dynamic-script path does. Guarded so a bad base or
+// href never throws into appendChild.
 function _resolveResourceUrl(src) {
-  let baseHref = null;
-  try {
-    const baseEl = globalThis.document?.querySelector('base[href]');
-    baseHref = baseEl ? baseEl.getAttribute('href') : null;
-  } catch(e) { baseHref = null; }
-  const docUrl = globalThis.location?.href || 'http://localhost/';
+  // The document base URL already folds in <base href>. A frame realm reports
+  // the base it inherited there while its own location is about:blank, and an
+  // opaque base cannot resolve a protocol-relative resource.
   let baseUrl;
-  try { baseUrl = baseHref ? new URL(baseHref, docUrl).href : docUrl; }
-  catch(e) { baseUrl = docUrl; }
+  try { baseUrl = globalThis.document?.baseURI || globalThis.location?.href || 'http://localhost/'; }
+  catch(e) { baseUrl = globalThis.location?.href || 'http://localhost/'; }
   try {
     return src.startsWith('http') || src.startsWith('data:')
       ? src
@@ -8872,17 +8869,23 @@ globalThis.navigator = {
   });
 
   // Cache plugins/mimeTypes so navigator.plugins === navigator.plugins.
-  var _plugins = new PluginArray([
-    new Plugin("PDF Viewer", "internal-pdf-viewer", "Portable Document Format", []),
-    new Plugin("Chrome PDF Viewer", "internal-pdf-viewer", "Portable Document Format", []),
-    new Plugin("Chromium PDF Viewer", "internal-pdf-viewer", "Portable Document Format", []),
-    new Plugin("Microsoft Edge PDF Viewer", "internal-pdf-viewer", "Portable Document Format", []),
-    new Plugin("WebKit built-in PDF", "internal-pdf-viewer", "Portable Document Format", []),
-  ]);
-  var _mimeTypes = new MimeTypeArray([
+  // A Plugin is array-like and index 0 is its first MimeType, so pages read
+  // navigator.plugins[i][0].type; an empty list made that undefined. Every
+  // plugin indexes the same two mime type objects navigator.mimeTypes exposes,
+  // and each one points back at the generic "PDF Viewer" plugin.
+  var _pdfMimeTypes = [
     new MimeType("application/pdf", "Portable Document Format", "pdf", null),
     new MimeType("text/pdf", "Portable Document Format", "pdf", null),
+  ];
+  var _plugins = new PluginArray([
+    new Plugin("PDF Viewer", "internal-pdf-viewer", "Portable Document Format", _pdfMimeTypes),
+    new Plugin("Chrome PDF Viewer", "internal-pdf-viewer", "Portable Document Format", _pdfMimeTypes),
+    new Plugin("Chromium PDF Viewer", "internal-pdf-viewer", "Portable Document Format", _pdfMimeTypes),
+    new Plugin("Microsoft Edge PDF Viewer", "internal-pdf-viewer", "Portable Document Format", _pdfMimeTypes),
+    new Plugin("WebKit built-in PDF", "internal-pdf-viewer", "Portable Document Format", _pdfMimeTypes),
   ]);
+  var _mimeTypes = new MimeTypeArray(_pdfMimeTypes);
+  for (var _mi = 0; _mi < _pdfMimeTypes.length; _mi++) _pdfMimeTypes[_mi].enabledPlugin = _plugins[0];
   defGetter('plugins', function() { return _plugins; });
   defGetter('mimeTypes', function() { return _mimeTypes; });
 
