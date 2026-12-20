@@ -1,11 +1,8 @@
 //! Regression tests for issue #40, defect 3: a dynamically injected script must
 //! be fetched with the headers a browser sends for a script subresource.
 //!
-//! A script request without `Referer`, `Sec-Fetch-*` or `Accept` is answered
-//! with HTTP 403 by several CDNs (`https://www.intel.com/`,
-//! `https://dev.mysql.com/doc/`, `https://www.alibaba.com/`). The server below
-//! records the raw request head of every request it answers, so the test
-//! asserts on what actually reached the wire.
+//! The server below records the raw request head of every response, so the
+//! test checks the browser script headers that actually reached the wire.
 
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -318,6 +315,39 @@ async fn a_redirected_dynamic_script_recomputes_the_site_per_hop() {
         Some("script"),
         "a script subresource declares `Sec-Fetch-Dest: script`: {second}"
     );
+}
+
+async fn assert_script_redirect_back_to_document(host: &str, expected_site: &str) {
+    let (document_origin, document_requests) = spawn_recording_server(script_response);
+    let location = format!("{document_origin}/script.js");
+    let (redirect_origin, redirect_requests) = spawn_recording_server(move || {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    });
+    let redirect_url = redirect_origin.replace("127.0.0.1", host);
+    let mut runtime = runtime_for(&format!("{document_origin}/page?private=1")).await;
+    inject_script(&mut runtime, &format!("{redirect_url}/redirect.js")).await;
+
+    let first = only_request(&redirect_requests);
+    assert_eq!(header_value(&first, "sec-fetch-site").as_deref(), Some(expected_site));
+    let final_request = only_request(&document_requests);
+    assert_eq!(header_value(&final_request, "sec-fetch-site").as_deref(), Some(expected_site));
+    assert_eq!(
+        header_value(&final_request, "referer").as_deref(),
+        Some(format!("{document_origin}/").as_str()),
+        "a redirect through another origin must not reveal the document path: {final_request}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_same_site_redirect_back_to_the_document_keeps_its_site_and_referrer() {
+    assert_script_redirect_back_to_document("127.0.0.1", "same-site").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_cross_site_redirect_back_to_the_document_keeps_its_site_and_referrer() {
+    assert_script_redirect_back_to_document("localhost", "cross-site").await;
 }
 
 /// A destination that is not a script keeps sending exactly what it sent
