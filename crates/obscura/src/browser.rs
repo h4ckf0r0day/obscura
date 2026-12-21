@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use obscura_browser::BrowserContext;
-use obscura_net::CookieJar;
+use obscura_net::{CookieJar, RootCertificate};
 use obscura_net::StealthPlatform;
 
 use crate::config::BrowserConfig;
@@ -31,22 +31,16 @@ impl Browser {
         if let Some(ref proxy) = config.proxy {
             obscura_net::validate_proxy_url(proxy).map_err(|err| Error::Internal(err.into()))?;
         }
-        let mut context = if let Some(dir) = &config.storage_dir {
-            BrowserContext::with_storage_full(
-                "api".to_string(),
-                config.proxy,
-                config.stealth,
-                config.user_agent,
-                Some(dir.clone()),
-            )
-        } else {
-            BrowserContext::with_full_options(
-                "api".to_string(),
-                config.proxy,
-                config.stealth,
-                config.user_agent,
-            )
-        };
+        let mut context = BrowserContext::with_storage_network_and_roots(
+            "api".to_string(),
+            config.proxy,
+            config.stealth,
+            config.user_agent,
+            config.storage_dir,
+            false,
+            config.allow_private_network,
+            config.root_certificates,
+        );
         context.stealth_platform = platform;
 
         let context = Arc::new(context);
@@ -97,6 +91,19 @@ impl BrowserBuilder {
     }
     pub fn storage_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
         self.config.storage_dir = Some(dir.into());
+        self
+    }
+    /// Add an extra trust anchor (PEM bundle or single DER certificate) on top
+    /// of the bundled Mozilla roots.
+    pub fn root_certificate(mut self, certificate: RootCertificate) -> Self {
+        self.config.root_certificates.push(certificate);
+        self
+    }
+    /// Pin private-network access. `false` refuses loopback / RFC1918 /
+    /// link-local targets even when `OBSCURA_ALLOW_PRIVATE_NETWORK` is set in
+    /// the environment; `true` allows them.
+    pub fn allow_private_network(mut self, allow: bool) -> Self {
+        self.config.allow_private_network = Some(allow);
         self
     }
     /// The OS family the stealth identity claims (`StealthPlatform::Windows`,

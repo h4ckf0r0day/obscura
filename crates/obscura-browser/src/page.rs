@@ -1444,11 +1444,13 @@ impl Page {
             // http://, which only works when the upstream happens to be a
             // Clash-style mixed-mode proxy and breaks plain SOCKS5 servers
             // like `ssh -ND` (#160).
-            let mut client = StealthHttpClient::with_proxy_and_platform(
+            let mut client = StealthHttpClient::with_proxy_platform_and_network(
                 context.cookie_jar.clone(),
                 context.proxy_url.as_deref(),
                 context.allow_private_network,
                 context.stealth_platform,
+                context.private_network_override,
+                context.root_certificates.clone(),
             ).with_user_agent(context.user_agent_override.clone());
             client.allow_file_access = context.allow_file_access;
             Some(Arc::new(client))

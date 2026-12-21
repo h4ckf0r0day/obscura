@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use obscura_net::RootCertificate;
+
 /// Configuration for launching a Browser instance.
 pub struct BrowserConfig {
     /// Proxy URL (e.g., "socks5://127.0.0.1:1080")
@@ -10,6 +12,12 @@ pub struct BrowserConfig {
     pub user_agent: Option<String>,
     /// Directory for persistent cookie storage
     pub storage_dir: Option<PathBuf>,
+    /// Extra trust anchors added to the bundled Mozilla roots.
+    pub root_certificates: Vec<RootCertificate>,
+    /// Explicit private-network decision. `Some(false)` refuses loopback /
+    /// RFC1918 / link-local targets even when `OBSCURA_ALLOW_PRIVATE_NETWORK`
+    /// is set; `Some(true)` allows them; `None` consults the environment.
+    pub allow_private_network: Option<bool>,
 }
 
 impl Default for BrowserConfig {
@@ -19,6 +27,8 @@ impl Default for BrowserConfig {
             stealth: false,
             user_agent: None,
             storage_dir: None,
+            root_certificates: Vec::new(),
+            allow_private_network: None,
         }
     }
 }
@@ -52,6 +62,16 @@ impl BrowserConfigBuilder {
 
     pub fn storage_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.config.storage_dir = Some(dir.into());
+        self
+    }
+
+    pub fn root_certificate(mut self, certificate: RootCertificate) -> Self {
+        self.config.root_certificates.push(certificate);
+        self
+    }
+
+    pub fn allow_private_network(mut self, allow: bool) -> Self {
+        self.config.allow_private_network = Some(allow);
         self
     }
 
