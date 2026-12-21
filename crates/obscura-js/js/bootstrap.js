@@ -957,10 +957,14 @@ const _consoleRemoteObject = (value) => {
   const remote = { type, className, description: type === "function" ? String(value) : className };
   if (Array.isArray(value)) {
     remote.subtype = "array";
-    remote.description = "Array(" + value.length + ")";
+    remote.description = (className === "HTMLCollection" ? className : "Array") + "(" + value.length + ")";
   } else if (type === "object" && typeof value._nid === "number") {
     remote.subtype = "node";
     remote.description = value.tagName ? value.tagName.toLowerCase() : (value.nodeName || "node");
+  } else if (type === "object" && value &&
+      (className === "NodeList" || className === "DOMTokenList")) {
+    remote.subtype = "array";
+    remote.description = className + "(" + value.length + ")";
   }
   remote.objectId = _consoleObjectId(value);
   return remote;
@@ -11767,16 +11771,14 @@ class CustomElementRegistry {
       const observed = _observedAttributesOf(cls);
       this._byCtor.set(cls, name);
       if (observed) this._observedAttributes.set(name, observed);
-      this._defineInner(name, cls, opts);
+      this._registry.set(name, cls);
     } finally { this._defining = false; }
-  }
-  _defineInner(name, cls, opts) {
-    this._registry.set(name, cls);
     // Upgrade existing matching elements: instantiate the class on each,
     // fire connectedCallback if the element is in the document. Without
     // this, lit / MusicKit / Polymer components never wire up their
     // shadow DOM or render, leaving heavy chunks of YouTube,
     // music.apple.com, and any web-component site as empty shells.
+    // Upgrade outside the defining window so a constructor can define another element.
     try {
       const matches = globalThis.document?.querySelectorAll(name) || [];
       for (const el of matches) this._upgradeElement(el, cls);
@@ -15973,6 +15975,7 @@ globalThis.HTMLCollection = class HTMLCollection extends Array {
     return new Proxy(c, _htmlCollectionProxy);
   }
 };
+Object.defineProperty(HTMLCollection.prototype, Symbol.toStringTag, {value: 'HTMLCollection', configurable: true});
 _markNative(HTMLCollection.prototype.item);
 _markNative(HTMLCollection.prototype.namedItem);
 // Shared (allocated once) Proxy traps for HTMLCollection named access. Indices,
