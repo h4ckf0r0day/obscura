@@ -15386,6 +15386,7 @@ _markNative(HTMLScriptElement.supports);
       enumerable: true,
       configurable: true,
     });
+    if (name !== 'src') delete Element.prototype[name];
   }
 }
 

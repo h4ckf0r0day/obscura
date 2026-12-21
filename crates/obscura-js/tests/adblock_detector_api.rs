@@ -30,6 +30,7 @@ async fn html_iframe_element_owns_its_content_window_accessor() {
                 document.body.appendChild(frame);
                 const own = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentWindow');
                 const ownDocument = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentDocument');
+                const ownSrc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'src');
                 let win = null;
                 if (own && typeof own.get === 'function') {
                     try { win = own.get.call(frame, window); } catch (error) { win = null; }
@@ -38,6 +39,11 @@ async fn html_iframe_element_owns_its_content_window_accessor() {
                     hasOwn: !!own,
                     hasGet: !!(own && typeof own.get === 'function'),
                     hasContentDocument: !!(ownDocument && typeof ownDocument.get === 'function'),
+                    hasSrc: !!(ownSrc && typeof ownSrc.get === 'function'),
+                    genericElementHasFrameAccessors:
+                        Object.prototype.hasOwnProperty.call(Element.prototype, 'contentWindow') ||
+                        Object.prototype.hasOwnProperty.call(Element.prototype, 'contentDocument'),
+                    divContentWindow: document.createElement('div').contentWindow || null,
                     windowIsObject: !!(win && typeof win === 'object'),
                     windowPresent: !!(win && win.window),
                     documentPresent: !!(win && win.document),
@@ -51,6 +57,9 @@ async fn html_iframe_element_owns_its_content_window_accessor() {
             "hasOwn": true,
             "hasGet": true,
             "hasContentDocument": true,
+            "hasSrc": true,
+            "genericElementHasFrameAccessors": false,
+            "divContentWindow": null,
             "windowIsObject": true,
             "windowPresent": true,
             "documentPresent": true,
