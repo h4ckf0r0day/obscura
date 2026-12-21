@@ -8750,7 +8750,7 @@ function _uaBrands() {
 // hop below, not as own props here: own accessors are a bot tell.
 globalThis.navigator = {
   onLine: true, cookieEnabled: true,
-  maxTouchPoints: 0,
+  get maxTouchPoints() { return _maxTouchPoints; },
   vendor: "Google Inc.", product: "Gecko", productSub: "20030107",
   doNotTrack: null,
   connection: new NetworkInformation(),
@@ -10444,6 +10444,8 @@ function _evaluateMediaDimension(feature) {
 
 let _prefersDark = false;
 let _prefersReducedMotion = false;
+let _touchEmulation = false;
+let _maxTouchPoints = 0;
 
 function _evaluateMediaFeature(raw) {
   let feature = raw.trim().toLowerCase();
@@ -10467,9 +10469,9 @@ function _evaluateMediaFeature(raw) {
   if (match) return match[1] === (_prefersReducedMotion ? 'reduce' : 'no-preference');
 
   match = feature.match(/^(pointer|any-pointer)\s*:\s*(none|coarse|fine)$/);
-  if (match) return match[2] === 'fine';
+  if (match) return match[2] === (_touchEmulation ? 'coarse' : 'fine');
   match = feature.match(/^(hover|any-hover)\s*:\s*(none|hover)$/);
-  if (match) return match[2] === 'hover';
+  if (match) return match[2] === (_touchEmulation ? 'none' : 'hover');
 
   if (feature === 'color') return true;
   match = feature.match(/^color\s*:\s*(\d+)$/);
@@ -10530,6 +10532,12 @@ const _mediaQueryState = new WeakMap();
 globalThis.__obscura_update_media_preferences = () => {
   _prefersDark = !!_domParse("prefers_dark");
   _prefersReducedMotion = !!_domParse("prefers_reduced_motion");
+  globalThis.__obscura_recompute_media_queries();
+};
+globalThis.__obscura_update_touch_emulation = () => {
+  const [enabled, maxTouchPoints] = String(_dom("touch_emulation")).split(",");
+  _touchEmulation = enabled === "1";
+  _maxTouchPoints = _touchEmulation ? (+maxTouchPoints || 0) : 0;
   globalThis.__obscura_recompute_media_queries();
 };
 globalThis.__obscura_recompute_media_queries = () => {
@@ -21278,6 +21286,7 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   _scriptingEnabled = _domParse('scripting_enabled') !== false;
   _sandboxOpaqueOrigin = _domParse('sandbox_opaque_origin') === true;
   globalThis.__obscura_update_media_preferences();
+  globalThis.__obscura_update_touch_emulation();
   const caretMembers = _installCaretGeometry();
   __obscuraCore.ops.op_register_document_realm(
     Object.keys(caretMembers).length ? Object.freeze({ ..._documentMembers, ...caretMembers }) : _documentMembers,

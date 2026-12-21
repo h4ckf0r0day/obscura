@@ -24,7 +24,18 @@ used during PDF print layout.
 The Rust `Page::set_media_preferences(reduce, dark)` method applies the same
 pair of preferences directly.
 
-This does not implement touch emulation or the CDP `media` parameter. Other
+## Touch emulation
+
+`Emulation.setTouchEmulationEnabled` accepts a boolean `enabled` and an
+optional integer `maxTouchPoints` (default 1). While enabled,
+`navigator.maxTouchPoints` reports the requested count and `(pointer: coarse)`,
+`(any-pointer: coarse)`, `(hover: none)`, and `(any-hover: none)` match.
+Disabling restores a fine, hovering pointer and `maxTouchPoints` 0. The state
+persists across navigation and applies to existing and newly created child
+documents. The Rust `Page::set_touch_emulation(enabled, max_touch_points)`
+method applies it directly.
+
+The CDP `media` parameter is not implemented. Other
 media features retain their existing behavior. The CSS `color-scheme` property
 and automatic darkening are separate from this media-query override. Dynamically
 loaded CSS imports still use the loader's existing fetch-time media filter;
