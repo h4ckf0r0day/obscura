@@ -8,6 +8,9 @@ repository.workspace = true
 [features]
 default = []
 stealth = ["wreq", "wreq-util", "futures-util"]
+# Second transport (native-tls/OpenSSL) for servers that only speak legacy
+# TLS 1.2 with CBC cipher suites, which rustls cannot negotiate (issue #769).
+legacy-tls = ["reqwest/native-tls"]
 
 [dependencies]
 obscura-ssrf = { workspace = true }
