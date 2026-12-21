@@ -1,17 +1,5 @@
-//! Focused regression tests for a frame document's external scripts (issue #40,
-//! defect 7).
-//!
-//! `https://www.fnac.com/` answers 403 with a 767-byte DataDome stub whose
-//! inline script appends an iframe. That iframe's document carries
-//! `<script defer src="https://ct.captcha-delivery.com/....js">` next to
-//! `document.addEventListener("DOMContentLoaded", function() { captcha =
-//! sliderCaptcha({ ... }) })`. Obscura built the frame's realm, ran its inline
-//! scripts and dispatched its `DOMContentLoaded`, but never fetched the frame's
-//! external script, so the handler threw `ReferenceError: sliderCaptcha is not
-//! defined`. The same URL loaded as a top-level document did fetch and run it.
-//!
-//! The fixture servers live in this file on purpose: shared test support is
-//! owned by other agents working on the same defect set.
+//! A frame must run deferred external scripts after its parser scripts and
+//! before `DOMContentLoaded`, including when the frame is created by script.
 
 use std::sync::{Arc, Mutex};
 
@@ -35,9 +23,9 @@ document.addEventListener('DOMContentLoaded', function () {
   globalThis.__order.push('dcl');
   var marker = document.createElement('div');
   marker.id = 'marker';
-  marker.textContent = typeof sliderCaptcha === 'function'
-    ? sliderCaptcha()
-    : 'sliderCaptcha missing';
+  marker.textContent = typeof makeMarker === 'function'
+    ? makeMarker()
+    : 'missing function';
   document.body.appendChild(marker);
 });
 </script>
@@ -64,7 +52,7 @@ document.addEventListener('DOMContentLoaded', function () {
 </html>"#;
 
 const DEFERRED_JS: &str = r#"
-globalThis.sliderCaptcha = function sliderCaptcha() { return 'captcha-ready'; };
+globalThis.makeMarker = function makeMarker() { return 'ready'; };
 globalThis.__order.push('deferred');
 "#;
 
@@ -124,7 +112,7 @@ fn parent_html(path: &str, frame_origin: &str) -> String {
             "<!doctype html><title>parent</title><body><iframe src=\"/frame.html\"></iframe></body>"
                 .to_string()
         }
-        // Frame appended by an inline script, same origin: the DataDome shape.
+        // Frame appended by an inline script, same origin.
         "/dynamic" => "<!doctype html><title>parent</title><body><script>\
              var frame = document.createElement('iframe');\
              frame.src = '/frame.html';\
@@ -247,7 +235,7 @@ async fn load_and_read_frame(path: &str) -> (serde_json::Value, serde_json::Valu
              return m ? m.textContent : null; })()",
         )
         .expect("frame marker");
-    let parent_leak = page.evaluate("typeof sliderCaptcha");
+    let parent_leak = page.evaluate("typeof makeMarker");
     assert_eq!(
         parent_leak,
         json!("undefined"),
@@ -261,21 +249,21 @@ async fn load_and_read_frame(path: &str) -> (serde_json::Value, serde_json::Valu
 async fn parser_created_frame_runs_its_deferred_script_before_dom_content_loaded() {
     let (order, marker) = load_and_read_frame("/").await;
     assert_eq!(order, json!(["inline", "deferred", "dcl"]));
-    assert_eq!(marker, json!("captcha-ready"));
+    assert_eq!(marker, json!("ready"));
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn script_appended_frame_runs_its_deferred_script_before_dom_content_loaded() {
     let (order, marker) = load_and_read_frame("/dynamic").await;
     assert_eq!(order, json!(["inline", "deferred", "dcl"]));
-    assert_eq!(marker, json!("captcha-ready"));
+    assert_eq!(marker, json!("ready"));
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn cross_origin_frame_runs_its_deferred_script_before_dom_content_loaded() {
     let (order, marker) = load_and_read_frame("/cross").await;
     assert_eq!(order, json!(["inline", "deferred", "dcl"]));
-    assert_eq!(marker, json!("captcha-ready"));
+    assert_eq!(marker, json!("ready"));
 }
 
 #[tokio::test(flavor = "current_thread")]

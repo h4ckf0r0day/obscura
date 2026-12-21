@@ -26,7 +26,7 @@ use std::rc::Rc;
 
 use obscura_dom::parse_html;
 
-use crate::ops::{ObscuraState, RealmStates, SharedState};
+use crate::ops::{ObscuraState, RealmStates};
 use crate::runtime::ObscuraJsRuntime;
 
 /// One child browsing context: its own realm, document and origin, living in
@@ -350,65 +350,43 @@ impl FrameRealm {
                 if script.is_deferred_external() != deferred {
                     continue;
                 }
-                self.run_one_document_script(
-                    parent,
-                    &state,
-                    index,
-                    script,
-                    &load_external,
-                    &mut problems,
-                );
+                if !script.is_classic() {
+                    if script.type_attribute == "module" {
+                        problems.push(format!("frame module script {index} skipped: not supported"));
+                    }
+                    continue;
+                }
+
+                let (name, source) = if script.src.is_empty() {
+                    (format!("inline {index}"), script.text.clone())
+                } else {
+                    let resolved = self.resolve(&script.src);
+                    match load_external(&resolved) {
+                        Some(source) => (resolved, source),
+                        None => {
+                            problems.push(format!("frame script {resolved} could not be loaded"));
+                            continue;
+                        }
+                    }
+                };
+                if source.trim().is_empty() {
+                    continue;
+                }
+                let (previous, generation) = {
+                    let mut state = state.borrow_mut();
+                    (state.current_script.replace(script.node), state.document_generation)
+                };
+                let result = self.execute_script(parent, &source);
+                {
+                    let mut state = state.borrow_mut();
+                    if state.document_generation == generation { state.current_script = previous; }
+                }
+                if let Err(error) = result {
+                    problems.push(format!("frame script {name} failed: {error}"));
+                }
             }
         }
         problems
-    }
-
-    /// Runs one document script in the frame's realm. A module script, a script
-    /// whose source could not be loaded, and a script that throws are each
-    /// reported as a problem, because none of them stops the scripts after it.
-    fn run_one_document_script(
-        &self,
-        parent: &mut ObscuraJsRuntime,
-        state: &SharedState,
-        index: usize,
-        script: &DocumentScript,
-        load_external: &impl Fn(&str) -> Option<String>,
-        problems: &mut Vec<String>,
-    ) {
-        if !script.is_classic() {
-            if script.type_attribute == "module" {
-                problems.push(format!("frame module script {index} skipped: not supported"));
-            }
-            return;
-        }
-
-        let (name, source) = if script.src.is_empty() {
-            (format!("inline {index}"), script.text.clone())
-        } else {
-            let resolved = self.resolve(&script.src);
-            match load_external(&resolved) {
-                Some(source) => (resolved, source),
-                None => {
-                    problems.push(format!("frame script {resolved} could not be loaded"));
-                    return;
-                }
-            }
-        };
-        if source.trim().is_empty() {
-            return;
-        }
-        let (previous, generation) = {
-            let mut state = state.borrow_mut();
-            (state.current_script.replace(script.node), state.document_generation)
-        };
-        let result = self.execute_script(parent, &source);
-        {
-            let mut state = state.borrow_mut();
-            if state.document_generation == generation { state.current_script = previous; }
-        }
-        if let Err(error) = result {
-            problems.push(format!("frame script {name} failed: {error}"));
-        }
     }
 
     /// Absolute URLs of the frame's `src=` classic scripts, in document order.
@@ -459,6 +437,7 @@ impl FrameRealm {
                 type_attribute: node.get_attribute("type").unwrap_or("").to_lowercase(),
                 text,
                 defer: node.get_attribute("defer").is_some(),
+                async_script: node.get_attribute("async").is_some(),
             })
         }).collect())
     }
@@ -470,6 +449,7 @@ struct DocumentScript {
     type_attribute: String,
     text: String,
     defer: bool,
+    async_script: bool,
 }
 
 impl DocumentScript {
@@ -487,7 +467,7 @@ impl DocumentScript {
     /// parsed. `defer` means nothing on an inline script, so an inline script
     /// stays with the parser's own scripts.
     fn is_deferred_external(&self) -> bool {
-        self.is_classic() && self.defer && !self.src.is_empty()
+        self.is_classic() && self.defer && !self.async_script && !self.src.is_empty()
     }
 }
 
@@ -1167,6 +1147,19 @@ mod tests {
             parent.evaluate("document.body.innerHTML").unwrap(),
             serde_json::json!("")
         );
+    }
+
+    #[test]
+    fn async_takes_precedence_over_defer_for_classic_external_scripts() {
+        let script = DocumentScript {
+            node: obscura_dom::NodeId::new(0),
+            src: "script.js".into(),
+            type_attribute: String::new(),
+            text: String::new(),
+            defer: true,
+            async_script: true,
+        };
+        assert!(!script.is_deferred_external());
     }
 
     /// A deferred external script waits for the document to be parsed: it runs
