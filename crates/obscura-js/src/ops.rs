@@ -4794,6 +4794,206 @@ fn intercept_fulfill_response(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn intercept_fulfill_result(
+    state: &Rc<RefCell<OpState>>,
+    network_guard: &mut FetchNetworkGuard,
+    request_id: &str,
+    url: &str,
+    method: &str,
+    resource_type_name: &str,
+    origin: &str,
+    mode: &str,
+    credentials: FetchCredentials,
+    internal_load: bool,
+    status: u16,
+    headers: HashMap<String, String>,
+    body: String,
+    body_base64: String,
+) -> String {
+    network_guard.event = None;
+    // Keep fulfilled responses visible to CDP just like transport
+    // responses, including exact binary bodies and bounded retention.
+    let encoded = !body_base64.is_empty();
+    let body_size = if encoded { body_base64.trim_end_matches('=').len() * 3 / 4 } else { body.len() };
+    record_js_network_completion(&**state, JsNetworkEvent {
+        request_id: request_id.to_string(), intercepted: true,
+        error_text: None,
+        url: url.to_string(), method: method.to_string(), status,
+        resource_type: resource_type_name.to_string(),
+        response_headers: headers.clone(), body_size,
+        timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_secs_f64(),
+    }, |_| CachedNetworkResponseBody::Encoded(StoredNetworkResponseBody {
+        body: if encoded { body_base64.clone() } else { body.clone() }, base64_encoded: encoded,
+    }));
+    let mut response = intercept_fulfill_response(
+        status,
+        headers,
+        &body,
+        &body_base64,
+        url,
+        origin,
+        mode,
+        credentials,
+        internal_load,
+    );
+    response["requestId"] = serde_json::json!(request_id);
+    response.to_string()
+}
+
+struct RedirectHopOverrides {
+    url: Option<String>,
+    method: Option<String>,
+    headers: Option<HashMap<String, String>>,
+    body: Option<Vec<u8>>,
+    intercepted: bool,
+}
+
+impl RedirectHopOverrides {
+    fn none(intercepted: bool) -> Self {
+        Self { url: None, method: None, headers: None, body: None, intercepted }
+    }
+}
+
+enum RedirectHopOutcome {
+    Proceed(RedirectHopOverrides),
+    Respond(String),
+}
+
+fn sanitize_intercepted_redirect_headers(
+    source: &url::Url,
+    overrides: &RedirectHopOverrides,
+    headers: &mut HashMap<String, String>,
+) {
+    // A URL-only rewrite must not carry inherited credentials to a new origin.
+    if overrides.headers.is_none() {
+        if let Some(url) = overrides.url.as_deref().and_then(|url| url::Url::parse(url).ok()) {
+            sanitize_redirect_headers(headers, source.origin() != url.origin(), false);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn intercept_redirect_hop(
+    state: &Rc<RefCell<OpState>>,
+    intercept_tx: Option<&tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
+    intercept_enabled: bool,
+    intercept_patterns: &[String],
+    page_id: &str,
+    request_id: &str,
+    next_url: &url::Url,
+    current_method: &str,
+    current_headers: &HashMap<String, String>,
+    resource_type_name: &str,
+    origin: &str,
+    mode: &str,
+    credentials: FetchCredentials,
+    internal_load: bool,
+    allow_private_network: bool,
+    network_guard: &mut FetchNetworkGuard,
+) -> RedirectHopOutcome {
+    let Some(tx) = intercept_tx else {
+        return RedirectHopOutcome::Proceed(RedirectHopOverrides::none(false));
+    };
+    if !should_intercept_url(intercept_enabled, intercept_patterns, next_url.as_str()) {
+        return RedirectHopOutcome::Proceed(RedirectHopOverrides::none(false));
+    }
+    let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
+    let intercepted = InterceptedRequest {
+        request_id: request_id.to_string(),
+        page_id: page_id.to_string(),
+        url: next_url.to_string(),
+        method: current_method.to_string(),
+        headers: current_headers.clone(),
+        resource_type: resource_type_name.to_string(),
+        resolver: resolve_tx,
+    };
+    if tx.send(intercepted).is_err() {
+        return RedirectHopOutcome::Proceed(RedirectHopOverrides::none(false));
+    }
+    if let Some(event) = network_guard.event.as_mut() {
+        event.intercepted = true;
+    }
+    match resolve_rx.await {
+        Ok(InterceptResolution::Fulfill { status, headers, body, body_base64 }) => {
+            let response = intercept_fulfill_result(
+                state,
+                network_guard,
+                request_id,
+                next_url.as_str(),
+                current_method,
+                resource_type_name,
+                origin,
+                mode,
+                credentials,
+                internal_load,
+                status,
+                headers,
+                body,
+                body_base64,
+            );
+            RedirectHopOutcome::Respond(response)
+        }
+        Ok(InterceptResolution::Fail { reason }) => {
+            // The live CDP interception consumer already reports this
+            // explicit failure. Do not emit a second terminal event.
+            network_guard.event = None;
+            let body = serde_json::json!({
+                "status": 0,
+                "body": "",
+                "url": next_url.as_str(),
+                "headers": {},
+                "blocked": true,
+                "error": reason,
+            })
+            .to_string();
+            RedirectHopOutcome::Respond(body)
+        }
+        Ok(InterceptResolution::Continue { url, method, headers, body }) => {
+            let url = if let Some(new_url) = url {
+                let parsed = match url::Url::parse(&new_url) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        let body = serde_json::json!({
+                            "status": 0,
+                            "body": "",
+                            "url": new_url,
+                            "blocked": true,
+                            "error": format!("Intercept rewrite to unparsable URL blocked: {}", err),
+                        })
+                        .to_string();
+                        return RedirectHopOutcome::Respond(body);
+                    }
+                };
+                if let Err(reason) = validate_fetch_url(&parsed, allow_private_network) {
+                    let body = serde_json::json!({
+                        "status": 0,
+                        "body": "",
+                        "url": new_url,
+                        "headers": {},
+                        "blocked": true,
+                        "error": format!("Intercept rewrite to forbidden URL blocked: {}", reason),
+                    })
+                    .to_string();
+                    return RedirectHopOutcome::Respond(body);
+                }
+                Some(new_url)
+            } else {
+                None
+            };
+            RedirectHopOutcome::Proceed(RedirectHopOverrides {
+                url,
+                method,
+                headers,
+                body,
+                intercepted: true,
+            })
+        }
+        Err(_) => RedirectHopOutcome::Proceed(RedirectHopOverrides::none(true)),
+    }
+}
+
 #[op2]
 #[string]
 async fn op_fetch_url(
@@ -4832,6 +5032,88 @@ enum FetchOptions {
     Cancelable { cancel_rid: u32, destination: String },
 }
 
+/// The document URL a script subresource's `Referer` and `Sec-Fetch-Site`
+/// come from. An initial about:blank/srcdoc document keeps its creator's base,
+/// which is the referrer source a browser uses for it too; a document that is
+/// neither http nor https yields nothing, so no script header is derived from
+/// it.
+fn script_document_url(url: &str, about_base_url: Option<&str>) -> Option<url::Url> {
+    let document = url::Url::parse(url).ok()?;
+    if matches!(document.scheme(), "http" | "https") {
+        Some(document)
+    } else if document.scheme() == "about" && matches!(document.path(), "blank" | "srcdoc") {
+        about_base_url
+            .and_then(|base| url::Url::parse(base).ok())
+            .filter(|document| matches!(document.scheme(), "http" | "https"))
+    } else {
+        None
+    }
+}
+
+/// `Sec-Fetch-Site` keeps the least trusted site relationship seen across a
+/// script request's redirect chain.
+fn script_fetch_site(
+    document: &url::Url,
+    target: &url::Url,
+    prior_site: &'static str,
+) -> &'static str {
+    if prior_site == "cross-site" || !same_site(document, target) {
+        "cross-site"
+    } else if prior_site == "same-site" || document.origin() != target.origin() {
+        "same-site"
+    } else {
+        "same-origin"
+    }
+}
+
+/// `Referer` for a script subresource under the browser's default
+/// `strict-origin-when-cross-origin` policy: the document URL for a same-origin
+/// request, only the document origin for a cross-origin one, and nothing when
+/// the policy withholds it (a non-HTTP document, or an https document
+/// requesting an http script). Mirrors the rule obscura-net already applies to
+/// the subresources the page scheduler fetches.
+fn script_referer(document: &url::Url, target: &url::Url, prior_site: &'static str) -> Option<String> {
+    if !matches!(document.scheme(), "http" | "https")
+        || !matches!(target.scheme(), "http" | "https")
+        || (document.scheme() == "https" && target.scheme() == "http")
+    {
+        return None;
+    }
+    if prior_site == "same-origin" && document.origin() == target.origin() {
+        let mut value = document.clone();
+        let _ = value.set_username("");
+        let _ = value.set_password(None);
+        value.set_fragment(None);
+        Some(value.to_string())
+    } else {
+        Some(format!("{}/", document.origin().ascii_serialization()))
+    }
+}
+
+/// The request headers a browser sends for a script subresource (issue #40):
+/// several CDNs answer HTTP 403 to a script request that carries no `Accept`,
+/// no `Referer` and no `Sec-Fetch-*` metadata. The `User-Agent` is not here:
+/// the caller already sends the one the main navigation uses.
+fn script_subresource_headers(
+    document: &url::Url,
+    target: &url::Url,
+    prior_site: &'static str,
+) -> Vec<(&'static str, String)> {
+    let mut headers = vec![
+        ("Accept", "*/*".to_string()),
+        ("Sec-Fetch-Dest", "script".to_string()),
+        ("Sec-Fetch-Mode", "no-cors".to_string()),
+        (
+            "Sec-Fetch-Site",
+            script_fetch_site(document, target, prior_site).to_string(),
+        ),
+    ];
+    if let Some(referer) = script_referer(document, target, prior_site) {
+        headers.push(("Referer", referer));
+    }
+    headers
+}
+
 async fn fetch_url_inner(
     state: Rc<RefCell<OpState>>, url: String, method: String, headers_json: String,
     body: JsBuffer, origin: String, mode: String, credentials: String,
@@ -4853,7 +5135,21 @@ async fn fetch_url_inner(
         url
     );
 
-    let (cookie_jar, in_flight, page_in_flight, intercept_tx, page_id, request_id, proxy_url, callbacks, http_client) = {
+    let (
+        cookie_jar,
+        in_flight,
+        page_in_flight,
+        intercept_tx,
+        raw_intercept_tx,
+        intercept_enabled,
+        intercept_url_patterns,
+        page_id,
+        request_id,
+        proxy_url,
+        callbacks,
+        http_client,
+        document_url,
+    ) = {
         let state_borrow = state.borrow();
         let gs = state_borrow.borrow::<SharedState>().clone();
         let mut gs = gs.borrow_mut();
@@ -4892,21 +5188,30 @@ async fn fetch_url_inner(
         // The CDP resolver map spans pages and navigations on a connection.
         static NEXT_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let request_id = format!("fetch-{}", NEXT_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        let itx = if should_intercept_url(gs.intercept_enabled, &gs.intercept_url_patterns, &url) {
-            gs.intercept_tx.clone()
+        let raw_intercept_tx = gs.intercept_tx.clone();
+        let intercept_enabled = gs.intercept_enabled;
+        let intercept_url_patterns = gs.intercept_url_patterns.clone();
+        let itx = if should_intercept_url(intercept_enabled, &intercept_url_patterns, &url) {
+            raw_intercept_tx.clone()
         } else {
             None
         };
+        let document_url = (resource_type == ResourceType::Script)
+            .then(|| script_document_url(&gs.url, gs.about_base_url.as_deref())).flatten();
         (
             jar,
             in_flight,
             Arc::clone(&gs.page_in_flight),
             itx,
+            raw_intercept_tx,
+            intercept_enabled,
+            intercept_url_patterns,
             gs.intercept_page_id.clone(),
             request_id,
             proxy_url,
             gs.callbacks.clone(),
             gs.http_client.clone(),
+            document_url,
         )
     };
     // The private-network opt-in is a BrowserContext policy, not only a
@@ -4961,7 +5266,7 @@ async fn fetch_url_inner(
         let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
         let intercepted = InterceptedRequest {
             request_id: request_id.clone(),
-            page_id,
+            page_id: page_id.clone(),
             url: url.clone(),
             method: method.clone(),
             headers: custom_headers.clone(),
@@ -4978,35 +5283,23 @@ async fn fetch_url_inner(
                     body: b,
                     body_base64: bb,
                 }) => {
-                    network_guard.event = None;
-                    // Keep fulfilled responses visible to CDP just like transport
-                    // responses, including exact binary bodies and bounded retention.
-                    let encoded = !bb.is_empty();
-                    let body_size = if encoded { bb.trim_end_matches('=').len() * 3 / 4 } else { b.len() };
-                    record_js_network_completion(&state, JsNetworkEvent {
-                        request_id: request_id.clone(), intercepted: true,
-                        error_text: None,
-                        url: url.clone(), method: method.clone(), status,
-                        resource_type: resource_type_name.to_string(),
-                        response_headers: h.clone(), body_size,
-                        timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default().as_secs_f64(),
-                    }, |_| CachedNetworkResponseBody::Encoded(StoredNetworkResponseBody {
-                        body: if encoded { bb.clone() } else { b.clone() }, base64_encoded: encoded,
-                    }));
-                    let mut response = intercept_fulfill_response(
-                        status,
-                        h,
-                        &b,
-                        &bb,
+                    let response = intercept_fulfill_result(
+                        &state,
+                        &mut network_guard,
+                        &request_id,
                         &url,
+                        &method,
+                        resource_type_name,
                         &origin,
                         &mode,
                         credentials,
                         internal_load,
+                        status,
+                        h,
+                        b,
+                        bb,
                     );
-                    response["requestId"] = serde_json::json!(request_id);
-                    return Ok(response.to_string());
+                    return Ok(response);
                 }
                 Ok(InterceptResolution::Fail { reason }) => {
                     // The live CDP interception consumer already reports this
@@ -5255,6 +5548,13 @@ async fn fetch_url_inner(
                 cancel,
                 network_guard,
                 resource_type,
+                raw_intercept_tx,
+                intercept_enabled,
+                intercept_url_patterns,
+                page_id,
+                request_id,
+                resource_type_name,
+                document_url.clone(),
             )
             .await;
         }
@@ -5274,6 +5574,7 @@ async fn fetch_url_inner(
     let mut redirected_from = Vec::new();
     let mut crossed_origin = is_cross_origin;
     let cookie_initiator = url::Url::parse(&page_origin).ok();
+    let mut script_redirect_site = "same-origin";
     let response = loop {
         let mut req = client
             .request(current_method.clone(), &current_url)
@@ -5285,6 +5586,27 @@ async fn fetch_url_inner(
         crossed_origin |= current_is_cross_origin;
         if sends_origin_header(current_method.as_str(), current_is_cross_origin) {
             req = req.header("Origin", &page_origin);
+        }
+
+        // A script destination is fetched with the headers a browser sends for
+        // a script subresource (issue #40). Every other destination keeps
+        // sending exactly what it sent before, and a header the caller set
+        // explicitly always wins.
+        if resource_type == ResourceType::Script {
+            if let (Some(document), Ok(target)) =
+                (document_url.as_ref(), url::Url::parse(&current_url))
+            {
+                for (name, value) in
+                    script_subresource_headers(document, &target, script_redirect_site)
+                {
+                    if !current_headers
+                        .keys()
+                        .any(|key| key.eq_ignore_ascii_case(name))
+                    {
+                        req = req.header(name, value);
+                    }
+                }
+            }
         }
 
         let credentials_allowed = credentials.allows(&page_origin, &current_url);
@@ -5433,8 +5755,47 @@ async fn fetch_url_inner(
         let crosses_origin = base.origin() != next_url.origin();
         sanitize_redirect_headers(&mut current_headers, crosses_origin, downgraded_to_get);
 
+        let hop = intercept_redirect_hop(
+            &state,
+            raw_intercept_tx.as_ref(),
+            intercept_enabled,
+            &intercept_url_patterns,
+            &page_id,
+            &request_id,
+            &next_url,
+            current_method.as_str(),
+            &current_headers,
+            resource_type_name,
+            &origin,
+            &mode,
+            credentials,
+            internal_load,
+            allow_private_network,
+            &mut network_guard,
+        )
+        .await;
+        let overrides = match hop {
+            RedirectHopOutcome::Respond(body) => return Ok(body),
+            RedirectHopOutcome::Proceed(overrides) => overrides,
+        };
+        if overrides.intercepted {
+            was_intercepted = true;
+        }
+        sanitize_intercepted_redirect_headers(&base, &overrides, &mut current_headers);
+        current_url = overrides.url.unwrap_or_else(|| next_url.to_string());
+        if let Some(method) = overrides.method {
+            current_method = method.parse().unwrap_or(reqwest::Method::GET);
+        }
+        if let Some(headers) = overrides.headers {
+            current_headers = headers;
+        }
+        if let Some(body) = overrides.body {
+            current_body = body;
+        }
+        if let Some(document) = document_url.as_ref() {
+            script_redirect_site = script_fetch_site(document, &base, script_redirect_site);
+        }
         redirected_from.push(base);
-        current_url = next_url.to_string();
     };
 
     let redirected = redirects_followed > 0;
@@ -5574,8 +5935,15 @@ async fn stealth_fetch_all(
     allow_private_network: bool,
     internal_load: bool,
     cancel: Option<Rc<CancelHandle>>,
-    network_guard: FetchNetworkGuard,
+    mut network_guard: FetchNetworkGuard,
     resource_type: ResourceType,
+    intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
+    intercept_enabled: bool,
+    intercept_url_patterns: Vec<String>,
+    page_id: String,
+    request_id: String,
+    resource_type_name: &str,
+    document_url: Option<url::Url>,
 ) -> Result<String, deno_error::JsErrorBox> {
     let mut current_url = url.clone();
     let mut current_method = method;
@@ -5589,6 +5957,7 @@ async fn stealth_fetch_all(
         .map(|request_origin| request_origin != page_origin)
         .unwrap_or(false);
     let cookie_initiator = url::Url::parse(&page_origin).ok();
+    let mut script_redirect_site = "same-origin";
 
     let response = loop {
         let parsed_current = match url::Url::parse(&current_url) {
@@ -5609,6 +5978,20 @@ async fn stealth_fetch_all(
         }
         for (k, v) in &current_headers {
             req_headers.insert(k.to_lowercase(), v.clone());
+        }
+        // A script destination is fetched with the headers a browser sends for
+        // a script subresource (issue #40); other destinations are untouched.
+        if resource_type == ResourceType::Script {
+            if let Some(document) = document_url.as_ref() {
+                for (name, value) in
+                    script_subresource_headers(document, &parsed_current, script_redirect_site)
+                {
+                    let key = name.to_ascii_lowercase();
+                    if !req_headers.contains_key(&key) {
+                        req_headers.insert(key, value);
+                    }
+                }
+            }
         }
 
         let credentials_allowed = credentials.allows(&page_origin, &current_url);
@@ -5698,8 +6081,45 @@ async fn stealth_fetch_all(
         // Do not forward credentials to a different origin (#967).
         let crosses_origin = parsed_current.origin() != next_url.origin();
         sanitize_redirect_headers(&mut current_headers, crosses_origin, downgraded_to_get);
+
+        let hop = intercept_redirect_hop(
+            &state,
+            intercept_tx.as_ref(),
+            intercept_enabled,
+            &intercept_url_patterns,
+            &page_id,
+            &request_id,
+            &next_url,
+            &current_method,
+            &current_headers,
+            resource_type_name,
+            &page_origin,
+            &mode,
+            credentials,
+            internal_load,
+            allow_private_network,
+            &mut network_guard,
+        )
+        .await;
+        let overrides = match hop {
+            RedirectHopOutcome::Respond(body) => return Ok(body),
+            RedirectHopOutcome::Proceed(overrides) => overrides,
+        };
+        sanitize_intercepted_redirect_headers(&parsed_current, &overrides, &mut current_headers);
+        current_url = overrides.url.unwrap_or_else(|| next_url.to_string());
+        if let Some(method) = overrides.method {
+            current_method = method;
+        }
+        if let Some(headers) = overrides.headers {
+            current_headers = headers;
+        }
+        if let Some(body) = overrides.body {
+            current_body = body;
+        }
+        if let Some(document) = document_url.as_ref() {
+            script_redirect_site = script_fetch_site(document, &parsed_current, script_redirect_site);
+        }
         redirected_from.push(parsed_current);
-        current_url = next_url.to_string();
     };
 
     let status = response.status;
@@ -5825,10 +6245,19 @@ mod tests {
         cors_unsafe_request_header_names,
         glob_match, is_cors_safelisted_content_type, is_cors_safelisted_request_header,
         parse_cors_header_list, preflight_allows_header, preflight_allows_method,
-        sanitize_redirect_headers, validate_fetch_url,
+        sanitize_redirect_headers, script_document_url, validate_fetch_url,
     };
     use crate::runtime::ObscuraJsRuntime;
     use obscura_dom::parse_html;
+
+    #[test]
+    fn script_referrer_source_inherits_only_for_about_documents() {
+        let base = Some("https://parent.example/path?private=1");
+        assert_eq!(script_document_url("about:blank", base).unwrap().as_str(), base.unwrap());
+        assert_eq!(script_document_url("about:srcdoc", base).unwrap().as_str(), base.unwrap());
+        assert_eq!(script_document_url("data:text/html,child", base), None);
+        assert_eq!(script_document_url("blob:https://parent.example/id", base), None);
+    }
 
     #[test]
     fn dropping_undelivered_frame_message_releases_transfer_token() {
