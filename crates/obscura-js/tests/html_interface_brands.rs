@@ -40,3 +40,57 @@ fn html_interface_brands_follow_tag_namespace_and_real_prototypes() {
     })()"#).unwrap();
     assert_eq!(result,json!([[],true,true,true,true,true]));
 }
+
+#[test]
+fn hidden_setter_is_discoverable_before_element_prototype() {
+    let mut runtime = ObscuraJsRuntime::new();
+    runtime.set_dom(obscura_dom::parse_html(
+        "<!doctype html><body><div hidden><button>Visible</button></div></body>",
+    ));
+    runtime.run_page_init();
+    let result = runtime.evaluate(r#"(() => {
+        const target = document.querySelector('div');
+        // Svelte stops looking for setters when it reaches Element.prototype.
+        let owner = target;
+        while (owner && owner !== Element.prototype &&
+               !Object.getOwnPropertyDescriptor(owner, 'hidden')?.set) {
+            owner = Object.getPrototypeOf(owner);
+        }
+        if (owner && owner !== Element.prototype) target.hidden = false;
+        else target.setAttribute('hidden', false);
+        return {
+            htmlOwner: owner === HTMLElement.prototype && HTMLElement !== Element,
+            elementOwnsHidden: Object.hasOwn(Element.prototype, 'hidden'),
+            attribute: target.getAttribute('hidden'),
+            hidden: target.hidden,
+        };
+    })()"#).unwrap();
+    assert_eq!(result, json!({
+        "htmlOwner": true, "elementOwnsHidden": false, "attribute": null, "hidden": false
+    }));
+}
+
+#[test]
+fn hidden_reflection_follows_the_html_namespace() {
+    let mut runtime = ObscuraJsRuntime::new();
+    runtime.set_dom(obscura_dom::parse_html(
+        "<!doctype html><body><section></section><svg></svg></body>",
+    ));
+    runtime.run_page_init();
+    let result = runtime.evaluate(r#"(() => {
+        const html = [document.querySelector('section'), document.createElement('input'),
+            document.createElement('select'), document.createElement('x-widget'),
+            document.createElementNS('http://www.w3.org/1999/xhtml', 'x:section')];
+        const foreign = [document.querySelector('svg'), document.createElementNS('urn:test', 'section'),
+            document.createElementNS('urn:test', 'IMG').cloneNode()];
+        return [
+            Object.getPrototypeOf(HTMLElement.prototype) === Element.prototype,
+            html.every(node => [node, node.cloneNode()].every(el => {
+                el.hidden = true;
+                return el instanceof HTMLElement && el instanceof Element && el.hasAttribute('hidden');
+            })),
+            foreign.every(el => el instanceof Element && !(el instanceof HTMLElement) && !('hidden' in el)),
+        ];
+    })()"#).unwrap();
+    assert_eq!(result, json!([true, true, true]));
+}
