@@ -4794,6 +4794,206 @@ fn intercept_fulfill_response(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn intercept_fulfill_result(
+    state: &Rc<RefCell<OpState>>,
+    network_guard: &mut FetchNetworkGuard,
+    request_id: &str,
+    url: &str,
+    method: &str,
+    resource_type_name: &str,
+    origin: &str,
+    mode: &str,
+    credentials: FetchCredentials,
+    internal_load: bool,
+    status: u16,
+    headers: HashMap<String, String>,
+    body: String,
+    body_base64: String,
+) -> String {
+    network_guard.event = None;
+    // Keep fulfilled responses visible to CDP just like transport
+    // responses, including exact binary bodies and bounded retention.
+    let encoded = !body_base64.is_empty();
+    let body_size = if encoded { body_base64.trim_end_matches('=').len() * 3 / 4 } else { body.len() };
+    record_js_network_completion(&**state, JsNetworkEvent {
+        request_id: request_id.to_string(), intercepted: true,
+        error_text: None,
+        url: url.to_string(), method: method.to_string(), status,
+        resource_type: resource_type_name.to_string(),
+        response_headers: headers.clone(), body_size,
+        timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_secs_f64(),
+    }, |_| CachedNetworkResponseBody::Encoded(StoredNetworkResponseBody {
+        body: if encoded { body_base64.clone() } else { body.clone() }, base64_encoded: encoded,
+    }));
+    let mut response = intercept_fulfill_response(
+        status,
+        headers,
+        &body,
+        &body_base64,
+        url,
+        origin,
+        mode,
+        credentials,
+        internal_load,
+    );
+    response["requestId"] = serde_json::json!(request_id);
+    response.to_string()
+}
+
+struct RedirectHopOverrides {
+    url: Option<String>,
+    method: Option<String>,
+    headers: Option<HashMap<String, String>>,
+    body: Option<Vec<u8>>,
+    intercepted: bool,
+}
+
+impl RedirectHopOverrides {
+    fn none(intercepted: bool) -> Self {
+        Self { url: None, method: None, headers: None, body: None, intercepted }
+    }
+}
+
+enum RedirectHopOutcome {
+    Proceed(RedirectHopOverrides),
+    Respond(String),
+}
+
+fn sanitize_intercepted_redirect_headers(
+    source: &url::Url,
+    overrides: &RedirectHopOverrides,
+    headers: &mut HashMap<String, String>,
+) {
+    // A URL-only rewrite must not carry inherited credentials to a new origin.
+    if overrides.headers.is_none() {
+        if let Some(url) = overrides.url.as_deref().and_then(|url| url::Url::parse(url).ok()) {
+            sanitize_redirect_headers(headers, source.origin() != url.origin(), false);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn intercept_redirect_hop(
+    state: &Rc<RefCell<OpState>>,
+    intercept_tx: Option<&tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
+    intercept_enabled: bool,
+    intercept_patterns: &[String],
+    page_id: &str,
+    request_id: &str,
+    next_url: &url::Url,
+    current_method: &str,
+    current_headers: &HashMap<String, String>,
+    resource_type_name: &str,
+    origin: &str,
+    mode: &str,
+    credentials: FetchCredentials,
+    internal_load: bool,
+    allow_private_network: bool,
+    network_guard: &mut FetchNetworkGuard,
+) -> RedirectHopOutcome {
+    let Some(tx) = intercept_tx else {
+        return RedirectHopOutcome::Proceed(RedirectHopOverrides::none(false));
+    };
+    if !should_intercept_url(intercept_enabled, intercept_patterns, next_url.as_str()) {
+        return RedirectHopOutcome::Proceed(RedirectHopOverrides::none(false));
+    }
+    let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
+    let intercepted = InterceptedRequest {
+        request_id: request_id.to_string(),
+        page_id: page_id.to_string(),
+        url: next_url.to_string(),
+        method: current_method.to_string(),
+        headers: current_headers.clone(),
+        resource_type: resource_type_name.to_string(),
+        resolver: resolve_tx,
+    };
+    if tx.send(intercepted).is_err() {
+        return RedirectHopOutcome::Proceed(RedirectHopOverrides::none(false));
+    }
+    if let Some(event) = network_guard.event.as_mut() {
+        event.intercepted = true;
+    }
+    match resolve_rx.await {
+        Ok(InterceptResolution::Fulfill { status, headers, body, body_base64 }) => {
+            let response = intercept_fulfill_result(
+                state,
+                network_guard,
+                request_id,
+                next_url.as_str(),
+                current_method,
+                resource_type_name,
+                origin,
+                mode,
+                credentials,
+                internal_load,
+                status,
+                headers,
+                body,
+                body_base64,
+            );
+            RedirectHopOutcome::Respond(response)
+        }
+        Ok(InterceptResolution::Fail { reason }) => {
+            // The live CDP interception consumer already reports this
+            // explicit failure. Do not emit a second terminal event.
+            network_guard.event = None;
+            let body = serde_json::json!({
+                "status": 0,
+                "body": "",
+                "url": next_url.as_str(),
+                "headers": {},
+                "blocked": true,
+                "error": reason,
+            })
+            .to_string();
+            RedirectHopOutcome::Respond(body)
+        }
+        Ok(InterceptResolution::Continue { url, method, headers, body }) => {
+            let url = if let Some(new_url) = url {
+                let parsed = match url::Url::parse(&new_url) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        let body = serde_json::json!({
+                            "status": 0,
+                            "body": "",
+                            "url": new_url,
+                            "blocked": true,
+                            "error": format!("Intercept rewrite to unparsable URL blocked: {}", err),
+                        })
+                        .to_string();
+                        return RedirectHopOutcome::Respond(body);
+                    }
+                };
+                if let Err(reason) = validate_fetch_url(&parsed, allow_private_network) {
+                    let body = serde_json::json!({
+                        "status": 0,
+                        "body": "",
+                        "url": new_url,
+                        "headers": {},
+                        "blocked": true,
+                        "error": format!("Intercept rewrite to forbidden URL blocked: {}", reason),
+                    })
+                    .to_string();
+                    return RedirectHopOutcome::Respond(body);
+                }
+                Some(new_url)
+            } else {
+                None
+            };
+            RedirectHopOutcome::Proceed(RedirectHopOverrides {
+                url,
+                method,
+                headers,
+                body,
+                intercepted: true,
+            })
+        }
+        Err(_) => RedirectHopOutcome::Proceed(RedirectHopOverrides::none(true)),
+    }
+}
+
 #[op2]
 #[string]
 async fn op_fetch_url(
@@ -4935,7 +5135,21 @@ async fn fetch_url_inner(
         url
     );
 
-    let (cookie_jar, in_flight, page_in_flight, intercept_tx, page_id, request_id, proxy_url, callbacks, http_client, document_url) = {
+    let (
+        cookie_jar,
+        in_flight,
+        page_in_flight,
+        intercept_tx,
+        raw_intercept_tx,
+        intercept_enabled,
+        intercept_url_patterns,
+        page_id,
+        request_id,
+        proxy_url,
+        callbacks,
+        http_client,
+        document_url,
+    ) = {
         let state_borrow = state.borrow();
         let gs = state_borrow.borrow::<SharedState>().clone();
         let mut gs = gs.borrow_mut();
@@ -4974,8 +5188,11 @@ async fn fetch_url_inner(
         // The CDP resolver map spans pages and navigations on a connection.
         static NEXT_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let request_id = format!("fetch-{}", NEXT_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        let itx = if should_intercept_url(gs.intercept_enabled, &gs.intercept_url_patterns, &url) {
-            gs.intercept_tx.clone()
+        let raw_intercept_tx = gs.intercept_tx.clone();
+        let intercept_enabled = gs.intercept_enabled;
+        let intercept_url_patterns = gs.intercept_url_patterns.clone();
+        let itx = if should_intercept_url(intercept_enabled, &intercept_url_patterns, &url) {
+            raw_intercept_tx.clone()
         } else {
             None
         };
@@ -4986,6 +5203,9 @@ async fn fetch_url_inner(
             in_flight,
             Arc::clone(&gs.page_in_flight),
             itx,
+            raw_intercept_tx,
+            intercept_enabled,
+            intercept_url_patterns,
             gs.intercept_page_id.clone(),
             request_id,
             proxy_url,
@@ -5046,7 +5266,7 @@ async fn fetch_url_inner(
         let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
         let intercepted = InterceptedRequest {
             request_id: request_id.clone(),
-            page_id,
+            page_id: page_id.clone(),
             url: url.clone(),
             method: method.clone(),
             headers: custom_headers.clone(),
@@ -5063,35 +5283,23 @@ async fn fetch_url_inner(
                     body: b,
                     body_base64: bb,
                 }) => {
-                    network_guard.event = None;
-                    // Keep fulfilled responses visible to CDP just like transport
-                    // responses, including exact binary bodies and bounded retention.
-                    let encoded = !bb.is_empty();
-                    let body_size = if encoded { bb.trim_end_matches('=').len() * 3 / 4 } else { b.len() };
-                    record_js_network_completion(&state, JsNetworkEvent {
-                        request_id: request_id.clone(), intercepted: true,
-                        error_text: None,
-                        url: url.clone(), method: method.clone(), status,
-                        resource_type: resource_type_name.to_string(),
-                        response_headers: h.clone(), body_size,
-                        timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default().as_secs_f64(),
-                    }, |_| CachedNetworkResponseBody::Encoded(StoredNetworkResponseBody {
-                        body: if encoded { bb.clone() } else { b.clone() }, base64_encoded: encoded,
-                    }));
-                    let mut response = intercept_fulfill_response(
-                        status,
-                        h,
-                        &b,
-                        &bb,
+                    let response = intercept_fulfill_result(
+                        &state,
+                        &mut network_guard,
+                        &request_id,
                         &url,
+                        &method,
+                        resource_type_name,
                         &origin,
                         &mode,
                         credentials,
                         internal_load,
+                        status,
+                        h,
+                        b,
+                        bb,
                     );
-                    response["requestId"] = serde_json::json!(request_id);
-                    return Ok(response.to_string());
+                    return Ok(response);
                 }
                 Ok(InterceptResolution::Fail { reason }) => {
                     // The live CDP interception consumer already reports this
@@ -5340,6 +5548,12 @@ async fn fetch_url_inner(
                 cancel,
                 network_guard,
                 resource_type,
+                raw_intercept_tx,
+                intercept_enabled,
+                intercept_url_patterns,
+                page_id,
+                request_id,
+                resource_type_name,
                 document_url.clone(),
             )
             .await;
@@ -5541,11 +5755,47 @@ async fn fetch_url_inner(
         let crosses_origin = base.origin() != next_url.origin();
         sanitize_redirect_headers(&mut current_headers, crosses_origin, downgraded_to_get);
 
+        let hop = intercept_redirect_hop(
+            &state,
+            raw_intercept_tx.as_ref(),
+            intercept_enabled,
+            &intercept_url_patterns,
+            &page_id,
+            &request_id,
+            &next_url,
+            current_method.as_str(),
+            &current_headers,
+            resource_type_name,
+            &origin,
+            &mode,
+            credentials,
+            internal_load,
+            allow_private_network,
+            &mut network_guard,
+        )
+        .await;
+        let overrides = match hop {
+            RedirectHopOutcome::Respond(body) => return Ok(body),
+            RedirectHopOutcome::Proceed(overrides) => overrides,
+        };
+        if overrides.intercepted {
+            was_intercepted = true;
+        }
+        sanitize_intercepted_redirect_headers(&base, &overrides, &mut current_headers);
+        current_url = overrides.url.unwrap_or_else(|| next_url.to_string());
+        if let Some(method) = overrides.method {
+            current_method = method.parse().unwrap_or(reqwest::Method::GET);
+        }
+        if let Some(headers) = overrides.headers {
+            current_headers = headers;
+        }
+        if let Some(body) = overrides.body {
+            current_body = body;
+        }
         if let Some(document) = document_url.as_ref() {
             script_redirect_site = script_fetch_site(document, &base, script_redirect_site);
         }
         redirected_from.push(base);
-        current_url = next_url.to_string();
     };
 
     let redirected = redirects_followed > 0;
@@ -5685,8 +5935,14 @@ async fn stealth_fetch_all(
     allow_private_network: bool,
     internal_load: bool,
     cancel: Option<Rc<CancelHandle>>,
-    network_guard: FetchNetworkGuard,
+    mut network_guard: FetchNetworkGuard,
     resource_type: ResourceType,
+    intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
+    intercept_enabled: bool,
+    intercept_url_patterns: Vec<String>,
+    page_id: String,
+    request_id: String,
+    resource_type_name: &str,
     document_url: Option<url::Url>,
 ) -> Result<String, deno_error::JsErrorBox> {
     let mut current_url = url.clone();
@@ -5825,11 +6081,45 @@ async fn stealth_fetch_all(
         // Do not forward credentials to a different origin (#967).
         let crosses_origin = parsed_current.origin() != next_url.origin();
         sanitize_redirect_headers(&mut current_headers, crosses_origin, downgraded_to_get);
+
+        let hop = intercept_redirect_hop(
+            &state,
+            intercept_tx.as_ref(),
+            intercept_enabled,
+            &intercept_url_patterns,
+            &page_id,
+            &request_id,
+            &next_url,
+            &current_method,
+            &current_headers,
+            resource_type_name,
+            &page_origin,
+            &mode,
+            credentials,
+            internal_load,
+            allow_private_network,
+            &mut network_guard,
+        )
+        .await;
+        let overrides = match hop {
+            RedirectHopOutcome::Respond(body) => return Ok(body),
+            RedirectHopOutcome::Proceed(overrides) => overrides,
+        };
+        sanitize_intercepted_redirect_headers(&parsed_current, &overrides, &mut current_headers);
+        current_url = overrides.url.unwrap_or_else(|| next_url.to_string());
+        if let Some(method) = overrides.method {
+            current_method = method;
+        }
+        if let Some(headers) = overrides.headers {
+            current_headers = headers;
+        }
+        if let Some(body) = overrides.body {
+            current_body = body;
+        }
         if let Some(document) = document_url.as_ref() {
             script_redirect_site = script_fetch_site(document, &parsed_current, script_redirect_site);
         }
         redirected_from.push(parsed_current);
-        current_url = next_url.to_string();
     };
 
     let status = response.status;
