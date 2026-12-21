@@ -1357,9 +1357,12 @@ impl ObscuraHttpClient {
     }
 
     /// One retry through the legacy-TLS transport after the primary transport
-    /// failed to send a bodyless GET/HEAD (issue #769). The URL is
-    /// re-validated first: the SSRF gate's rejections and transport failures
-    /// travel as the same error variant, and a fallback that skipped
+    /// failed to negotiate TLS with the server (issue #769): rustls cannot
+    /// handshake servers that only accept TLS 1.2 with CBC cipher suites.
+    /// Only a bodyless GET/HEAD over https whose send error is a handshake
+    /// failure qualifies; network-level failures are final and never retried.
+    /// The URL is re-validated first: the SSRF gate's rejections and transport
+    /// failures travel as the same error variant, and a fallback that skipped
     /// re-validation would reopen every private-address denial the primary
     /// path enforces. Returns the response, or `None` when the retry does not
     /// apply or also fails.
@@ -1371,6 +1374,9 @@ impl ObscuraHttpClient {
         headers: &HeaderMap,
     ) -> Option<reqwest::Response> {
         if !matches!(method, Method::GET | Method::HEAD) {
+            return None;
+        }
+        if url.scheme() != "https" {
             return None;
         }
         if let Err(error) = validate_url(url, self.allow_private_network) {
@@ -1936,7 +1942,7 @@ impl ObscuraHttpClient {
                 Ok(resp) => resp,
                 Err(error) => {
                     #[cfg(feature = "legacy-tls")]
-                    if body.is_none() {
+                    if body.is_none() && is_tls_handshake_failure(&error) {
                         if let Some(response) = self
                             .retry_once_via_legacy_tls(method.clone(), &current_url, &retry_headers)
                             .await
@@ -2088,6 +2094,32 @@ pub(crate) fn error_chain(error: &dyn std::error::Error) -> String {
         source = cause.source();
     }
     text
+}
+
+/// A send failure qualifies for the legacy-TLS retry only when the primary
+/// transport reached the server and the TLS negotiation itself broke: a
+/// handshake alert carries no `std::io::Error` in its source chain, while a
+/// network-level failure (refused, reset, unreachable, timed out) always
+/// does. Retrying a network-level failure through a second TLS stack would
+/// turn deliberate one-shot transport failures into double requests.
+#[cfg(feature = "legacy-tls")]
+fn is_tls_handshake_failure(error: &reqwest::Error) -> bool {
+    if !error.is_connect() {
+        return false;
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    let mut depth = 0;
+    while let Some(cause) = source {
+        if cause.downcast_ref::<std::io::Error>().is_some() {
+            return false;
+        }
+        source = cause.source();
+        depth += 1;
+        if depth > 8 {
+            return true;
+        }
+    }
+    true
 }
 
 // Keep a resolver's policy refusal typed through transport error wrappers.
