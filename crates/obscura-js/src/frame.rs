@@ -319,6 +319,14 @@ impl FrameRealm {
     /// the page. One script throwing does not stop the ones after it, matching
     /// how a browser treats separate classic scripts.
     ///
+    /// The parser's own scripts run first and a deferred external script runs
+    /// after all of them, each pass in document order. That is what the HTML
+    /// parser does: a `defer` script waits for the document to be parsed, so
+    /// running it in document order would execute it before the inline scripts
+    /// that define what it uses, and the frame's code would run against things
+    /// that were never defined. Both passes still finish before the document's
+    /// `DOMContentLoaded`.
+    ///
     /// Module scripts are skipped and reported: they need the frame's own module
     /// loader, which is not wired up yet.
     ///
@@ -337,40 +345,45 @@ impl FrameRealm {
         };
 
         let mut problems = Vec::new();
-        for (index, script) in scripts.iter().enumerate() {
-            if !script.is_classic() {
-                if script.type_attribute == "module" {
-                    problems.push(format!("frame module script {index} skipped: not supported"));
+        for deferred in [false, true] {
+            for (index, script) in scripts.iter().enumerate() {
+                if script.is_deferred_external() != deferred {
+                    continue;
                 }
-                continue;
-            }
-
-            let (name, source) = if script.src.is_empty() {
-                (format!("inline {index}"), script.text.clone())
-            } else {
-                let resolved = self.resolve(&script.src);
-                match load_external(&resolved) {
-                    Some(source) => (resolved, source),
-                    None => {
-                        problems.push(format!("frame script {resolved} could not be loaded"));
-                        continue;
+                if !script.is_classic() {
+                    if script.type_attribute == "module" {
+                        problems.push(format!("frame module script {index} skipped: not supported"));
                     }
+                    continue;
                 }
-            };
-            if source.trim().is_empty() {
-                continue;
-            }
-            let (previous, generation) = {
-                let mut state = state.borrow_mut();
-                (state.current_script.replace(script.node), state.document_generation)
-            };
-            let result = self.execute_script(parent, &source);
-            {
-                let mut state = state.borrow_mut();
-                if state.document_generation == generation { state.current_script = previous; }
-            }
-            if let Err(error) = result {
-                problems.push(format!("frame script {name} failed: {error}"));
+
+                let (name, source) = if script.src.is_empty() {
+                    (format!("inline {index}"), script.text.clone())
+                } else {
+                    let resolved = self.resolve(&script.src);
+                    match load_external(&resolved) {
+                        Some(source) => (resolved, source),
+                        None => {
+                            problems.push(format!("frame script {resolved} could not be loaded"));
+                            continue;
+                        }
+                    }
+                };
+                if source.trim().is_empty() {
+                    continue;
+                }
+                let (previous, generation) = {
+                    let mut state = state.borrow_mut();
+                    (state.current_script.replace(script.node), state.document_generation)
+                };
+                let result = self.execute_script(parent, &source);
+                {
+                    let mut state = state.borrow_mut();
+                    if state.document_generation == generation { state.current_script = previous; }
+                }
+                if let Err(error) = result {
+                    problems.push(format!("frame script {name} failed: {error}"));
+                }
             }
         }
         problems
@@ -423,6 +436,8 @@ impl FrameRealm {
                 src: node.get_attribute("src").unwrap_or("").to_string(),
                 type_attribute: node.get_attribute("type").unwrap_or("").to_lowercase(),
                 text,
+                defer: node.get_attribute("defer").is_some(),
+                async_script: node.get_attribute("async").is_some(),
             })
         }).collect())
     }
@@ -433,6 +448,8 @@ struct DocumentScript {
     src: String,
     type_attribute: String,
     text: String,
+    defer: bool,
+    async_script: bool,
 }
 
 impl DocumentScript {
@@ -444,6 +461,13 @@ impl DocumentScript {
                 self.type_attribute.as_str(),
                 "text/javascript" | "application/javascript" | "text/ecmascript"
             )
+    }
+
+    /// A classic external script the parser defers until the document is
+    /// parsed. `defer` means nothing on an inline script, so an inline script
+    /// stays with the parser's own scripts.
+    fn is_deferred_external(&self) -> bool {
+        self.is_classic() && self.defer && !self.async_script && !self.src.is_empty()
     }
 }
 
@@ -1122,6 +1146,57 @@ mod tests {
         assert_eq!(
             parent.evaluate("document.body.innerHTML").unwrap(),
             serde_json::json!("")
+        );
+    }
+
+    #[test]
+    fn async_takes_precedence_over_defer_for_classic_external_scripts() {
+        let script = DocumentScript {
+            node: obscura_dom::NodeId::new(0),
+            src: "script.js".into(),
+            type_attribute: String::new(),
+            text: String::new(),
+            defer: true,
+            async_script: true,
+        };
+        assert!(!script.is_deferred_external());
+    }
+
+    /// A deferred external script waits for the document to be parsed: it runs
+    /// after the inline scripts that define what it uses, and before the
+    /// document's `DOMContentLoaded` (issue #40, defect 7).
+    #[test]
+    fn frame_deferred_script_runs_after_the_parser_scripts() {
+        let mut parent = page("https://parent.example/", "<html><body></body></html>");
+        let frame = FrameRealm::new(
+            &mut parent,
+            1,
+            0,
+            "https://child.example/dir/page",
+            r#"<html><head><script defer src="deferred.js"></script></head><body>
+               <script>window.log = ['inline'];
+                       document.addEventListener('DOMContentLoaded', () => window.log.push('dcl'));</script>
+               </body></html>"#,
+        )
+        .expect("frame realm");
+
+        let requested = RefCell::new(Vec::new());
+        let problems = frame.run_document_scripts(&mut parent, |url| {
+            requested.borrow_mut().push(url.to_string());
+            Some("window.log.push('deferred');".into())
+        });
+        frame
+            .dispatch_load_events(&mut parent)
+            .expect("frame load events");
+
+        assert!(problems.is_empty(), "unexpected problems: {problems:?}");
+        assert_eq!(
+            requested.into_inner(),
+            vec!["https://child.example/dir/deferred.js".to_string()]
+        );
+        assert_eq!(
+            frame.evaluate(&mut parent, "window.log.join(',')").unwrap(),
+            serde_json::json!("inline,deferred,dcl")
         );
     }
 
