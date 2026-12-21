@@ -30,6 +30,30 @@ OBSCURA_ALLOW_PRIVATE_NETWORK=1 obscura fetch http://localhost:8080
 
 Per-process equivalent: `--allow-private-network` on any subcommand.
 
+### `OBSCURA_IGNORE_CERTIFICATE_ERRORS_SPKI_LIST`
+
+Comma-separated Base64-encoded SHA-256 SPKI fingerprints (RFC 7469 section 2.4),
+equivalent to Chrome's `--ignore-certificate-errors-spki-list`. If any
+certificate in the chain presented by the server matches an entry, certificate
+validation errors for that connection are ignored; every other host keeps
+normal validation. This applies to `fetch`, `serve`, `scrape`, `webdriver`,
+`mcp`, the `--stealth` transport, and scripted `fetch()`/`XMLHttpRequest`.
+
+Generate a certificate's fingerprint with:
+
+```bash
+openssl x509 -in cert.pem -pubkey -noout \
+  | openssl pkey -pubin -outform der \
+  | openssl dgst -sha256 -binary | openssl enc -base64
+```
+
+```bash
+OBSCURA_IGNORE_CERTIFICATE_ERRORS_SPKI_LIST="<base64-spki>" \
+  obscura fetch https://127.0.0.1:8443 --allow-private-network
+```
+
+Per-process equivalent: `--ignore-certificate-errors-spki-list <SPKI,...>`.
+
 ### `OBSCURA_NAV_TIMEOUT_MS`
 
 Hard ceiling on a single navigation. Default 30000 (30 seconds). Applies to `Page.navigate` and the CLI `fetch` command.

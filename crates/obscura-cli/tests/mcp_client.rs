@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+mod common;
+
 const OBSCURA: &str = env!("CARGO_BIN_EXE_obscura");
 
 #[test]
@@ -132,9 +134,16 @@ struct McpClient {
 
 impl McpClient {
     fn spawn() -> Self {
-        let mut child = Command::new(OBSCURA)
-            .args(["mcp"])
-            .env("OBSCURA_ALLOW_PRIVATE_NETWORK", "1")
+        Self::spawn_with(&[], &[("OBSCURA_ALLOW_PRIVATE_NETWORK", "1")])
+    }
+
+    fn spawn_with(args: &[&str], envs: &[(&str, &str)]) -> Self {
+        let mut command = Command::new(OBSCURA);
+        command.arg("mcp").args(args);
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -292,6 +301,7 @@ fn test_tools_list() {
         "browser_network_requests",
         "browser_console_messages",
         "browser_close",
+        "browser_add_spki_ignore",
     ] {
         assert!(names.contains(expected), "missing tool: {expected}");
     }
@@ -466,6 +476,107 @@ fn test_network_requests() {
         text.contains("127.0.0.1") || text.contains("No network"),
         "unexpected: {text}"
     );
+}
+
+#[test]
+fn mcp_server_ignores_certificate_errors_for_configured_spki_list() {
+    let fixture = common::spawn_https_fixture(
+        "<!doctype html><html><head><title>mcp-spki</title></head><body><p>mcp-spki-ok</p></body></html>",
+    );
+    let url = format!("https://127.0.0.1:{}/", fixture.port);
+    let mut client = McpClient::spawn_with(
+        &["--ignore-certificate-errors-spki-list", &fixture.leaf_spki],
+        &[("OBSCURA_ALLOW_PRIVATE_NETWORK", "1")],
+    );
+    let nav = client.tool("browser_navigate", serde_json::json!({"url": url}));
+    assert!(
+        nav["result"]["isError"].is_null(),
+        "navigation failed: {nav}"
+    );
+    let snapshot = client.tool("browser_snapshot", serde_json::json!({}));
+    assert!(
+        content_text(&snapshot).contains("mcp-spki-ok"),
+        "snapshot: {snapshot}"
+    );
+}
+
+#[test]
+fn mcp_add_spki_ignore_tool_updates_running_session() {
+    for stealth in [false, true] {
+        let fixture = common::spawn_https_fixture(
+            "<!doctype html><html><head><title>mcp-spki-late</title></head><body><p>mcp-spki-late-ok</p></body></html>",
+        );
+        let url = format!("https://127.0.0.1:{}/", fixture.port);
+        let mut client = if stealth {
+            McpClient::spawn_with(&["--stealth"], &[("OBSCURA_ALLOW_PRIVATE_NETWORK", "1")])
+        } else {
+            McpClient::spawn()
+        };
+
+        let invalid = client.tool(
+            "browser_add_spki_ignore",
+            serde_json::json!({"fingerprints": "not-base64!"}),
+        );
+        assert_eq!(invalid["result"]["isError"], true, "invalid fingerprint: {invalid}");
+
+        let empty = client.tool(
+            "browser_add_spki_ignore",
+            serde_json::json!({"fingerprints": " , , "}),
+        );
+        assert_eq!(empty["result"]["isError"], true, "empty fingerprint list: {empty}");
+
+        let failed = client.tool("browser_navigate", serde_json::json!({"url": url}));
+        assert_eq!(
+            failed["result"]["isError"], true,
+            "navigation must fail before allowlisting (stealth={stealth}): {failed}"
+        );
+
+        let added = client.tool(
+            "browser_add_spki_ignore",
+            serde_json::json!({"fingerprints": format!("{}, {}", fixture.leaf_spki, fixture.leaf_spki)}),
+        );
+        assert!(
+            added["result"]["isError"].is_null(),
+            "add spki tool failed: {added}"
+        );
+        assert!(
+            content_text(&added).contains("Added 1 SPKI fingerprint; 1 allowlisted"),
+            "unexpected add response: {added}"
+        );
+
+        let duplicate = client.tool(
+            "browser_add_spki_ignore",
+            serde_json::json!({"fingerprints": fixture.leaf_spki}),
+        );
+        assert!(
+            content_text(&duplicate).contains("Added 0 SPKI fingerprints; 1 allowlisted"),
+            "unexpected duplicate response: {duplicate}"
+        );
+
+        let nav = client.tool("browser_navigate", serde_json::json!({"url": url}));
+        assert!(
+            nav["result"]["isError"].is_null(),
+            "navigation after allowlisting failed (stealth={stealth}): {nav}"
+        );
+        let snapshot = client.tool("browser_snapshot", serde_json::json!({}));
+        assert!(
+            content_text(&snapshot).contains("mcp-spki-late-ok"),
+            "snapshot after allowlisting (stealth={stealth}): {snapshot}"
+        );
+
+        let fetched = client.tool(
+            "browser_evaluate",
+            serde_json::json!({"expression": "fetch(location.href).then((r) => r.text())"}),
+        );
+        assert!(
+            fetched["result"]["isError"].is_null(),
+            "scripted fetch after allowlisting failed (stealth={stealth}): {fetched}"
+        );
+        assert!(
+            content_text(&fetched).contains("mcp-spki-late-ok"),
+            "scripted fetch response (stealth={stealth}): {fetched}"
+        );
+    }
 }
 
 #[test]

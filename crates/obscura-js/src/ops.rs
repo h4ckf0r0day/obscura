@@ -4318,16 +4318,19 @@ fn op_console_msg(
 // a standalone module loader. Browser pages use their context-scoped client
 // below so sequential V8 runtimes never share an async network pool (#453).
 static FETCH_CLIENT_CACHE: std::sync::OnceLock<
-    std::sync::RwLock<std::collections::HashMap<String, reqwest::Client>>,
+    std::sync::RwLock<std::collections::HashMap<(String, String), reqwest::Client>>,
 > = std::sync::OnceLock::new();
 
 /// Shared HTTP client cache for any code in obscura-js that needs a
 /// reqwest::Client (op_fetch_url for JS-side fetch/XHR, the ES module
-/// loader for dynamic imports). Keyed by proxy URL ("" = direct).
+/// loader for dynamic imports). Keyed by proxy URL ("" = direct) and the
+/// SPKI allowlist environment variable.
 /// One client per distinct proxy, reused for every request, so the
 /// connection pool actually warms up.
 pub fn cached_request_client(proxy_url: Option<&str>) -> Result<reqwest::Client, String> {
-    let key = proxy_url.unwrap_or("").to_string();
+    let spki_list =
+        std::env::var(obscura_net::IGNORE_CERTIFICATE_ERRORS_SPKI_LIST_ENV).unwrap_or_default();
+    let key = (proxy_url.unwrap_or("").to_string(), spki_list);
     let cache =
         FETCH_CLIENT_CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
     if let Ok(read) = cache.read() {
@@ -4368,6 +4371,11 @@ fn build_request_client(proxy_url: Option<&str>) -> Result<reqwest::Client, Stri
         // a navigation. Keep connections warm longer.
         .pool_idle_timeout(std::time::Duration::from_secs(300))
         .tcp_keepalive(std::time::Duration::from_secs(60));
+    let spki_allow_list = obscura_net::SpkiAllowList::from_env_or_warn();
+    if !spki_allow_list.is_empty() {
+        builder = obscura_net::apply_spki_allow_list_to_reqwest_builder(builder, &spki_allow_list)
+            .map_err(|e| e.to_string())?;
+    }
     if let Some(proxy) = proxy_url {
         let p = obscura_net::reqwest_proxy(proxy).map_err(|e| e.to_string())?;
         builder = builder.proxy(p);
