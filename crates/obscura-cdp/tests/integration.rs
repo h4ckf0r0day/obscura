@@ -55,6 +55,7 @@ integration_tests!(
     input_key_event_escaping,
     input_mouse_event_parity,
     input_mouse_label_activation,
+    input_touch_dispatch_unsupported,
     js_fetch_emits_network_events,
     legacy_table_apis,
     lifecycle_replay,
