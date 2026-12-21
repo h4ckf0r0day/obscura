@@ -5025,7 +5025,8 @@ impl ObscuraJsRuntime {
                 else if (v === undefined) {{ t = 'undefined'; }}
                 else if (Array.isArray(v)) {{
                     st = 'array'; cn = 'Array';
-                    desc = 'Array(' + v.length + ')';
+                    try {{ if (Object.prototype.toString.call(v) === '[object HTMLCollection]') cn = 'HTMLCollection'; }} catch (_) {{}}
+                    desc = cn + '(' + v.length + ')';
                 }}
                 else if (t === 'object' && typeof v._nid === 'number') {{
                     st = 'node';
@@ -5046,7 +5047,10 @@ impl ObscuraJsRuntime {
                 }}
                 else if (t === 'object') {{
                     cn = (v.constructor && v.constructor.name) || 'Object';
-                    desc = cn;
+                    if ((cn === 'NodeList' || cn === 'DOMTokenList') &&
+                        (v.length | 0) === v.length) {{
+                        st = 'array'; desc = cn + '(' + v.length + ')';
+                    }} else {{ desc = cn; }}
                 }}
                 else {{ desc = String(v); }}
                 return JSON.stringify({{type:t,subtype:st,className:cn,description:desc}});
@@ -23140,6 +23144,43 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn test_evaluate_for_cdp_describes_dom_collections_as_arrays() {
+        let mut rt = setup_runtime(
+            "<html><body><a href=\"/f\">one</a><a href=\"/g\">two</a></body></html>",
+        );
+        let node_list = rt
+            .evaluate_for_cdp("document.querySelectorAll('a')", false, false)
+            .await
+            .unwrap();
+        assert_eq!(node_list.subtype.as_deref(), Some("array"));
+        assert_eq!(node_list.class_name, "NodeList");
+        assert_eq!(node_list.description, "NodeList(2)");
+        assert!(node_list.object_id.is_some());
+
+        let tokens = rt
+            .evaluate_for_cdp("document.body.classList", false, false)
+            .await
+            .unwrap();
+        assert_eq!(tokens.subtype.as_deref(), Some("array"));
+        assert_eq!(tokens.class_name, "DOMTokenList");
+
+        let collection = rt
+            .evaluate_for_cdp("document.children", false, false)
+            .await
+            .unwrap();
+        assert_eq!(collection.subtype.as_deref(), Some("array"));
+        assert_eq!(collection.class_name, "HTMLCollection");
+        assert_eq!(collection.description, "HTMLCollection(1)");
+
+        let array = rt
+            .evaluate_for_cdp("(() => { const a = []; Object.defineProperty(a, 'constructor', { get() { throw Error('poison'); } }); return a; })()", false, false)
+            .await
+            .unwrap();
+        assert_eq!(array.subtype.as_deref(), Some("array"));
+        assert_eq!(array.class_name, "Array");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn test_evaluate_for_cdp_awaits_resolved_promise() {
         let mut rt = setup_runtime("<html><body></body></html>");
         let result = rt
@@ -26510,6 +26551,210 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].request_id, request_id, "response must complete the intercepted request");
         assert_eq!(rt.get_network_response_body(&request_id).unwrap().body, "arrived");
+    }
+
+    async fn assert_fetch_redirect_hop_pauses_each_redirect_target(stealth: bool) {
+        let mut rt = redirect_chain_runtime(2);
+        #[cfg(feature = "stealth")]
+        if stealth {
+            rt.set_stealth_client(std::sync::Arc::new(obscura_net::StealthHttpClient::new(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+            )));
+        }
+        #[cfg(not(feature = "stealth"))]
+        assert!(!stealth);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.set_intercept_tx(tx);
+        rt.set_intercept_enabled(true);
+        let fetch = rt.call_function_on_for_cdp(
+            "async () => (await fetch('/hop/1')).text()", None, &[], true, true,
+        );
+        let resolve = async {
+            let mut paused = Vec::new();
+            for _ in 0..2 {
+                let request = rx.recv().await.expect("intercepted redirect hop");
+                paused.push((request.url, request.request_id));
+                request.resolver.send(crate::ops::InterceptResolution::Continue {
+                    url: None, method: None, headers: None, body: None,
+                }).unwrap();
+            }
+            paused
+        };
+        let (result, paused) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            async { tokio::join!(fetch, resolve) },
+        ).await.expect("redirect hops complete");
+        assert_eq!(result.unwrap().value.unwrap(), serde_json::json!("arrived"));
+        assert_eq!(paused.len(), 2);
+        assert!(paused[0].0.ends_with("/hop/1"), "first pause was {}", paused[0].0);
+        assert!(paused[1].0.ends_with("/hop/0"), "second pause was {}", paused[1].0);
+        assert_eq!(paused[0].1, paused[1].1, "redirect hops share one request id");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_hop_pauses_each_redirect_target() {
+        assert_fetch_redirect_hop_pauses_each_redirect_target(false).await;
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_hop_pauses_each_redirect_target_in_stealth() {
+        assert_fetch_redirect_hop_pauses_each_redirect_target(true).await;
+    }
+
+    async fn assert_fetch_redirect_hop_fail_blocks_the_redirect_target(stealth: bool) {
+        let (mut rt, wire_requests) = redirect_method_runtime(302);
+        #[cfg(feature = "stealth")]
+        if stealth {
+            rt.set_stealth_client(std::sync::Arc::new(obscura_net::StealthHttpClient::new(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+            )));
+        }
+        #[cfg(not(feature = "stealth"))]
+        assert!(!stealth);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.set_intercept_tx(tx);
+        rt.set_intercept_enabled(true);
+        let fetch = rt.call_function_on_for_cdp(
+            r#"async () => {
+                try {
+                    const text = await (await fetch("/start", { method: "POST", body: "payload" })).text();
+                    return { rejected: false, text };
+                } catch (error) {
+                    return { rejected: true, error: String(error) };
+                }
+            }"#, None, &[], true, true,
+        );
+        let resolve = async {
+            let first = rx.recv().await.expect("first intercepted request");
+            first.resolver.send(crate::ops::InterceptResolution::Continue {
+                url: None, method: None, headers: None, body: None,
+            }).unwrap();
+            let second = rx.recv().await.expect("intercepted redirect hop");
+            assert!(second.url.ends_with("/final"), "second pause was {}", second.url);
+            second.resolver.send(crate::ops::InterceptResolution::Fail {
+                reason: "blocked by test".into(),
+            }).unwrap();
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            async { tokio::join!(fetch, resolve) },
+        ).await.expect("redirect hop fails").0.unwrap();
+        assert_eq!(result.value.unwrap()["rejected"], serde_json::json!(true));
+        assert_eq!(wire_requests.lock().unwrap().len(), 1, "second request must not reach the server");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_hop_fail_blocks_the_redirect_target() {
+        assert_fetch_redirect_hop_fail_blocks_the_redirect_target(false).await;
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_hop_fail_blocks_the_redirect_target_in_stealth() {
+        assert_fetch_redirect_hop_fail_blocks_the_redirect_target(true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_hop_preserves_post_method_for_307() {
+        let (mut rt, _wire_requests) = redirect_method_runtime(307);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.set_intercept_tx(tx);
+        rt.set_intercept_enabled(true);
+        let fetch = rt.call_function_on_for_cdp(
+            r#"async () => (await fetch("/start", { method: "POST", body: "payload" })).text()"#,
+            None, &[], true, true,
+        );
+        let resolve = async {
+            let mut methods = Vec::new();
+            for _ in 0..2 {
+                let request = rx.recv().await.expect("intercepted redirect hop");
+                methods.push(request.method);
+                request.resolver.send(crate::ops::InterceptResolution::Continue {
+                    url: None, method: None, headers: None, body: None,
+                }).unwrap();
+            }
+            methods
+        };
+        let (result, methods) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            async { tokio::join!(fetch, resolve) },
+        ).await.expect("redirect hops complete");
+        assert_eq!(result.unwrap().value.unwrap(), serde_json::json!("ok"));
+        assert_eq!(methods, vec!["POST".to_string(), "POST".to_string()]);
+    }
+
+    async fn assert_fetch_redirect_rewrite_strips_inherited_authorization(stealth: bool) {
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_url = format!("http://{}/final", target.local_addr().unwrap());
+        let target_request = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured = target_request.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut stream, _) = target.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            let read = stream.read(&mut buffer).unwrap();
+            *captured.lock().unwrap() = String::from_utf8_lossy(&buffer[..read]).into_owned();
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+        });
+
+        let source = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let source_origin = format!("http://{}", source.local_addr().unwrap());
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut stream, _) = source.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            stream.read(&mut buffer).unwrap();
+            stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+
+        let mut rt = redirect_runtime_for_origin(&source_origin);
+        #[cfg(feature = "stealth")]
+        if stealth {
+            rt.set_stealth_client(std::sync::Arc::new(obscura_net::StealthHttpClient::new(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+            )));
+        }
+        #[cfg(not(feature = "stealth"))]
+        assert!(!stealth);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.set_intercept_tx(tx);
+        rt.set_intercept_enabled(true);
+        let fetch = rt.call_function_on_for_cdp(
+            "async () => { await fetch('/start', { mode: 'no-cors' }); return true; }",
+            None, &[], true, true,
+        );
+        let resolve = async {
+            let first = rx.recv().await.unwrap();
+            let mut headers = std::collections::HashMap::new();
+            headers.insert("Authorization".into(), "Bearer inherited-secret".into());
+            first.resolver.send(crate::ops::InterceptResolution::Continue {
+                url: None, method: None, headers: Some(headers), body: None,
+            }).unwrap();
+            let second = rx.recv().await.unwrap();
+            assert!(second.url.ends_with("/final"));
+            second.resolver.send(crate::ops::InterceptResolution::Continue {
+                url: Some(target_url), method: None, headers: None, body: None,
+            }).unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(
+            std::time::Duration::from_secs(5), async { tokio::join!(fetch, resolve) },
+        ).await.expect("rewritten redirect completes");
+        assert_eq!(result.unwrap().value.unwrap(), serde_json::json!(true));
+        let request = target_request.lock().unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("get /final "), "{request}");
+        assert!(!request.contains("\nauthorization:"), "credential leaked on rewrite: {request}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_rewrite_strips_inherited_authorization() {
+        assert_fetch_redirect_rewrite_strips_inherited_authorization(false).await;
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_rewrite_strips_inherited_authorization_in_stealth() {
+        assert_fetch_redirect_rewrite_strips_inherited_authorization(true).await;
     }
 
     async fn assert_script_fetch_xhr_destinations(fulfilled: bool, stealth: bool) {
@@ -31059,6 +31304,46 @@ mod tests {
             result,
             serde_json::json!("true,true,1,true,1,true,0,0,true"),
             "label association must follow the HTML labelable-element rules"
+        );
+    }
+
+    // Existing elements upgrade after the registry's defining window closes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_custom_element_constructor_may_define_another_element() {
+        let mut rt = setup_runtime("<html><body><x-outer></x-outer><x-inner></x-inner></body></html>");
+        rt.execute_script(
+            "custom-element-nested-define",
+            r#"
+            globalThis.__order = [];
+            globalThis.Inner = class Inner extends HTMLElement {
+              constructor() { super(); __order.push('inner'); }
+              connectedCallback() { __order.push('inner-connected'); }
+            };
+            globalThis.Outer = class Outer extends HTMLElement {
+              constructor() {
+                super();
+                __order.push('outer');
+                customElements.define('x-inner', globalThis.Inner);
+              }
+              connectedCallback() { __order.push('outer-connected'); }
+            };
+            customElements.define('x-outer', globalThis.Outer);
+        "#,
+        )
+        .unwrap();
+        rt.run_event_loop_bounded(10).await.unwrap();
+        assert_eq!(
+            rt.evaluate("__order").unwrap(),
+            serde_json::json!(["outer", "inner", "inner-connected", "outer-connected"])
+        );
+        assert_eq!(
+            rt.evaluate("customElements.get('x-inner') === globalThis.Inner")
+                .unwrap(),
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            rt.evaluate("document.querySelector('x-inner') instanceof globalThis.Inner").unwrap(),
+            serde_json::json!(true)
         );
     }
 }
