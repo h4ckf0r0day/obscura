@@ -1282,6 +1282,11 @@ impl ObscuraHttpClient {
         self.client.get_or_try_init(|| async {
             let proxy = self.proxy_url.as_deref().map(reqwest_proxy).transpose()?;
             let mut builder = Client::builder()
+                // The primary transport stays rustls even when the legacy-tls
+                // feature compiles the native-tls backend in: with both
+                // backends present reqwest would pick OpenSSL by default and
+                // change certificate-trust behaviour for every request.
+                .use_rustls_tls()
                 .redirect(Policy::none())
                 .timeout(self.timeout)
                 .danger_accept_invalid_certs(false)
