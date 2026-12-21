@@ -49,8 +49,9 @@ cargo build --release -p obscura-cli --bins --features render
 # binary at ./target/release/obscura
 ```
 
-- The first build compiles V8 from source: roughly 5 minutes and a few GB of
-  disk. Incremental builds are seconds.
+- On supported targets, the `v8` crate downloads a prebuilt library by default.
+  See [build requirements](docs/Build-from-source.md#requirements) for local
+  archives and source builds.
 - Iterating on one crate? Scope it: `cargo build -p obscura-cli`.
 - **Stealth** (`--features render,stealth`) retains rendering and adds the
   wreq/BoringSSL transport, browser-identity protections, and tracker blocklist.

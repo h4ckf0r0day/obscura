@@ -224,7 +224,9 @@ For the experimental Linux WebGL 1 source build, see
 matching graphics runtime; `--features native-webgl` on the CLI alone is not
 enough.
 
-Requires current stable Rust ([rustup.rs](https://rustup.rs)). First build takes ~5 min (V8 compiles from source, cached after).
+Requires current stable Rust ([rustup.rs](https://rustup.rs)). On supported
+targets, the first build downloads a [prebuilt V8 library](docs/Build-from-source.md#requirements)
+unless cached.
 The stealth build also compiles BoringSSL and generates bindings, so it needs
 CMake, Clang, and the libclang/LLVM development libraries. On Ubuntu/Debian:
 
