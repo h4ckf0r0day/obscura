@@ -14180,7 +14180,7 @@ globalThis.atob = globalThis.atob || ((s) => {
   // Same-document fragment navigation, reached from the Location setters and
   // `<a href="#x">` activation. Per the HTML spec it adds a history entry
   // (or replaces the current one), keeps the document, and queues a
-  // hashchange task when the fragment changed. No popstate fires here.
+  // hashchange task when the fragment changed.
   Object.defineProperty(globalThis, "__obscuraNavigateToFragment", {
     value: (url, replace) => {
       const prevUrl = __currentUrl();
@@ -14195,6 +14195,8 @@ globalThis.atob = globalThis.atob || ((s) => {
         forwardCleared = true;
       }
       applyVirtual(replace ? 'replace' : 'push');
+      // Hash routers read the new location synchronously from popstate.
+      globalThis.dispatchEvent(new PopStateEvent('popstate', {state: stack[idx].state}));
       setTimeout(() => {
         const ev = new HashChangeEvent('hashchange');
         ev.oldURL = prevUrl; ev.newURL = url;

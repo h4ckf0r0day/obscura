@@ -9442,6 +9442,29 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn fragment_navigation_dispatches_popstate_before_queued_hashchange() {
+        let mut rt = setup_runtime("<html><body><a id=tab href='#tab'>tab</a></body></html>");
+        rt.execute_script(
+            "fragment-event-order",
+            r#"
+            globalThis.__events = [];
+            addEventListener('popstate', e => __events.push([e.type, location.hash, e.state]));
+            addEventListener('hashchange', e => __events.push(e.type));
+            history.pushState({page: 1}, '', location.href);
+            document.getElementById('tab').click();
+            __events.push('after');
+            location.hash = 'tab';
+            "#,
+        )
+        .unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(
+            rt.evaluate("__events").unwrap(),
+            serde_json::json!([["popstate", "#tab", null], "after", "hashchange"])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn location_hash_navigates_to_a_fragment_in_the_same_document() {
         let mut rt = setup_runtime("<html><body><a id=tab href='#tab'>tab</a></body></html>");
         rt.execute_script(
