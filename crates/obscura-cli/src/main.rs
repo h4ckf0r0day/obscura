@@ -2377,7 +2377,11 @@ async fn run_parallel_scrape(
     } else {
         "obscura-worker"
     };
+    // On macOS current_exe() returns the symlink itself when obscura is run
+    // through one (e.g. ~/.local/bin/obscura -> the unpacked release), so the
+    // worker would be looked for next to the link. Resolve it first.
     let worker_path = std::env::current_exe()
+        .map(|p| p.canonicalize().unwrap_or(p))
         .ok()
         .and_then(|p| p.parent().map(|d| d.join(worker_name)))
         .unwrap_or_else(|| std::path::PathBuf::from(worker_name));
