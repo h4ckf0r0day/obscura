@@ -16,5 +16,9 @@ async fn bodyless_get_retries_via_legacy_tls_on_a_cbc_only_server() {
         .fetch(&Url::parse("https://cbc.badssl.com/").unwrap())
         .await
         .expect("the legacy TLS transport must reach a CBC-only server");
-    assert!(response.status().is_success(), "{}", response.status());
+    assert!(
+        (200..300).contains(&response.status),
+        "status {}",
+        response.status
+    );
 }
