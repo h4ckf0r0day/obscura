@@ -4,12 +4,9 @@
 //! A `Plugin` is array-like and index 0 is its first `MimeType`, so real pages
 //! read `navigator.plugins[i][0].type`. Every plugin was built with an empty
 //! mime-type list, so `plugin[0]` was `undefined` and the page threw
-//! "Cannot read properties of undefined (reading 'type')" (the chartbeat
-//! collector and the euronews bundle).
-//!
-//! The HTML standard keeps one pair of `MimeType` objects per window: every
-//! plugin indexes the same two objects `navigator.mimeTypes` exposes, and each
-//! one points back at the generic "PDF Viewer" plugin.
+//! "Cannot read properties of undefined (reading 'type')". Chromium returns
+//! a fresh MIME type on each plugin access, with a backlink to that plugin,
+//! while `navigator.mimeTypes` keeps stable entries.
 
 use obscura_dom::parse_html;
 use obscura_js::runtime::ObscuraJsRuntime;
@@ -34,7 +31,6 @@ async fn every_plugin_entry_exposes_its_mime_types() {
                 let collectorError = null;
                 let collectorFirst = null;
                 try {
-                    // The chartbeat read that threw on euronews.
                     collectorFirst = Array.prototype.map
                         .call(plugins, a => a.name + a.description + a.filename + a[0].type)[0];
                 } catch (error) {
@@ -100,8 +96,8 @@ async fn every_plugin_entry_exposes_its_mime_types() {
             ],
             "firstSuffixes": ["pdf", "pdf", "pdf", "pdf", "pdf"],
             "firstIsMimeType": [true, true, true, true, true],
-            "itemIsFirst": [true, true, true, true, true],
-            "namedItemIsSecond": [true, true, true, true, true],
+            "itemIsFirst": [false, false, false, false, false],
+            "namedItemIsSecond": [false, false, false, false, false],
             "collectorError": null,
             "collectorFirst": "PDF ViewerPortable Document Formatinternal-pdf-viewerapplication/pdf",
         }),
@@ -109,7 +105,7 @@ async fn every_plugin_entry_exposes_its_mime_types() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn mime_types_are_shared_with_the_plugins_and_point_at_the_pdf_viewer() {
+async fn mime_types_have_chromium_object_identity_and_plugin_backlinks() {
     let mut rt = setup();
     let result = rt
         .evaluate(
@@ -120,10 +116,15 @@ async fn mime_types_are_shared_with_the_plugins_and_point_at_the_pdf_viewer() {
                     samePlugins: navigator.plugins === plugins,
                     sameMimeTypes: navigator.mimeTypes === mimeTypes,
                     mimeTypes: Array.prototype.map.call(mimeTypes, mimeType => mimeType.type),
-                    sharedWithEveryPlugin: Array.prototype.map.call(
+                    freshPluginEntries: Array.prototype.map.call(
                         plugins,
-                        plugin => plugin[0] === mimeTypes[0] && plugin[1] === mimeTypes[1],
+                        plugin => plugin[0] !== plugin[0] && plugin[0] !== mimeTypes[0],
                     ),
+                    pluginBacklinks: Array.prototype.map.call(
+                        plugins,
+                        plugin => plugin[0].enabledPlugin === plugin && plugin[1].enabledPlugin === plugin,
+                    ),
+                    stableMimeEntries: mimeTypes[0] === mimeTypes[0] && mimeTypes[1] === mimeTypes[1],
                     enabledPluginIsFirstPlugin: Array.prototype.map.call(
                         mimeTypes,
                         mimeType => mimeType.enabledPlugin === plugins[0],
@@ -144,7 +145,9 @@ async fn mime_types_are_shared_with_the_plugins_and_point_at_the_pdf_viewer() {
             "samePlugins": true,
             "sameMimeTypes": true,
             "mimeTypes": ["application/pdf", "text/pdf"],
-            "sharedWithEveryPlugin": [true, true, true, true, true],
+            "freshPluginEntries": [true, true, true, true, true],
+            "pluginBacklinks": [true, true, true, true, true],
+            "stableMimeEntries": true,
             "enabledPluginIsFirstPlugin": [true, true],
             "enabledPluginNames": ["PDF Viewer", "PDF Viewer"],
             "namedItem": true,

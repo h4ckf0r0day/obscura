@@ -8634,7 +8634,13 @@ function Plugin(name, filename, description, mimeTypes) {
   this.filename = filename;
   this.description = description;
   var mt = mimeTypes || [];
-  for (var _i = 0; _i < mt.length; _i++) this[_i] = mt[_i];
+  for (let _i = 0; _i < mt.length; _i++) {
+    Object.defineProperty(this, _i, {
+      configurable: true,
+      enumerable: true,
+      get: () => new MimeType(mt[_i].type, mt[_i].description, mt[_i].suffixes, this),
+    });
+  }
   this.length = mt.length;
 }
 Plugin.prototype.item = function(i) { return this[i] || null; };
@@ -8875,8 +8881,8 @@ globalThis.navigator = {
   // Cache plugins/mimeTypes so navigator.plugins === navigator.plugins.
   // A Plugin is array-like and index 0 is its first MimeType, so pages read
   // navigator.plugins[i][0].type; an empty list made that undefined. Every
-  // plugin indexes the same two mime type objects navigator.mimeTypes exposes,
-  // and each one points back at the generic "PDF Viewer" plugin.
+  // plugin exposes its own MIME types, while navigator.mimeTypes keeps stable
+  // entries pointing back at the generic PDF Viewer plugin.
   var _pdfMimeTypes = [
     new MimeType("application/pdf", "Portable Document Format", "pdf", null),
     new MimeType("text/pdf", "Portable Document Format", "pdf", null),
