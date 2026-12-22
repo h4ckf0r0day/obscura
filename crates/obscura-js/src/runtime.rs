@@ -30148,6 +30148,38 @@ mod tests {
         );
     }
 
+    /// A cross-origin <base href> changes how the client URL resolves, not the
+    /// origin it is compared with.
+    #[tokio::test(flavor = "current_thread")]
+    async fn service_worker_get_registration_checks_document_origin_not_base() {
+        let mut rt = setup_runtime(r#"<base href="https://other.example/"><div></div>"#);
+        let result = rt
+            .evaluate_for_cdp(
+                r#"(async () => {
+                    const outcome = async (...args) => {
+                        try { return ['ok', String(await navigator.serviceWorker.getRegistration(...args))]; }
+                        catch (e) { return ['err', e.name]; }
+                    };
+                    return [
+                        await outcome(),
+                        await outcome('/scope/'),
+                        await outcome(location.href),
+                    ];
+                })()"#,
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(!result.thrown);
+        assert_eq!(
+            result.value.unwrap(),
+            serde_json::json!([
+                ["err", "SecurityError"], ["err", "SecurityError"], ["ok", "undefined"]
+            ])
+        );
+    }
+
     #[test]
     fn text_codec_streams_expose_browser_shape() {
         let mut rt = setup_runtime("<div></div>");

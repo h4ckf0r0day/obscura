@@ -3700,17 +3700,15 @@ function _documentBase() {
 // ServiceWorkerContainer.getRegistration(clientURL). No service worker is ever
 // registered, so a valid same-origin lookup resolves undefined. Like Chrome, an
 // unparsable URL rejects with TypeError and a cross-origin one with SecurityError.
+// <base href> only resolves the URL; the origin check uses the document origin.
 function _swGetRegistration(clientURL) {
-  const base = _documentBase() || 'about:blank';
   let target;
   try {
-    target = new URL(clientURL === undefined ? '' : `${clientURL}`, base);
+    target = new URL(clientURL === undefined ? '' : `${clientURL}`, _documentBase() || 'about:blank');
   } catch (e) {
     return Promise.reject(new TypeError("Failed to execute 'getRegistration' on 'ServiceWorkerContainer': The URL provided is invalid."));
   }
-  let origin = 'null';
-  try { origin = new URL(base).origin; } catch (e) {}
-  if (target.origin !== origin) {
+  if (target.origin !== _realmOrigin()) {
     return Promise.reject(new DOMException("Failed to execute 'getRegistration' on 'ServiceWorkerContainer': The origin of the provided documentURL does not match the current origin.", 'SecurityError'));
   }
   return Promise.resolve(undefined);
