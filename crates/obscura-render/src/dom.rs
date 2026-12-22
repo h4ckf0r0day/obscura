@@ -4669,7 +4669,10 @@ impl NonGeometricStyleCache {
     pub fn supports(property: &str) -> bool {
         matches!(property, "display" | "float" | "clear" | "position" | "z-index"
             | "visibility" | "pointer-events" | "opacity" | "background-color"
-            | "background-origin" | "background-clip" | "color")
+            | "background-origin" | "background-clip" | "color"
+            | "animation-name" | "animation-duration" | "animation-delay"
+            | "animation-iteration-count" | "animation-direction"
+            | "animation-fill-mode" | "animation-play-state")
     }
 
     pub fn new(
@@ -4709,6 +4712,15 @@ impl NonGeometricStyleCache {
         self.resolve_style(tree, id, property).map(crate::paint::non_geometric_computed_style)
     }
 
+    /// The running CSS animation of `id`, as `PreparedRender::active_animation`
+    /// reports it, from the cascade alone.
+    pub fn resolve_active_animation(
+        &mut self, tree: &DomTree, id: NodeId,
+    ) -> Option<Option<(String, crate::AnimationTiming)>> {
+        self.resolve_style_with(tree, id, "animation-name", true)
+            .map(|style| style.active_animation.clone())
+    }
+
     /// The `display` and `visibility` entries `resolve` would report, without
     /// building the rest of the snapshot.
     pub fn resolve_display_and_visibility(
@@ -4736,6 +4748,16 @@ impl NonGeometricStyleCache {
     fn resolve_style(
         &mut self, tree: &DomTree, id: NodeId, property: &str,
     ) -> Option<&crate::LayoutStyle> {
+        self.resolve_style_with(tree, id, property, false)
+    }
+
+    /// `animation_names_only` serves callers that read only which animation
+    /// runs (name and timing), which does not depend on sampled keyframe
+    /// values. Such paths need not bail on live animation effects, but their
+    /// sampled styles must not be retained as ancestors for later queries.
+    fn resolve_style_with(
+        &mut self, tree: &DomTree, id: NodeId, property: &str, animation_names_only: bool,
+    ) -> Option<&crate::LayoutStyle> {
         if !Self::supports(property) || !tree.is_connected(id) {
             return None;
         }
@@ -4753,6 +4775,12 @@ impl NonGeometricStyleCache {
         let common = self.path.iter().zip(&path).take_while(|(old, new)| old == new).count();
         for previous in self.path.drain(common..) {
             self.custom_properties.remove(&previous);
+            // Animation scans walk whole subtrees in document order; keeping
+            // only the current ancestor path bounds them by depth, not size.
+            if animation_names_only {
+                self.styles.remove(&previous);
+                self.ancestors.remove(&previous);
+            }
         }
         self.path.extend_from_slice(&path[common..]);
         let mut matcher = tree.matcher();
@@ -4767,6 +4795,7 @@ impl NonGeometricStyleCache {
         let mut ancestor_display_none = false;
         let mut parent_is_item_container = false;
         let mut root = true;
+        let mut sampled = false;
         for &node in &path {
             if let Some(&(padding, scheme, hidden, item_container)) = self.ancestors.get(&node)
                 .filter(|_| self.custom_properties.contains_key(&node))
@@ -4808,9 +4837,11 @@ impl NonGeometricStyleCache {
             // Display inheritance and live effects retain the complete normalization
             // path. A query cannot become active without a query container on this
             // ancestor path, including named normal/style containers.
-            if style.display_inherit || style.animation_name.as_deref().is_some_and(|name| {
+            let live_effect = style.animation_name.as_deref().is_some_and(|name| {
                 self.sheet.animation_affects_non_geometric_style(name)
-            })
+            });
+            sampled |= live_effect;
+            if style.display_inherit || (live_effect && !animation_names_only)
                 || (self.has_container_queries
                     && (style.container_type != crate::ContainerType::Normal
                         || !style.container_names.is_empty()))
@@ -4839,7 +4870,9 @@ impl NonGeometricStyleCache {
                 parent_is_item_container = style.display == crate::Display::Grid
                     || (style.display == crate::Display::Flex && !style.internal_flex_container);
             }
-            self.ancestors.insert(node, (cell_padding, dark, ancestor_display_none, parent_is_item_container));
+            if !sampled {
+                self.ancestors.insert(node, (cell_padding, dark, ancestor_display_none, parent_is_item_container));
+            }
         }
         self.styles.get(&id)
     }

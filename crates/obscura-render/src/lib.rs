@@ -1494,6 +1494,11 @@ pub struct LayoutStyle {
     pub(crate) animation_effect_impact: AnimationEffectImpact,
     /// Local time used for this element's sampled animation instance.
     pub animation_local_time_ms: f32,
+    /// The first CSS animation as a browser would run it: its name resolved
+    /// to existing `@keyframes` on a rendered element, with the timing that
+    /// won the cascade including `!important`. `None` when no animation runs,
+    /// so nothing should fire animation events.
+    pub active_animation: Option<(String, AnimationTiming)>,
     /// `vertical-align` for a table cell's content. Cells effectively default
     /// to `middle` in browsers (the HTML UA sheet sets it on row groups and
     /// cells inherit it); obscura applies it as main-axis alignment of the

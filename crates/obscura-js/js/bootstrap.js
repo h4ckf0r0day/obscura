@@ -151,6 +151,9 @@ globalThis.dispatchEvent = function(event) {
 
 let _domMutationEpoch = 0;
 let _treeMutationEpoch = 0;
+// Number of live CSS animation event listeners. `_dom` reads it on every
+// mutation, before the animation clock further down is defined.
+let _cssAnimationListenerCount = 0;
 let _activeFontDemandSet = null;
 let _fontFaceIdentitySheets = null;
 const _DOM_MUTATION_COMMANDS = new Set([
@@ -184,6 +187,7 @@ const _dom = (cmd, a1, a2) => {
   }
   if (_DOM_MUTATION_COMMANDS.has(cmd)) {
     _domMutationEpoch++;
+    if (_cssAnimationListenerCount !== 0) _cssAnimationMutated(cmd, a1, a2);
     if (_activeFontDemandSet?._hasUnloadedFaces && !_activeFontDemandSet._demandDirty)
       _activeFontDemandSet._scheduleDemand();
     // Resize observation is tied to rendering-invalidating DOM work. The
@@ -2106,6 +2110,179 @@ function _shallowCloneNode(node) {
 const _eventTargetListeners = new WeakMap();
 const _eventTargetListenerChanged = new WeakMap();
 const _eventComposedPaths = new WeakMap();
+
+// CSS animation events. Styles are resolved lazily, so nothing starts CSS
+// animations on its own; pages that wait for `animationend` before revealing
+// content would wait forever. While any animation event listener exists, DOM
+// mutations record the subtrees they touched, and one task per batch asks the
+// cascade which elements there run an animation, diffs that against the
+// running set, and dispatches animationstart / animationiteration /
+// animationend / animationcancel on the animation's timing. Pages without such
+// listeners never scan. Only the first animation of a list is modeled, as in
+// the cascade, and style changes reached only through sibling or `:has()`
+// selectors are not noticed.
+const _CSS_ANIMATION_EVENT_TYPES = new Set(["animationstart", "animationiteration", "animationend", "animationcancel"]);
+// Listening targets are held weakly: a removed element whose listener is never
+// removed must stay collectable. Dead references are pruned on the next scan.
+const _cssAnimationRootCounts = new WeakMap();  // listening target -> listener count
+const _cssAnimationRoots = new Set();           // WeakRef of each listening target
+const _cssAnimationRootRefs = new WeakMap();    // listening target -> its WeakRef
+let _cssAnimationIterationListeners = 0;
+let _cssAnimationScanQueued = false;
+const _cssAnimationRuns = new Map();      // nid -> running animation record
+let _cssAnimationDirty = new Set();       // nids whose subtree styles may have changed
+let _cssAnimationDirtyAll = false;
+let _cssAnimationRemoved = false;
+
+function _cssAnimationListenerAdded(target, type) {
+  _cssAnimationListenerCount++;
+  if (type === "animationiteration") _cssAnimationIterationListeners++;
+  const count = _cssAnimationRootCounts.get(target) || 0;
+  _cssAnimationRootCounts.set(target, count + 1);
+  if (count === 0) {
+    const ref = new WeakRef(target);
+    _cssAnimationRootRefs.set(target, ref);
+    _cssAnimationRoots.add(ref);
+    // Animations already running under a new listener are reported too.
+    const doc = globalThis.document;
+    const root = target === globalThis || target === doc ? doc?.documentElement : target;
+    if (root?._nid != null) _cssAnimationDirty.add(root._nid);
+    _cssAnimationQueueScan();
+  }
+}
+// Which subtrees a DOM command can restyle. Insertions name the inserted node,
+// attribute and markup changes their target; removals only end animations.
+function _cssAnimationMutated(cmd, a1, a2) {
+  switch (cmd) {
+    case "append_child": _cssAnimationDirty.add(a2); break;
+    case "insert_before": case "set_attribute": case "remove_attribute":
+    case "set_attribute_ns": case "remove_attribute_ns": case "set_inner_html":
+    case "set_inner_html_context": case "set_fragment_html_executable":
+      _cssAnimationDirty.add(a1); break;
+    case "remove_child": case "set_text_content": _cssAnimationRemoved = true; break;
+    default: _cssAnimationDirtyAll = true;
+  }
+  _cssAnimationQueueScan();
+}
+function _cssAnimationListenerRemoved(target, type) {
+  _cssAnimationListenerCount--;
+  if (type === "animationiteration") _cssAnimationIterationListeners--;
+  const count = (_cssAnimationRootCounts.get(target) || 1) - 1;
+  if (count) _cssAnimationRootCounts.set(target, count);
+  else {
+    _cssAnimationRootCounts.delete(target);
+    _cssAnimationRoots.delete(_cssAnimationRootRefs.get(target));
+    _cssAnimationRootRefs.delete(target);
+  }
+  if (_cssAnimationListenerCount === 0) {
+    for (const run of _cssAnimationRuns.values()) if (run.timer !== undefined) _cancelScheduled(run.timer);
+    _cssAnimationRuns.clear();
+    _cssAnimationDirty.clear();
+  }
+}
+// Browsers recalculate style, and so start or cancel CSS animations, once per
+// rendering opportunity rather than per task. Scanning at most once per frame
+// interval matches that: a class toggled on and off within one frame starts
+// nothing, and mutation-heavy tasks share one cascade rebuild.
+const _CSS_ANIMATION_FRAME_MS = 16;
+let _cssAnimationLastScan = -Infinity;
+function _cssAnimationQueueScan() {
+  if (_cssAnimationScanQueued || typeof __obscuraCore.ops.op_css_animation_scan !== "function") return;
+  _cssAnimationScanQueued = true;
+  const wait = Math.max(0, _cssAnimationLastScan + _CSS_ANIMATION_FRAME_MS - performance.now());
+  if (_scheduleAfter(wait, _cssAnimationScan) === undefined) _cssAnimationScanQueued = false;
+}
+function _cssAnimationScan() {
+  _cssAnimationScanQueued = false;
+  _cssAnimationLastScan = performance.now();
+  const dirtyNids = _cssAnimationDirty, dirtyAll = _cssAnimationDirtyAll, removed = _cssAnimationRemoved;
+  _cssAnimationDirty = new Set();
+  _cssAnimationDirtyAll = _cssAnimationRemoved = false;
+  const doc = globalThis.document;
+  if (!doc || _cssAnimationListenerCount === 0) return;
+  const now = performance.now();
+  if (removed || dirtyAll) {
+    for (const [nid, run] of _cssAnimationRuns) if (!run.element.isConnected) _cssAnimationEnd(nid, run, now);
+  }
+  // Events bubble, so a listener sees animations of its whole subtree. A
+  // document or window listener covers the document element's tree.
+  const listening = [];
+  for (const ref of _cssAnimationRoots) {
+    const target = ref.deref();
+    if (target === undefined) { _cssAnimationRoots.delete(ref); continue; }
+    const root = target === globalThis || target === doc ? doc.documentElement : target;
+    if (root && root._nid != null && root.isConnected && !listening.includes(root)) listening.push(root);
+  }
+  // Scan each mutated subtree where it overlaps a listened subtree.
+  const dirty = dirtyAll ? [doc.documentElement] : [...dirtyNids].map(nid => _wrap(Number(nid))).filter(n => n && n.isConnected && n.nodeType === 1);
+  const scan = [];
+  for (const node of dirty) {
+    for (const root of listening) {
+      const part = root.contains(node) ? node : node.contains(root) ? root : null;
+      if (part && !scan.includes(part)) scan.push(part);
+    }
+  }
+  const roots = scan.filter(n => !scan.some(other => other !== n && other.contains(n)));
+  if (roots.length === 0) return;
+  let rows;
+  try { rows = JSON.parse(__obscuraCore.ops.op_css_animation_scan(JSON.stringify(roots.map(n => n._nid | 0)), _realmFrameId) || "[]"); }
+  catch (_) { return; }
+  const seen = new Map();
+  for (const row of rows) seen.set(row[0], row);
+  for (const [nid, run] of _cssAnimationRuns) {
+    const row = seen.get(nid);
+    if (row ? row[1] === run.name && row[5] === run.paused : !roots.some(r => r.contains(run.element))) continue;
+    _cssAnimationEnd(nid, run, now);
+  }
+  for (const [nid, row] of seen) if (!_cssAnimationRuns.has(nid)) _cssAnimationBegin(nid, row, now);
+}
+function _cssAnimationBegin(nid, [, name, duration, delay, iterations, paused], now) {
+  const run = { name, paused, delay, element: _wrap(nid), start: now, timer: undefined, started: false, ended: false };
+  _cssAnimationRuns.set(nid, run);
+  if (paused || !run.element) return;
+  const active = iterations < 0 ? Infinity : duration * iterations;
+  const at = local => Math.max(0, run.start + delay + local - performance.now());
+  const schedule = (local, fn) => { run.timer = _scheduleAfter(at(local), () => { run.timer = undefined; fn(); }); };
+  const finish = () => {
+    run.ended = true;
+    _cssAnimationDispatch(run.element, "animationend", name, active / 1000);
+  };
+  // Iteration boundaries are scheduled one at a time, and only while someone
+  // listens for them, so an infinite animation does not keep a timer alive.
+  const boundary = iteration => {
+    const local = duration * iteration;
+    if (local >= active) { schedule(active, finish); return; }
+    if (_cssAnimationIterationListeners === 0) {
+      if (active !== Infinity) schedule(active, finish);
+      return;
+    }
+    schedule(local, () => {
+      _cssAnimationDispatch(run.element, "animationiteration", name, local / 1000);
+      boundary(iteration + 1);
+    });
+  };
+  schedule(Math.max(0, -delay), () => {
+    run.started = true;
+    _cssAnimationDispatch(run.element, "animationstart", name, Math.max(0, -delay) / 1000);
+    if (duration <= 0) {
+      if (active !== Infinity) finish();
+      return;
+    }
+    boundary(Math.floor(Math.max(0, -delay) / duration) + 1);
+  });
+}
+function _cssAnimationEnd(nid, run, now) {
+  if (run.timer !== undefined) _cancelScheduled(run.timer);
+  _cssAnimationRuns.delete(nid);
+  if (run.started && !run.ended) {
+    _cssAnimationDispatch(run.element, "animationcancel", run.name, Math.max(0, now - run.start - run.delay) / 1000);
+  }
+}
+function _cssAnimationDispatch(target, type, animationName, elapsedTime) {
+  const event = new _BrowserAnimationEvent(type, { bubbles: true, animationName, elapsedTime });
+  _eventSetAdd(__obscuraCore.ops.__obscura_eventTrust, event);
+  _dispatchDomEvent(target, event);
+}
 function _demoteAuthorEvent(event) {
   if (event && (event._dispatching || _eventSetHas(__obscuraCore.ops.__obscura_activeEvents, event))) {
     throw new DOMException("The event is already being dispatched.", "InvalidStateError");
@@ -2143,6 +2320,7 @@ function _eventTargetAdd(target, type, callback, options) {
     abortHandler: null,
   };
   listeners.push(entry);
+  if (_CSS_ANIMATION_EVENT_TYPES.has(type)) _cssAnimationListenerAdded(target, type);
   _eventTargetListenerChanged.get(target)?.();
   if (signal && typeof signal.addEventListener === "function") {
     entry.abortHandler = () => _eventTargetRemove(target, type, callback, capture);
@@ -2160,6 +2338,7 @@ function _eventTargetRemove(target, type, callback, options) {
     const entry = listeners[i];
     if (entry.callback !== callback || entry.capture !== capture) continue;
     listeners.splice(i, 1);
+    if (_CSS_ANIMATION_EVENT_TYPES.has(type)) _cssAnimationListenerRemoved(target, type);
     if (entry.signal && entry.abortHandler && typeof entry.signal.removeEventListener === "function") {
       entry.signal.removeEventListener("abort", entry.abortHandler);
     }
@@ -8469,7 +8648,13 @@ function _eventHandlerSet(name, kind, value) {
   if (kind === 'element' && name === 'onload' && _isWindowReflectingBodyElement(this)) {
     return _eventHandlerSet.call(globalThis, name, 'window', value);
   }
-  return values[name] = value !== null && (typeof value === 'object' || typeof value === 'function') ? value : null;
+  const next = value !== null && (typeof value === 'object' || typeof value === 'function') ? value : null;
+  const type = name.slice(2);
+  if (_CSS_ANIMATION_EVENT_TYPES.has(type) && (values[name] != null) !== (next != null)) {
+    if (next != null) _cssAnimationListenerAdded(this, type);
+    else _cssAnimationListenerRemoved(this, type);
+  }
+  return values[name] = next;
 }
 function _eventHandlerAttributeChanged(element, name) {
   if (!name.startsWith('on')) return;
@@ -12613,7 +12798,21 @@ globalThis.PointerEvent = class extends MouseEvent {
     this.isPrimary=!!o.isPrimary;
   }
 };
-globalThis.AnimationEvent = class extends Event {};
+globalThis.AnimationEvent = class AnimationEvent extends Event {
+  constructor(type, init = {}) {
+    super(type, init);
+    const o = init == null ? {} : init;
+    this._animationName = o.animationName === undefined ? "" : String(o.animationName);
+    this._elapsedTime = Number(o.elapsedTime) || 0;
+    this._pseudoElement = o.pseudoElement === undefined ? "" : String(o.pseudoElement);
+  }
+  get animationName() { return this._animationName; }
+  get elapsedTime() { return this._elapsedTime; }
+  get pseudoElement() { return this._pseudoElement; }
+};
+// The animation clock dispatches through the original constructor even when
+// a page replaces the global.
+const _BrowserAnimationEvent = globalThis.AnimationEvent;
 globalThis.TransitionEvent = class extends Event {};
 globalThis.UIEvent = class extends Event {
   constructor(t,o={}) { super(t,o);this.view=o.view||null;this.detail=o.detail||0; }

@@ -73,6 +73,9 @@
   "animation-fill-forwards": [
     {"name": "finite forwards animation exposes final hidden state", "color": "#18723a", "x": 0, "y": 0, "width": 360, "height": 180}
   ],
+  "animationend-reveal": [
+    {"name": "delegated animationend listener reveals the view", "color": "#18723a", "x": 0, "y": 0, "width": 360, "height": 180}
+  ],
   "block-auto-margins": [
     {"name": "two auto margins center a fixed-width block", "color": "#087f5b", "x": 300, "y": 20, "width": 300, "height": 40},
     {"name": "two auto margins center a max-width block", "color": "#1971c2", "x": 200, "y": 100, "width": 500, "height": 40},

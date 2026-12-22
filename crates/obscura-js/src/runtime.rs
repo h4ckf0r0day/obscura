@@ -17323,6 +17323,84 @@ mod tests {
         assert!(later >= initial + 8.0, "initial={initial}, later={later}");
     }
 
+    /// Pages that reveal content on `animationend` (Microsoft Entra's sign-in
+    /// pagination waits for it) must see CSS animations start, bubble to a
+    /// listening ancestor, end, and cancel; elements whose `@keyframes` do not
+    /// exist or that are not rendered must fire nothing.
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn css_animation_events_fire_on_animation_timing() {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html(
+            r#"<html><head><style>
+                @keyframes fade { from { opacity:0 } to { opacity:1 } }
+                .fade { animation: fade 60ms }
+                .twice { animation: fade 40ms 2 }
+                .long { animation: fade 5s }
+                .missing { animation: nosuchframes 20ms }
+                .hidden { display:none; animation: fade 20ms }
+            </style></head><body>
+              <div id="box"><div id="child"></div></div>
+              <div id="iter"></div><div id="cancel"></div><div id="missing"></div><div id="hidden"></div>
+              <div id="removed"></div>
+            </body></html>"#,
+        ));
+        rt.set_url("http://example.test/page");
+        rt.set_viewport(200.0, 80.0);
+        rt.run_page_init();
+        rt.evaluate(r#"(() => {
+            globalThis.log = [];
+            // Cancel time follows the wall clock; scheduled boundaries are exact.
+            const elapsed = e => e.type === 'animationcancel'
+                ? (e.elapsedTime >= 0.01 && e.elapsedTime < 0.1 ? 'live' : e.elapsedTime)
+                : Math.round(e.elapsedTime * 1000);
+            const record = e => log.push([e.type, e.target.id, e.animationName, elapsed(e), e.bubbles, e.isTrusted].join(':'));
+            const $ = id => document.getElementById(id);
+            $('box').addEventListener('animationend', record);
+            $('iter').addEventListener('animationiteration', record);
+            $('iter').onanimationend = record;
+            $('cancel').addEventListener('animationstart', record);
+            $('cancel').addEventListener('animationcancel', record);
+            for (const id of ['missing', 'hidden']) { $(id).addEventListener('animationstart', record); $(id).addEventListener('animationend', record); }
+            $('removed').addEventListener('animationcancel', record);
+            $('removed').addEventListener('animationend', record);
+            $('child').className = 'fade';
+            $('iter').className = 'twice';
+            $('cancel').className = 'long';
+            $('missing').className = 'missing';
+            $('hidden').className = 'hidden';
+            $('removed').className = 'long';
+            setTimeout(() => { $('cancel').className = ''; }, 30);
+            // Separate frames, so the two cancels have a defined order.
+            setTimeout(() => { $('removed').remove(); }, 15);
+        })()"#).unwrap();
+        rt.run_event_loop_for_duration(250).await.unwrap();
+        let log: Vec<String> = serde_json::from_value(rt.evaluate("log").unwrap()).unwrap();
+        assert_eq!(
+            log,
+            [
+                "animationstart:cancel:fade:0:true:true",
+                "animationcancel:removed:fade:live:true:true",
+                "animationcancel:cancel:fade:live:true:true",
+                "animationiteration:iter:fade:40:true:true",
+                "animationend:child:fade:60:true:true",
+                "animationend:iter:fade:80:true:true",
+            ],
+        );
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn computed_style_reports_first_animation_longhands() {
+        let mut rt = animation_epoch_runtime();
+        rt.evaluate("var box=document.createElement('div');box.id='box';box.className='anim';box.style.animationDelay='-250ms';box.style.animationIterationCount='infinite';document.body.appendChild(box)")
+            .unwrap();
+        let values = rt
+            .evaluate("(()=>{const s=getComputedStyle(document.getElementById('box'));return [s.animationName,s.animationDuration,s.animationDelay,s.animationIterationCount,s.animationFillMode,s.animationPlayState,getComputedStyle(document.body).animationName].join('|')})()")
+            .unwrap();
+        assert_eq!(values.as_str(), Some("grow|1s|-0.25s|infinite|forwards|running|none"));
+    }
+
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
     async fn fixed_animation_capture_is_invariant_after_geometry_flush() {
