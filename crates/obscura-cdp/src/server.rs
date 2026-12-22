@@ -1859,12 +1859,27 @@ fn sync_live_page_background_events(ctx: &mut CdpContext) {
         .map(|page| page.id.clone())
         .collect();
     for page_id in live_ids {
-        let Some(session_id) = ctx
+        // Resolve the session before the branch: the let-else scrutinee holds
+        // the sessions borrow for its whole statement, so the drain below
+        // must not run inside that statement's else arm.
+        let session_for_page = ctx
             .sessions
             .iter()
             .find(|(_, pid)| *pid == &page_id)
-            .map(|(session_id, _)| Some(session_id.clone()))
-        else {
+            .map(|(session_id, _)| Some(session_id.clone()));
+        let Some(session_id) = session_for_page else {
+            // No session maps to this page: the client detached or never
+            // attached. Chrome does not buffer Network events for unattached
+            // targets, and the only other clear of this Vec is the page's next
+            // document navigation, which a sessionless page cannot commit (its
+            // pending navigations are session-routed too). Without a drain a
+            // long-lived page with timer-driven requests grew without bound
+            // (#783); drop the events instead of letting them accumulate.
+            let Some(page) = ctx.get_page_mut(&page_id) else {
+                continue;
+            };
+            page.sync_js_network_events();
+            page.network_events.clear();
             continue;
         };
         let (frame_id, page_url, network_events, same_document_navigation) = {
@@ -4320,6 +4335,83 @@ mod tests {
         ctx.pending_events.clear();
         super::sync_live_page_background_events(&mut ctx);
         assert!(ctx.pending_events.is_empty(), "load events must not repeat");
+    }
+
+    // #783: Target.detachFromTarget removes the session but keeps the page
+    // running (Chrome keeps unattached targets alive). The page's Network
+    // event Vec has no cap and its only drain was session-gated, so a
+    // long-lived page with timer-driven requests accumulated events forever.
+    // A page with no session must have its events drained and dropped, the
+    // way Chrome simply does not buffer Network events for unattached
+    // targets; an attached session must keep receiving them.
+    #[tokio::test(flavor = "current_thread")]
+    async fn sessionless_pages_do_not_accumulate_network_events() {
+        let mut ctx = crate::dispatch::CdpContext::new();
+        let page_id = ctx.create_page();
+        let session = format!("{page_id}-session");
+        ctx.sessions.insert(session.clone(), page_id.clone());
+
+        crate::domains::page::handle(
+            "navigate",
+            &json!({ "url": "data:text/html,<p>hello</p>", "waitUntil": "load" }),
+            &mut ctx,
+            &Some(session.clone()),
+        )
+        .await
+        .expect("navigate should succeed");
+
+        let events = ctx.get_page(&page_id).unwrap().network_events.len();
+        assert!(events > 0, "navigation records its document request event");
+
+        // Attached: the sync drains the page's events and forwards them.
+        ctx.pending_events.clear();
+        super::sync_live_page_background_events(&mut ctx);
+        assert!(
+            ctx.get_page(&page_id).unwrap().network_events.is_empty(),
+            "an attached session drains the page's network events"
+        );
+        assert!(
+            ctx.pending_events.iter().any(|event| event.method.starts_with("Network.")),
+            "drained events are forwarded to the attached session"
+        );
+
+        // Detached (session removed, page kept): events must be dropped, not
+        // retained for a drain that never comes.
+        crate::domains::target::handle(
+            "detachFromTarget",
+            &json!({ "sessionId": session }),
+            &mut ctx,
+            &None,
+        )
+        .await
+        .expect("detach should succeed");
+        assert!(
+            ctx.sessions.values().all(|owner| owner != &page_id),
+            "the page no longer has a session"
+        );
+
+        let page = ctx.get_page_mut(&page_id).unwrap();
+        page.sync_js_network_events();
+        page.network_events.push(obscura_browser::NetworkEvent {
+            request_id: "post-detach".into(),
+            intercepted: false,
+            url: "https://example.test/beacon".into(),
+            method: "GET".into(),
+            resource_type: "Fetch".into(),
+            status: 200,
+            headers: Default::default(),
+            response_headers: std::sync::Arc::new(Default::default()),
+            body_size: 0,
+            timestamp: 0.0,
+            error_text: None,
+        });
+        assert_eq!(page.network_events.len(), 1);
+
+        super::sync_live_page_background_events(&mut ctx);
+        assert!(
+            ctx.get_page(&page_id).unwrap().network_events.is_empty(),
+            "a detached page's network events must be drained and dropped (#783)"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
