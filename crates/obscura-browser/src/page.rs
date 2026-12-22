@@ -189,6 +189,23 @@ pub struct NetworkEvent {
     pub error_text: Option<String>,
 }
 
+/// Retained Network events per page. An attached CDP session drains the Vec
+/// on every pump turn, so live clients observe every event; the cap only
+/// bounds a page that nothing drains (an unattached serve target, a long MCP
+/// session), which previously grew without limit on timer-driven pages
+/// (#783). Mirrors the runtime's own MAX_JS_NETWORK_EVENTS queue cap.
+const MAX_RETAINED_NETWORK_EVENTS: usize = 4096;
+
+/// Drop the oldest events past the retention cap. Response bodies are capped
+/// separately at a much smaller entry count, so evicted events were already
+/// unresolvable through Network.getResponseBody.
+fn retain_network_events_bounded(events: &mut Vec<NetworkEvent>) {
+    if events.len() > MAX_RETAINED_NETWORK_EVENTS {
+        let overflow = events.len() - MAX_RETAINED_NETWORK_EVENTS;
+        events.drain(0..overflow);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StoredResponseBody {
     /// Raw response bytes. MIME/charset-decoded CDP presentation is available
@@ -3262,6 +3279,7 @@ impl Page {
             timestamp,
             error_text,
         });
+        retain_network_events_bounded(&mut self.network_events);
     }
 
     #[cfg(test)]
@@ -5647,6 +5665,7 @@ impl Page {
                 error_text: ev.error_text,
             });
         }
+        retain_network_events_bounded(&mut self.network_events);
     }
 
     pub fn dom(&self) -> Option<&DomTree> {
@@ -6002,6 +6021,7 @@ impl Page {
             timestamp,
             error_text: None,
         });
+        retain_network_events_bounded(&mut self.network_events);
         request_id
     }
 
@@ -13480,6 +13500,50 @@ mod tests {
             paused
         });
         assert_eq!(paused, 1, "the HTTPS source must pause before the HTTP rewrite");
+    }
+
+    // #783: the page's Network event Vec had no cap. An attached CDP session
+    // drains it on every pump turn, but a page nothing drains (an unattached
+    // serve target after Target.detachFromTarget, a long MCP session) grew
+    // without bound on timer-driven pages. The retention cap keeps the newest
+    // events and evicts the oldest, so an undrained page stops at the cap
+    // instead of eating RAM.
+    #[test]
+    fn network_events_retention_is_bounded() {
+        let context = std::sync::Arc::new(crate::BrowserContext::with_storage_and_network(
+            "net-event-cap".into(), None, false, None, None, false,
+        ));
+        let mut page = super::Page::new("net-event-cap".into(), context);
+        let headers = std::collections::HashMap::new();
+        let pushes = super::MAX_RETAINED_NETWORK_EVENTS + 64;
+        for index in 0..pushes {
+            page.record_network_event_inner(
+                &format!("https://example.test/{index}"),
+                "GET", "Fetch", 200, &headers, 0,
+            );
+        }
+        assert_eq!(
+            page.network_events.len(),
+            super::MAX_RETAINED_NETWORK_EVENTS,
+            "an undrained page stops at the retention cap"
+        );
+        assert_eq!(
+            page.network_events.first().unwrap().url,
+            format!("https://example.test/{}", pushes - super::MAX_RETAINED_NETWORK_EVENTS),
+            "the oldest events are evicted first"
+        );
+        assert_eq!(
+            page.network_events.last().unwrap().url,
+            format!("https://example.test/{}", pushes - 1),
+            "the newest event is retained"
+        );
+        // Request ids keep incrementing, so retained events still map to the
+        // (independently capped) response body store without collisions.
+        let ids: Vec<&str> = page.network_events.iter().map(|event| event.request_id.as_str()).collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(ids.len(), sorted.len(), "retained request ids stay unique");
     }
 
     #[cfg(feature = "render")]
