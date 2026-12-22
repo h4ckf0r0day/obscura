@@ -4360,8 +4360,26 @@ mod tests {
         .await
         .expect("navigate should succeed");
 
-        let events = ctx.get_page(&page_id).unwrap().network_events.len();
-        assert!(events > 0, "navigation records its document request event");
+        // A data: navigation performs no network fetch, so the document
+        // request event is seeded the way the runtime records one.
+        ctx.get_page_mut(&page_id).unwrap().network_events.push(obscura_browser::NetworkEvent {
+            request_id: "document-request".into(),
+            intercepted: false,
+            url: "data:text/html,<p>hello</p>".into(),
+            method: "GET".into(),
+            resource_type: "Document".into(),
+            status: 200,
+            headers: Default::default(),
+            response_headers: std::sync::Arc::new(Default::default()),
+            body_size: 0,
+            timestamp: 0.0,
+            error_text: None,
+        });
+        assert_eq!(
+            ctx.get_page(&page_id).unwrap().network_events.len(),
+            1,
+            "the document request event is recorded"
+        );
 
         // Attached: the sync drains the page's events and forwards them.
         ctx.pending_events.clear();

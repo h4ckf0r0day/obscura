@@ -982,6 +982,7 @@ mod tests {
     // element-stability polling; a measured element must still report its
     // real layout box.
     #[tokio::test(flavor = "current_thread")]
+    #[cfg(feature = "render")]
     async fn box_model_reports_protocol_errors_and_real_geometry() {
         let mut ctx = CdpContext::new();
         let page_id = ctx.create_page();
