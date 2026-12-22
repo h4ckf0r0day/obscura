@@ -56,12 +56,65 @@ impl obscura_render::CanvasSurfaceSource for RuntimeCanvasSurfaceSource<'_> {
 
 static SNAPSHOT: &[u8] = include_bytes!(env!("OBSCURA_SNAPSHOT_PATH"));
 
-/// Serialize first initialization (#430), then allow two snapshot restorations
-/// at a time. Unbounded construction increases CPU and peak memory contention.
+/// Serialize first initialization (#430), then allow a bounded number of
+/// snapshot restorations at a time. Unbounded construction increases CPU and
+/// peak memory contention; a bound that ignores the host leaves most of a
+/// larger machine idle while pages queue to start.
 static ISOLATE_CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static ISOLATE_CREATE_SECOND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static NEXT_ISOLATE_CREATE_SLOT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static ISOLATE_CREATE_SLOTS: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+    std::sync::OnceLock::new();
+
+/// How many snapshot restorations may run at once on a host with `cores`
+/// logical CPUs.
+///
+/// Half the cores, never fewer than the two this was fixed at before, and
+/// never more than four. On a 16-core host crawling with 25 pages, four took
+/// 45% less time than two for 10% more CPU and 6% more peak memory; six
+/// bought another 7% of time for a further 10% of CPU and 10% of memory, and
+/// nothing above six was faster. `configured` is
+/// `OBSCURA_ISOLATE_STARTUP_CONCURRENCY`; anything that is not a positive
+/// integer is ignored.
+fn isolate_create_concurrency(cores: usize, configured: Option<&str>) -> usize {
+    configured
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|slots| *slots > 0)
+        .unwrap_or_else(|| (cores / 2).clamp(2, 4))
+}
+
+/// One of the restoration slots, held for the length of a construction.
+struct IsolateCreateSlot;
+
+impl IsolateCreateSlot {
+    #[inline(never)]
+    fn pool() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
+        ISOLATE_CREATE_SLOTS.get_or_init(|| {
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            let configured = std::env::var("OBSCURA_ISOLATE_STARTUP_CONCURRENCY").ok();
+            let slots = isolate_create_concurrency(cores, configured.as_deref());
+            (std::sync::Mutex::new(slots), std::sync::Condvar::new())
+        })
+    }
+
+    #[inline(never)]
+    fn acquire() -> Self {
+        let (free, released) = Self::pool();
+        let mut free = free.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *free == 0 {
+            free = released.wait(free).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        *free -= 1;
+        Self
+    }
+}
+
+impl Drop for IsolateCreateSlot {
+    fn drop(&mut self) {
+        let (free, released) = Self::pool();
+        *free.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+        released.notify_one();
+    }
+}
+
 static READ_ONLY_HEAP_RETAINED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -750,15 +803,20 @@ impl ObscuraJsRuntime {
             // captures the current tokio handle at `JsRuntime::new` time and
             // aborts if a V8 delayed task is posted without one.
             let _tokio_guard = enter_tokio_context();
-            let create_lock = if ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Acquire)
-                && NEXT_ISOLATE_CREATE_SLOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2 != 0 {
-                &ISOLATE_CREATE_SECOND_LOCK
+            // The first isolate only needs the initialization lock. Avoid
+            // discovering the slot pool on a one-page process. Constructors
+            // that waited for the first lock recheck before taking a slot.
+            let _first_guard = if !ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Acquire) {
+                let guard = ISOLATE_CREATE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Acquire) {
+                    None
+                } else {
+                    Some(guard)
+                }
             } else {
-                &ISOLATE_CREATE_LOCK
+                None
             };
-            let _create_guard = create_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _create_slot = _first_guard.is_none().then(IsolateCreateSlot::acquire);
 
             // ICU falls back to the host OS locale when no default is set,
             // so Intl.* formats and resolvedOptions().locale leaked the
@@ -4980,7 +5038,8 @@ impl ObscuraJsRuntime {
                 else if (v === undefined) {{ t = 'undefined'; }}
                 else if (Array.isArray(v)) {{
                     st = 'array'; cn = 'Array';
-                    desc = 'Array(' + v.length + ')';
+                    try {{ if (Object.prototype.toString.call(v) === '[object HTMLCollection]') cn = 'HTMLCollection'; }} catch (_) {{}}
+                    desc = cn + '(' + v.length + ')';
                 }}
                 else if (t === 'object' && typeof v._nid === 'number') {{
                     st = 'node';
@@ -5001,7 +5060,10 @@ impl ObscuraJsRuntime {
                 }}
                 else if (t === 'object') {{
                     cn = (v.constructor && v.constructor.name) || 'Object';
-                    desc = cn;
+                    if ((cn === 'NodeList' || cn === 'DOMTokenList') &&
+                        (v.length | 0) === v.length) {{
+                        st = 'array'; desc = cn + '(' + v.length + ')';
+                    }} else {{ desc = cn; }}
                 }}
                 else {{ desc = String(v); }}
                 return JSON.stringify({{type:t,subtype:st,className:cn,description:desc}});
@@ -6488,7 +6550,8 @@ mod tests {
     #[test]
     fn one_busy_isolate_constructor_does_not_block_all_pages() {
         let warmup = ObscuraJsRuntime::new();
-        let guard = ISOLATE_CREATE_LOCK.lock().unwrap();
+        // Stands in for a constructor that is stuck: it holds one slot.
+        let guard = IsolateCreateSlot::acquire();
         let (tx, rx) = std::sync::mpsc::channel();
         let workers = (0..8).map(|id| {
             let tx = tx.clone();
@@ -6585,6 +6648,51 @@ mod tests {
             }
         })).collect::<Vec<_>>();
         for worker in workers { worker.join().unwrap(); }
+    }
+
+    #[test]
+    fn isolate_startup_concurrency_follows_the_host_within_bounds() {
+        let automatic = |cores| isolate_create_concurrency(cores, None);
+        // Never below the previous fixed limit, so a small host is unchanged.
+        assert_eq!([automatic(1), automatic(2), automatic(4), automatic(5)], [2, 2, 2, 2]);
+        assert_eq!([automatic(6), automatic(7), automatic(8)], [3, 3, 4]);
+        // Capped: more than this bought little time for its CPU and memory.
+        assert_eq!([automatic(12), automatic(16), automatic(256)], [4, 4, 4]);
+        // An operator's value wins, including one above the cap or below two.
+        assert_eq!(isolate_create_concurrency(16, Some("1")), 1);
+        assert_eq!(isolate_create_concurrency(2, Some(" 12 ")), 12);
+        for ignored in ["0", "-3", "", "many", "2.5"] {
+            assert_eq!(isolate_create_concurrency(6, Some(ignored)), 3, "{ignored:?}");
+        }
+    }
+
+    #[test]
+    fn first_isolate_does_not_initialize_the_concurrency_pool() {
+        assert!(ISOLATE_CREATE_SLOTS.get().is_none());
+        let _runtime = ObscuraJsRuntime::new();
+        assert!(ISOLATE_CREATE_SLOTS.get().is_none());
+    }
+
+    // The bound is real: with every slot held, a constructor waits, and it
+    // proceeds as soon as one slot is released.
+    #[test]
+    fn isolate_constructors_wait_for_a_free_slot() {
+        let warmup = ObscuraJsRuntime::new();
+        let slots = *IsolateCreateSlot::pool().0.lock().unwrap();
+        let held: Vec<_> = (0..slots).map(|_| IsolateCreateSlot::acquire()).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let rt = ObscuraJsRuntime::new();
+            tx.send(()).unwrap();
+            drop(rt);
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            "a constructor started while every slot was held");
+        drop(held);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+            "a constructor did not start after the slots were released");
+        waiter.join().unwrap();
+        drop(warmup);
     }
 
     #[test]
@@ -9229,6 +9337,71 @@ mod tests {
         assert!(
             lead.as_f64().unwrap() <= 1.0,
             "performance.now() advanced ahead of elapsed time: {lead}"
+        );
+    }
+
+    #[test]
+    fn performance_now_survives_a_date_now_built_on_it() {
+        // Fake-timer libraries (Playwright's page.clock, @sinonjs/fake-timers)
+        // keep the original performance.now and install a Date.now that reads
+        // it. performance.now must not read the replaced Date.now back.
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .evaluate(
+                r#"(function() {
+                    const realNow = performance.now.bind(performance);
+                    const before = realNow();
+                    Date.now = () => performance.timeOrigin + realNow();
+                    const fake = Date.now();
+                    // A frozen Date.now must not freeze performance.now either.
+                    Date.now = () => 0;
+                    let advanced = false;
+                    for (let i = 0; i < 5e6 && !advanced; i++) advanced = realNow() > before;
+                    return [typeof fake, advanced];
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(result, serde_json::json!(["number", true]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn timers_survive_a_performance_now_built_on_them() {
+        // Playwright's page.clock keeps the native setTimeout and replaces
+        // globalThis.performance with one whose now() schedules through it.
+        // setTimeout must not read the replaced performance back.
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .evaluate(
+                r#"(function() {
+                    const realSetTimeout = setTimeout;
+                    globalThis.performance = { now() { realSetTimeout(() => {}, 1000); return 0; } };
+                    return typeof setTimeout(() => {}, 0);
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(result, serde_json::json!("number"));
+    }
+
+    #[test]
+    fn event_time_stamp_is_a_read_only_prototype_accessor() {
+        // Playwright's page.clock redefines Event.prototype.timeStamp with a
+        // getter; constructing an event afterwards must not throw.
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .evaluate(
+                r#"(function() {
+                    const desc = Object.getOwnPropertyDescriptor(Event.prototype, 'timeStamp');
+                    const before = [Object.hasOwn(new Event('x'), 'timeStamp'),
+                        typeof desc.get, desc.set === undefined,
+                        typeof new CustomEvent('x').timeStamp];
+                    Object.defineProperty(Event.prototype, 'timeStamp', { get() { return 42; } });
+                    return [before, new Event('x').timeStamp, new CustomEvent('x').timeStamp];
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([[false, "function", true, "number"], 42, 42])
         );
     }
 
@@ -22985,6 +23158,43 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn test_evaluate_for_cdp_describes_dom_collections_as_arrays() {
+        let mut rt = setup_runtime(
+            "<html><body><a href=\"/f\">one</a><a href=\"/g\">two</a></body></html>",
+        );
+        let node_list = rt
+            .evaluate_for_cdp("document.querySelectorAll('a')", false, false)
+            .await
+            .unwrap();
+        assert_eq!(node_list.subtype.as_deref(), Some("array"));
+        assert_eq!(node_list.class_name, "NodeList");
+        assert_eq!(node_list.description, "NodeList(2)");
+        assert!(node_list.object_id.is_some());
+
+        let tokens = rt
+            .evaluate_for_cdp("document.body.classList", false, false)
+            .await
+            .unwrap();
+        assert_eq!(tokens.subtype.as_deref(), Some("array"));
+        assert_eq!(tokens.class_name, "DOMTokenList");
+
+        let collection = rt
+            .evaluate_for_cdp("document.children", false, false)
+            .await
+            .unwrap();
+        assert_eq!(collection.subtype.as_deref(), Some("array"));
+        assert_eq!(collection.class_name, "HTMLCollection");
+        assert_eq!(collection.description, "HTMLCollection(1)");
+
+        let array = rt
+            .evaluate_for_cdp("(() => { const a = []; Object.defineProperty(a, 'constructor', { get() { throw Error('poison'); } }); return a; })()", false, false)
+            .await
+            .unwrap();
+        assert_eq!(array.subtype.as_deref(), Some("array"));
+        assert_eq!(array.class_name, "Array");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn test_evaluate_for_cdp_awaits_resolved_promise() {
         let mut rt = setup_runtime("<html><body></body></html>");
         let result = rt
@@ -26355,6 +26565,210 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].request_id, request_id, "response must complete the intercepted request");
         assert_eq!(rt.get_network_response_body(&request_id).unwrap().body, "arrived");
+    }
+
+    async fn assert_fetch_redirect_hop_pauses_each_redirect_target(stealth: bool) {
+        let mut rt = redirect_chain_runtime(2);
+        #[cfg(feature = "stealth")]
+        if stealth {
+            rt.set_stealth_client(std::sync::Arc::new(obscura_net::StealthHttpClient::new(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+            )));
+        }
+        #[cfg(not(feature = "stealth"))]
+        assert!(!stealth);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.set_intercept_tx(tx);
+        rt.set_intercept_enabled(true);
+        let fetch = rt.call_function_on_for_cdp(
+            "async () => (await fetch('/hop/1')).text()", None, &[], true, true,
+        );
+        let resolve = async {
+            let mut paused = Vec::new();
+            for _ in 0..2 {
+                let request = rx.recv().await.expect("intercepted redirect hop");
+                paused.push((request.url, request.request_id));
+                request.resolver.send(crate::ops::InterceptResolution::Continue {
+                    url: None, method: None, headers: None, body: None,
+                }).unwrap();
+            }
+            paused
+        };
+        let (result, paused) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            async { tokio::join!(fetch, resolve) },
+        ).await.expect("redirect hops complete");
+        assert_eq!(result.unwrap().value.unwrap(), serde_json::json!("arrived"));
+        assert_eq!(paused.len(), 2);
+        assert!(paused[0].0.ends_with("/hop/1"), "first pause was {}", paused[0].0);
+        assert!(paused[1].0.ends_with("/hop/0"), "second pause was {}", paused[1].0);
+        assert_eq!(paused[0].1, paused[1].1, "redirect hops share one request id");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_hop_pauses_each_redirect_target() {
+        assert_fetch_redirect_hop_pauses_each_redirect_target(false).await;
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_hop_pauses_each_redirect_target_in_stealth() {
+        assert_fetch_redirect_hop_pauses_each_redirect_target(true).await;
+    }
+
+    async fn assert_fetch_redirect_hop_fail_blocks_the_redirect_target(stealth: bool) {
+        let (mut rt, wire_requests) = redirect_method_runtime(302);
+        #[cfg(feature = "stealth")]
+        if stealth {
+            rt.set_stealth_client(std::sync::Arc::new(obscura_net::StealthHttpClient::new(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+            )));
+        }
+        #[cfg(not(feature = "stealth"))]
+        assert!(!stealth);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.set_intercept_tx(tx);
+        rt.set_intercept_enabled(true);
+        let fetch = rt.call_function_on_for_cdp(
+            r#"async () => {
+                try {
+                    const text = await (await fetch("/start", { method: "POST", body: "payload" })).text();
+                    return { rejected: false, text };
+                } catch (error) {
+                    return { rejected: true, error: String(error) };
+                }
+            }"#, None, &[], true, true,
+        );
+        let resolve = async {
+            let first = rx.recv().await.expect("first intercepted request");
+            first.resolver.send(crate::ops::InterceptResolution::Continue {
+                url: None, method: None, headers: None, body: None,
+            }).unwrap();
+            let second = rx.recv().await.expect("intercepted redirect hop");
+            assert!(second.url.ends_with("/final"), "second pause was {}", second.url);
+            second.resolver.send(crate::ops::InterceptResolution::Fail {
+                reason: "blocked by test".into(),
+            }).unwrap();
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            async { tokio::join!(fetch, resolve) },
+        ).await.expect("redirect hop fails").0.unwrap();
+        assert_eq!(result.value.unwrap()["rejected"], serde_json::json!(true));
+        assert_eq!(wire_requests.lock().unwrap().len(), 1, "second request must not reach the server");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_hop_fail_blocks_the_redirect_target() {
+        assert_fetch_redirect_hop_fail_blocks_the_redirect_target(false).await;
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_hop_fail_blocks_the_redirect_target_in_stealth() {
+        assert_fetch_redirect_hop_fail_blocks_the_redirect_target(true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_hop_preserves_post_method_for_307() {
+        let (mut rt, _wire_requests) = redirect_method_runtime(307);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.set_intercept_tx(tx);
+        rt.set_intercept_enabled(true);
+        let fetch = rt.call_function_on_for_cdp(
+            r#"async () => (await fetch("/start", { method: "POST", body: "payload" })).text()"#,
+            None, &[], true, true,
+        );
+        let resolve = async {
+            let mut methods = Vec::new();
+            for _ in 0..2 {
+                let request = rx.recv().await.expect("intercepted redirect hop");
+                methods.push(request.method);
+                request.resolver.send(crate::ops::InterceptResolution::Continue {
+                    url: None, method: None, headers: None, body: None,
+                }).unwrap();
+            }
+            methods
+        };
+        let (result, methods) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            async { tokio::join!(fetch, resolve) },
+        ).await.expect("redirect hops complete");
+        assert_eq!(result.unwrap().value.unwrap(), serde_json::json!("ok"));
+        assert_eq!(methods, vec!["POST".to_string(), "POST".to_string()]);
+    }
+
+    async fn assert_fetch_redirect_rewrite_strips_inherited_authorization(stealth: bool) {
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_url = format!("http://{}/final", target.local_addr().unwrap());
+        let target_request = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured = target_request.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut stream, _) = target.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            let read = stream.read(&mut buffer).unwrap();
+            *captured.lock().unwrap() = String::from_utf8_lossy(&buffer[..read]).into_owned();
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+        });
+
+        let source = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let source_origin = format!("http://{}", source.local_addr().unwrap());
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut stream, _) = source.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            stream.read(&mut buffer).unwrap();
+            stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+
+        let mut rt = redirect_runtime_for_origin(&source_origin);
+        #[cfg(feature = "stealth")]
+        if stealth {
+            rt.set_stealth_client(std::sync::Arc::new(obscura_net::StealthHttpClient::new(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+            )));
+        }
+        #[cfg(not(feature = "stealth"))]
+        assert!(!stealth);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.set_intercept_tx(tx);
+        rt.set_intercept_enabled(true);
+        let fetch = rt.call_function_on_for_cdp(
+            "async () => { await fetch('/start', { mode: 'no-cors' }); return true; }",
+            None, &[], true, true,
+        );
+        let resolve = async {
+            let first = rx.recv().await.unwrap();
+            let mut headers = std::collections::HashMap::new();
+            headers.insert("Authorization".into(), "Bearer inherited-secret".into());
+            first.resolver.send(crate::ops::InterceptResolution::Continue {
+                url: None, method: None, headers: Some(headers), body: None,
+            }).unwrap();
+            let second = rx.recv().await.unwrap();
+            assert!(second.url.ends_with("/final"));
+            second.resolver.send(crate::ops::InterceptResolution::Continue {
+                url: Some(target_url), method: None, headers: None, body: None,
+            }).unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(
+            std::time::Duration::from_secs(5), async { tokio::join!(fetch, resolve) },
+        ).await.expect("rewritten redirect completes");
+        assert_eq!(result.unwrap().value.unwrap(), serde_json::json!(true));
+        let request = target_request.lock().unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("get /final "), "{request}");
+        assert!(!request.contains("\nauthorization:"), "credential leaked on rewrite: {request}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_rewrite_strips_inherited_authorization() {
+        assert_fetch_redirect_rewrite_strips_inherited_authorization(false).await;
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_redirect_rewrite_strips_inherited_authorization_in_stealth() {
+        assert_fetch_redirect_rewrite_strips_inherited_authorization(true).await;
     }
 
     async fn assert_script_fetch_xhr_destinations(fulfilled: bool, stealth: bool) {
@@ -30904,6 +31318,46 @@ mod tests {
             result,
             serde_json::json!("true,true,1,true,1,true,0,0,true"),
             "label association must follow the HTML labelable-element rules"
+        );
+    }
+
+    // Existing elements upgrade after the registry's defining window closes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_custom_element_constructor_may_define_another_element() {
+        let mut rt = setup_runtime("<html><body><x-outer></x-outer><x-inner></x-inner></body></html>");
+        rt.execute_script(
+            "custom-element-nested-define",
+            r#"
+            globalThis.__order = [];
+            globalThis.Inner = class Inner extends HTMLElement {
+              constructor() { super(); __order.push('inner'); }
+              connectedCallback() { __order.push('inner-connected'); }
+            };
+            globalThis.Outer = class Outer extends HTMLElement {
+              constructor() {
+                super();
+                __order.push('outer');
+                customElements.define('x-inner', globalThis.Inner);
+              }
+              connectedCallback() { __order.push('outer-connected'); }
+            };
+            customElements.define('x-outer', globalThis.Outer);
+        "#,
+        )
+        .unwrap();
+        rt.run_event_loop_bounded(10).await.unwrap();
+        assert_eq!(
+            rt.evaluate("__order").unwrap(),
+            serde_json::json!(["outer", "inner", "inner-connected", "outer-connected"])
+        );
+        assert_eq!(
+            rt.evaluate("customElements.get('x-inner') === globalThis.Inner")
+                .unwrap(),
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            rt.evaluate("document.querySelector('x-inner') instanceof globalThis.Inner").unwrap(),
+            serde_json::json!(true)
         );
     }
 }
