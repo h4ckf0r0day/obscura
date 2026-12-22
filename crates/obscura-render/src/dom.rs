@@ -11064,7 +11064,8 @@ fn build_flex_grid_children(
 /// its own — safe to flatten into its parent's child list instead of giving
 /// it an independent (and, for wrapping auto-width containers, buggy) flex
 /// context? Covers the dominant real-world case: `<a>`/`<span>`/`<b>`/etc.
-/// wrapping plain text with no inline styling.
+/// wrapping plain text with no inline styling. A non-initial
+/// `vertical-align` opts out: the box has line-box placement of its own.
 fn is_flattenable_inline(
     tree: &DomTree,
     id: NodeId,
@@ -11093,6 +11094,16 @@ fn is_flattenable_inline(
         && style.position.is_none()
         && !style.overflow_hidden
         && style.float.is_none()
+        // A non-initial `vertical-align` positions this box relative to the
+        // line baseline (a baseline shift, or top/bottom cross alignment), so
+        // it must keep its own box for the line participation to place. A
+        // flattenable wrapper is spliced out of the enclosing block's child
+        // list before the fold gates ever run, so its declaration would be
+        // silently dropped and its words would fold onto the shared shaped
+        // baseline. `baseline` (and the initial `None`) folds like before.
+        && !style
+            .vertical_align
+            .is_some_and(|align| align != crate::VerticalAlign::Baseline)
 }
 
 /// Split a text node into one taffy leaf per word (a whitespace-delimited

@@ -2206,6 +2206,10 @@ fn text_alignment_does_not_shrink_flex_items() {
     );
 }
 
+// Baseline line-box geometry depends on the shaped-text strut, which only
+// exists in paint builds; the layout-only stub keeps the old top-aligned
+// approximation (see the stub `TextEngine` in lib.rs).
+#[cfg(feature = "paint")]
 #[test]
 fn text_alignment_does_not_shrink_block_children_or_wrap_inline_block_rows() {
     let tree = parse_html(
@@ -2502,6 +2506,10 @@ fn grid_item_intrinsic_height_keeps_negative_collapsed_margin() {
     );
 }
 
+// Baseline line-box geometry depends on the shaped-text strut, which only
+// exists in paint builds; the layout-only stub keeps the old top-aligned
+// approximation (see the stub `TextEngine` in lib.rs).
+#[cfg(feature = "paint")]
 #[test]
 fn inline_block_flex_items_keep_block_inner_flow() {
     let tree = parse_html(include_str!("../../../render-repros/inline-block-flex-items.html"));
