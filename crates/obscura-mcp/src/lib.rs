@@ -4078,6 +4078,7 @@ mod tests {
             .expect("the snapshot must reference the file input")
             .strip_prefix("ref=").unwrap().to_string();
         let path = write_upload_fixture("notes.txt", b"hello upload");
+        let name = path.file_name().unwrap().to_str().unwrap().to_string();
         let summary = tool_upload_file(
             &json!({ "ref": reference, "files": [path.to_str().unwrap()] }),
             &mut state,
@@ -4085,7 +4086,10 @@ mod tests {
         .await
         .expect("an opted-in upload must succeed");
         assert!(summary.starts_with("Uploaded 1 file to "), "{summary}");
-        assert!(summary.ends_with("notes.txt (text/plain, 12 bytes)"), "{summary}");
+        assert!(
+            summary.ends_with(&format!("{name} (text/plain, 12 bytes)")),
+            "{summary}"
+        );
         let actual = state.page_mut().evaluate(
             r#"(function(){
                 var input = document.getElementById('single');
@@ -4102,7 +4106,9 @@ mod tests {
         );
         assert_eq!(
             actual,
-            json!(r#"{"count":1,"entry":["notes.txt",12,"text/plain"],"isFile":true,"isFileList":true,"value":"C:\\fakepath\\notes.txt","events":[["input",true],["change",true]],"filesAtChange":["notes.txt",12,"text/plain"]}"#),
+            json!(format!(
+                r#"{{"count":1,"entry":["{name}",12,"text/plain"],"isFile":true,"isFileList":true,"value":"C:\\fakepath\\{name}","events":[["input",true],["change",true]],"filesAtChange":["{name}",12,"text/plain"]}}"#
+            )),
         );
         let _ = std::fs::remove_file(path);
     }
@@ -4116,6 +4122,8 @@ mod tests {
         state.page_mut().navigate(&base).await.expect("fixture page");
         let first = write_upload_fixture("multi-a.txt", b"first file");
         let second = write_upload_fixture("brand.png", &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A]);
+        let first_name = first.file_name().unwrap().to_str().unwrap().to_string();
+        let second_name = second.file_name().unwrap().to_str().unwrap().to_string();
         let summary = tool_upload_file(
             &json!({ "selector": "#multi", "files": [first.to_str().unwrap(), second.to_str().unwrap()] }),
             &mut state,
@@ -4123,8 +4131,14 @@ mod tests {
         .await
         .expect("a multiple input must accept several files");
         assert!(summary.contains("Uploaded 2 files to '#multi'"), "{summary}");
-        assert!(summary.contains("multi-a.txt (text/plain, 10 bytes)"), "{summary}");
-        assert!(summary.contains("brand.png (image/png, 6 bytes)"), "{summary}");
+        assert!(
+            summary.contains(&format!("{first_name} (text/plain, 10 bytes)")),
+            "{summary}"
+        );
+        assert!(
+            summary.contains(&format!("{second_name} (image/png, 6 bytes)")),
+            "{summary}"
+        );
         let actual = state.page_mut().evaluate(
             r#"(function(){
                 var input = document.getElementById('multi');
@@ -4137,7 +4151,9 @@ mod tests {
         );
         assert_eq!(
             actual,
-            json!(r#"{"count":2,"first":["multi-a.txt",10,"text/plain"],"second":["brand.png",6,"image/png"]}"#),
+            json!(format!(
+                r#"{{"count":2,"first":["{first_name}",10,"text/plain"],"second":["{second_name}",6,"image/png"]}}"#
+            )),
         );
         let _ = std::fs::remove_file(first);
         let _ = std::fs::remove_file(second);
