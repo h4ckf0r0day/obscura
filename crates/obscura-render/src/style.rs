@@ -1737,7 +1737,7 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 // property is not inherited, so `inherit` matches the
                 // engine's other non-inherited declarations here.
                 "initial" | "inherit" | "unset" | "revert" | "revert-layer" => None,
-                _ => parse_vertical_align_value(value).unwrap_or(style.vertical_align),
+                _ => parse_vertical_align_value(value).or(style.vertical_align),
             };
         }
         "list-style-type" => {
@@ -7279,7 +7279,7 @@ fn parse_vertical_align_value(value: &str) -> Option<crate::VerticalAlign> {
                     crate::Dimension::Px(0.0)
                 }
                 cssparser::Token::Percentage { unit_value, .. } if unit_value.is_finite() => {
-                    crate::Dimension::Percent(unit_value)
+                    crate::Dimension::Percent(*unit_value)
                 }
                 cssparser::Token::Dimension { value, unit, .. } if value.is_finite() => {
                     dimension_value(&format!("{value}{unit}"))
