@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use obscura_browser::BrowserContext;
 use obscura_net::CookieJar;
+use obscura_net::StealthPlatform;
 
 use crate::config::BrowserConfig;
 use crate::cookie::CookieStore;
@@ -23,7 +24,14 @@ impl Browser {
     }
 
     pub fn build(config: BrowserConfig) -> Result<Self, Error> {
-        let context = if let Some(ref dir) = config.storage_dir {
+        Self::build_with_platform(config, StealthPlatform::default())
+    }
+
+    pub fn build_with_platform(config: BrowserConfig, platform: StealthPlatform) -> Result<Self, Error> {
+        if let Some(ref proxy) = config.proxy {
+            obscura_net::validate_proxy_url(proxy).map_err(|err| Error::Internal(err.into()))?;
+        }
+        let mut context = if let Some(dir) = &config.storage_dir {
             BrowserContext::with_storage_full(
                 "api".to_string(),
                 config.proxy,
@@ -39,6 +47,7 @@ impl Browser {
                 config.user_agent,
             )
         };
+        context.stealth_platform = platform;
 
         let context = Arc::new(context);
         let cookie_jar = context.cookie_jar.clone();
@@ -70,6 +79,7 @@ impl Browser {
 #[derive(Default)]
 pub struct BrowserBuilder {
     config: BrowserConfig,
+    stealth_platform: StealthPlatform,
 }
 
 impl BrowserBuilder {
@@ -89,7 +99,14 @@ impl BrowserBuilder {
         self.config.storage_dir = Some(dir.into());
         self
     }
+    /// The OS family the stealth identity claims (`StealthPlatform::Windows`,
+    /// `MacOS`, or `Linux`). Omitted keeps the Windows
+    /// default (always x86_64); `StealthPlatform::host()` matches the host OS family.
+    pub fn stealth_platform(mut self, platform: StealthPlatform) -> Self {
+        self.stealth_platform = platform;
+        self
+    }
     pub fn build(self) -> Result<Browser, Error> {
-        Browser::build(self.config)
+        Browser::build_with_platform(self.config, self.stealth_platform)
     }
 }

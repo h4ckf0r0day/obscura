@@ -1,13 +1,15 @@
 ## `obscura`
 
-`--verbose`, `--proxy`, `--stealth`, `--obey-robots`, `--user-agent`, and
-`--allow-private-network` work before or after a subcommand. `--obey-robots`
-applies to `fetch` and `scrape`. Pass `--port` after `serve` or `mcp`; the
+`--verbose`, `--proxy`, `--stealth`, `--platform`, `--obey-robots`,
+`--user-agent`, and `--allow-private-network` work before or after a
+subcommand. `--obey-robots`
+applies to `fetch` and `scrape`. Pass `--port` after `serve`, `webdriver`, or `mcp`; the
 top-level port selects CDP when no subcommand is given.
 
-`--storage-dir` is declared on `serve` and `fetch`. The top-level copy is read
-only by `mcp`, which exports it to `OBSCURA_STORAGE_DIR`. Pass it after the
-subcommand to use it with `serve` or `fetch`. Pass `--v8-flags` before the
+`--storage-dir` works before `serve`, `webdriver`, or `fetch`, or after `serve` or `fetch`.
+When both positions are set, the subcommand value wins. `mcp` reads the
+top-level value through `OBSCURA_STORAGE_DIR`. Multiworker `serve` does not
+yet forward the directory to its workers. Pass `--v8-flags` before the
 subcommand.
 
 ```
@@ -15,14 +17,25 @@ subcommand.
 -p, --port <PORT>            CDP port (default 9222)
     --proxy <URL>            HTTP or SOCKS5 proxy
     --stealth                Consistent browser fingerprint + tracker blocking
+    --platform <PLATFORM>    Stealth identity OS: windows, macos, linux, or host
+                             (default: windows)
     --obey-robots            Respect robots.txt
     --user-agent <UA>        Override the User-Agent
     --storage-dir <DIR>      Persistent cookies and localStorage
+    --identity <NAME>        Use a saved identity (global)
     --allow-private-network  Permit loopback / RFC1918 / link-local
     --v8-flags <FLAGS>       Raw V8 flags, applied at startup
 -h, --help                   Help
 -V, --version                Version
 ```
+
+`--platform` picks the OS family the `--stealth` identity claims: User-Agent,
+client hints, HTTP/2 fingerprint, and `navigator` all agree on it. It applies
+to `fetch`, `serve`, `scrape`, `mcp`, and the bare CDP command. The default is
+Windows, the identity `--stealth` has always used; `host` picks the OS family
+the binary runs on (the identity is always x86_64). A `--user-agent` override controls
+the UA and the OS exposed in client hints and `navigator`, not the transport profile.
+In non-stealth builds the flag is accepted but inert.
 
 ## `obscura fetch <URL>`
 
@@ -105,6 +118,31 @@ address after V8 initialization. A non-loopback bind requires
 `OBSCURA_CDP_TOKEN` of at least 32 bytes. See
 [CDP authentication](Connect-Puppeteer-or-Playwright.md#authentication).
 
+## `obscura webdriver` (experimental)
+
+Build with `cargo build --release -p obscura-cli --bin obscura --features webdriver`,
+then run `obscura webdriver --port 4444`. The feature is off by default and
+includes rendering. The HTTP endpoint binds only to `127.0.0.1`; a Selenium
+`webdriver.Remote` client must request `browserName: obscura`.
+
+This first slice supports one active session, navigation, title, CSS,
+tag-name, link-text, and partial-link-text lookup (single, plural, and
+nested), active element, shadow-root lookup, element text, DOM attributes,
+primitive element properties, element rectangles and computed CSS values,
+basic displayed, enabled, and selected state, tag-name retrieval, clearing
+text inputs, textareas, and editable content, typing, click, synchronous scripts
+with JSON and element arguments, timeouts, and viewport screenshots. Script
+results are limited to primitives; object and array results return
+`unsupported operation`. Sessions expire after 10
+minutes of inactivity and can create up to 4,096 element or shadow-root IDs.
+The script and page-load defaults are 30 seconds; the largest accepted
+timeout is 60 seconds, and `null` timeouts are unsupported. Grid,
+WebDriver BiDi, and other locator strategies are not supported. This endpoint
+does not claim full Selenium compatibility. The displayed-state route uses
+native CSS visibility and hidden-state checks, not the full Selenium atom.
+File inputs, range inputs, and color inputs cannot yet be cleared through
+WebDriver.
+
 ## `obscura scrape [URLS]...`
 
 Run a JS expression across many URLs in parallel.
@@ -121,12 +159,13 @@ Run a JS expression across many URLs in parallel.
 -v, --verbose                Enable debug logging
 ```
 
-`--stealth`, `--proxy`, and `--allow-private-network` are global flags: they work before or after any subcommand, so each worker in a `scrape` run inherits stealth too.
+`--stealth`, `--platform`, `--proxy`, and `--allow-private-network` are global flags: they work before or after any subcommand, so each worker in a `scrape` run inherits stealth and its platform too.
 
-Read URLs from stdin with `-`:
+`scrape` takes URLs as arguments and does not read them from stdin. To scrape
+a URL list file, pass it through `xargs`:
 
 ```bash
-cat urls.txt | obscura scrape - --eval "document.title" --concurrency 20
+xargs obscura scrape --eval "document.title" --concurrency 20 < urls.txt
 ```
 
 Keep `obscura-worker` in the same directory as the `obscura` executable.
@@ -137,6 +176,7 @@ Run obscura as an MCP server.
 
 ```
     --http                   HTTP transport instead of stdio
+    --slim                   Advertise a compact tool list to MCP clients
     --font-dir <DIR>         Load additional fonts before rendering (repeatable; render build)
     --host <HOST>            HTTP bind host (default 127.0.0.1)
     --port <PORT>            HTTP port (default 3000)
@@ -151,8 +191,29 @@ Run obscura as an MCP server.
 
 Default transport is stdio. See [Use the MCP server](Use-the-MCP-server.md).
 
+`--slim` changes tool discovery only. The default list and direct calls to
+other tools remain available; it is not an access-control setting.
+
 Render-enabled builds add `browser_screenshot` and `browser_pdf` to the MCP
 tool list. Streaming screencasts are available through CDP rather than MCP.
+
+## `obscura identity`
+
+Manage named identities. See [Manage identities](Manage-identities.md).
+
+```
+add <NAME>                   Create an identity (--force replaces its settings)
+    --profile <N>            Browser profile index
+    --timezone <TZ>          IANA timezone
+    --geolocation <LAT,LON>  navigator.geolocation coordinates
+    --storage-dir <DIR>      Storage location (default <identity>/storage)
+    --fingerprint-seed <N>   Persist randomized JavaScript fingerprint values
+                             Also takes the global --proxy, --user-agent, --stealth
+list                         List identities
+show <NAME>                  Print settings and paths, literal password masked
+remove <NAME>                Delete an identity and its default storage
+profiles                     List built-in browser profiles
+```
 
 ## Worker navigation responses
 

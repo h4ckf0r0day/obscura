@@ -40,7 +40,7 @@ impl DeferredEvaluation {
         }
         let watchdog = js.arm_execution_watchdog(remaining);
         let result = match js.finish_cdp_evaluation(self.pending, self.return_by_value) {
-            Ok(info) => emit_post_eval_nav(ctx, session_id).await.map(|_| evaluation_reply(&info)),
+            Ok(info) => emit_post_eval_nav(ctx, session_id).await.map(|_| evaluation_reply(info)),
             Err(error) => Err(error),
         };
         if watchdog.stop() {
@@ -343,7 +343,7 @@ pub async fn handle(
             };
             emit_post_eval_nav(ctx, session_id).await?;
 
-            Ok(evaluation_reply(&info))
+            Ok(evaluation_reply(info))
         }
         "callFunctionOn" => {
             let function_declaration = params
@@ -403,7 +403,7 @@ pub async fn handle(
             };
             emit_post_eval_nav(ctx, session_id).await?;
 
-            Ok(evaluation_reply(&info))
+            Ok(evaluation_reply(info))
         }
         "getProperties" => {
             // Puppeteer's $$() flow:
@@ -458,10 +458,14 @@ pub async fn handle(
                             }} else if (Array.isArray(v)) {{\
                                 item.subtype = 'array';\
                                 item.className = 'Array';\
-                                item.description = 'Array(' + v.length + ')';\
+                                try {{ if (Object.prototype.toString.call(v) === '[object HTMLCollection]') item.className = 'HTMLCollection'; }} catch (_) {{}}\
+                                item.description = item.className + '(' + v.length + ')';\
                             }} else {{\
                                 item.className = (v.constructor && v.constructor.name) || 'Object';\
-                                item.description = item.className;\
+                                if ((item.className === 'NodeList' || item.className === 'DOMTokenList') && typeof v.length === 'number') {{\
+                                    item.subtype = 'array';\
+                                    item.description = item.className + '(' + v.length + ')';\
+                                }} else {{ item.description = item.className; }}\
                             }}\
                             return item;\
                         }});\
@@ -663,10 +667,7 @@ pub(super) fn validate_context(
         if owner == Some(&record.page_id) {
             let page = ctx.get_session_page(session_id).ok_or("No page")?;
             if record.frame_id == page.frame_id { return Ok((None, record.id)); }
-            if let Some(frame_id) = record.frame_id.strip_prefix(&page.frame_id)
-                .and_then(|suffix| suffix.strip_prefix("-frame-"))
-                .and_then(|id| id.parse::<u32>().ok())
-            {
+            if let Some(frame_id) = super::page::parse_child_frame_id(&page.frame_id, &record.frame_id) {
                 if page.frames.iter().any(|frame| frame.frame_id() == frame_id) {
                     return Ok((Some(frame_id), record.id));
                 }
@@ -701,9 +702,10 @@ pub(super) fn validate_context(
 ///
 /// `exceptionId` is a fixed 1 because nothing here correlates exceptions
 /// across commands; clients key off the presence of the field, not its id.
-fn evaluation_reply(info: &RemoteObjectInfo) -> Value {
+fn evaluation_reply(info: RemoteObjectInfo) -> Value {
+    let thrown = info.thrown;
     let remote = remote_object_from_info(info);
-    if !info.thrown {
+    if !thrown {
         return json!({ "result": remote });
     }
     json!({
@@ -718,7 +720,9 @@ fn evaluation_reply(info: &RemoteObjectInfo) -> Value {
     })
 }
 
-fn remote_object_from_info(info: &RemoteObjectInfo) -> Value {
+/// Takes the info by value: a by-value result can be a large tree, and the
+/// reply is its only remaining use.
+fn remote_object_from_info(info: RemoteObjectInfo) -> Value {
     let mut obj = json!({ "type": info.js_type });
 
     if let Some(ref subtype) = info.subtype {
@@ -737,8 +741,8 @@ fn remote_object_from_info(info: &RemoteObjectInfo) -> Value {
         obj["objectId"] = json!(oid);
     }
 
-    if let Some(ref value) = info.value {
-        obj["value"] = value.clone();
+    if let Some(value) = info.value {
+        obj["value"] = value;
     }
 
     if let Some(ref value) = info.unserializable_value {
@@ -798,6 +802,46 @@ mod tests {
         let other_value = handle("evaluate", &json!({"expression":"globalThis"}), &mut ctx, &other).await.unwrap();
         assert_ne!(object_context(&main).0, object_context(&other_value).0);
         assert!(handle("callFunctionOn", &json!({"objectId":oid,"functionDeclaration":"function(){return 1}"}), &mut ctx, &other).await.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn get_properties_describes_dom_collections_as_arrays() {
+        let mut ctx = CdpContext::new();
+        let (_page, session) = object_page(&mut ctx);
+        let value = handle(
+            "evaluate",
+            &json!({"expression":"({list: document.querySelectorAll(\"a\"), html: document.children})"}),
+            &mut ctx,
+            &session,
+        )
+        .await
+        .unwrap();
+        let oid = value["result"]["objectId"].as_str().expect("remote object");
+        let props = handle(
+            "getProperties",
+            &json!({"objectId":oid,"ownProperties":true}),
+            &mut ctx,
+            &session,
+        )
+        .await
+        .unwrap();
+        let list = props["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|property| property["name"] == "list")
+            .expect("list property");
+        assert_eq!(list["value"]["subtype"], json!("array"));
+        assert_eq!(list["value"]["className"], json!("NodeList"));
+        assert_eq!(list["value"]["description"], json!("NodeList(0)"));
+        let html = props["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|property| property["name"] == "html")
+            .expect("html collection property");
+        assert_eq!(html["value"]["subtype"], json!("array"));
+        assert_eq!(html["value"]["className"], json!("HTMLCollection"));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -904,8 +948,16 @@ mod tests {
         assert_eq!(object_context(&json!({"result":resolved["object"]})).1, isolated);
         assert!(crate::domains::dom::handle("resolveNode", &json!({"nodeId":node,"executionContextId":999999}), &mut ctx, &session).await.is_err());
         ctx.get_page_mut(&page).unwrap().evaluate("globalThis._wrap=()=>null");
-        let error = crate::domains::dom::handle("resolveNode", &json!({"nodeId":node}), &mut ctx, &session).await.unwrap_err();
-        assert!(error.contains("Could not resolve node"), "no fabricated node handle: {error}");
+        let resolved = crate::domains::dom::handle("resolveNode", &json!({"nodeId":node}), &mut ctx, &session).await.unwrap();
+        let object_id = resolved["object"]["objectId"].as_str().unwrap();
+        let expression = format!("globalThis.__obscura_objects[{}] === document",
+            serde_json::to_string(object_id).unwrap());
+        assert_eq!(ctx.get_page_mut(&page).unwrap().evaluate(&expression), json!(true));
+        for invalid in [999999, u32::MAX as u64 + 1] {
+            let error = crate::domains::dom::handle("resolveNode",
+                &json!({"nodeId":invalid}), &mut ctx, &session).await.unwrap_err();
+            assert!(error.contains("Could not find node"), "no fabricated node handle: {error}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

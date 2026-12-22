@@ -1,8 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use url::Url;
 
 const DEFAULT_SAME_SITE: &str = "Lax";
+const MAX_COOKIE_NAME_VALUE_BYTES: usize = 4096;
+const MAX_COOKIE_ATTRIBUTE_BYTES: usize = 1024;
+const MAX_COOKIES_PER_DOMAIN: usize = 180;
+const MAX_COOKIES_TOTAL: usize = 3300;
 
 /// SameSite is case-insensitive per RFC 6265bis; normalize a present value to
 /// title-case so stored cookies compare equal regardless of how they were sent.
@@ -29,7 +33,31 @@ pub struct CookieJar {
     /// (name, domain, path); the outer map scopes by domain and the inner key
     /// carries name+path so same-name cookies on different paths coexist
     /// instead of clobbering each other.
-    cookies: RwLock<HashMap<String, HashMap<(String, String), CookieEntry>>>,
+    cookies: RwLock<CookieStore>,
+}
+
+#[derive(Clone)]
+struct CookieStore {
+    domains: HashMap<String, HashMap<(String, String), CookieEntry>>,
+    order: Option<VecDeque<(u64, String, (String, String))>>,
+    next_expiry: u64,
+    next_order: u64,
+    count: usize,
+}
+
+impl Default for CookieStore {
+    fn default() -> Self {
+        Self { domains: HashMap::new(), order: None, next_expiry: u64::MAX, next_order: 1, count: 0 }
+    }
+}
+
+impl std::ops::Deref for CookieStore {
+    type Target = HashMap<String, HashMap<(String, String), CookieEntry>>;
+    fn deref(&self) -> &Self::Target { &self.domains }
+}
+
+impl std::ops::DerefMut for CookieStore {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.domains }
 }
 
 /// The site relationship used when deciding whether a cookie may be sent.
@@ -55,6 +83,84 @@ struct CookieEntry {
     http_only: bool,
     expires: Option<u64>,
     same_site: String,
+    #[serde(skip)]
+    order: u64,
+}
+
+impl CookieJar {
+    fn rebuild_order(cookies: &mut CookieStore) {
+        let mut order: Vec<_> = cookies.iter()
+            .flat_map(|(domain, entries)| entries.iter().map(move |(key, entry)|
+                (entry.order, domain.clone(), key.clone())))
+            .collect();
+        order.sort_unstable_by_key(|entry| entry.0);
+        cookies.order = Some(order.into());
+    }
+
+    fn insert_cookie(
+        cookies: &mut CookieStore,
+        domain: String,
+        key: (String, String),
+        mut entry: CookieEntry,
+    ) {
+        entry.order = cookies.next_order;
+        cookies.next_order = cookies.next_order.wrapping_add(1);
+        let queued = cookies.order.as_ref().map(|_| (entry.order, domain.clone(), key.clone()));
+        if let Some(expiry) = entry.expires {
+            cookies.next_expiry = cookies.next_expiry.min(expiry);
+        }
+        let domain_cookies = cookies.domains.entry(domain).or_default();
+        if domain_cookies.insert(key, entry).is_none() {
+            cookies.count += 1;
+        }
+        if domain_cookies.len() > MAX_COOKIES_PER_DOMAIN {
+            if let Some(oldest) = domain_cookies.iter()
+                .min_by_key(|(_, entry)| entry.order)
+                .map(|(key, _)| key.clone()) {
+                domain_cookies.remove(&oldest);
+                cookies.count -= 1;
+            }
+        }
+        if let Some(queued) = queued {
+            cookies.order.as_mut().unwrap().push_back(queued);
+        }
+        if cookies.order.as_ref().is_some_and(|order| order.len() > 2 * MAX_COOKIES_TOTAL) {
+            Self::rebuild_order(cookies);
+        }
+        if cookies.count <= MAX_COOKIES_TOTAL {
+            return;
+        }
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut count = cookies.count;
+        if cookies.next_expiry <= now {
+            cookies.retain(|_, domain_cookies| {
+                domain_cookies.retain(|_, entry| entry.expires.is_none_or(|expiry| expiry > now));
+                !domain_cookies.is_empty()
+            });
+            count = cookies.values().map(HashMap::len).sum();
+            cookies.next_expiry = cookies.values().flat_map(|entries| entries.values())
+                .filter_map(|entry| entry.expires).min().unwrap_or(u64::MAX);
+            cookies.order = None;
+        }
+        if count > MAX_COOKIES_TOTAL && cookies.order.is_none() {
+            Self::rebuild_order(cookies);
+        }
+        while count > MAX_COOKIES_TOTAL {
+            let Some((order, domain, key)) = cookies.order.as_mut().and_then(VecDeque::pop_front) else { break; };
+            if let Some(domain_cookies) = cookies.get_mut(&domain) {
+                if domain_cookies.get(&key).is_some_and(|entry| entry.order == order) {
+                    domain_cookies.remove(&key);
+                    if domain_cookies.is_empty() { cookies.remove(&domain); }
+                    count -= 1;
+                }
+            }
+        }
+        cookies.count = count;
+    }
 }
 
 impl CookieJar {
@@ -62,17 +168,17 @@ impl CookieJar {
     /// (in any thread, for any reason) must not turn every later cookie
     /// operation in the process into a panic: the jar's state is a plain map
     /// that is valid at every point a guard can be dropped.
-    fn read_jar(&self) -> RwLockReadGuard<'_, HashMap<String, HashMap<(String, String), CookieEntry>>> {
+    fn read_jar(&self) -> RwLockReadGuard<'_, CookieStore> {
         self.cookies.read().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn write_jar(&self) -> RwLockWriteGuard<'_, HashMap<String, HashMap<(String, String), CookieEntry>>> {
+    fn write_jar(&self) -> RwLockWriteGuard<'_, CookieStore> {
         self.cookies.write().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn new() -> Self {
         CookieJar {
-            cookies: RwLock::new(HashMap::new()),
+            cookies: RwLock::new(CookieStore::default()),
         }
     }
 
@@ -83,6 +189,9 @@ impl CookieJar {
             Some((n, v)) => (n.trim().to_string(), v.trim().to_string()),
             None => return,
         };
+        if name.len() + value.len() > MAX_COOKIE_NAME_VALUE_BYTES {
+            return;
+        }
 
         let request_host = url.host_str().unwrap_or("").to_lowercase();
         let mut domain_attr: Option<String> = None;
@@ -99,10 +208,14 @@ impl CookieJar {
                 if let Some((key, val)) = attr.split_once('=') {
                     match key.trim().to_lowercase().as_str() {
                         "domain" => {
-                            domain_attr = Some(canonical_domain(val));
+                            if val.trim().len() <= MAX_COOKIE_ATTRIBUTE_BYTES {
+                                domain_attr = Some(canonical_domain(val));
+                            }
                         }
                         "path" => {
-                            path_attr = Some(val.trim());
+                            if val.trim().len() <= MAX_COOKIE_ATTRIBUTE_BYTES {
+                                path_attr = Some(val.trim());
+                            }
                         }
                         "expires" => {
                             if let Ok(ts) = parse_http_date(val.trim()) {
@@ -171,8 +284,11 @@ impl CookieJar {
                 .unwrap_or_default()
                 .as_secs();
             if exp <= now {
-                if let Some(domain_cookies) = cookies.get_mut(&domain) {
-                    domain_cookies.remove(&(name.clone(), path.clone()));
+                if let Some(domain_cookies) = cookies.domains.get_mut(&domain) {
+                    let removed = domain_cookies.remove(&(name.clone(), path.clone())).is_some();
+                    let empty = domain_cookies.is_empty();
+                    if empty { cookies.remove(&domain); }
+                    if removed { cookies.count -= 1; }
                 }
                 return;
             }
@@ -188,9 +304,9 @@ impl CookieJar {
             http_only,
             expires,
             same_site,
+            order: 0,
         };
-
-        cookies.entry(domain).or_default().insert((name, path), entry);
+        Self::insert_cookie(&mut cookies, domain, (name, path), entry);
     }
 
     /// Return cookies for a same-site request.
@@ -308,7 +424,8 @@ impl CookieJar {
             return;
         }
         let snapshot = source.read_jar().clone();
-        *self.write_jar() = snapshot;
+        let mut jar = self.write_jar();
+        *jar = snapshot;
     }
 
     fn set_cookies_from_import(&self, cookies: impl IntoIterator<Item = (CookieInfo, bool)>) {
@@ -318,6 +435,11 @@ impl CookieJar {
             .unwrap_or_default()
             .as_secs() as i64;
         for (cookie, host_only) in cookies {
+            if cookie.name.len() + cookie.value.len() > MAX_COOKIE_NAME_VALUE_BYTES
+                || cookie.path.len() > MAX_COOKIE_ATTRIBUTE_BYTES
+                || cookie.domain.len() > MAX_COOKIE_ATTRIBUTE_BYTES {
+                continue;
+            }
             // RFC 6265 4.1.2.3: the leading dot is ignored. The Set-Cookie path already strips
             // it, but this code did not, which is why one cookie became two entries.
             let domain = canonical_domain(&cookie.domain);
@@ -339,10 +461,11 @@ impl CookieJar {
             if cookie.expires.is_some_and(|expires| {
                 expires == 0 || (expires > 0 && expires <= now)
             }) {
-                if let Some(domain_cookies) = jar.get_mut(&domain) {
-                    domain_cookies.retain(|_key, entry| {
-                        entry.name != cookie.name || entry.path != cookie.path
-                    });
+                if let Some(domain_cookies) = jar.domains.get_mut(&domain) {
+                    let removed = domain_cookies.remove(&(cookie.name, cookie.path)).is_some();
+                    let empty = domain_cookies.is_empty();
+                    if empty { jar.remove(&domain); }
+                    if removed { jar.count -= 1; }
                 }
                 continue;
             }
@@ -362,8 +485,9 @@ impl CookieJar {
                 http_only: cookie.http_only,
                 expires,
                 same_site,
+                order: 0,
             };
-            jar.entry(domain).or_default().insert((cookie.name, cookie.path), entry);
+            Self::insert_cookie(&mut jar, domain, (cookie.name, cookie.path), entry);
         }
     }
 
@@ -416,6 +540,9 @@ impl CookieJar {
             Some((n, v)) => (n.trim().to_string(), v.trim().to_string()),
             None => return,
         };
+        if name.len() + value.len() > MAX_COOKIE_NAME_VALUE_BYTES {
+            return;
+        }
 
         let request_host = url.host_str().unwrap_or("").to_lowercase();
         let mut domain_attr: Option<String> = None;
@@ -431,10 +558,14 @@ impl CookieJar {
                 if let Some((key, val)) = attr.split_once('=') {
                     match key.trim().to_lowercase().as_str() {
                         "domain" => {
-                            domain_attr = Some(canonical_domain(val));
+                            if val.trim().len() <= MAX_COOKIE_ATTRIBUTE_BYTES {
+                                domain_attr = Some(canonical_domain(val));
+                            }
                         }
                         "path" => {
-                            path_attr = Some(val.trim());
+                            if val.trim().len() <= MAX_COOKIE_ATTRIBUTE_BYTES {
+                                path_attr = Some(val.trim());
+                            }
                         }
                         "expires" => {
                             if let Ok(ts) = parse_http_date(val.trim()) {
@@ -499,14 +630,17 @@ impl CookieJar {
                 .unwrap_or_default()
                 .as_secs();
             if exp <= now {
-                if let Some(domain_cookies) = cookies.get_mut(&domain) {
+                if let Some(domain_cookies) = cookies.domains.get_mut(&domain) {
                     // RFC 6265 §5.3: a non-HTTP API (document.cookie) must not
                     // delete an existing HttpOnly cookie.
                     let key = (name.clone(), path.clone());
                     if domain_cookies.get(&key).is_some_and(|e| e.http_only) {
                         return;
                     }
-                    domain_cookies.remove(&key);
+                    let removed = domain_cookies.remove(&key).is_some();
+                    let empty = domain_cookies.is_empty();
+                    if empty { cookies.remove(&domain); }
+                    if removed { cookies.count -= 1; }
                 }
                 return;
             }
@@ -522,18 +656,18 @@ impl CookieJar {
             http_only: false,
             expires,
             same_site,
+            order: 0,
         };
 
-        let domain_cookies = cookies.entry(domain).or_default();
         // RFC 6265 §5.3: a non-HTTP API (document.cookie) must not overwrite an
         // existing HttpOnly cookie set by the server.
-        if domain_cookies
-            .get(&(name.clone(), path.clone()))
+        if cookies.get(&domain)
+            .and_then(|domain_cookies| domain_cookies.get(&(name.clone(), path.clone())))
             .is_some_and(|e| e.http_only)
         {
             return;
         }
-        domain_cookies.insert((name, path), entry);
+        Self::insert_cookie(&mut cookies, domain, (name, path), entry);
     }
 
     pub fn delete_cookie(&self, name: &str, domain: &str) {
@@ -545,6 +679,8 @@ impl CookieJar {
         } else if let Some(domain_cookies) = cookies.get_mut(canonical_domain(domain).as_str()) {
             domain_cookies.retain(|_k, e| e.name != name);
         }
+        cookies.retain(|_, domain_cookies| !domain_cookies.is_empty());
+        cookies.count = cookies.values().map(HashMap::len).sum();
     }
 
     pub fn delete_cookies_filtered(&self, name: &str, domain: &str, path: Option<&str>) {
@@ -560,10 +696,13 @@ impl CookieJar {
         } else if let Some(domain_cookies) = cookies.get_mut(canonical_domain(domain).as_str()) {
             domain_cookies.retain(|_k, e| !(e.name == name && matches_path(&e.path)));
         }
+        cookies.retain(|_, domain_cookies| !domain_cookies.is_empty());
+        cookies.count = cookies.values().map(HashMap::len).sum();
     }
 
     pub fn clear(&self) {
-        self.write_jar().clear();
+        let mut jar = self.write_jar();
+        *jar = CookieStore::default();
     }
 
     /// Serialize all non-expired cookies to a JSON file.
@@ -929,6 +1068,116 @@ mod tests {
 
         let header = jar.get_cookie_header_same_site(&url);
         assert!(header.contains("session=abc123"));
+    }
+
+    #[test]
+    fn oversized_cookies_are_rejected_from_http_and_javascript() {
+        let jar = CookieJar::new();
+        let url = Url::parse("https://example.com/").unwrap();
+        let max_value = "a".repeat(4096 - "key".len());
+        jar.set_cookie(&format!("key={max_value}"), &url);
+        assert_eq!(jar.get_all_cookies().len(), 1);
+        jar.set_cookie(&format!("key={max_value}b"), &url);
+        jar.set_cookie_from_js(&format!("other={}", "b".repeat(4096)), &url);
+        let cookies = jar.get_all_cookies();
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(cookies[0].value, max_value);
+    }
+
+    #[test]
+    fn cookie_store_evicts_oldest_entries_at_domain_and_global_limits() {
+        let jar = CookieJar::new();
+        let url = Url::parse("https://example.com/").unwrap();
+        for index in 0..181 {
+            jar.set_cookie(&format!("key{index}=value"), &url);
+        }
+        let cookies = jar.get_all_cookies();
+        assert_eq!(cookies.len(), 180);
+        assert!(!cookies.iter().any(|cookie| cookie.name == "key0"));
+        assert!(cookies.iter().any(|cookie| cookie.name == "key180"));
+
+        for index in 0..3300 {
+            let url = Url::parse(&format!("https://host{index}.example.test/")).unwrap();
+            jar.set_cookie("marker=value", &url);
+        }
+        let cookies = jar.get_all_cookies();
+        assert_eq!(cookies.len(), 3300);
+        assert_eq!(jar.read_jar().count, cookies.len());
+        assert!(!cookies.iter().any(|cookie| cookie.name == "key1"));
+        assert!(cookies.iter().any(|cookie| cookie.domain == "host3299.example.test"));
+    }
+
+    #[test]
+    fn saturated_cookie_store_keeps_eviction_order_bounded_after_rewrites() {
+        let jar = CookieJar::new();
+        for domain in 0..33 {
+            let url = Url::parse(&format!("https://host{domain}.example.test/")).unwrap();
+            for index in 0..100 {
+                jar.set_cookie(&format!("key{index}=value"), &url);
+            }
+        }
+        let last = Url::parse("https://host32.example.test/").unwrap();
+        jar.set_cookie("new=value", &last);
+        for _ in 0..7000 {
+            jar.set_cookie("key99=updated", &last);
+        }
+        jar.set_cookie("next=value", &last);
+        let cookies = jar.get_all_cookies();
+        assert_eq!(cookies.len(), MAX_COOKIES_TOTAL);
+        assert!(!cookies.iter().any(|cookie| cookie.domain == "host0.example.test" && cookie.name == "key0"));
+        assert!(!cookies.iter().any(|cookie| cookie.domain == "host0.example.test" && cookie.name == "key1"));
+        assert!(cookies.iter().any(|cookie| cookie.domain == "host32.example.test" && cookie.name == "key99" && cookie.value == "updated"));
+        assert!(jar.read_jar().order.as_ref().unwrap().len() <= 2 * MAX_COOKIES_TOTAL);
+    }
+
+    #[test]
+    fn expired_cookie_frees_space_before_global_eviction() {
+        let jar = CookieJar::new();
+        for domain in 0..33 {
+            let url = Url::parse(&format!("https://host{domain}.example.test/")).unwrap();
+            for index in 0..100 {
+                jar.set_cookie(&format!("key{index}=value"), &url);
+            }
+        }
+        {
+            let mut store = jar.write_jar();
+            store.domains.get_mut("host32.example.test").unwrap()
+                .get_mut(&("key99".into(), "/".into())).unwrap().expires = Some(1);
+            store.next_expiry = 1;
+        }
+        let url = Url::parse("https://host32.example.test/").unwrap();
+        jar.set_cookie("new=value", &url);
+        let cookies = jar.get_all_cookies();
+        assert_eq!(cookies.len(), MAX_COOKIES_TOTAL);
+        assert!(cookies.iter().any(|cookie| cookie.domain == "host0.example.test" && cookie.name == "key0"));
+        assert!(!cookies.iter().any(|cookie| cookie.domain == "host32.example.test" && cookie.name == "key99"));
+    }
+
+    #[test]
+    fn oversized_cookie_attribute_is_ignored_and_empty_domains_are_removed() {
+        let jar = CookieJar::new();
+        let url = Url::parse("https://example.com/dir/page").unwrap();
+        jar.set_cookie(&format!("sid=ok; Path=/{}", "x".repeat(1024)), &url);
+        assert_eq!(jar.get_all_cookies()[0].path, "/dir");
+        jar.set_cookie("sid=gone; Max-Age=0", &url);
+        assert!(jar.read_jar().is_empty());
+        assert_eq!(jar.read_jar().count, 0);
+    }
+
+    #[test]
+    fn cdp_cookie_import_respects_the_same_size_limit() {
+        let jar = CookieJar::new();
+        jar.set_cookies_from_cdp(vec![CookieInfo {
+            name: "key".to_string(),
+            value: "x".repeat(4094),
+            domain: "example.com".to_string(),
+            path: "/".to_string(),
+            secure: false,
+            http_only: false,
+            same_site: String::new(),
+            expires: None,
+        }]);
+        assert!(jar.get_all_cookies().is_empty());
     }
 
     #[test]

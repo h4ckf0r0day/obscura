@@ -24,6 +24,24 @@ class ShippingArtifactTests(unittest.TestCase):
 
 
 class ProcessMeasurementTests(unittest.TestCase):
+    def test_domcontentloaded_probe_does_not_wait_for_load(self):
+        commands = []
+        process = Mock(pid=12345, returncode=0)
+
+        def start(command, **kwargs):
+            commands.append(command)
+            kwargs["stdout"].write(b"1\n")
+            kwargs["stdout"].flush()
+            return process
+
+        with patch.object(perf_smoke.subprocess, "Popen", side_effect=start), \
+                patch.object(perf_smoke.os, "wait4", return_value=(
+                    process.pid, 0, Mock(ru_utime=0.01, ru_stime=0.01, ru_maxrss=1024),
+                )), patch.object(perf_smoke.os, "killpg"):
+            perf_smoke.run_once(Path("/fake/engine"), "http://localhost/dcl", "document.images.length", 1)
+        self.assertIn(["--wait-until", "domcontentloaded"],
+                      [commands[0][index:index + 2] for index in range(len(commands[0]) - 1)])
+
     def test_exit_wait_is_not_polled_and_keeps_limits_and_cleanup(self):
         process = Mock(pid=12345, returncode=0)
         process.wait.return_value = 0

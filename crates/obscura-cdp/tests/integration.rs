@@ -26,7 +26,9 @@ integration_tests!(
     backspace_surrogate,
     binding_called_session,
     browser_close_reply,
+    browser_version_user_agent,
     call_function_on_object_id_arg,
+    capture_screenshot_direct_raster,
     cdp_click_submit_parity,
     cdp_ws_origin_policy,
     child_frame_tree,
@@ -71,5 +73,6 @@ integration_tests!(
     target_info_session,
     textarea_enter_selection,
     treewalker_document_order,
+    version_identity,
     window_conformance_parity,
 );

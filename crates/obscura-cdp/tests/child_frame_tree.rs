@@ -21,11 +21,11 @@ async fn serve() -> String {
                 let read = socket.read(&mut buf).await.unwrap_or(0);
                 let request = String::from_utf8_lossy(&buf[..read]).to_string();
                 let body = if request.starts_with("GET /child.html ") {
-                    "<html><body><h2>Child heading</h2><iframe src=\"/grandchild.html\"></iframe></body></html>"
+                    "<html><body><h2>Child heading</h2><input id=u><iframe src=\"/grandchild.html\"></iframe></body></html>"
                 } else if request.starts_with("GET /grandchild.html ") {
                     "<html><body><p>deep</p></body></html>"
                 } else {
-                    "<html><body><h1>Main heading</h1><iframe src=\"/child.html\"></iframe></body></html>"
+                    "<html><body><h1>Main heading</h1><iframe src=\"/child.html\"></iframe><input></body></html>"
                 };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -51,6 +51,15 @@ async fn cdp(ctx: &mut CdpContext, id: u64, method: &str, params: Value, session
     .await;
     assert!(resp.error.is_none(), "CDP {method} failed: {:?}", resp.error);
     resp.result.unwrap_or_else(|| json!({}))
+}
+
+async fn cdp_error(ctx: &mut CdpContext, method: &str, params: Value, session: &str) -> String {
+    dispatch(&CdpRequest {
+        id: 99,
+        method: method.into(),
+        params,
+        session_id: Some(session.into()),
+    }, ctx).await.error.expect("expected CDP error").message
 }
 
 /// Gets a page and a session the way a real client does, rather than by
@@ -88,6 +97,26 @@ async fn attached_session(ctx: &mut CdpContext) -> String {
         .as_str()
         .expect("no sessionId")
         .to_string()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn call_function_on_child_input_keeps_its_focus_state() {
+    std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+    let url = serve().await;
+    let mut ctx = CdpContext::new();
+    let session = attached_session(&mut ctx).await;
+    cdp(&mut ctx, 1, "Page.navigate", json!({"url":url}), &session).await;
+    let input = cdp(&mut ctx, 2, "Runtime.evaluate", json!({
+        "expression": "document.querySelector('iframe').contentDocument.querySelector('#u')",
+    }), &session).await;
+    let result = cdp(&mut ctx, 3, "Runtime.callFunctionOn", json!({
+        "objectId": input["result"]["objectId"],
+        "functionDeclaration": "function() { this.focus(); return {active: this.ownerDocument.activeElement.tagName, focused: this.matches(':focus')}; }",
+        "returnByValue": true,
+    }), &session).await;
+    assert_eq!(result["result"]["value"], json!({
+        "active": "INPUT", "focused": true,
+    }), "{result}");
 }
 
 fn iframe_node(root: &Value) -> Option<&Value> {
@@ -187,7 +216,19 @@ async fn cross_origin_iframe_owner_metadata_does_not_revive_detached_contexts() 
     let node = cdp(&mut ctx, 5, "DOM.describeNode",
         json!({"objectId":handle["result"]["objectId"]}), &session).await;
     assert_eq!(node["node"]["frameId"], child["id"]);
+    let owner = cdp(&mut ctx, 5, "DOM.getFrameOwner",
+        json!({"frameId":child["id"]}), &session).await;
+    assert_eq!(owner["backendNodeId"], node["node"]["backendNodeId"]);
+    let resolved = cdp(&mut ctx, 5, "DOM.resolveNode", owner.clone(), &session).await;
+    let checked = cdp(&mut ctx, 5, "Runtime.callFunctionOn", json!({
+        "objectId":resolved["object"]["objectId"],
+        "functionDeclaration":"function() { return this === owner && this.contentDocument === null; }",
+        "returnByValue":true,
+    }), &session).await;
+    assert_eq!(checked["result"]["value"], true);
     cdp(&mut ctx, 6, "Runtime.evaluate", json!({"expression":"owner.remove()"}), &session).await;
+    assert_eq!(cdp_error(&mut ctx, "DOM.getFrameOwner", json!({"frameId":child["id"]}), &session).await,
+        "Frame with the given id was not found.");
     let detached = cdp(&mut ctx, 7, "DOM.describeNode",
         json!({"objectId":handle["result"]["objectId"]}), &session).await;
     assert!(detached["node"].get("frameId").is_none());
@@ -200,6 +241,96 @@ async fn cross_origin_iframe_owner_metadata_does_not_revive_detached_contexts() 
     let described = cdp(&mut ctx, 10, "DOM.describeNode",
         json!({"objectId":handle["result"]["objectId"]}), &session).await;
     assert_eq!(described["node"]["frameId"], *replacement);
+    let reinserted = cdp(&mut ctx, 11, "DOM.getFrameOwner", json!({"frameId":replacement}), &session).await;
+    assert_eq!(reinserted, owner);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn get_frame_owner_resolves_nested_backend_ids_in_the_parent_document() {
+    std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+    let url = serve().await;
+    let mut ctx = CdpContext::new();
+    let session = attached_session(&mut ctx).await;
+    cdp(&mut ctx, 1, "Runtime.enable", json!({}), &session).await;
+    cdp(&mut ctx, 2, "Page.navigate", json!({"url":url}), &session).await;
+    ctx.get_session_page_mut(&Some(session.clone())).unwrap().settle(1_000).await;
+    let tree = cdp(&mut ctx, 3, "Page.getFrameTree", json!({}), &session).await;
+    let main = &tree["frameTree"];
+    let child = &main["childFrames"][0];
+    let nested_id = &child["childFrames"][0]["frame"]["id"];
+    let context_id = |frame_id: &Value| {
+        ctx.pending_events.iter().rev().find(|event|
+            event.method == "Runtime.executionContextCreated"
+                && event.session_id.as_deref() == Some(session.as_str())
+                && event.params["context"]["auxData"]["frameId"] == *frame_id
+                && event.params["context"]["auxData"]["isDefault"] == true
+        ).unwrap().params["context"]["id"].clone()
+    };
+    let main_context = context_id(&main["frame"]["id"]);
+    let child_context = context_id(&child["frame"]["id"]);
+
+    let direct_params = json!({"frameId":child["frame"]["id"]});
+    let direct = cdp(&mut ctx, 4, "DOM.getFrameOwner", direct_params.clone(), &session).await;
+    assert!(direct.get("nodeId").is_none());
+    let nested_params = json!({"frameId":nested_id});
+    let nested = cdp(&mut ctx, 5, "DOM.getFrameOwner", nested_params.clone(), &session).await;
+    assert!(nested.get("nodeId").is_none());
+    assert_ne!(nested["backendNodeId"], direct["backendNodeId"]);
+
+    cdp(&mut ctx, 6, "DOM.getDocument", json!({"depth":0}), &session).await;
+    ctx.pending_events.clear();
+    let pushed = cdp(&mut ctx, 7, "DOM.getFrameOwner", direct_params, &session).await;
+    assert_eq!(pushed["backendNodeId"], direct["backendNodeId"]);
+    assert!(pushed["nodeId"].as_u64().is_some_and(|id| id > 0));
+    let published = ctx.pending_events.iter().filter(|event| event.method == "DOM.setChildNodes")
+        .flat_map(|event| event.params["nodes"].as_array().unwrap()).find_map(iframe_node).unwrap();
+    assert_eq!(published["nodeId"], pushed["nodeId"]);
+    assert_eq!(published["frameId"], child["frame"]["id"]);
+
+    let resolved = cdp(&mut ctx, 8, "DOM.resolveNode", json!({
+        "backendNodeId":nested["backendNodeId"], "executionContextId":child_context,
+    }), &session).await;
+    let object_id = &resolved["object"]["objectId"];
+    let checked = cdp(&mut ctx, 9, "Runtime.callFunctionOn", json!({
+        "objectId":object_id,
+        "functionDeclaration":"function() { return [this === document.querySelector('iframe'), this.ownerDocument.URL, this._nid]; }",
+        "returnByValue":true,
+    }), &session).await;
+    let values = &checked["result"]["value"];
+    assert_eq!(values[0], true);
+    assert_eq!(values[1], format!("{url}child.html"));
+    let raw = cdp(&mut ctx, 10, "DOM.resolveNode", json!({
+        "backendNodeId":values[2], "executionContextId":child_context,
+    }), &session).await;
+    let raw = cdp(&mut ctx, 11, "DOM.describeNode", json!({
+        "objectId":raw["object"]["objectId"],
+    }), &session).await;
+    assert_eq!(raw["node"]["localName"], "input", "fixture must exercise an arena ID collision");
+
+    let implicit = cdp(&mut ctx, 12, "DOM.resolveNode", nested.clone(), &session).await;
+    for params in [nested.clone(), json!({"objectId":object_id}),
+        json!({"objectId":implicit["object"]["objectId"]})] {
+        let node = cdp(&mut ctx, 13, "DOM.describeNode", params, &session).await;
+        assert_eq!(node["node"]["backendNodeId"], nested["backendNodeId"]);
+        assert_eq!(node["node"]["frameId"], *nested_id);
+    }
+    let html = cdp(&mut ctx, 14, "DOM.getOuterHTML", nested.clone(), &session).await;
+    assert_eq!(html["outerHTML"], "<iframe src=\"/grandchild.html\"></iframe>");
+    assert_eq!(cdp_error(&mut ctx, "DOM.resolveNode", json!({
+        "backendNodeId":nested["backendNodeId"], "executionContextId":main_context,
+    }), &session).await, "Node does not belong to the requested execution context");
+
+    let other_session = attached_session(&mut ctx).await;
+    assert_eq!(cdp_error(&mut ctx, "DOM.getFrameOwner", nested_params.clone(), &other_session).await,
+        "Frame with the given id was not found.");
+    assert_eq!(cdp_error(&mut ctx, "DOM.resolveNode", nested.clone(), &other_session).await,
+        "Could not find node with given id");
+    cdp(&mut ctx, 15, "Runtime.evaluate",
+        json!({"expression":"document.querySelector('iframe').remove()"}), &session).await;
+    assert_eq!(cdp_error(&mut ctx, "DOM.getFrameOwner", nested_params, &session).await,
+        "Frame with the given id was not found.");
+    assert_eq!(cdp_error(&mut ctx, "DOM.resolveNode", nested, &session).await,
+        "Could not find node with given id");
 }
 
 #[tokio::test(flavor = "current_thread")]

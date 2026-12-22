@@ -29,7 +29,10 @@ LATENCY_FAILURE_DELTA_MS = 10.0
 RSS_FAILURE_RATIO = 1.15
 RSS_FAILURE_DELTA_KIB = 8 * 1024
 HTML = b"<!doctype html><html><body><main id='root'></main></body></html>"
+DCL_HTML = b"<!doctype html><html><body><img src='/slow.svg'></body></html>"
+SLOW_IMAGE = b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
 SCENARIOS = {
+    "dcl-slow-image": ("document.images.length", 1),
     "dom-build": (
         "(function(){var r=document.getElementById('root');for(var i=0;i<5000;i++){var e=document.createElement('div');e.className='row';e.textContent='item-'+i;r.appendChild(e);}return r.children.length;})()",
         5000,
@@ -188,11 +191,18 @@ SCENARIOS.update({
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
+        if self.path == "/slow.svg":
+            time.sleep(0.7)
+            body, content_type = SLOW_IMAGE, "image/svg+xml"
+        elif self.path == "/dcl":
+            body, content_type = DCL_HTML, "text/html; charset=utf-8"
+        else:
+            body, content_type = HTML, "text/html; charset=utf-8"
         self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(HTML)))
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(HTML)
+        self.wfile.write(body)
 
     def log_message(self, _format: str, *_args: object) -> None:
         return
@@ -221,9 +231,10 @@ def run_once(binary: Path, url: str, expression: str, expected: int) -> tuple[fl
         "20",
         "--wait",
         "0",
-        "--eval",
-        expression,
     ]
+    if url.endswith("/dcl"):
+        command.extend(("--wait-until", "domcontentloaded"))
+    command.extend(("--eval", expression))
     started = time.perf_counter()
     try:
         with stdout_path.open("wb") as stdout_handle, stderr_path.open("wb") as stderr_handle:
@@ -334,7 +345,8 @@ def main() -> None:
                     else (("candidate", args.candidate), ("base", args.base))
                 )
                 for label, binary in order:
-                    latency_ms, rss_kib, cpu_seconds = run_once(binary, url, expression, expected)
+                    scenario_url = url + "dcl" if scenario == "dcl-slow-image" else url
+                    latency_ms, rss_kib, cpu_seconds = run_once(binary, scenario_url, expression, expected)
                     samples[scenario][label]["latency_ms"].append(latency_ms)
                     samples[scenario][label]["rss_kib"].append(rss_kib)
                     samples[scenario][label]["cpu_seconds"].append(cpu_seconds)

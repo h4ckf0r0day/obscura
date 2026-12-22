@@ -99,3 +99,106 @@ async fn select_without_explicit_selection_defaults_to_first_option() {
     assert_eq!(probes["index"], 0);
     assert_eq!(probes["value"], "a");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn selected_options_returns_html_collection() {
+    std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+    let base = spawn_server();
+
+    let browser = Browser::new().unwrap();
+    let mut page = browser.new_page().await.unwrap();
+    page.goto(&base).await.unwrap();
+
+    let probes = page.evaluate(
+        r#"(function () {
+            var single = document.getElementById('single');
+            var multi = document.getElementById('multi');
+            var empty = document.getElementById('empty');
+
+            // Single select with no explicit selected attr implicitly selects first
+            var so = single.selectedOptions;
+            var implicitLen = so.length;
+            var implicitVal = so.length ? so[0].value : null;
+
+            // After programmatic assignment, selectedOptions reflects new state
+            single.value = 'b';
+            var afterSet = single.selectedOptions;
+            var afterSetLen = afterSet.length;
+            var afterSetVal = afterSet.length ? afterSet[0].value : null;
+            var sameObject = so === afterSet;
+            var liveValue = so.length ? so[0].value : null;
+
+            var withDefault = document.createElement('select');
+            withDefault.innerHTML = '<option value="a" selected>A</option><option value="b">B</option>';
+            document.body.appendChild(withDefault);
+            withDefault.selectedIndex = 1;
+            var defaultOverride = withDefault.selectedOptions;
+            var defaultOverrideIndex = withDefault.selectedIndex;
+            var defaultOverrideValue = defaultOverride[0]?.value;
+            withDefault.selectedIndex = -1;
+
+            var unmatched = document.createElement('select');
+            unmatched.innerHTML = '<option value="a">A</option><option value="b">B</option>';
+            document.body.appendChild(unmatched);
+            unmatched.value = 'missing';
+
+            var dynamic = document.createElement('select');
+            dynamic.innerHTML = '<option value="a">A</option>';
+            document.body.appendChild(dynamic);
+            dynamic.selectedIndex = -1;
+            document.body.appendChild(document.createElement('div'));
+            var clearedAfterUnrelatedMutation = dynamic.selectedIndex;
+            dynamic.add(new Option('B', 'b'));
+
+            // Multiple select with no explicit selection returns empty
+            var multiSo = multi.selectedOptions;
+            var multiLen = multiSo.length;
+
+            // Empty select returns empty
+            var emptySo = empty.selectedOptions;
+            var emptyLen = emptySo.length;
+
+            return {
+                implicit_len: implicitLen,
+                implicit_val: implicitVal,
+                after_set_len: afterSetLen,
+                after_set_val: afterSetVal,
+                same_object: sameObject,
+                live_value: liveValue,
+                default_override_value: defaultOverrideValue,
+                default_override_index: defaultOverrideIndex,
+                cleared_len: defaultOverride.length,
+                cleared_index: withDefault.selectedIndex,
+                cleared_value: withDefault.value,
+                unmatched_len: unmatched.selectedOptions.length,
+                unmatched_index: unmatched.selectedIndex,
+                unmatched_value: unmatched.value,
+                cleared_after_unrelated_mutation: clearedAfterUnrelatedMutation,
+                selected_after_option_append: dynamic.selectedIndex,
+                selected_options_after_option_append: dynamic.selectedOptions.length,
+                multi_len: multiLen,
+                empty_len: emptyLen,
+            };
+        })()"#,
+    );
+
+    assert_eq!(probes["implicit_len"], 1);
+    assert_eq!(probes["implicit_val"], "a");
+    assert_eq!(probes["after_set_len"], 1);
+    assert_eq!(probes["after_set_val"], "b");
+    assert_eq!(probes["same_object"], true);
+    assert_eq!(probes["live_value"], "b");
+    assert_eq!(probes["default_override_value"], "b");
+    assert_eq!(probes["default_override_index"], 1);
+    assert_eq!(probes["cleared_len"], 0);
+    assert_eq!(probes["cleared_index"], -1);
+    assert_eq!(probes["cleared_value"], "");
+    assert_eq!(probes["unmatched_len"], 0);
+    assert_eq!(probes["unmatched_index"], -1);
+    assert_eq!(probes["unmatched_value"], "");
+    assert_eq!(probes["cleared_after_unrelated_mutation"], -1);
+    assert_eq!(probes["selected_after_option_append"], 0);
+    assert_eq!(probes["selected_options_after_option_append"], 1);
+    assert_eq!(probes["multi_len"], 0);
+    assert_eq!(probes["empty_len"], 0);
+}

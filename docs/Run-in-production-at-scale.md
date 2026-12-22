@@ -125,11 +125,15 @@ obscura scrape \
   url1 url2 url3 ...
 ```
 
-Reads URLs from stdin:
+URLs are arguments; `scrape` does not read them from stdin. For a URL list
+file, use `xargs`:
 
 ```bash
-cat urls.txt | obscura scrape --concurrency 20 -
+xargs obscura scrape --concurrency 20 < urls.txt
 ```
+
+A very long list can make `xargs` split it across several `scrape` runs, each
+printing its own JSON result.
 
 Keep `obscura-worker` in the same directory as the `obscura` executable.
 

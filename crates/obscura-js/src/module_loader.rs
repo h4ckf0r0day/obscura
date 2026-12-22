@@ -276,9 +276,7 @@ impl ModuleLoader for ObscuraModuleLoader {
         let referrer = maybe_referrer
             .map(|referrer| referrer.specifier.clone())
             .unwrap_or_else(|| document_url.clone());
-        // Capture the loader's proxy here so the async closure below owns a
-        // plain Option<String> rather than borrowing &self across an `await`.
-        let proxy_url = self.proxy_url.clone();
+        let proxy_configured = self.proxy_url.is_some();
         let activity = self.activity.clone();
         let loaded_specifiers = self.loaded_specifiers.clone();
         loaded_specifiers.borrow_mut().push(url.clone());
@@ -305,7 +303,7 @@ impl ModuleLoader for ObscuraModuleLoader {
                 None => {
                     let page_network = self.page_network();
                     let fetch = fetch_module(
-                        url.clone(), proxy_url, document_url, referrer, page_state, page_network,
+                        url.clone(), proxy_configured, document_url, referrer, page_state, page_network,
                     )
                     .map(|result| result.map_err(|error| error.to_string()))
                     .boxed_local()
@@ -354,16 +352,16 @@ type PageNetwork = Result<
 
 async fn fetch_module(
     url: String,
-    proxy_url: Option<String>,
+    proxy_configured: bool,
     document_url: ModuleSpecifier,
     referrer: ModuleSpecifier,
     page_state: Option<Weak<RefCell<ObscuraState>>>,
     page_network: PageNetwork,
 ) -> Result<FetchedModule, ModuleLoaderError> {
     tracing::debug!(
-        "Loading ES module: {} (proxy: {})",
+        "Loading ES module: {} (proxy configured: {})",
         url,
-        proxy_url.as_deref().unwrap_or("direct")
+        proxy_configured
     );
 
     let requested = ModuleSpecifier::parse(&url)

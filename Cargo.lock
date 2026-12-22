@@ -2076,6 +2076,7 @@ name = "obscura-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "futures-util",
  "image",
@@ -2088,11 +2089,13 @@ dependencies = [
  "obscura-net",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -2130,6 +2133,7 @@ dependencies = [
  "obscura-dom",
  "obscura-net",
  "obscura-render",
+ "obscura-webgl",
  "pbkdf2",
  "psl",
  "reqwest",
@@ -2167,6 +2171,7 @@ dependencies = [
  "compression-codecs",
  "encoding_rs",
  "futures-util",
+ "hyper-util",
  "obscura-ssrf",
  "psl",
  "rcgen",
@@ -2209,6 +2214,16 @@ dependencies = [
 [[package]]
 name = "obscura-ssrf"
 version = "0.1.0"
+
+[[package]]
+name = "obscura-webgl"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "libloading",
+ "serde_json",
+]
 
 [[package]]
 name = "once_cell"
@@ -3043,10 +3058,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap",
  "itoa",
  "memchr",

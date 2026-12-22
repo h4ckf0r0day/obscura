@@ -1,14 +1,32 @@
 use serde_json::{json, Value};
 
-pub async fn handle(method: &str, _params: &Value) -> Result<Value, String> {
+pub(crate) fn user_agent(context: &obscura_browser::BrowserContext) -> &str {
+    #[cfg(feature = "stealth")]
+    if context.stealth && context.user_agent_override.is_none() {
+        return context.stealth_platform.user_agent();
+    }
+    &context.user_agent
+}
+
+pub(crate) fn product(user_agent: &str) -> &str {
+    user_agent.split_whitespace()
+        .find(|part| part.starts_with("Chrome/"))
+        .unwrap_or("Chrome/145.0.0.0")
+}
+
+pub(crate) fn version(user_agent: &str) -> Value {
+    json!({
+        "protocolVersion": "1.3",
+        "product": product(user_agent),
+        "revision": "@0000000000000000000000000000000000000000",
+        "userAgent": user_agent,
+        "jsVersion": "14.5.0.0",
+    })
+}
+
+pub async fn handle(method: &str, _params: &Value, user_agent: &str) -> Result<Value, String> {
     match method {
-        "getVersion" => Ok(json!({
-            "protocolVersion": "1.3",
-            "product": "Chrome/145.0.0.0",
-            "revision": "@0000000000000000000000000000000000000000",
-            "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
-            "jsVersion": "14.5.0.0",
-        })),
+        "getVersion" => Ok(version(user_agent)),
         "close" => {
             Ok(json!({}))
         }
@@ -38,5 +56,32 @@ pub async fn handle(method: &str, _params: &Value) -> Result<Value, String> {
         // whole context initialization.
         "grantPermissions" | "resetPermissions" => Ok(json!({})),
         _ => Err(format!("Unknown Browser method: {}", method)),
+    }
+}
+
+#[cfg(all(test, feature = "stealth"))]
+mod tests {
+    use obscura_net::StealthPlatform;
+
+    #[test]
+    fn default_stealth_identity_matches_the_page_user_agent() {
+        for platform in [StealthPlatform::Windows, StealthPlatform::MacOS, StealthPlatform::Linux] {
+            let mut context = obscura_browser::BrowserContext::with_full_options(
+                "default".into(), None, true, None,
+            );
+            context.stealth_platform = platform;
+            assert_eq!(super::user_agent(&context), platform.user_agent());
+            assert_eq!(super::version(super::user_agent(&context))["userAgent"],
+                platform.user_agent());
+        }
+    }
+
+    #[test]
+    fn user_agent_override_wins_over_the_stealth_platform() {
+        let mut context = obscura_browser::BrowserContext::with_full_options(
+            "default".into(), None, true, Some("Custom/1".into()),
+        );
+        context.stealth_platform = StealthPlatform::Linux;
+        assert_eq!(super::user_agent(&context), "Custom/1");
     }
 }

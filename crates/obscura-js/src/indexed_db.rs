@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HANDLES: usize = 1024;
+const MAX_CONNECTIONS: usize = 4096;
 const RECORD_OVERHEAD: usize = 96;
 type DatabaseKey = (String, String);
 
@@ -150,7 +151,7 @@ impl Inner {
                 }
                 "info" => return Ok(json!({"version":db.version,"schema":db.schema,"connections":db.connections.len()})),
                 "connect" => {
-                    if db.connections.len() >= MAX_HANDLES { return Err("QuotaExceededError"); }
+                    if db.connections.len() >= MAX_CONNECTIONS { return Err("QuotaExceededError"); }
                     self.next += 1;
                     db.connections.insert(self.next, owner);
                     return Ok(json!(self.next));
@@ -302,6 +303,21 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn more_than_1024_live_connections_can_open_and_close() {
+        let owner = IndexedDbOwner::new(Arc::new(IndexedDbStorage::default()));
+        let mut connections = Vec::new();
+        for _ in 0..2500 {
+            let connection = owner.command("https://idb.test", "connect", json!({"name":"many"}));
+            assert!(connection.is_u64(), "connection {} failed: {connection}", connections.len() + 1);
+            connections.push(connection);
+        }
+        assert_eq!(owner.command("https://idb.test", "info", json!({"name":"many"}))["connections"], 2500);
+        for connection in connections {
+            assert!(owner.command("https://idb.test", "close", json!({"name":"many","connection":connection})).is_null());
+        }
+        assert_eq!(owner.command("https://idb.test", "info", json!({"name":"many"}))["connections"], 0);
+    }
     fn begin(owner: &IndexedDbOwner, name: &str, mode: &str) -> u64 {
         let connection = owner.command("https://idb.test", "connect", json!({"name":name}));
         let id = owner.command("https://idb.test", "begin",

@@ -17,8 +17,14 @@ struct Server(Child, u16);
 
 impl Server {
     fn start(extra: &[&str]) -> Server {
+        Self::start_with(extra, |_| {})
+    }
+
+    fn start_with(extra: &[&str], configure: impl FnOnce(&mut Command)) -> Server {
         let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
-        let child = Command::new(env!("CARGO_BIN_EXE_obscura"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_obscura"));
+        configure(&mut command);
+        let child = command
             .args(["serve", "--host", "127.0.0.1", "--port", &port.to_string(), "--workers", "2"])
             .args(extra)
             .process_group(0)
@@ -132,7 +138,74 @@ impl Session {
     }
 }
 
+async fn discovery(port: u16) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let request = format!("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    response
+}
+
+#[tokio::test]
+async fn new_session_uses_the_worker_with_capacity() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let server = Server::start(&["--max-connections", "1"]);
+        let url = format!("ws://127.0.0.1:{}/devtools/browser", server.1);
+        let (_first, _) = connect_async(&url).await.expect("first worker");
+
+        // Discovery advances round robin without using a CDP slot, so the
+        // old picker revisits the first, already full worker on the next upgrade.
+        let response = discovery(server.1).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let (_second, _) = connect_async(&url).await.expect("route to free worker");
+
+        let Err(tokio_tungstenite::tungstenite::Error::Http(response)) = connect_async(&url).await else {
+            panic!("expected an HTTP refusal with both workers full");
+        };
+        assert_eq!(response.status(), 503);
+        assert_eq!(response.headers()["x-obscura-reason"], "max-connections");
+
+        let response = discovery(server.1).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    })
+    .await
+    .expect("CDP routing timed out");
+}
+
 const PAGE: &str = "data:text/html,<title>recycle</title><body>ok</body>";
+
+#[cfg(feature = "stealth")]
+#[tokio::test(flavor = "multi_thread")]
+async fn replacement_workers_reuse_the_named_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("release-test");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("identity.json"),
+        r#"{"platform":"macos","stealth":true,"fingerprint_seed":2594132974}"#,
+    )
+    .unwrap();
+    let server = Server::start_with(
+        &["--identity", "release-test", "--worker-max-connections", "1"],
+        |command| {
+            command.env("OBSCURA_IDENTITIES_DIR", root.path())
+                .env("OBSCURA_FINGERPRINT_SEED", "123")
+                .env_remove("OBSCURA_PROXY");
+        },
+    );
+    let original = server.workers();
+    let expression = "[navigator.platform, screen.width, screen.height]";
+    for _ in 0..2 {
+        let mut session = Session::open(server.1, PAGE).await;
+        assert_eq!(session.eval(expression).await, json!(["MacIntel", 3840, 2160]));
+    }
+    server.settle(2, &original, Duration::from_secs(10));
+    let mut next = Session::open(server.1, PAGE).await;
+    assert_eq!(next.eval(expression).await, json!(["MacIntel", 3840, 2160]));
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn connection_limit_replaces_workers_without_failing_sessions() {
@@ -140,8 +213,7 @@ async fn connection_limit_replaces_workers_without_failing_sessions() {
     let original = server.workers();
     let mut seen: HashSet<u32> = original.iter().copied().collect();
 
-    // A long-lived session on one worker: it must survive that worker being
-    // recycled underneath it.
+    // A long-lived session stays usable while other workers are recycled.
     let mut held = Session::open(server.1, PAGE).await;
 
     // Sessions arrive faster than a replacement starts, so keep going until
@@ -158,13 +230,15 @@ async fn connection_limit_replaces_workers_without_failing_sessions() {
     }
     assert_eq!(held.eval("document.title").await, json!("recycle"), "held session survived");
 
-    // The worker that carried `held` outlives its replacement until it closes.
+    // Least-loaded routing can leave the held worker below its recycle limit.
+    // Another original must have retired while pool capacity remains intact.
     let now = server.workers();
-    let draining: Vec<u32> = original.iter().copied().filter(|pid| now.contains(pid)).collect();
-    assert!(!draining.is_empty(), "the held session's worker was killed: {now:?}");
+    assert!(original.iter().any(|pid| now.contains(pid)), "the held session's worker was killed: {now:?}");
     drop(held);
-    // Pool capacity is unchanged and the replaced originals are gone.
-    server.settle(2, &original, Duration::from_secs(5));
+    server.settle(2, &[], Duration::from_secs(5));
+    let remaining = server.workers();
+    assert!(original.iter().filter(|pid| remaining.contains(pid)).count() < 2,
+        "no original worker retired: {remaining:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

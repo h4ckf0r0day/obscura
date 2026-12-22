@@ -308,6 +308,7 @@ pub struct Page {
     /// latency does not incorrectly advance newly-created animations.
     document_timeline_origin: std::time::Instant,
     navigation_timing: NavigationTiming,
+    pending_load_deadline: Option<tokio::time::Instant>,
     navigation_blocked: bool,
     /// Optional page-scoped ceiling for an end-to-end navigation. Automation
     /// frontends set this from their request timeout so a caller asking for a
@@ -364,6 +365,11 @@ pub struct Page {
     /// #408): they fire only for requests this page drives and die with it.
     /// Arc because the JS runtime state holds a second handle for fetch()/XHR.
     callbacks: Arc<CallbackRegistry>,
+    /// One-shot observer fired when a navigation commits a new document,
+    /// before that document's scripts run. CDP installs it to answer
+    /// `Page.navigate` at commit time, as Chrome does, instead of after the
+    /// full load.
+    navigation_commit_notifier: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(feature = "stealth")]
     pub stealth_client: Option<Arc<StealthHttpClient>>,
 }
@@ -614,8 +620,23 @@ fn rebase_css_urls(css: &str, base: &url::Url) -> String {
 /// inline declarations are resolved against the document base here.
 #[cfg(any(feature = "render", test))]
 fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
+    css_resource_urls_with_relevance(css, base, false, |_, _| false, |_| true)
+}
+
+/// Omit a complete simple rule only when its selector is known not to match.
+/// The caller must use the current document and decline this shortcut for
+/// shadow trees. Complex and nested rules stay on the existing warmup path.
+#[cfg(any(feature = "render", test))]
+fn css_resource_urls_with_relevance(
+    css: &str,
+    base: &url::Url,
+    check_compound_rules: bool,
+    mut absent: impl FnMut(&str, bool) -> bool,
+    mut font_face_used: impl FnMut(&str) -> bool,
+) -> Vec<String> {
     let mut urls = Vec::new();
     let mut index = 0usize;
+    let mut rule_start = true;
     while index < css.len() {
         let rest = &css[index..];
         if rest.starts_with("/*") {
@@ -632,6 +653,7 @@ fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
         // the wrong ResourceType::Image classification.
         if let Some(length) = css_import_rule_len(rest) {
             index += length;
+            rule_start = true;
             continue;
         }
         // A `@font-face` `src` list is a priority order, not a set of
@@ -639,14 +661,59 @@ fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
         // descriptor; the renderer considers far fewer. `css_font_face_rule`
         // collects the ones it will consider and reports the whole block as
         // consumed, the same shape as the `@import` skip above.
-        if let Some((length, sources)) = css_font_face_rule(rest, base) {
-            urls.extend(sources);
+        if let Some((length, family, sources)) = css_font_face_rule(rest, base) {
+            if family.is_none_or(&mut font_face_used) {
+                urls.extend(sources);
+            }
             index += length;
+            rule_start = true;
             continue;
         }
         let Some(first) = rest.chars().next() else {
             break;
         };
+        if rule_start {
+            let simple = matches!(first, '.' | '#')
+                .then(|| css_simple_resource_rule(rest))
+                .flatten();
+            if let Some((selector, length)) = simple {
+                if absent(selector, false) {
+                    index += length;
+                    rule_start = true;
+                    continue;
+                }
+            } else if check_compound_rules && matches!(first, '.' | '#' | '*' | 'a'..='z' | 'A'..='Z') {
+                if let Some((selector, length)) = css_safe_compound_resource_rule(rest) {
+                    if absent(selector, true) {
+                        index += length;
+                        rule_start = true;
+                        continue;
+                    }
+                } else if matches!(first, '.' | '#') {
+                    if let Some((prefix, length)) = css_required_prefix_resource_rule(rest) {
+                        // :hover is a live DOM state. Query the required
+                        // prefix with that state so an idle page does not
+                        // request hover-only images before interaction.
+                        let selector = rest.get(..prefix.len() + 6)
+                            .filter(|selector| selector.ends_with(":hover"))
+                            .unwrap_or(prefix);
+                        if absent(selector, true) {
+                            index += length;
+                            rule_start = true;
+                            continue;
+                        }
+                    }
+                }
+            } else if check_compound_rules && matches!(first, '[' | ':') {
+                if let Some((prefix, length)) = css_required_prefix_resource_rule(rest) {
+                    if absent(prefix, true) {
+                        index += length;
+                        rule_start = true;
+                        continue;
+                    }
+                }
+            }
+        }
         if first == '"' || first == '\'' {
             let quote = first;
             let mut escaped = false;
@@ -662,6 +729,7 @@ fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
                 }
             }
             index += length;
+            rule_start = false;
             continue;
         }
         if !rest
@@ -669,6 +737,9 @@ fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("url("))
         {
             index += first.len_utf8();
+            if !first.is_whitespace() {
+                rule_start = matches!(first, '{' | '}' | ';');
+            }
             continue;
         }
         let mut quote = None;
@@ -697,8 +768,214 @@ fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
         let Some(end) = end else { break };
         push_css_url(&rest[4..end], base, &mut urls);
         index += end + 1;
+        rule_start = false;
     }
     urls
+}
+
+/// A single `.class` or `#id` declaration block containing a resource. A
+/// nested block, escaped selector, pseudo-class or malformed block is not
+/// enough evidence to skip a request.
+#[cfg(any(feature = "render", test))]
+fn css_simple_resource_rule(css: &str) -> Option<(&str, usize)> {
+    let bytes = css.as_bytes();
+    if !matches!(bytes.first(), Some(b'.' | b'#')) { return None; }
+    let mut end = 1;
+    while bytes.get(end).is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+        end += 1;
+    }
+    if end == 1 { return None; }
+    let selector = &css[..end];
+    let mut open = end;
+    while bytes.get(open).is_some_and(u8::is_ascii_whitespace) { open += 1; }
+    if bytes.get(open) != Some(&b'{') { return None; }
+    let close = open + css_block_end(&css[open..])?;
+    let body = &bytes[open + 1..close];
+    if body.contains(&b'{') || body.contains(&b'}')
+        || !body.windows(4).any(|part| part.eq_ignore_ascii_case(b"url(")) {
+        return None;
+    }
+    Some((selector, close + 1))
+}
+
+/// A complete resource rule with only ordinary type, class, ID and combinator
+/// selector syntax. Unknown selector features keep the normal warmup path.
+#[cfg(any(feature = "render", test))]
+fn css_safe_compound_resource_rule(css: &str) -> Option<(&str, usize)> {
+    let bytes = css.as_bytes();
+    if !matches!(bytes.first(), Some(b'.' | b'#' | b'*' | b'a'..=b'z' | b'A'..=b'Z')) {
+        return None;
+    }
+    let mut open = 0;
+    while open < bytes.len() && open < 256 && bytes[open] != b'{' {
+        let byte = bytes[open];
+        if !byte.is_ascii_alphanumeric()
+            && !matches!(byte, b'.' | b'#' | b'*' | b'-' | b'_' | b'>' | b'+' | b'~' | b','
+                | b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+            return None;
+        }
+        open += 1;
+    }
+    if bytes.get(open) != Some(&b'{') { return None; }
+    let selector = css[..open].trim();
+    // Bare words can be keyframe selectors (`from` and `to`) rather than DOM
+    // selectors. Require a class or ID token before applying a DOM query.
+    if !selector.bytes().any(|byte| matches!(byte, b'.' | b'#')) { return None; }
+    // The simple-rule scanner has already handled this shape, including its
+    // resource-free case. Do not scan the same declaration block again.
+    if selector.strip_prefix(['.', '#']).is_some_and(|name| {
+        !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    }) {
+        return None;
+    }
+    let close = open + css_block_end(&css[open..])?;
+    let body = &bytes[open + 1..close];
+    if body.contains(&b'{') || body.contains(&b'}')
+        || body.windows(2).any(|part| part == b"/*")
+        || !body.windows(4).any(|part| part.eq_ignore_ascii_case(b"url(")) {
+        return None;
+    }
+    Some((selector, close + 1))
+}
+
+/// An initial class, ID, simple attribute or single-arm :is/:where condition
+/// remains required even when the rest of the selector cannot be queried.
+/// Selector lists and ambiguous headers keep the existing warmup behavior.
+#[cfg(any(feature = "render", test))]
+fn css_required_prefix_resource_rule(css: &str) -> Option<(&str, usize)> {
+    let bytes = css.as_bytes();
+    let end = match bytes.first()? {
+        b'.' | b'#' => {
+            let mut end = 1;
+            while bytes.get(end).is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+                end += 1;
+            }
+            if end == 1 || !matches!(bytes.get(end), Some(b':' | b'[')) { return None; }
+            end
+        }
+        b'[' => {
+            let mut end = 1;
+            while bytes.get(end).is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+                end += 1;
+            }
+            if end == 1 || bytes.get(end) != Some(&b'=') { return None; }
+            end += 1;
+            let value_start = end;
+            while bytes.get(end).is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+                end += 1;
+            }
+            if end == value_start || bytes.get(end) != Some(&b']') { return None; }
+            end + 1
+        }
+        b':' => {
+            let start = if css.starts_with(":where(") { 7 } else if css.starts_with(":is(") { 4 } else { return None };
+            if !matches!(bytes.get(start), Some(b'.' | b'#')) { return None; }
+            let mut end = start + 1;
+            while bytes.get(end).is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+                end += 1;
+            }
+            if end == start + 1 || bytes.get(end) != Some(&b')') { return None; }
+            end + 1
+        }
+        _ => return None,
+    };
+    let mut open = end;
+    let mut parentheses = 0usize;
+    let mut brackets = 0usize;
+    while open < bytes.len() && open < 256 {
+        match bytes[open] {
+            b'{' if parentheses == 0 && brackets == 0 => break,
+            b'{' => return None,
+            b'(' => parentheses += 1,
+            b')' if parentheses > 0 => parentheses -= 1,
+            b')' => return None,
+            b'[' => brackets += 1,
+            b']' if brackets > 0 => brackets -= 1,
+            b']' => return None,
+            b',' if parentheses == 0 && brackets == 0 => return None,
+            b'\\' | b'\'' | b'"' | b'/' | b';' | b'}' => return None,
+            byte if !byte.is_ascii() => return None,
+            _ => {}
+        }
+        open += 1;
+    }
+    if bytes.get(open) != Some(&b'{') { return None; }
+    let close = open + css_block_end(&css[open..])?;
+    let body = &bytes[open + 1..close];
+    if body.contains(&b'{') || body.contains(&b'}')
+        || body.windows(2).any(|part| part == b"/*")
+        || !body.windows(4).any(|part| part.eq_ignore_ascii_case(b"url(")) {
+        return None;
+    }
+    Some((&css[..end], close + 1))
+}
+
+#[cfg(feature = "render")]
+fn css_dom_class_id_index(
+    dom: &DomTree,
+    quirks: bool,
+) -> (std::collections::HashSet<String>, std::collections::HashSet<String>) {
+    let mut classes = std::collections::HashSet::new();
+    let mut ids = std::collections::HashSet::new();
+    for node_id in dom.descendants(dom.document()) {
+        dom.with_node(node_id, |node| {
+            if let Some(value) = node.get_attribute("class") {
+                classes.extend(value.split_ascii_whitespace().map(|class| {
+                    if quirks { class.to_ascii_lowercase() } else { class.to_string() }
+                }));
+            }
+            if let Some(value) = node.get_attribute("id") {
+                ids.insert(if quirks { value.to_ascii_lowercase() } else { value.to_string() });
+            }
+        });
+    }
+    (classes, ids)
+}
+
+/// Every selector-list branch needs at least one absent class or ID for the
+/// complete rule to be safely skipped. Call only for the restricted syntax
+/// accepted by `css_safe_compound_resource_rule`.
+#[cfg(feature = "render")]
+fn css_compound_selector_absent(
+    selector: &str,
+    classes: &std::collections::HashSet<String>,
+    ids: &std::collections::HashSet<String>,
+    quirks: bool,
+) -> bool {
+    let bytes = selector.as_bytes();
+    let mut index = 0;
+    let mut branch_absent = false;
+    while index < bytes.len() {
+        match bytes[index] {
+            b',' => {
+                if !branch_absent { return false; }
+                branch_absent = false;
+                index += 1;
+            }
+            kind @ (b'.' | b'#') => {
+                index += 1;
+                let start = index;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'-' | b'_')) {
+                    index += 1;
+                }
+                if index == start { return false; }
+                let raw = &selector[start..index];
+                let normalized;
+                let name = if quirks {
+                    normalized = raw.to_ascii_lowercase();
+                    normalized.as_str()
+                } else { raw };
+                branch_absent |= if kind == b'.' {
+                    !classes.contains(name)
+                } else {
+                    !ids.contains(name)
+                };
+            }
+            _ => index += 1,
+        }
+    }
+    branch_absent
 }
 
 /// Record one `url(...)` value when it names a network resource.
@@ -745,7 +1022,7 @@ fn push_css_url(raw: &str, base: &url::Url, urls: &mut Vec<String>) {
 /// A malformed block is left to the normal scanner, so this cannot swallow the
 /// rules that follow it.
 #[cfg(any(feature = "render", test))]
-fn css_font_face_rule(css: &str, base: &url::Url) -> Option<(usize, Vec<String>)> {
+fn css_font_face_rule<'a>(css: &'a str, base: &url::Url) -> Option<(usize, Option<&'a str>, Vec<String>)> {
     if !css.get(..10)?.eq_ignore_ascii_case("@font-face") {
         return None;
     }
@@ -756,15 +1033,17 @@ fn css_font_face_rule(css: &str, base: &url::Url) -> Option<(usize, Vec<String>)
     let open = 10 + open_relative;
     let close = open + css_block_end(&css[open..])?;
 
+    let body = &css[open + 1..close];
+    let family = css_last_declaration(body, "font-family");
     let mut urls = Vec::new();
-    if let Some(src) = css_last_declaration(&css[open + 1..close], "src") {
+    if let Some(src) = css_last_declaration(body, "src") {
         for value in css_url_values(src) {
             if font_source_is_decodable(value) {
                 push_css_url(value, base, &mut urls);
             }
         }
     }
-    Some((close + 1, urls))
+    Some((close + 1, family, urls))
 }
 
 /// Byte offset of the brace closing the block that `css` opens, or `None` when
@@ -1100,6 +1379,54 @@ fn inline_stylesheet_import_requests(dom: &DomTree) -> Vec<(usize, StylesheetImp
     imports
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ScriptKind {
+    Classic,
+    Module,
+    ImportMap,
+}
+
+#[derive(Debug)]
+struct ScriptInfo {
+    src: Option<String>,
+    inline: String,
+    is_defer: bool,
+    is_async: bool,
+    kind: ScriptKind,
+    nid: u32,
+    /// Document base URL at this element's parser encounter point.
+    base_url: String,
+}
+
+struct ClassicScriptFetchItem {
+    order: usize,
+    url: String,
+    result: Result<(Option<String>, obscura_net::Response), obscura_net::ObscuraNetError>,
+    intercepted_id: Option<String>,
+    intercepted: bool,
+}
+
+struct PrefetchedClassicScripts {
+    attempted: std::collections::HashSet<(u32, String)>,
+    results: std::collections::HashMap<(u32, String), ClassicScriptFetchItem>,
+    elapsed: std::time::Duration,
+    timed_out: bool,
+}
+
+struct FetchedStylesheetNetworkEvent {
+    url: String,
+    status: u16,
+    headers: std::collections::HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+struct InitialStylesheetPlan {
+    document_url: Url,
+    roots: Vec<(AuthorStylesheetTarget, String, Option<String>)>,
+    scheduled: std::collections::HashSet<String>,
+    pending: Vec<(String, Url, u8)>,
+}
+
 impl Page {
     pub fn new(id: String, context: Arc<BrowserContext>) -> Self {
         let http_client = context.http_client.clone();
@@ -1117,10 +1444,11 @@ impl Page {
             // http://, which only works when the upstream happens to be a
             // Clash-style mixed-mode proxy and breaks plain SOCKS5 servers
             // like `ssh -ND` (#160).
-            let mut client = StealthHttpClient::with_proxy(
+            let mut client = StealthHttpClient::with_proxy_and_platform(
                 context.cookie_jar.clone(),
                 context.proxy_url.as_deref(),
                 context.allow_private_network,
+                context.stealth_platform,
             ).with_user_agent(context.user_agent_override.clone());
             client.allow_file_access = context.allow_file_access;
             Some(Arc::new(client))
@@ -1154,6 +1482,7 @@ impl Page {
             content_type: String::new(),
             document_timeline_origin: std::time::Instant::now(),
             navigation_timing: NavigationTiming::default(),
+            pending_load_deadline: None,
             navigation_blocked: false,
             navigation_timeout: None,
             navigation_chain_limit: None,
@@ -1177,6 +1506,7 @@ impl Page {
             suspended_cdp_object_state: obscura_js::runtime::CdpObjectState::default(),
             suspended_console_messages: Vec::new(),
             callbacks: Arc::new(CallbackRegistry::new()),
+            navigation_commit_notifier: None,
             #[cfg(feature = "stealth")]
             stealth_client,
         }
@@ -1429,9 +1759,10 @@ impl Page {
             if message.target_frame_id == 0 {
                 let Some(js) = self.js.as_mut() else { continue };
                 let script = format!(
-                    "globalThis.__obscura_deliverMessage({escaped_data}, {escaped_origin}, {}, {escaped_target_origin}, {});",
+                    "globalThis.__obscura_deliverMessage({escaped_data}, {escaped_origin}, {}, {escaped_target_origin}, {}, {});",
                     message.source_frame_id,
                     message.source_context_id.map_or(-1i64, i64::from),
+                    message.port_transfer_id,
                 );
                 if let Err(error) = js.execute_script("<frame-message>", &script) {
                     tracing::debug!("message to the page failed: {error}");
@@ -1666,11 +1997,14 @@ impl Page {
         if self.frames.is_empty() { return false; }
         let pending = match &self.js { Some(js) => js.take_pending_frame_navigations(), None => return false };
         let changed = !pending.is_empty();
-        for (id, url, method, body) in pending {
+        for (id, navigation) in pending {
+            if navigation.content_type.is_some() { continue; }
+            let Ok(body) = String::from_utf8(navigation.body) else { continue; };
             let Some(frame) = self.frames.iter().find(|frame| frame.frame_id() == id) else { continue; };
             let owner = frame.parent_frame_id();
             let script = format!("(function(){{const frame=globalThis.__obscura_frameElements[{id}];                if(frame && frame._frameId==={id} && frame.isConnected) frame._loadIframeSrc({},{{method:{},body:{}}});}})()",
-                serde_json::to_string(&url).unwrap(), serde_json::to_string(&method).unwrap(), serde_json::to_string(&body).unwrap());
+                serde_json::to_string(&navigation.url).unwrap(), serde_json::to_string(&navigation.method).unwrap(),
+                serde_json::to_string(&body).unwrap());
             self.execute_frame_owner_script(owner, &script);
         }
         changed
@@ -1822,14 +2156,20 @@ impl Page {
             .unwrap_or([255, 255, 255, 255])
     }
 
-    async fn intercept_navigation(&self, url: &Url, method: &str, body: &str, initiator: Option<&Url>) -> Result<Option<Response>, PageError> {
+    async fn intercept_navigation(&self, url: &Url, method: &str, body: &[u8], content_type: Option<&str>, initiator: Option<&Url>) -> Result<Option<Response>, PageError> {
         use obscura_js::ops::{InterceptedRequest, InterceptResolution};
         if !self.intercept_enabled || !matches!(url.scheme(), "http" | "https")
             || (!self.intercept_block_patterns.is_empty() && !self.intercept_block_patterns.iter().any(|pattern| url_matches_cdp_pattern(pattern, url.as_str()))) {
             return Ok(None);
         }
         let Some(tx) = &self.intercept_tx else { return Ok(None); };
-        let request_headers = self.http_client.extra_headers.read().await.clone();
+        let mut request_headers = self.http_client.extra_headers.read().await.clone();
+        #[cfg(feature = "stealth")]
+        if let Some(client) = &self.stealth_client { request_headers = client.extra_headers.read().await.clone(); }
+        if let Some(content_type) = content_type {
+            request_headers.retain(|name, _| !name.eq_ignore_ascii_case("content-type"));
+            request_headers.insert("Content-Type".into(), content_type.into());
+        }
         let (resolver, resolution) = tokio::sync::oneshot::channel();
         let request = InterceptedRequest {request_id: format!("{}.{}", self.id, self.network_event_counter + 1),
             page_id: self.id.clone(), url: url.to_string(), method: method.into(), headers: request_headers.clone(),
@@ -1874,7 +2214,8 @@ impl Page {
                 }
                 DocumentProgress::mark_intercepted((target != *url).then_some(url));
                 let method = changed_method.as_deref().unwrap_or(method);
-                let body = changed_body.or_else(|| (method == "POST" || !body.is_empty()).then(|| body.as_bytes().to_vec()));
+                let body = changed_body.or_else(|| (method == "POST" || !body.is_empty()).then(|| body.to_vec()));
+                let headers = headers.or_else(|| content_type.map(|_| request_headers.clone()));
                 self.fetch_navigation_from_document(&target, method, body, headers, initiator).await
                     .map_err(|error| PageError::NetworkError(error.to_string()))?
             }
@@ -2028,12 +2369,18 @@ impl Page {
 
         #[cfg(feature = "stealth")]
         if self.stealth_client.is_some() {
+            // A --user-agent override names its own OS; the wire hints are
+            // derived from it, so navigator must follow it too.
+            let override_ua = self.context.user_agent_override.as_deref();
+            let p = override_ua
+                .map(obscura_net::StealthPlatform::from_user_agent)
+                .unwrap_or(self.context.stealth_platform);
             rt.set_stealth(true);
-            rt.set_user_agent(self.context.user_agent_override.as_deref().unwrap_or(obscura_net::STEALTH_USER_AGENT));
+            rt.set_user_agent(override_ua.unwrap_or(p.user_agent()));
             rt.set_platform(
-                obscura_net::STEALTH_NAVIGATOR_PLATFORM,
-                obscura_net::STEALTH_UA_PLATFORM,
-                obscura_net::STEALTH_UA_PLATFORM_VERSION,
+                p.navigator_platform(),
+                p.ua_platform(),
+                p.ua_platform_version(),
             );
         } else {
             if let Ok(ua) = self.http_client.user_agent.try_read() {
@@ -2128,12 +2475,15 @@ impl Page {
             .flatten()
         });
         match base_href {
-            Some(href) => doc_url.join(&href).ok(),
+            Some(href) => match doc_url.join(&href) {
+                Ok(base) if base.scheme() != "data" && base.scheme() != "javascript" => Some(base),
+                _ => Some(doc_url.clone()),
+            },
             None => Some(doc_url.clone()),
         }
     }
 
-    async fn fetch_stylesheets(&mut self) -> Vec<(AuthorStylesheetTarget, String, bool, String)> {
+    fn plan_initial_stylesheets(&self) -> Option<InitialStylesheetPlan> {
         let (all_links, inline_imports) = match &self.js {
             Some(js) => js
                 .with_dom(|dom| {
@@ -2145,7 +2495,7 @@ impl Page {
                 .unwrap_or_default(),
             None => {
                 tracing::info!("fetch_stylesheets: no js runtime");
-                return Vec::new();
+                return None;
             }
         };
 
@@ -2155,9 +2505,7 @@ impl Page {
             inline_imports.len()
         );
 
-        let Some(document_url) = self.url.clone() else {
-            return Vec::new();
-        };
+        let document_url = self.url.clone()?;
         let document_base = self
             .resolve_base_url()
             .unwrap_or_else(|| document_url.clone());
@@ -2209,8 +2557,34 @@ impl Page {
             }
         }
 
+        Some(InitialStylesheetPlan {
+            document_url,
+            roots,
+            scheduled,
+            pending,
+        })
+    }
+
+    async fn fetch_stylesheets_from_plan(
+        &self,
+        plan: Option<InitialStylesheetPlan>,
+    ) -> (
+        Vec<(AuthorStylesheetTarget, String, bool, String)>,
+        Vec<FetchedStylesheetNetworkEvent>,
+    ) {
+        let Some(InitialStylesheetPlan {
+            document_url,
+            roots,
+            mut scheduled,
+            mut pending,
+        }) = plan
+        else {
+            return (Vec::new(), Vec::new());
+        };
+
         let mut sheets = std::collections::HashMap::new();
         let mut aliases = std::collections::HashMap::new();
+        let mut recorded_events = Vec::new();
         while !pending.is_empty() {
             let batch = std::mem::take(&mut pending);
             let client = self.http_client.clone();
@@ -2271,22 +2645,22 @@ impl Page {
                     }
                 };
                 let response_url = response.url.clone();
-                self.record_network_event_with_body(
-                    response_url.as_str(),
-                    "GET",
-                    "Stylesheet",
-                    response.status,
-                    &response.headers,
-                    &response.body,
-                    false,
-                );
-
                 let (response_key, response_url) = canonical_stylesheet_url(response_url);
+                let content_type = response.content_type().map(str::to_owned);
+                recorded_events.push(FetchedStylesheetNetworkEvent {
+                    url: response.url.to_string(),
+                    status: response.status,
+                    headers: response.headers,
+                    body: response.body,
+                });
                 if let Some(existing) = aliases.get(&response_key).cloned() {
                     aliases.insert(key, existing);
                     continue;
                 }
-                let css = obscura_net::decode_non_html(&response.body, response.content_type());
+                let css = obscura_net::decode_non_html(
+                    &recorded_events.last().unwrap().body,
+                    content_type.as_deref(),
+                );
                 let (imports, rules) = split_css_imports(&css);
                 let imports = if depth < MAX_STYLESHEET_IMPORT_DEPTH {
                     imports
@@ -2334,7 +2708,7 @@ impl Page {
             }
         }
 
-        roots
+        let materialized = roots
             .into_iter()
             .filter_map(|(target, key, media)| {
                 let actual_key = aliases.get(&key).map(String::as_str).unwrap_or(&key);
@@ -2360,7 +2734,8 @@ impl Page {
                     (target, css, origin_clean, response_url)
                 })
             })
-            .collect()
+            .collect();
+        (materialized, recorded_events)
     }
 
     #[cfg(test)]
@@ -2445,186 +2820,153 @@ impl Page {
         .await
     }
 
-    async fn execute_scripts_with_module_budget(&mut self, module_budget_override: Option<u64>, navigation_deadline: Option<tokio::time::Instant>) {
-        let scripts_started = std::time::Instant::now();
-        tracing::info!(
-            "execute_scripts called, js runtime exists: {}",
-            self.js.is_some()
-        );
-        // Soft deadline on the entire script-execution phase. Heavy SPAs
-        // (GitHub, Linear, CodeSandbox) ship 50+ scripts and our serial
-        // fetch + execute loop can blow past a Puppeteer/Playwright goto
-        // timeout. The old 10s default was too tight: a heavy React/Vue/Angular
-        // SPA had its remaining scripts skipped before the app booted, so it
-        // never fired its XHR/fetch calls and page.on('response') saw nothing
-        // (issue #361). Only pages that actually run past the deadline are
-        // affected; fast pages finish and return well before it, so a larger
-        // budget costs them nothing. 30s gives an app room to initialize while
-        // the per-phase watchdog (armed at this + 1s) still bounds a real
-        // synchronous hang. Raise it further with OBSCURA_SCRIPT_DEADLINE_MS=<ms>
-        // for very heavy SPAs on slow networks (pair it with a matching client
-        // navigation timeout).
+    fn script_phase_budget(
+        navigation_deadline: Option<tokio::time::Instant>,
+        prior_script_elapsed: std::time::Duration,
+        prior_timed_out: bool,
+    ) -> (std::time::Duration, tokio::time::Instant) {
+        let script_started_at = tokio::time::Instant::now();
+        if prior_timed_out {
+            return (std::time::Duration::ZERO, script_started_at);
+        }
         let script_deadline_ms: u64 = std::env::var("OBSCURA_SCRIPT_DEADLINE_MS")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(30_000);
         // When the navigation has an overall deadline, cap the script budget to
         // the remaining time so `--timeout N` bounds script execution too (#1696).
-        let script_started_at = tokio::time::Instant::now();
-        let script_budget = std::time::Duration::from_millis(script_deadline_ms);
-        let script_budget = navigation_deadline.map_or(script_budget, |nav_deadline|
-            script_budget.min(nav_deadline.saturating_duration_since(script_started_at)));
-        let script_deadline_ms = script_budget.as_millis() as u64;
-        let script_deadline = script_started_at + script_budget;
+        let script_budget = std::time::Duration::from_millis(script_deadline_ms)
+            .saturating_sub(prior_script_elapsed);
+        let script_budget = navigation_deadline.map_or(script_budget, |nav_deadline| {
+            script_budget.min(nav_deadline.saturating_duration_since(script_started_at))
+        });
+        (script_budget, script_started_at + script_budget)
+    }
 
-        // Hard backstop over the WHOLE script-execution phase. Inline scripts
-        // run back-to-back with no await between them, so neither the soft
-        // deadline above (only checked between scripts) nor the per-script guard
-        // can interrupt a page that burns the budget across many synchronous
-        // scripts (the real-world SPA / anti-bot busy-loop hang). This watchdog
-        // terminates the isolate if cumulative synchronous script work overruns.
-        let exec_wd = self
-            .js
-            .as_mut()
-            .map(|js| js.arm_watchdog(script_budget + std::time::Duration::from_secs(1)));
-
-        #[derive(Debug, Clone, Copy)]
-        enum ScriptKind {
-            Classic,
-            Module,
-            ImportMap,
-        }
-
-        #[derive(Debug)]
-        struct ScriptInfo {
-            src: Option<String>,
-            inline: String,
-            is_defer: bool,
-            is_async: bool,
-            kind: ScriptKind,
-            nid: u32,
-            /// Document base URL at this element's parser encounter point.
-            base_url: String,
-        }
-
-        let all_scripts = match &self.js {
-            Some(js) => {
-                let document_url = self.url_string();
-                js.with_dom(|dom| {
-                    let script_ids = dom.query_selector_all("script").unwrap_or_default();
-                    let mut bases_at_script = std::collections::HashMap::new();
-                    let mut active_base = url::Url::parse(&document_url).ok();
-                    let mut found_base = false;
-                    for nid in dom.descendants(dom.document()) {
-                        let Some(node) = dom.get_node(nid) else {
-                            continue;
-                        };
-                        let Some(name) = node.as_element() else {
-                            continue;
-                        };
-                        if name.local.as_ref() == "base" && !found_base {
-                            if let Some(href) = node.get_attribute("href") {
-                                found_base = true;
-                                if let Some(resolved) =
-                                    active_base.as_ref().and_then(|base| base.join(href).ok())
-                                {
-                                    active_base = Some(resolved);
-                                }
+    fn discover_parser_scripts(&self, classic_external_only: bool) -> Option<Vec<ScriptInfo>> {
+        let js = self.js.as_ref()?;
+        let document_url = self.url_string();
+        let scripts = js
+            .with_dom(|dom| {
+                let script_ids = dom.query_selector_all("script").unwrap_or_default();
+                if script_ids.is_empty() {
+                    return Vec::new();
+                }
+                let mut bases_at_script = std::collections::HashMap::new();
+                let mut active_base = url::Url::parse(&document_url).ok();
+                let mut found_base = false;
+                for nid in dom.descendants(dom.document()) {
+                    // Read in place: `get_node` clones the node, and only
+                    // `base` and `script` elements matter here.
+                    // `Some(href)` is a base element, `None` a script.
+                    let Some(base_href) = dom
+                        .with_node(nid, |node| match node.as_element()?.local.as_ref() {
+                            "base" if !found_base => {
+                                Some(Some(node.get_attribute("href").map(ToString::to_string)))
                             }
-                        } else if name.local.as_ref() == "script" {
-                            bases_at_script.insert(
-                                nid.raw(),
-                                active_base
-                                    .as_ref()
-                                    .map(ToString::to_string)
+                            "script" => Some(None),
+                            _ => None,
+                        })
+                        .flatten()
+                    else {
+                        continue;
+                    };
+                    if let Some(href) = base_href {
+                        if let Some(href) = href {
+                            found_base = true;
+                            if let Some(resolved) =
+                                active_base.as_ref().and_then(|base| base.join(&href).ok())
+                            {
+                                active_base = Some(resolved);
+                            }
+                        }
+                    } else {
+                        bases_at_script.insert(
+                            nid.raw(),
+                            active_base
+                                .as_ref()
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| document_url.clone()),
+                        );
+                    }
+                }
+                let mut scripts = Vec::new();
+
+                for sid in script_ids {
+                    if dom.parser_script_already_started(sid) {
+                        continue;
+                    }
+                    if let Some(node) = dom.get_node(sid) {
+                        let src = node.get_attribute("src").map(|s| s.to_string());
+                        if classic_external_only && src.is_none() {
+                            continue;
+                        }
+                        let script_type = node
+                            .get_attribute("type")
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase();
+                        let is_defer = node.get_attribute("defer").is_some();
+                        let is_async = node.get_attribute("async").is_some();
+                        let kind = match script_type.as_str() {
+                            "module" => ScriptKind::Module,
+                            "importmap" => ScriptKind::ImportMap,
+                            "" | "text/javascript" | "application/javascript" => {
+                                ScriptKind::Classic
+                            }
+                            _ => continue,
+                        };
+                        if classic_external_only && !matches!(kind, ScriptKind::Classic) {
+                            continue;
+                        }
+                        // HTML "prepare the script element": a classic
+                        // script with `nomodule` does not run in a browser
+                        // that supports module scripts. Sites ship a modern
+                        // module build beside a nomodule legacy build;
+                        // running both mixes their webpack runtimes.
+                        if matches!(kind, ScriptKind::Classic)
+                            && node.get_attribute("nomodule").is_some()
+                        {
+                            continue;
+                        }
+
+                        let inline_code = if src.is_none() {
+                            dom.text_content(sid)
+                        } else {
+                            String::new()
+                        };
+
+                        if matches!(kind, ScriptKind::ImportMap)
+                            || src.is_some()
+                            || !inline_code.trim().is_empty()
+                        {
+                            scripts.push(ScriptInfo {
+                                src,
+                                inline: inline_code,
+                                is_defer,
+                                is_async,
+                                kind,
+                                nid: sid.raw(),
+                                base_url: bases_at_script
+                                    .get(&sid.raw())
+                                    .cloned()
                                     .unwrap_or_else(|| document_url.clone()),
-                            );
+                            });
                         }
                     }
-                    let mut scripts = Vec::new();
+                }
+                scripts
+            })
+            .unwrap_or_default();
+        Some(scripts)
+    }
 
-                    for sid in script_ids {
-                        if dom.parser_script_already_started(sid) {
-                            continue;
-                        }
-                        if let Some(node) = dom.get_node(sid) {
-                            let src = node.get_attribute("src").map(|s| s.to_string());
-                            let script_type = node
-                                .get_attribute("type")
-                                .unwrap_or("")
-                                .trim()
-                                .to_ascii_lowercase();
-                            let is_defer = node.get_attribute("defer").is_some();
-                            let is_async = node.get_attribute("async").is_some();
-                            let kind = match script_type.as_str() {
-                                "module" => ScriptKind::Module,
-                                "importmap" => ScriptKind::ImportMap,
-                                "" | "text/javascript" | "application/javascript" => {
-                                    ScriptKind::Classic
-                                }
-                                _ => continue,
-                            };
-                            // HTML "prepare the script element": a classic
-                            // script with `nomodule` does not run in a browser
-                            // that supports module scripts. Sites ship a modern
-                            // module build beside a nomodule legacy build;
-                            // running both mixes their webpack runtimes.
-                            if matches!(kind, ScriptKind::Classic)
-                                && node.get_attribute("nomodule").is_some()
-                            {
-                                continue;
-                            }
-
-                            let inline_code = if src.is_none() {
-                                dom.text_content(sid)
-                            } else {
-                                String::new()
-                            };
-
-                            if matches!(kind, ScriptKind::ImportMap)
-                                || src.is_some()
-                                || !inline_code.trim().is_empty()
-                            {
-                                scripts.push(ScriptInfo {
-                                    src,
-                                    inline: inline_code,
-                                    is_defer,
-                                    is_async,
-                                    kind,
-                                    nid: sid.raw(),
-                                    base_url: bases_at_script
-                                        .get(&sid.raw())
-                                        .cloned()
-                                        .unwrap_or_else(|| document_url.clone()),
-                                });
-                            }
-                        }
-                    }
-                    scripts
-                })
-                .unwrap_or_default()
-            }
-            None => return,
-        };
-
-        // HTML scripts have an "already started" flag. Mark every
-        // parser-discovered script before running page code so React/Next
-        // hydration can move or hoist those nodes without appendChild
-        // executing them a second time.
-        if let Some(js) = &mut self.js {
-            let ids = all_scripts
-                .iter()
-                .map(|script| script.nid.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            let _ = js.execute_script(
-                "<parser-scripts>",
-                &format!("globalThis.__markParserScripts([{}]);", ids),
-            );
-        }
-
-        tracing::info!("Found {} parser-discovered scripts", all_scripts.len());
-        let mut fetch_tasks: Vec<(usize, String)> = Vec::new();
+    fn collect_classic_script_fetch_tasks(
+        &self,
+        all_scripts: &[ScriptInfo],
+        log_rejections: bool,
+    ) -> Vec<(usize, u32, String)> {
+        let mut fetch_tasks = Vec::new();
 
         for (i, script) in all_scripts.iter().enumerate() {
             if !matches!(script.kind, ScriptKind::Classic) {
@@ -2648,52 +2990,91 @@ impl Page {
                     // <script src>. Without this an http page can
                     // include <script src="file:///etc/passwd"> and
                     // see the body parsed as JS source.
-                    tracing::warn!(
-                        "blocking cross-scheme <script src>: page={} src={}",
-                        self.url_string(),
-                        full_url,
-                    );
+                    if log_rejections {
+                        tracing::warn!(
+                            "blocking cross-scheme <script src>: page={} src={}",
+                            self.url_string(),
+                            full_url,
+                        );
+                    }
                     continue;
                 }
                 if self.should_block_url(&full_url) {
-                    tracing::info!("Blocked script by interception: {}", full_url);
+                    if log_rejections {
+                        tracing::info!("Blocked script by interception: {}", full_url);
+                    }
                     continue;
                 }
-                fetch_tasks.push((i, full_url));
+                fetch_tasks.push((i, script.nid, full_url));
             }
         }
+        fetch_tasks
+    }
 
+    async fn fetch_classic_scripts(
+        &self,
+        fetch_tasks: &[(usize, u32, String)],
+        script_deadline: tokio::time::Instant,
+    ) -> (Vec<(usize, u32, ClassicScriptFetchItem)>, bool) {
+        if fetch_tasks.is_empty() {
+            return (Vec::new(), false);
+        }
+        if tokio::time::Instant::now() >= script_deadline {
+            tracing::warn!(
+                "execute_scripts: fetch deadline reached, some scripts may not have loaded"
+            );
+            return (Vec::new(), true);
+        }
         let client = self.http_client.clone();
         let page_callbacks = self.callbacks.clone();
         let script_initiator = self
             .url
             .clone()
             .unwrap_or_else(|| Url::parse("about:blank").unwrap());
-        let page = &*self;
+        let page = self;
         let fetch_futures: Vec<_> = fetch_tasks
             .iter()
-            .map(|(idx, url)| {
+            .enumerate()
+            .map(|(order, (idx, nid, url))| {
                 let client = client.clone();
                 let cbs = page_callbacks.clone();
                 let initiator = script_initiator.clone();
                 let url = url.clone();
                 let idx = *idx;
+                let nid = *nid;
                 async move {
                     let parsed =
                         Url::parse(&url).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
-                    if page.intercept_enabled && page.intercept_tx.is_some()
+                    if page.intercept_enabled
+                        && page.intercept_tx.is_some()
                         && matches!(parsed.scheme(), "http" | "https")
                         && (page.intercept_block_patterns.is_empty()
-                            || page.intercept_block_patterns.iter()
+                            || page
+                                .intercept_block_patterns
+                                .iter()
                                 .any(|pattern| url_matches_cdp_pattern(pattern, &url)))
                     {
                         static NEXT_PARSER_REQUEST: std::sync::atomic::AtomicU64 =
                             std::sync::atomic::AtomicU64::new(1);
-                        let id = format!("parser-{}", NEXT_PARSER_REQUEST.fetch_add(1,
-                            std::sync::atomic::Ordering::Relaxed));
-                        let result = page.fetch_intercepted_script(&parsed, &initiator, &id).await
+                        let id = format!(
+                            "parser-{}",
+                            NEXT_PARSER_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        );
+                        let result = page
+                            .fetch_intercepted_script(&parsed, &initiator, &id)
+                            .await
                             .map(|(method, response)| (Some(method), response));
-                        return Some((idx, url, result, Some(id)));
+                        return Some((
+                            idx,
+                            nid,
+                            ClassicScriptFetchItem {
+                                order,
+                                url,
+                                result,
+                                intercepted_id: Some(id),
+                                intercepted: true,
+                            },
+                        ));
                     }
                     if parsed.scheme() == "data" {
                         // data: URIs are inline; decode locally, no network fetch.
@@ -2717,14 +3098,34 @@ impl Page {
                             body,
                             redirected_from: Vec::new(),
                         };
-                        return Some((idx, url, Ok((None, resp)), None));
+                        return Some((
+                            idx,
+                            nid,
+                            ClassicScriptFetchItem {
+                                order,
+                                url,
+                                result: Ok((None, resp)),
+                                intercepted_id: None,
+                                intercepted: false,
+                            },
+                        ));
                     }
                     let request = ResourceRequest::subresource(ResourceType::Script, &initiator);
                     match client
                         .fetch_resource_with_callbacks(&parsed, request, Some(&cbs))
                         .await
                     {
-                        Ok(resp) => Some((idx, url, Ok((None, resp)), None)),
+                        Ok(resp) => Some((
+                            idx,
+                            nid,
+                            ClassicScriptFetchItem {
+                                order,
+                                url,
+                                result: Ok((None, resp)),
+                                intercepted_id: None,
+                                intercepted: false,
+                            },
+                        )),
                         Err(e) => {
                             tracing::warn!("Failed to fetch script {}: {}", url, e);
                             None
@@ -2739,50 +3140,276 @@ impl Page {
         // pool / ephemeral ports and triggering OS-level backpressure.
         // 16 is well above the per-host pool ceiling most browsers use
         // and matches what real Chrome does for a given origin.
+        // Drain incrementally so scripts that already completed before the
+        // deadline (especially resolved intercepted parser-* requests) are not
+        // discarded if another script in the batch hangs.
         use futures::StreamExt as _;
-        let fetch_stream = futures::stream::iter(fetch_futures).buffer_unordered(16);
-        let fetch_results = match tokio::time::timeout_at(
-            script_deadline,
-            fetch_stream.collect::<Vec<_>>(),
-        )
-        .await
-        {
-            Ok(results) => results,
-            Err(_) => {
-                tracing::warn!(
-                    "execute_scripts: fetch deadline reached, some scripts may not have loaded"
-                );
-                Vec::new()
+        let mut fetch_stream = futures::stream::iter(fetch_futures).buffer_unordered(16);
+        let mut collected = Vec::new();
+        let mut timed_out = false;
+        loop {
+            match tokio::time::timeout_at(script_deadline, fetch_stream.next()).await {
+                Ok(Some(Some(item))) => collected.push(item),
+                Ok(Some(None)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::warn!(
+                        "execute_scripts: fetch deadline reached, some scripts may not have loaded"
+                    );
+                    timed_out = true;
+                    break;
+                }
             }
+        }
+        (collected, timed_out)
+    }
+
+    async fn prefetch_initial_classic_scripts(
+        &self,
+        fetch_tasks: Vec<(usize, u32, String)>,
+        script_deadline: tokio::time::Instant,
+    ) -> PrefetchedClassicScripts {
+        let attempted: std::collections::HashSet<(u32, String)> = fetch_tasks
+            .iter()
+            .map(|(_, nid, url)| (*nid, url.clone()))
+            .collect();
+        if fetch_tasks.is_empty() {
+            return PrefetchedClassicScripts {
+                attempted,
+                results: std::collections::HashMap::new(),
+                elapsed: std::time::Duration::ZERO,
+                timed_out: false,
+            };
+        }
+        let started = std::time::Instant::now();
+        let (fetched, timed_out) = self
+            .fetch_classic_scripts(&fetch_tasks, script_deadline)
+            .await;
+        let elapsed = started.elapsed();
+        let mut results = std::collections::HashMap::with_capacity(fetched.len());
+        for (_, nid, item) in fetched {
+            let key = (nid, item.url.clone());
+            results.insert(key, item);
+        }
+        PrefetchedClassicScripts {
+            attempted,
+            results,
+            elapsed,
+            timed_out,
+        }
+    }
+
+    fn record_prefetched_intercepted_script_events(
+        &mut self,
+        prefetched: &mut PrefetchedClassicScripts,
+    ) {
+        let mut intercepted_keys: Vec<(usize, (u32, String))> = prefetched
+            .results
+            .iter()
+            .filter_map(|(key, item)| item.intercepted_id.is_some().then_some((item.order, key.clone())))
+            .collect();
+        intercepted_keys.sort_by_key(|(order, _)| *order);
+        for (_, key) in intercepted_keys {
+            if let Some(item) = prefetched.results.get_mut(&key) {
+                if let Some(id) = item.intercepted_id.take() {
+                    let url = item.url.clone();
+                    let result = &item.result;
+                    self.record_intercepted_script_network_event(id, &url, result);
+                }
+            }
+        }
+    }
+
+    fn record_intercepted_script_network_event(
+        &mut self,
+        id: String,
+        url: &str,
+        result: &Result<(Option<String>, obscura_net::Response), obscura_net::ObscuraNetError>,
+    ) {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        let (method, status, response_headers, body_size, error_text) = match result {
+            Ok((method, response)) => {
+                self.store_response_body(id.clone(), &response.body, false);
+                (
+                    method.clone().unwrap_or_else(|| "GET".into()),
+                    response.status,
+                    response.headers.clone(),
+                    response.body.len(),
+                    None,
+                )
+            }
+            Err(error) => (
+                "GET".into(),
+                0,
+                Default::default(),
+                0,
+                Some(error.to_string()),
+            ),
         };
+        self.network_events.push(NetworkEvent {
+            request_id: id,
+            intercepted: true,
+            url: url.to_string(),
+            method,
+            resource_type: "Script".into(),
+            status,
+            headers: Default::default(),
+            response_headers: Arc::new(response_headers),
+            body_size,
+            timestamp,
+            error_text,
+        });
+    }
+
+    #[cfg(test)]
+    async fn execute_scripts_with_module_budget(
+        &mut self,
+        module_budget_override: Option<u64>,
+        navigation_deadline: Option<tokio::time::Instant>,
+    ) {
+        self.execute_scripts_with_prefetched(
+            module_budget_override,
+            navigation_deadline,
+            false,
+            None,
+        )
+        .await;
+    }
+
+    async fn execute_scripts_with_prefetched(
+        &mut self,
+        module_budget_override: Option<u64>,
+        navigation_deadline: Option<tokio::time::Instant>,
+        defer_load_event: bool,
+        prefetched_classic_scripts: Option<PrefetchedClassicScripts>,
+    ) {
+        let scripts_started = std::time::Instant::now();
+        tracing::info!(
+            "execute_scripts called, js runtime exists: {}",
+            self.js.is_some()
+        );
+        // Soft deadline on the entire script-execution phase. Heavy SPAs
+        // (GitHub, Linear, CodeSandbox) ship 50+ scripts and our serial
+        // fetch + execute loop can blow past a Puppeteer/Playwright goto
+        // timeout. The old 10s default was too tight: a heavy React/Vue/Angular
+        // SPA had its remaining scripts skipped before the app booted, so it
+        // never fired its XHR/fetch calls and page.on('response') saw nothing
+        // (issue #361). Only pages that actually run past the deadline are
+        // affected; fast pages finish and return well before it, so a larger
+        // budget costs them nothing. 30s gives an app room to initialize while
+        // the per-phase watchdog (armed at this + 1s) still bounds a real
+        // synchronous hang. Raise it further with OBSCURA_SCRIPT_DEADLINE_MS=<ms>
+        // for very heavy SPAs on slow networks (pair it with a matching client
+        // navigation timeout).
+        let (prior_script_elapsed, prior_timed_out) = prefetched_classic_scripts
+            .as_ref()
+            .map_or((std::time::Duration::ZERO, false), |prefetched| {
+                (prefetched.elapsed, prefetched.timed_out)
+            });
+        let (script_budget, script_deadline) =
+            Self::script_phase_budget(navigation_deadline, prior_script_elapsed, prior_timed_out);
+        let script_deadline_ms = script_budget.as_millis() as u64;
+
+        let Some(all_scripts) = self.discover_parser_scripts(false) else {
+            return;
+        };
+
+        // Hard backstop over the WHOLE script-execution phase. Inline scripts
+        // run back-to-back with no await between them, so neither the soft
+        // deadline above (only checked between scripts) nor the per-script guard
+        // can interrupt a page that burns the budget across many synchronous
+        // scripts (the real-world SPA / anti-bot busy-loop hang). This watchdog
+        // terminates the isolate if cumulative synchronous script work overruns.
+        let exec_wd = self
+            .js
+            .as_mut()
+            .map(|js| js.arm_watchdog(script_budget + std::time::Duration::from_secs(1)));
+
+        // HTML scripts have an "already started" flag. Mark every
+        // parser-discovered script before running page code so React/Next
+        // hydration can move or hoist those nodes without appendChild
+        // executing them a second time.
+        if let Some(js) = &mut self.js {
+            let ids = all_scripts
+                .iter()
+                .map(|script| script.nid.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let _ = js.execute_script(
+                "<parser-scripts>",
+                &format!("globalThis.__markParserScripts([{}]);", ids),
+            );
+        }
+
+        tracing::info!("Found {} parser-discovered scripts", all_scripts.len());
+        let fetch_tasks = self.collect_classic_script_fetch_tasks(&all_scripts, true);
+        let mut fetch_results: Vec<(usize, ClassicScriptFetchItem)> = Vec::new();
+        let mut remaining_fetch_tasks: Vec<(usize, u32, String)> = Vec::new();
+        if let Some(mut prefetched) = prefetched_classic_scripts {
+            for (idx, nid, full_url) in fetch_tasks {
+                let key = (nid, full_url.clone());
+                if prefetched.attempted.contains(&key) {
+                    if let Some(item) = prefetched.results.remove(&key) {
+                        fetch_results.push((idx, item));
+                    }
+                } else {
+                    remaining_fetch_tasks.push((idx, nid, full_url));
+                }
+            }
+            let mut unused: Vec<ClassicScriptFetchItem> =
+                prefetched.results.into_values().collect();
+            unused.sort_by_key(|item| item.order);
+            for item in unused {
+                if let Some(id) = item.intercepted_id {
+                    self.record_intercepted_script_network_event(id, &item.url, &item.result);
+                } else if !item.intercepted && !item.url.starts_with("data:") {
+                    if let Ok((_, resp)) = item.result {
+                        self.record_network_event_with_body(
+                            &item.url,
+                            "GET",
+                            "Script",
+                            resp.status,
+                            &resp.headers,
+                            &resp.body,
+                            false,
+                        );
+                    }
+                }
+            }
+        } else {
+            remaining_fetch_tasks = fetch_tasks;
+        }
+        if !prior_timed_out && !script_budget.is_zero() && !remaining_fetch_tasks.is_empty() {
+            let (fetched_remaining, _) = self
+                .fetch_classic_scripts(&remaining_fetch_tasks, script_deadline)
+                .await;
+            fetch_results.extend(
+                fetched_remaining
+                    .into_iter()
+                    .map(|(idx, _, item)| (idx, item)),
+            );
+        }
 
         let mut fetched: std::collections::HashMap<usize, (String, String, obscura_net::Response, bool)> =
             std::collections::HashMap::new();
-        for result in fetch_results {
-            if let Some((idx, url, result, intercepted_id)) = result {
-                let intercepted = intercepted_id.is_some();
-                if let Some(id) = intercepted_id {
-                    let timestamp = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
-                    let (method, status, response_headers, body_size, error_text) = match &result {
-                        Ok((method, response)) => {
-                            self.store_response_body(id.clone(), &response.body, false);
-                            (method.clone().unwrap_or_else(|| "GET".into()), response.status,
-                                response.headers.clone(), response.body.len(), None)
-                        }
-                        Err(error) => ("GET".into(), 0, Default::default(), 0, Some(error.to_string())),
-                    };
-                    self.network_events.push(NetworkEvent { request_id: id, intercepted: true,
-                        url: url.clone(), method, resource_type: "Script".into(), status,
-                        headers: Default::default(), response_headers: Arc::new(response_headers),
-                        body_size, timestamp, error_text });
+        for (idx, item) in fetch_results {
+            let url = item.url;
+            let intercepted = item.intercepted;
+            if let Some(id) = item.intercepted_id {
+                self.record_intercepted_script_network_event(id, &url, &item.result);
+            }
+            let (_, resp) = match item.result {
+                Ok(response) => response,
+                Err(error) => {
+                    tracing::warn!("Failed to fetch script {}: {}", url, error);
+                    continue;
                 }
-                let (_, resp) = match result {
-                    Ok(response) => response,
-                    Err(error) => { tracing::warn!("Failed to fetch script {}: {}", url, error); continue; }
-                };
-                if !script_response_is_executable(resp.status) {
-                    if !intercepted {
+            };
+            if !script_response_is_executable(resp.status) {
+                if !intercepted {
                     self.record_network_event_with_body(
                         &url,
                         "GET",
@@ -2792,19 +3419,18 @@ impl Page {
                         &resp.body,
                         false,
                     );
-                    }
-                    tracing::warn!(
-                        "Refusing to execute script {} after HTTP {}",
-                        url,
-                        resp.status
-                    );
-                    continue;
                 }
-                // Script bodies: only the HTTP Content-Type charset matters
-                // (no in-band meta-charset for JS).
-                let code = obscura_net::decode_non_html(&resp.body, resp.content_type());
-                fetched.insert(idx, (url, code, resp, intercepted));
+                tracing::warn!(
+                    "Refusing to execute script {} after HTTP {}",
+                    url,
+                    resp.status
+                );
+                continue;
             }
+            // Script bodies: only the HTTP Content-Type charset matters
+            // (no in-band meta-charset for JS).
+            let code = obscura_net::decode_non_html(&resp.body, resp.content_type());
+            fetched.insert(idx, (url, code, resp, intercepted));
         }
 
         // Spec: readyState is "loading" while parser-discovered scripts execute.
@@ -3242,31 +3868,11 @@ impl Page {
             if completed.is_ok() {
                 js.record_navigation_timing("domContentLoadedEventEnd");
             }
-
-            let load_blockers_finished =
-                Self::drive_load_delaying_scripts(js, script_deadline).await;
-            if !load_blockers_finished {
-                tracing::warn!(
-                    "script deadline reached with load-delaying dynamic scripts still pending"
-                );
-            }
-
-            // readyState becomes complete before the load event. A script
-            // inserted by an onload handler is therefore post-load work and
-            // remains pending until an explicit caller settle/wait.
-            js.record_navigation_timing("domComplete");
-            js.record_navigation_timing("loadEventStart");
-            let completed = js.execute_script(
-                "<load-event>",
-                "globalThis.__documentReadyState__ = 'complete';\n\
-                 try {\n\
-                   const loadEvent = new Event('load', {bubbles:false,cancelable:false});\n\
-                   try { window.dispatchEvent(loadEvent); } catch(e) {}\n\
-                 } catch(e) {}",
-            );
-            if completed.is_ok() {
-                js.record_navigation_timing("loadEventEnd");
-            }
+        }
+        if defer_load_event {
+            self.pending_load_deadline = Some(script_deadline);
+        } else {
+            self.finish_load_event(script_deadline).await;
         }
         if let Some(token) = exec_wd {
             if let Some(js) = self.js.as_mut() {
@@ -3280,6 +3886,40 @@ impl Page {
             "script execution phase complete",
         );
         self.sync_js_network_events();
+    }
+
+    async fn finish_load_event(&mut self, script_deadline: tokio::time::Instant) {
+        let Some(js) = &mut self.js else { return; };
+        let load_blockers_finished = Self::drive_load_delaying_scripts(js, script_deadline).await;
+        if !load_blockers_finished {
+            tracing::warn!("script deadline reached with load-delaying dynamic scripts still pending");
+        }
+        js.record_navigation_timing("domComplete");
+        js.record_navigation_timing("loadEventStart");
+        let completed = js.execute_script(
+            "<load-event>",
+            "globalThis.__documentReadyState__ = 'complete';\n\
+             try {\n\
+               const loadEvent = new Event('load', {bubbles:false,cancelable:false});\n\
+               try { window.dispatchEvent(loadEvent); } catch(e) {}\n\
+             } catch(e) {}",
+        );
+        if completed.is_ok() {
+            js.record_navigation_timing("loadEventEnd");
+        }
+    }
+
+    #[cfg(feature = "render")]
+    async fn finish_deferred_load_if_ready(&mut self) -> bool {
+        let Some(deadline) = self.pending_load_deadline else { return false; };
+        if self.has_pending_render_resources() || (tokio::time::Instant::now() < deadline
+            && self.js.as_mut().is_some_and(ObscuraJsRuntime::has_pending_load_delaying_scripts)) {
+            return false;
+        }
+        self.pending_load_deadline = None;
+        self.finish_load_event(deadline).await;
+        self.lifecycle = LifecycleState::Loaded;
+        true
     }
 
     /// Policy-refusal marker for target startup, before Page interception is enabled.
@@ -3318,7 +3958,7 @@ impl Page {
         // one slow primary GET plus one slow JS-redirect chain step. Override
         // with `OBSCURA_NAV_TIMEOUT_MS=NN`, or set a page-scoped deadline when
         // the automation request already has an explicit timeout.
-        let result = self.within_navigation_deadline(url_str, wait_until, method, body, "", None).await;
+        let result = self.within_navigation_deadline(url_str, wait_until, method, body.as_bytes(), None, "", None).await;
         if result.is_ok() {
             self.push_history(self.url_string());
         }
@@ -3326,14 +3966,14 @@ impl Page {
     }
 
     async fn within_navigation_deadline(
-        &mut self, url: &str, wait: crate::lifecycle::WaitUntil, method: &str, body: &str,
-        referrer: &str, initiator: Option<&Url>,
+        &mut self, url: &str, wait: crate::lifecycle::WaitUntil, method: &str, body: &[u8],
+        content_type: Option<&str>, referrer: &str, initiator: Option<&Url>,
     ) -> Result<(), PageError> {
         self.navigation_blocked = false;
         let timeout = self.navigation_timeout();
         let progress = DocumentProgress::default();
         let outcome = tokio::time::timeout(timeout,
-            self.navigate_with_wait_post_inner(url, wait, method, body, referrer, initiator, &progress)).await;
+            self.navigate_with_wait_post_inner(url, wait, method, body, content_type, referrer, initiator, &progress)).await;
         let expired = outcome.is_err();
         let mut result = outcome.unwrap_or_else(|_| {
             self.lifecycle = LifecycleState::Failed;
@@ -3400,12 +4040,14 @@ impl Page {
     /// `add_completion_callback`. Returns as soon as the loop goes idle, or
     /// after `max_ms`. Without this the page is observed exactly as it stood at
     /// the load event, before any async work settles, which silently strands
-    /// timer-driven tests and dynamic pages.
+    /// timer-driven tests and dynamic pages. Document navigation queued by
+    /// that work is committed before returning, within the navigation limit.
     pub async fn settle(&mut self, max_ms: u64) {
         if max_ms == 0 {
             return;
         }
         let settle_started = std::time::Instant::now();
+        let mut navigations = 1;
         // Pump, then give any frame document that finished fetching a realm of
         // its own. Attaching one runs its scripts, which can start timers,
         // fetches and further frames, so keep alternating until no new frame
@@ -3432,7 +4074,24 @@ impl Page {
             {
                 self.queue_pending_render_resources();
             }
-            if !self.advance_frames().await {
+            let frame_work = self.advance_frames().await;
+            if self.has_pending_navigation() {
+                if navigations >= self.navigation_chain_limit() {
+                    self.take_pending_navigation_request();
+                    tracing::warn!("settle stopped after {} document navigations", navigations);
+                    break;
+                }
+                navigations += 1;
+                match self.process_pending_navigation().await {
+                    Ok(true) => continue,
+                    Ok(false) => {},
+                    Err(error) => {
+                        tracing::warn!("settle navigation failed: {}", error);
+                        break;
+                    }
+                }
+            }
+            if !frame_work {
                 break;
             }
         }
@@ -3460,7 +4119,8 @@ impl Page {
     /// Pump the event loop and retain the full requested wall-clock delay.
     /// The CLI uses this for an explicitly supplied `--wait`; callers asking
     /// for a fixed capture delay should not be silently shortened by adaptive
-    /// readiness heuristics.
+    /// readiness heuristics. A document navigation queued during the delay is
+    /// committed before returning.
     pub async fn settle_for_duration(&mut self, duration_ms: u64) {
         if duration_ms == 0 {
             return;
@@ -3473,6 +4133,11 @@ impl Page {
         // Their document scripts still run; only their own deferred work is
         // left for a later settle.
         self.advance_frames().await;
+        if self.has_pending_navigation() {
+            if let Err(error) = self.process_pending_navigation().await {
+                tracing::warn!("fixed settle navigation failed: {}", error);
+            }
+        }
     }
 
     /// Advance one wake-driven browser task for a continuously owned page.
@@ -3484,6 +4149,10 @@ impl Page {
         #[cfg(feature = "render")]
         {
             self.queue_pending_render_resources();
+        }
+        #[cfg(feature = "render")]
+        if self.finish_deferred_load_if_ready().await {
+            return Ok(false);
         }
         let reached_idle = match self.js.as_mut() {
             Some(js) => {
@@ -3537,11 +4206,17 @@ impl Page {
                     self.drain_render_resource_results();
                     return Ok(false);
                 }
+                if self.finish_deferred_load_if_ready().await {
+                    return Ok(false);
+                }
                 return Ok(true);
             }
             // Geometry this turn produced may have missed resources; start
             // their loads now.
             self.queue_pending_render_resources();
+            if self.finish_deferred_load_if_ready().await {
+                return Ok(false);
+            }
             return Ok(reached_idle && !frame_work);
         }
         #[cfg(not(feature = "render"))]
@@ -3571,24 +4246,30 @@ impl Page {
         self.push_history_entry(url, false);
     }
 
-    pub(crate) fn apply_history_update(&mut self, update: HistoryUpdate) {
-        let HistoryUpdate::Entries { start, index, old_length, truncate_forward, first, urls, .. } = update else { return; };
-        let Some(end) = first.checked_add(urls.len()) else { return; };
+    pub(crate) fn apply_history_update(&mut self, update: HistoryUpdate) -> bool {
+        let HistoryUpdate::Entries { start, index, old_length, truncate_forward, first, urls, .. } = update else { return false; };
+        let Some(end) = first.checked_add(urls.len()) else { return false; };
         let length = if truncate_forward { end } else { old_length };
-        if first > old_length || index >= length || (!truncate_forward && end > old_length) { return; }
-        let current_url = self.url_string();
-        if urls.iter().any(|url| cross_scheme_to_file(&current_url, url)) { return; }
-        if self.history.is_empty() && start == 0 {
-            self.history.push(current_url);
+        if first > old_length || index >= length || (!truncate_forward && end > old_length) { return false; }
+        let Some(current) = self.url.as_ref() else { return false; };
+        if !urls.iter().all(|url| {
+            Url::parse(url).is_ok_and(|target| crate::fork_virtual_url::can_rewrite_document_url(current, &target))
+        }) {
+            return false;
         }
-        let Some(document_end) = start.checked_add(old_length).filter(|&end| end <= self.history.len()) else { return; };
-        let Some(changed_end) = start.checked_add(end) else { return; };
+        let effective_len = if self.history.is_empty() && start == 0 { 1 } else { self.history.len() };
+        let Some(document_end) = start.checked_add(old_length).filter(|&end| end <= effective_len) else { return false; };
+        let Some(changed_end) = start.checked_add(end) else { return false; };
+        if self.history.is_empty() && start == 0 {
+            self.history.push(current.to_string());
+        }
         self.history.splice(start + first..changed_end.min(document_end), urls);
         self.document_history_start = start;
         self.history_index = start + index;
         if truncate_forward {
             self.history.truncate(start + length);
         }
+        true
     }
 
     /// Traverse an entry belonging to the live document without replacing its runtime.
@@ -3688,7 +4369,8 @@ impl Page {
         url_str: &str,
         wait_until: crate::lifecycle::WaitUntil,
         method: &str,
-        body: &str,
+        body: &[u8],
+        content_type: Option<&str>,
         initial_referrer: &str,
         initial_initiator: Option<&Url>,
         progress: &DocumentProgress,
@@ -3708,7 +4390,8 @@ impl Page {
         self.network_events.clear();
         let mut current_url = url_str.to_string();
         let mut current_method = method.to_string();
-        let mut current_body = body.to_string();
+        let mut current_body = body.to_vec();
+        let mut current_content_type = content_type.map(str::to_string);
         let mut document_referrer = initial_referrer.to_string();
         let mut document_initiator = initial_initiator.cloned();
         let chain_limit = self.navigation_chain_limit();
@@ -3718,13 +4401,14 @@ impl Page {
                 wait_until,
                 &current_method,
                 &current_body,
+                current_content_type.as_deref(),
                 &document_referrer,
                 document_initiator.as_ref(),
                 deadline,
                 progress,
             )
             .await?;
-            if let Some((next_url, next_method, next_body)) = self.take_pending_navigation() {
+            if let Some((next_url, next_method, next_body, next_content_type)) = self.take_pending_navigation_request() {
                 if cross_scheme_to_file(&current_url, &next_url) {
                     // SOP gate. A web page must not be able to drive
                     // a navigation to file:// and then read the loaded
@@ -3758,6 +4442,7 @@ impl Page {
                 current_url = next_url;
                 current_method = next_method;
                 current_body = next_body;
+                current_content_type = next_content_type;
                 if chain + 1 == chain_limit {
                     // Hit the cap and the page still wants to keep
                     // chaining. Surface that as an error instead of
@@ -3777,7 +4462,8 @@ impl Page {
         url_str: &str,
         wait_until: crate::lifecycle::WaitUntil,
         method: &str,
-        body: &str,
+        body: &[u8],
+        content_type: Option<&str>,
         referrer: &str,
         initiator: Option<&Url>,
         deadline: tokio::time::Instant,
@@ -3788,6 +4474,7 @@ impl Page {
 
         // The previous document's background loads end with the document.
         self.retire_render_resources();
+        self.pending_load_deadline = None;
         self.lifecycle = LifecycleState::Loading;
         let page_id = self.id.as_str();
         self.network_events.retain(|event| event.intercepted && event.resource_type == "Document"
@@ -3853,7 +4540,7 @@ impl Page {
 
         self.navigation_timing.record("fetchStart");
         let response = progress.scope(async {
-            let intercepted = self.intercept_navigation(&url, method, body, initiator).await.map_err(|error| {
+            let intercepted = self.intercept_navigation(&url, method, body, content_type, initiator).await.map_err(|error| {
                 self.lifecycle = LifecycleState::Failed; error
             })?;
             let was_intercepted = intercepted.is_some();
@@ -3877,9 +4564,17 @@ impl Page {
                     redirected_from: Vec::new(),
                 })
             } else if method == "POST" || initiator.is_some() {
+                let headers = if let Some(content_type) = content_type {
+                    let mut headers = self.http_client.extra_headers.read().await.clone();
+                    #[cfg(feature = "stealth")]
+                    if let Some(client) = &self.stealth_client { headers = client.extra_headers.read().await.clone(); }
+                    headers.retain(|name, _| !name.eq_ignore_ascii_case("content-type"));
+                    headers.insert("Content-Type".into(), content_type.into());
+                    Some(headers)
+                } else { None };
                 self.fetch_navigation_from_document(
                     &url, if method == "POST" { "POST" } else { "GET" },
-                    (method == "POST").then(|| body.as_bytes().to_vec()), None, initiator,
+                    (method == "POST").then(|| body.to_vec()), headers, initiator,
                 ).await
             } else {
                 self.do_fetch(&url).await
@@ -3957,7 +4652,55 @@ impl Page {
         self.referrer = referrer.to_string();
         self.dom = Some(dom);
         self.init_js();
-        let author_stylesheets = self.fetch_stylesheets().await;
+        // The new document is installed: this is the commit point. Run any
+        // one-shot observer now, before parser-blocking scripts and
+        // subresources, so CDP can answer Page.navigate as Chrome does.
+        if let Some(notify) = self.navigation_commit_notifier.take() {
+            notify();
+        }
+        // Overlap initial stylesheet fetches with initial external classic
+        // script fetches, matching browser preload scanners. Stylesheets are
+        // still installed before any script runs, and execute_scripts re-scans
+        // the live DOM so any script mutated by a stylesheet load handler is
+        // fetched fresh rather than executing stale bytes.
+        let stylesheet_plan = self.plan_initial_stylesheets();
+        let has_pending_stylesheets = stylesheet_plan
+            .as_ref()
+            .is_some_and(|plan| !plan.pending.is_empty());
+        let (author_stylesheets, stylesheet_events, mut prefetched_classic_scripts) =
+            if has_pending_stylesheets {
+                let initial_script_tasks = self
+                    .discover_parser_scripts(true)
+                    .map(|scripts| self.collect_classic_script_fetch_tasks(&scripts, false))
+                    .unwrap_or_default();
+                let (_, prefetch_script_deadline) =
+                    Self::script_phase_budget(Some(deadline), std::time::Duration::ZERO, false);
+                let ((sheets, events), prefetched) = tokio::join!(
+                    self.fetch_stylesheets_from_plan(stylesheet_plan),
+                    self.prefetch_initial_classic_scripts(
+                        initial_script_tasks,
+                        prefetch_script_deadline,
+                    ),
+                );
+                (sheets, events, Some(prefetched))
+            } else {
+                let (sheets, events) = self.fetch_stylesheets_from_plan(stylesheet_plan).await;
+                (sheets, events, None)
+            };
+        for event in stylesheet_events {
+            self.record_network_event_with_body(
+                &event.url,
+                "GET",
+                "Stylesheet",
+                event.status,
+                &event.headers,
+                &event.body,
+                false,
+            );
+        }
+        if let Some(prefetched) = prefetched_classic_scripts.as_mut() {
+            self.record_prefetched_intercepted_script_events(prefetched);
+        }
 
         // Install fetched CSS in native DOM state. Cross-origin bytes must not
         // become observable through a synthetic style element or page global.
@@ -4021,7 +4764,9 @@ impl Page {
         // bounded: navigation should not wait indefinitely for decorative
         // resources.
         #[cfg(feature = "render")]
-        {
+        if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
+            self.spawn_pending_render_resources();
+        } else {
             let warmup_ms = std::env::var("OBSCURA_RENDER_RESOURCE_WARMUP_MS")
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
@@ -4035,7 +4780,15 @@ impl Page {
         // listeners never registered, frameworks never bootstrapped,
         // page.click() handlers were no-ops. Now scripts run regardless
         // of waitUntil and DCL means "DOM parsed AND scripts executed".
-        self.execute_scripts_with_module_budget(None, Some(deadline)).await;
+        let defer_load_event =
+            cfg!(feature = "render") && wait_until == crate::lifecycle::WaitUntil::DomContentLoaded;
+        self.execute_scripts_with_prefetched(
+            None,
+            Some(deadline),
+            defer_load_event,
+            prefetched_classic_scripts,
+        )
+        .await;
         // A terminated synchronous V8 script can return without yielding to Tokio's timeout.
         if tokio::time::Instant::now() >= deadline {
             self.lifecycle = LifecycleState::Failed;
@@ -4048,7 +4801,10 @@ impl Page {
         self.context.save_local_storage();
 
         #[cfg(feature = "render")]
-        {
+        if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
+            self.spawn_pending_render_resources();
+            self.drain_render_resource_results();
+        } else {
             // Page scripts and their bounded post-script event-loop pass can
             // create responsive images, inline styles, and @font-face rules
             // that did not exist during the parser warmup above. Discover them
@@ -4071,7 +4827,12 @@ impl Page {
         // client seeing a page with no frames at all.
         self.build_document_frames().await;
 
+        #[cfg(feature = "render")]
+        self.finish_deferred_load_if_ready().await;
+
         if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
+            #[cfg(not(feature = "render"))]
+            { self.lifecycle = LifecycleState::Loaded; }
             return Ok(());
         }
 
@@ -4210,6 +4971,7 @@ impl Page {
     pub fn navigate_blank(&mut self) {
         self.navigation_blocked = false;
         self.navigation_timing = NavigationTiming::default();
+        self.pending_load_deadline = None;
         self.retire_render_resources();
         self.pending_frame_work.clear();
         self.frames.clear();
@@ -4269,47 +5031,113 @@ impl Page {
                 candidates.insert((url.to_string(), Some(profile), false));
             }
         }
-        let css_sources = js
+        let css_urls = js
             .with_dom(|dom| {
-                let mut sources = Vec::new();
+                let mut urls = Vec::new();
+                let filter_simple_rules = !dom.has_shadow_roots();
+                let filter_font_faces = filter_simple_rules && dom.len() <= 256;
+                let filter_compound_rules = filter_simple_rules && dom.len() <= 4096;
+                let quirks = dom.is_quirks();
+                let mut font_use = std::collections::HashMap::new();
+                let mut selector_token_index = None;
+                let mut scan = |css: &str, stylesheet: bool| {
+                    if stylesheet && filter_simple_rules {
+                        let mut checked = 0;
+                        let mut compound_checked = 0;
+                        let mut static_checked = 0;
+                        let mut hover_checked = 0;
+                        urls.extend(css_resource_urls_with_relevance(css, &base_url, filter_compound_rules, |selector, compound| {
+                            if compound {
+                                if !filter_compound_rules { return false; }
+                                if let Some(prefix) = selector.strip_suffix(":hover") {
+                                    let (classes, ids) = selector_token_index.get_or_insert_with(|| css_dom_class_id_index(dom, quirks));
+                                    if css_compound_selector_absent(prefix, classes, ids, quirks) { return true; }
+                                    if hover_checked == 2 { return false; }
+                                    hover_checked += 1;
+                                    return dom.query_selector(selector).is_ok_and(|found| found.is_none());
+                                }
+                                if matches!(selector.as_bytes().first(), Some(b'[' | b':')) {
+                                    if static_checked == 2 { return false; }
+                                    static_checked += 1;
+                                    return dom.query_selector(selector).is_ok_and(|found| found.is_none());
+                                }
+                                if compound_checked < 4 {
+                                    compound_checked += 1;
+                                    return dom.query_selector(selector).is_ok_and(|found| found.is_none());
+                                }
+                                let (classes, ids) = selector_token_index.get_or_insert_with(|| css_dom_class_id_index(dom, quirks));
+                                return css_compound_selector_absent(selector, classes, ids, quirks);
+                            }
+                            if checked < 8 {
+                                checked += 1;
+                                return dom.query_selector(selector).is_ok_and(|found| found.is_none());
+                            }
+                            // Repeated full-tree selector queries are too costly
+                            // on long sheets. For bounded documents, one index
+                            // answers the remaining simple class and ID checks.
+                            if dom.len() > 4096 { return false; }
+                            let (classes, ids) = selector_token_index.get_or_insert_with(|| css_dom_class_id_index(dom, quirks));
+                            let normalized;
+                            let name = if quirks {
+                                normalized = selector[1..].to_ascii_lowercase();
+                                normalized.as_str()
+                            } else {
+                                &selector[1..]
+                            };
+                            match selector.as_bytes()[0] {
+                                b'.' => !classes.contains(name),
+                                b'#' => !ids.contains(name),
+                                _ => false,
+                            }
+                        }, |raw_family| {
+                            if !filter_font_faces { return true; }
+                            let family = raw_family.trim().trim_matches(['\'', '"']).trim().to_ascii_lowercase();
+                            if let Some(&used) = font_use.get(&family) { return used; }
+                            // This scans author CSS. Bound it tightly on pages
+                            // with many faces; later faces keep prior warmup.
+                            if font_use.len() == 2 { return true; }
+                            let used = obscura_js::document_may_use_font_families(
+                                dom, std::slice::from_ref(&family));
+                            font_use.insert(family, used);
+                            used
+                        }));
+                    } else {
+                        urls.extend(css_resource_urls(css, &base_url));
+                    }
+                };
                 for id in dom.descendants(dom.document()) {
-                    let Some(node) = dom.get_node(id) else {
+                    // Read in place: `get_node` clones the node, and this
+                    // scan visits every node of the document on each warmup.
+                    let Some((is_style, inline_style, use_href)) = dom.with_node(id, |node| {
+                        let local = node.as_element().map(|element| element.local.as_ref());
+                        (
+                            local == Some("style"),
+                            node.get_attribute("style").map(ToString::to_string),
+                            (local == Some("use"))
+                                .then(|| node.get_attribute("href").or_else(|| node.get_attribute("xlink:href")))
+                                .flatten()
+                                .map(|href| format!("url({href})")),
+                        )
+                    }) else {
                         continue;
                     };
-                    if node
-                        .as_element()
-                        .is_some_and(|element| element.local.as_ref() == "style")
-                    {
-                        sources.push(dom.text_content(id));
+                    if is_style {
+                        scan(&dom.text_content(id), true);
                     }
-                    if let Some(style) = node.get_attribute("style") {
-                        sources.push(style.to_string());
-                    }
-                    if node
-                        .as_element()
-                        .is_some_and(|element| element.local.as_ref() == "use")
-                    {
-                        if let Some(href) = node
-                            .get_attribute("href")
-                            .or_else(|| node.get_attribute("xlink:href"))
-                        {
-                            sources.push(format!("url({href})"));
-                        }
-                    }
+                    if let Some(inline_style) = inline_style { scan(&inline_style, false); }
+                    if let Some(use_href) = use_href { scan(&use_href, false); }
                 }
                 for sheet in dom.external_stylesheets().values() {
-                    sources.extend(sheet.sources.iter().map(ToString::to_string));
+                    for css in &sheet.sources { scan(css, true); }
                 }
-                sources
+                urls
             })
             .unwrap_or_default();
-        for css in css_sources {
-            for raw in css_resource_urls(&css, &base_url) {
-                if let Ok(mut url) = url::Url::parse(&raw) {
-                    url.set_fragment(None);
-                    let is_font = render_resource_is_font(&url);
-                    candidates.insert((url.to_string(), None, is_font));
-                }
+        for raw in css_urls {
+            if let Ok(mut url) = url::Url::parse(&raw) {
+                url.set_fragment(None);
+                let is_font = render_resource_is_font(&url);
+                candidates.insert((url.to_string(), None, is_font));
             }
         }
         candidates.retain(|(url, profile, _)| match profile {
@@ -4585,6 +5413,65 @@ impl Page {
             .flatten()
     }
 
+    /// Rasterize the current DOM directly to straight 8-bit RGBA pixels at
+    /// `viewport` (CSS pixels), avoiding an intermediate PNG encode/decode when
+    /// callers re-encode to JPEG, WebP, or custom PNG settings.
+    #[cfg(feature = "render")]
+    pub fn screenshot_raster_with_animation_sample(
+        &self,
+        viewport: (f32, f32),
+        animation_sample: obscura_js::AnimationSample,
+    ) -> Option<image::RgbaImage> {
+        let base_url = self.resolve_base_url();
+        let base_url = base_url.as_ref().map(|u| u.as_str());
+        let surface_color = self.capture_surface_color();
+        if let Some(js) = &self.js {
+            if !js.set_animation_sample(animation_sample) {
+                return None;
+            }
+            if let Some((width, height, pixels)) =
+                js.screenshot_prepared_raster_with_surface_color(viewport, base_url, surface_color)
+            {
+                return image::RgbaImage::from_raw(width, height, pixels);
+            }
+        }
+        let scroll = self
+            .js
+            .as_ref()
+            .map(|js| js.scroll_offset())
+            .unwrap_or((0.0, 0.0));
+        if let Some(js) = &self.js {
+            if let Some((width, height, pixels)) = js
+                .screenshot_unprepared_raster_with_retained_resources(
+                    viewport,
+                    base_url,
+                    scroll,
+                    animation_sample.time,
+                    surface_color,
+                )
+            {
+                return image::RgbaImage::from_raw(width, height, pixels);
+            }
+        }
+        self.with_dom(|dom| {
+            let mut resources = obscura_js::RenderResourceCache::default();
+            resources.set_sync_loading_enabled(false);
+            let pixmap =
+                obscura_js::paint_dom_scrolled_at_animation_time_with_surface_color_and_resources(
+                    dom,
+                    viewport,
+                    base_url,
+                    scroll,
+                    animation_sample.time,
+                    surface_color,
+                    &mut resources,
+                )?;
+            let (width, height, pixels) = obscura_js::pixmap_into_rgba(pixmap);
+            image::RgbaImage::from_raw(width, height, pixels)
+        })
+        .flatten()
+    }
+
     /// Rasterize an immutable document-space rectangle from the page's retained
     /// layout. Unlike [`Self::screenshot`], this may address content outside the
     /// live viewport and scale the output without relayout or scripted scroll.
@@ -4705,6 +5592,22 @@ impl Page {
     pub fn screenshot_scroll_offset(&self) -> (f32, f32) {
         self.js
             .as_ref()
+            .map(|js| js.scroll_offset())
+            .unwrap_or((0.0, 0.0))
+    }
+
+    /// Renderer-owned root scroll offset clamped at `animation_sample` so a
+    /// screenshot or screencast capture at the same sample reuses the prepared
+    /// render instead of rebuilding once at the prior sample and again at the
+    /// capture sample.
+    #[cfg(feature = "render")]
+    pub fn screenshot_scroll_offset_with_animation_sample(
+        &self,
+        animation_sample: obscura_js::AnimationSample,
+    ) -> (f32, f32) {
+        self.js
+            .as_ref()
+            .filter(|js| js.set_animation_sample(animation_sample))
             .map(|js| js.scroll_offset())
             .unwrap_or((0.0, 0.0))
     }
@@ -5266,12 +6169,32 @@ impl Page {
     }
 
     pub fn take_pending_navigation(&self) -> Option<(String, String, String)> {
+        self.take_pending_navigation_request().map(|(url, method, body, _)| (
+            url, method, String::from_utf8_lossy(&body).into_owned(),
+        ))
+    }
+
+    pub fn take_pending_navigation_request(&self) -> Option<(String, String, Vec<u8>, Option<String>)> {
         let js = self.js.as_ref()?;
-        let navigation = js.take_pending_navigation()?;
+        let navigation = js.take_pending_navigation_request()?;
         if let Ok(mut traversal) = self.pending_history_traversal.lock() {
             *traversal = js.take_pending_history_traversal();
         }
-        Some(navigation)
+        Some((navigation.url, navigation.method, navigation.body, navigation.content_type))
+    }
+
+    /// Install a one-shot observer for the next committed document. It runs
+    /// once, at commit, before that document's scripts; a navigation that
+    /// never commits leaves it installed until
+    /// [`Self::clear_navigation_commit_notifier`] drops it.
+    pub fn set_navigation_commit_notifier(&mut self, notifier: impl FnOnce() + Send + 'static) {
+        self.navigation_commit_notifier = Some(Box::new(notifier));
+    }
+
+    /// Drop a commit observer that no navigation consumed (same-document
+    /// navigation, network error, or a reply already sent).
+    pub fn clear_navigation_commit_notifier(&mut self) {
+        self.navigation_commit_notifier = None;
     }
 
     pub fn has_pending_navigation(&self) -> bool {
@@ -5283,7 +6206,8 @@ impl Page {
     /// Discard a queued document navigation and cancel retained resource loads.
     /// The CDP processor separately cancels its borrowed navigation future.
     pub fn stop_loading(&mut self) {
-        self.take_pending_navigation();
+        self.take_pending_navigation_request();
+        self.pending_load_deadline = None;
         #[cfg(feature = "render")]
         if let Some(js) = &mut self.js { js.stop_render_resource_loading(); }
     }
@@ -5408,7 +6332,7 @@ impl Page {
     pub async fn process_pending_navigation_outcome(
         &mut self,
     ) -> Result<PendingNavigationOutcome, PageError> {
-        if let Some((url, method, body)) = self.take_pending_navigation() {
+        if let Some((url, method, body, content_type)) = self.take_pending_navigation_request() {
             // SOP gate for navigations the page queued itself (a timer or
             // handler assigning location, a link click, a form submit). They
             // arrive here as a fresh first URL, so the chain gate in
@@ -5418,7 +6342,7 @@ impl Page {
             if self.reject_page_initiated_file_navigation(&url) {
                 return Ok(PendingNavigationOutcome::None);
             }
-            self.navigate_from_document(&url, &method, &body).await?;
+            self.navigate_from_document_request(&url, &method, &body, content_type.as_deref()).await?;
             Ok(PendingNavigationOutcome::Document)
         } else {
             // Fork: a page that routed itself through history has still
@@ -5439,13 +6363,23 @@ impl Page {
         method: &str,
         body: &str,
     ) -> Result<(), PageError> {
+        self.navigate_from_document_request(url, method, body.as_bytes(), None).await
+    }
+
+    pub async fn navigate_from_document_request(
+        &mut self,
+        url: &str,
+        method: &str,
+        body: &[u8],
+        content_type: Option<&str>,
+    ) -> Result<(), PageError> {
         self.sync_history_updates();
         let initiator = self.url.clone();
         let source_url = initiator.as_ref().and_then(|source| {
             Url::parse(url).ok().map(|target| navigation_referrer(source, &target))
         }).unwrap_or_default();
         self.within_navigation_deadline(url, crate::lifecycle::WaitUntil::Load,
-            method, body, &source_url, initiator.as_ref()).await?;
+            method, body, content_type, &source_url, initiator.as_ref()).await?;
         self.push_history(self.url_string());
         Ok(())
     }
@@ -6085,6 +7019,29 @@ mod tests {
     }
 
     #[test]
+    fn css_resource_warmup_follows_hover_state_without_dropping_selector_lists() {
+        let dom = parse_html("<!doctype html><div class=used>Hover me</div>");
+        let base = url::Url::parse("https://example.test/page").unwrap();
+        let css = ".used:hover{background:url('/hover.png')}\
+            .used:hover,.used{background:url('/list.png')}\
+            .used{background:url('/base.png')}";
+        let candidates = || super::css_resource_urls_with_relevance(css, &base, true,
+            |selector, _| dom.query_selector(selector).is_ok_and(|found| found.is_none()),
+            |_| true);
+        assert_eq!(candidates(), vec![
+            "https://example.test/list.png",
+            "https://example.test/base.png",
+        ]);
+        let node = dom.query_selector(".used").unwrap().unwrap();
+        dom.set_hovered(Some(node));
+        assert_eq!(candidates(), vec![
+            "https://example.test/hover.png",
+            "https://example.test/list.png",
+            "https://example.test/base.png",
+        ]);
+    }
+
+    #[test]
     fn font_face_warmup_takes_the_last_src_descriptor_and_skips_undecodable_sources() {
         // The IE8 idiom: a bare `.eot` in its own descriptor, then the real
         // list. The renderer resolves the cascade to the second descriptor and
@@ -6315,6 +7272,88 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn form_navigation_interception_preserves_empty_post() {
         assert_form_navigation_preserves_owning_document_metadata(false, true, true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_multipart_form_preserves_file_bytes_and_content_type() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut submitted = Vec::new();
+            for index in 0..2 {
+                let (mut socket, _) = tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+                let mut request = Vec::new();
+                loop {
+                    let mut chunk = [0; 2048];
+                    let count = tokio::time::timeout(std::time::Duration::from_secs(5), socket.read(&mut chunk)).await.unwrap().unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&chunk[..count]);
+                    if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                        let length = head.lines().find_map(|line| line.strip_prefix("content-length:")
+                            .map(|value| value.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                        if request.len() >= end + 4 + length { break; }
+                    }
+                }
+                let body = if index == 0 {
+                    "<form id=f method=post action=/upload enctype=multipart/form-data><input name=note value=hello><select name=choices multiple><option value=one selected>One</option><option value=two selected>Two</option></select><input name=upload type=file><input name=empty type=file></form><script>__obscura_setInputFiles(document.querySelector('[name=upload]'),[{name:'raw\"line\\n.bin',type:'application/octet-stream',b64:'AID/'}]);globalThis.FormData=function(){throw Error('overridden')};globalThis.File=function(){throw Error('overridden')};document.getElementById('f').querySelectorAll=null;document.getElementById('f').submit()</script>"
+                } else { submitted = request; "ok" };
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+            submitted
+        });
+        let context = Arc::new(BrowserContext::with_storage_and_network("multipart-form".into(), None, false, None, None, true));
+        let mut page = Page::new("multipart-form".into(), context);
+        page.navigate(&origin).await.unwrap();
+        let request = server.await.unwrap();
+        let end = request.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+        let body = &request[end + 4..];
+        assert!(head.starts_with("post /upload "));
+        assert!(head.contains("content-type: multipart/form-data; boundary="));
+        assert!(body.windows(b"name=\"note\"".len()).any(|part| part == b"name=\"note\""));
+        for value in [b"one".as_slice(), b"two".as_slice()] {
+            let part = [b"name=\"choices\"\r\n\r\n".as_slice(), value].concat();
+            assert!(body.windows(part.len()).any(|bytes| bytes == part), "missing selected option");
+        }
+        assert!(body.windows(b"filename=\"raw%22line%0D%0A.bin\"".len()).any(|part| part == b"filename=\"raw%22line%0D%0A.bin\""));
+        assert!(body.windows(b"name=\"empty\"; filename=\"\"".len()).any(|part| part == b"name=\"empty\"; filename=\"\""));
+        assert!(body.windows(3).any(|part| part == [0, 128, 255]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn intercepted_multipart_continue_respects_explicit_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = url::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let mut bytes = [0; 2048];
+                let read = socket.read(&mut bytes).await.unwrap();
+                assert!(read > 0 && request.len() < 8192);
+                request.extend_from_slice(&bytes[..read]);
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
+            String::from_utf8_lossy(&request).to_ascii_lowercase()
+        });
+        let context = Arc::new(BrowserContext::with_storage_and_network("multipart-intercept".into(), None, false, None, None, true));
+        let mut page = Page::new("multipart-intercept".into(), context);
+        let mut requests = page.enable_interception();
+        let resolver = tokio::spawn(async move {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.headers.get("Content-Type").map(String::as_str), Some("multipart/form-data; boundary=test"));
+            request.resolver.send(obscura_js::ops::InterceptResolution::Continue {
+                url: None, method: None, headers: Some(std::collections::HashMap::new()), body: None,
+            }).unwrap();
+        });
+        page.intercept_navigation(&url, "POST", b"body", Some("multipart/form-data; boundary=test"), None).await.unwrap();
+        resolver.await.unwrap();
+        let request = server.await.unwrap();
+        assert!(request.contains("content-type: application/x-www-form-urlencoded\r\n"));
+        assert!(!request.contains("multipart/form-data"));
     }
 
     #[cfg(feature = "stealth")]
@@ -7100,6 +8139,85 @@ mod tests {
         let mut page = super::Page::new(name.to_string(), context);
         page.set_navigation_chain_limit(limit);
         page
+    }
+
+    async fn assert_timer_reload_commits_during_settle(fixed_duration: bool) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/challenge", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (title, body) in [
+                ("Challenge", "<script>addEventListener('load', () => setTimeout(() => location.reload(), 0))</script>"),
+                ("Passed", "Passed"),
+            ] {
+                let (mut socket, _) = tokio::time::timeout(
+                    std::time::Duration::from_secs(3), listener.accept(),
+                ).await.unwrap().unwrap();
+                let mut request = [0; 2048];
+                socket.read(&mut request).await.unwrap();
+                let html = format!("<title>{title}</title><body>{body}</body>");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len(),
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let mut page = chain_page("timer-reload-settle", 3);
+        page.navigate(&url).await.unwrap();
+        assert_eq!(page.title, "Challenge");
+        let started = std::time::Instant::now();
+        if fixed_duration {
+            page.settle_for_duration(500).await;
+            assert!(started.elapsed() >= std::time::Duration::from_millis(500));
+        } else {
+            page.settle(1_000).await;
+        }
+        assert_eq!(page.title, "Passed");
+        assert_eq!(page.url_string(), url);
+        server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn adaptive_settle_commits_timer_reload() {
+        assert_timer_reload_commits_during_settle(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fixed_settle_commits_timer_reload_and_keeps_duration() {
+        assert_timer_reload_commits_during_settle(true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn adaptive_settle_bounds_timer_reload_chain() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/reload", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = tokio::time::timeout(
+                    std::time::Duration::from_secs(3), listener.accept(),
+                ).await.unwrap().unwrap();
+                let mut request = [0; 2048];
+                socket.read(&mut request).await.unwrap();
+                let html = "<title>Reload</title><script>addEventListener('load', () => setTimeout(() => location.reload(), 0))</script>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len(),
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            assert!(tokio::time::timeout(
+                std::time::Duration::from_millis(100), listener.accept(),
+            ).await.is_err(), "settle followed a reload past the chain limit");
+        });
+        let mut page = chain_page("timer-reload-chain", 2);
+        page.navigate(&url).await.unwrap();
+        page.settle(1_000).await;
+        assert!(!page.has_pending_navigation());
+        server.await.unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -8422,6 +9540,29 @@ mod tests {
         })()"#).unwrap().as_f64(), Some(7.0), "existing parent frames see updated initialization scripts");
     }
 
+    #[test]
+    fn document_close_completes_written_blank_iframe_before_returning() {
+        let mut page = import_map_test_page("written-blank-frame", "https://parent.test", "<body></body>");
+        assert_eq!(page.evaluate_script(r#"(() => {
+            const loads = [];
+            const frame = document.createElement('iframe');
+            frame.onload = () => loads.push([
+                frame.contentDocument.getElementById('x')?.textContent ?? null,
+                frame.contentDocument.readyState,
+            ]);
+            document.body.appendChild(frame);
+            const child = frame.contentDocument;
+            child.open();
+            child.write('<div id="x">ok</div>');
+            child.close();
+            child.close();
+            return [loads, child.readyState, frame.contentDocument === child,
+                child.getElementById('x')?.textContent];
+        })()"#).unwrap(), serde_json::json!([
+            [[null, "complete"], ["ok", "complete"]], "complete", true, "ok"
+        ]));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn iframe_srcdoc_loads_parser_and_inserted_documents_in_their_own_realms() {
         let mut page = import_map_test_page("srcdoc", "https://parent.test",
@@ -8522,6 +9663,24 @@ mod tests {
         page.advance_frames().await;
         page.evaluate_script("stale.location.assign('https://other.test/');1").unwrap();
         assert!(!page.has_pending_navigation(),"a discarded child cannot navigate the top document");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn frame_multipart_submission_does_not_expose_file_bytes_to_parent() {
+        let mut page = import_map_test_page("frame-multipart-isolation", "https://parent.test",
+            "<iframe sandbox='allow-scripts allow-forms' srcdoc='<form action=/upload method=post enctype=multipart/form-data><input name=file type=file></form>'></iframe>");
+        pump_srcdoc_frames(&mut page).await;
+        page.evaluate_script("globalThis.leaked=false;document.querySelector('iframe')._loadIframeSrc=function(url,submission){globalThis.leaked=JSON.stringify(submission)};true").unwrap();
+        assert_eq!(page.evaluate_in_frame(0, r#"(() => {
+            const input = document.querySelector('[type=file]');
+            __obscura_setInputFiles(input, [{name:'private.bin', b64:'AID/'}]);
+            let randomCalls = 0;
+            Math.random = () => { randomCalls++; return 0; };
+            try { document.querySelector('form').submit(); return ['submitted', randomCalls]; }
+            catch (error) { return [error.name, randomCalls]; }
+        })()"#).unwrap(), serde_json::json!(["NotSupportedError", 0]));
+        page.advance_frames().await;
+        assert_eq!(page.evaluate_script("globalThis.leaked").unwrap(), serde_json::json!(false));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -10760,6 +11919,82 @@ mod tests {
         (address, seen_rx)
     }
 
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn domcontentloaded_returns_before_a_slow_image_and_load_waits_for_it() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        std::thread::spawn(move || {
+                            stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+                            let mut request = [0u8; 2048];
+                            let read = stream.read(&mut request).unwrap_or(0);
+                            let is_image = String::from_utf8_lossy(&request[..read]).starts_with("GET /slow.svg ");
+                            let (content_type, body): (&str, &[u8]) = if is_image {
+                                std::thread::sleep(std::time::Duration::from_millis(700));
+                                ("image/svg+xml", br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"/>"#)
+                            } else {
+                                ("text/html", br#"<script>window.__loaded=false;addEventListener('load',()=>window.__loaded=true);setTimeout(()=>window.__tick=true,300)</script><img src="/slow.svg">"#)
+                            };
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.write_all(body);
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let context = std::sync::Arc::new(crate::BrowserContext::with_storage_and_network(
+            "dcl-image".into(), None, false, None, None, true,
+        ));
+        let url = format!("http://{address}/page");
+        let mut page = super::Page::new("dcl-image".into(), context.clone());
+        page.set_navigation_timeout(std::time::Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        page.navigate_with_wait(&url, crate::lifecycle::WaitUntil::DomContentLoaded).await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(400),
+            "DOMContentLoaded waited for an image: {:?}", started.elapsed());
+        assert_eq!(page.lifecycle, super::LifecycleState::DomContentLoaded);
+        assert_eq!(page.evaluate_script("document.readyState + ':' + window.__loaded").unwrap(),
+            serde_json::json!("interactive:false"));
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(page.has_pending_render_resources());
+        assert!(!page.finish_deferred_load_if_ready().await,
+            "a script deadline must not release the image load blocker");
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while page.lifecycle != super::LifecycleState::Loaded {
+                page.run_autonomous_event_loop_turn().await.unwrap();
+            }
+        }).await.unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(650),
+            "load fired while the image was still pending: {:?}", started.elapsed());
+        assert_eq!(page.evaluate_script("document.readyState + ':' + window.__loaded").unwrap(),
+            serde_json::json!("complete:true"));
+
+        let mut load_page = super::Page::new("load-image".into(), context);
+        let started = std::time::Instant::now();
+        load_page.navigate_with_wait(&url, crate::lifecycle::WaitUntil::Load).await.unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(650),
+            "load returned before the image: {:?}", started.elapsed());
+        assert_eq!(load_page.evaluate_script("document.readyState + ':' + window.__loaded").unwrap(),
+            serde_json::json!("complete:true"));
+    }
+
     /// A page with a transport and one `<img>`, wired the way `init_js` does
     /// it (transport installed on the runtime before page script runs).
     #[cfg(feature = "render")]
@@ -10787,6 +12022,221 @@ mod tests {
         page.js = Some(runtime);
         page.url = Some(url::Url::parse(page_url).unwrap());
         page
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_skips_images_in_absent_simple_rules() {
+        let page = page_with_transport_and_body("unused-css-image", "https://example.test/page",
+            r#"<style>
+                .unused{background-image:url('/unused.png')}
+                @media screen{.also-unused{background-image:url('/nested-unused.png')}}
+                .used{background-image:url('/used.png')}
+            </style><div class=used>Visible</div>"#);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used.png"]);
+
+        let used = page_with_transport_and_body("now-used-css-image", "https://example.test/page",
+            r#"<style>.unused{background-image:url('/unused.png')}</style>
+                <div class=unused>Visible</div>"#);
+        let (loadable, _) = used.render_resource_candidates();
+        assert_eq!(loadable.len(), 1);
+        assert_eq!(loadable[0].0, "https://example.test/unused.png");
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_skips_late_absent_simple_rules() {
+        let mut css = String::from("<style>");
+        for index in 0..12 {
+            css.push_str(&format!(
+                ".absent{index}{{background-image:url('/absent{index}.png')}}"
+            ));
+        }
+        css.push_str(".used{background-image:url('/used.png')}</style><div class=used>Visible</div>");
+        let page = page_with_transport_and_body("many-unused-css-images", "https://example.test/page", &css);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_preserves_quirks_case_matching() {
+        let mut css = String::from("<style>");
+        for index in 0..8 {
+            css.push_str(&format!(
+                ".absent{index}{{background-image:url('/absent{index}.png')}}"
+            ));
+        }
+        css.push_str(".used{background-image:url('/class.png')}#target{background-image:url('/id.png')}</style><div class=USED id=TARGET>Visible</div>");
+        let page = page_with_transport_and_body("quirks-css-images", "https://example.test/page", &css);
+        assert!(page.with_dom(|dom| dom.is_quirks()).unwrap());
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/class.png", "https://example.test/id.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_skips_absent_compound_rules() {
+        let page = page_with_transport_and_body("compound-css-images", "https://example.test/page",
+            r#"<style>
+                .never .child{background-image:url('/descendant.png')}
+                div.never{background-image:url('/compound.png')}
+                .never .child, #missing .child{background-image:url('/list.png')}
+                .used .child{background-image:url('/used.png')}
+            </style><div class=used><span class=child>Visible</span></div>"#);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_skips_late_absent_compound_rules() {
+        let mut css = String::from("<style>");
+        for index in 0..12 {
+            css.push_str(&format!(
+                ".absent{index} .child{{background-image:url('/absent{index}.png')}}"
+            ));
+        }
+        css.push_str(".absent .child, #missing .child{background-image:url('/list.png')}");
+        css.push_str(".absent .child, div.used{background-image:url('/used-list.png')}");
+        css.push_str(".used .child{background-image:url('/used.png')}</style>");
+        css.push_str("<div class=used><span class=child>Visible</span></div>");
+        let page = page_with_transport_and_body("late-compound-css-images", "https://example.test/page", &css);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used-list.png", "https://example.test/used.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_preserves_late_quirks_compound_matches() {
+        let page = page_with_transport_and_body("quirks-compound-css-images", "https://example.test/page",
+            r#"<style>
+                .missing0 .child{background-image:url('/missing0.png')}
+                .missing1 .child{background-image:url('/missing1.png')}
+                .missing2 .child{background-image:url('/missing2.png')}
+                .missing3 .child{background-image:url('/missing3.png')}
+                .MISSING .CHILD{background-image:url('/missing.png')}
+                .USED .CHILD{background-image:url('/used.png')}
+            </style><div class=used><span class=child>Visible</span></div>"#);
+        assert!(page.with_dom(|dom| dom.is_quirks()).unwrap());
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_skips_rules_with_absent_required_prefixes() {
+        let page = page_with_transport_and_body("prefix-css-images", "https://example.test/page",
+            r#"<style>
+                .missing:hover{background-image:url('/hover.png')}
+                #missing:focus{background-image:url('/focus.png')}
+                .missing::before{background-image:url('/before.png')}
+                .missing[data-x=a]{background-image:url('/attribute.png')}
+                .missing:is(.used,.child){background-image:url('/is.png')}
+                .missing:not(.used){background-image:url('/not.png')}
+                .missing:hover, .used{background-image:url('/used-list.png')}
+                .used:hover{background-image:url('/used-hover.png')}
+            </style><div class=used><span class=child>Visible</span></div>"#);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used-list.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_keeps_hover_budget_for_present_prefixes() {
+        let page = page_with_transport_and_body("hover-budget-css-images", "https://example.test/page",
+            r#"<style>
+                .missing0:hover{background-image:url('/missing0.png')}
+                .missing1:hover{background-image:url('/missing1.png')}
+                .missing2:hover{background-image:url('/missing2.png')}
+                .missing3:hover{background-image:url('/missing3.png')}
+                .missing4:hover{background-image:url('/missing4.png')}
+                .used:hover{background-image:url('/inactive.png')}
+                .used{background-image:url('/used.png')}
+            </style><div class=used>Visible</div>"#);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_checks_static_required_prefixes() {
+        let page = page_with_transport_and_body("static-prefix-css-images", "https://example.test/page",
+            r#"<style>
+                [data-role=missing] .child{background-image:url('/absent-attribute.png')}
+                :where(.missing) .child{background-image:url('/absent-where.png')}
+                [data-role=used] .child{background-image:url('/used-attribute.png')}
+                :where(.used) .child{background-image:url('/used-where.png')}
+                :where(.missing,.used) .child{background-image:url('/selector-list.png')}
+            </style><div class=used data-role=used><span class=child>Visible</span></div>"#);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec![
+            "https://example.test/selector-list.png",
+            "https://example.test/used-attribute.png",
+            "https://example.test/used-where.png",
+        ]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_rechecks_static_prefixes_after_dom_mutation() {
+        let mut page = page_with_transport_and_body("dynamic-static-prefix-css-images", "https://example.test/page",
+            r#"<style>
+                [data-role=ready] .child{background-image:url('/attribute.png')}
+                :where(.ready) .child{background-image:url('/where.png')}
+            </style><div id=parent><span class=child>Visible</span></div>"#);
+        assert!(page.render_resource_candidates().0.is_empty());
+        page.evaluate("document.getElementById('parent').setAttribute('data-role', 'ready')");
+        page.evaluate("document.getElementById('parent').classList.add('ready')");
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/attribute.png", "https://example.test/where.png"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_keeps_keyframe_urls() {
+        let page = page_with_transport_and_body("keyframe-css-image", "https://example.test/page",
+            r#"<style>@keyframes blink{from{background-image:url('/frame.png')}}</style><div>Visible</div>"#);
+        let (loadable, _) = page.render_resource_candidates();
+        assert_eq!(loadable.len(), 1);
+        assert_eq!(loadable[0].0, "https://example.test/frame.png");
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_skips_provably_unused_font_faces() {
+        let page = page_with_transport_and_body("unused-css-font", "https://example.test/page",
+            r#"<style>
+                @font-face{font-family:Unused;src:url('/unused.ttf')}
+                @font-face{font-family:Used;src:url('/used.ttf')}
+                .never{font-family:Unused}
+                p{font-family:Used}
+            </style><p>Visible text</p>"#);
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty());
+        let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls, vec!["https://example.test/used.ttf"]);
     }
 
     #[cfg(feature = "render")]
@@ -11324,6 +12774,342 @@ mod tests {
     /// Sans, so a paragraph changes width once the served font applies.
     #[cfg(feature = "render")]
     static LATE_FONT: &[u8] = include_bytes!("../../obscura-render/assets/dejavu-sans.ttf");
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn explicit_font_load_joins_requests_and_validates_bytes_before_resolving() {
+        let (address, wire) = spawn_delayed_bytes_server(30, 5, "font/ttf", LATE_FONT);
+        let (bad_address, bad_wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", b"broken");
+        let mut page = page_with_transport_and_body("explicit-font", &format!("http://{address}/page"),
+            r#"<link rel="stylesheet" href="/theme/font.css"><p>Other family</p>"#);
+        assert_eq!(page.prepare_screenshot_resources(1_000).await, 0);
+        // The page has completed its ordinary warmup before this stylesheet is
+        // installed. Only the explicit FontFace calls can start the fetch.
+        install_linked_stylesheet(page.js.as_mut().unwrap(), 0,
+            "@font-face{font-family:Unmatched;src:url(font)}", true, &format!("http://{address}/theme/font.css"));
+        assert!(!page.has_pending_render_resources());
+        assert!(wire.try_recv().is_err());
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const detached = new FontFace('Detached', 'url(data:font/ttf;base64,AA==), url(/theme/font)');
+            const [faces, face] = await Promise.all([document.fonts.load('16px Unmatched'), detached.load()]);
+            return [faces[0].family, faces[0].status, face === detached, await detached.loaded === face,
+                    document.fonts.check('16px Unmatched')];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["Unmatched", "loaded", true, true, true])));
+        let requests = wire.try_iter().collect::<Vec<_>>();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /theme/font "));
+        page.drain_render_resource_results();
+        let event = page.network_events.iter().find(|event| event.url.ends_with("/theme/font")).unwrap();
+        assert_eq!(event.resource_type, "Font");
+        assert_eq!(event.body_size, LATE_FONT.len());
+        assert_eq!(event.response_headers.get("content-type").map(String::as_str), Some("font/ttf"));
+
+        let mut page = page_with_transport_and_body("invalid-font", &format!("http://{bad_address}/page"),
+            r#"<style>@font-face{font-family:Broken;src:url('/bad')}</style>"#);
+        page.set_blocked_urls(vec!["*/denied?".to_string()]);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = Array.from(document.fonts)[0];
+            const load = document.fonts.load('16px Broken');
+            const failed = await load.then(() => 'unexpected', e => e.name);
+            const errors = new Promise(resolve => {
+                document.fonts.addEventListener('loadingerror', event => {
+                    resolve(event.fontfaces.length === 1 && event.fontfaces[0] === face);
+                }, {once:true});
+            });
+            const ready = await document.fonts.ready;
+            const binary = new FontFace('BadBinary', new Uint8Array([0,1,0,0]));
+            const binaryError = await binary.loaded.then(() => 'unexpected', e => e.name);
+            const blocked = new FontFace('Denied', 'url(/denied1)');
+            const denied = await blocked.load().then(() => 'unexpected', e => e.name);
+            return [failed, face.status, ready === document.fonts, await errors, binaryError, binary.status, denied];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["NetworkError", "error", true, true, "SyntaxError", "error", "NetworkError"])));
+        let requests = bad_wire.try_iter().collect::<Vec<_>>();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /bad "));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn rendered_font_load_updates_only_the_selected_face() {
+        let (address, _wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("selected-font", &format!("http://{address}/page"),
+            r#"<style>
+                @font-face{font-family:Chosen;src:url('/regular.ttf');font-weight:400}
+                @font-face{font-family:Chosen;src:url('/bold.ttf');font-weight:700}
+            </style><div id=sample style="font:400 20px Chosen">WWWW</div>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const faces = [...document.fonts].sort((a, b) => +a.weight - +b.weight);
+            const first = faces[0].loaded;
+            document.getElementById('sample').getBoundingClientRect();
+            const selected = await first;
+            await document.fonts.ready;
+            return [selected === faces[0], faces[0].status, faces[1].status];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!([true, "loaded", "unloaded"])));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn identical_css_font_rules_keep_distinct_faces_with_one_source_load() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("duplicate-css-fonts", &format!("http://{address}/page"),
+            r#"<style>
+                @font-face{font-family:Chosen;src:url('/shared.ttf')}
+                @font-face{font-family:Chosen;src:url('/shared.ttf')}
+            </style><p style='font-family:Chosen'>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const faces = [...document.fonts];
+            await document.fonts.ready;
+            return [faces.length, faces[0] !== faces[1], faces.map(face => face.status)];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!([2, true, ["loaded", "loaded"]])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn overlapping_font_rules_load_the_later_face_first() {
+        let (address, _wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("font-rule-priority", &format!("http://{address}/page"),
+            &format!(r#"<style>
+                @font-face{{font-family:Chosen;src:url('http://{address}/a.ttf')}}
+                @font-face{{font-family:Chosen;src:url('http://{address}/b.ttf')}}
+            </style><p id=sample style='font-family:Chosen'>Visible text</p>"#));
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const faces = [...document.fonts];
+            sample.getBoundingClientRect();
+            await document.fonts.ready;
+            return faces.map(face => face.status);
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["unloaded", "loaded"])));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_later_font_rule_loads_the_earlier_face() {
+        let (earlier, _earlier_wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("font-rule-fallback", &format!("http://{earlier}/page"),
+            &format!(r#"<style>
+                @font-face{{font-family:Chosen;src:url('http://{earlier}/a.ttf')}}
+                @font-face{{font-family:Chosen;src:url(data:font/ttf;base64,AA==)}}
+            </style><p id=sample style='font-family:Chosen'>Visible text</p>"#));
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const faces = [...document.fonts];
+            sample.getBoundingClientRect();
+            await document.fonts.ready;
+            return faces.map(face => face.status);
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["loaded", "error"])));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_css_font_transport_is_not_requested_twice() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (wire_tx, wire_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+                        let mut request = [0u8; 4096];
+                        let read = stream.read(&mut request).unwrap_or(0);
+                        let first = String::from_utf8_lossy(&request[..read]).lines().next()
+                            .unwrap_or_default().to_string();
+                        let _ = wire_tx.send(first);
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock =>
+                        std::thread::sleep(std::time::Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+        let mut page = page_with_transport_and_body("failed-font-once", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Missing;src:url('/missing.ttf')}</style>
+                <p id=sample style='font-family:Missing'>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            sample.getBoundingClientRect();
+            await face.loaded.catch(() => {});
+            await document.fonts.ready;
+            return face.status;
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!("error")));
+        let requests = wire_rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(requests.len(), 1, "font transport should share its failed response: {requests:?}");
+        assert!(requests[0].starts_with("GET /missing.ttf "));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cssom_font_insertion_keeps_the_existing_rule_face() {
+        let (address, _wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("cssom-font-identity", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Chosen;src:url('/shared.ttf')}</style><p>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(() => {
+            const set = document.fonts;
+            const original = [...set][0];
+            const sheet = document.styleSheets[0];
+            sheet.insertRule("@font-face{font-family:Chosen;src:url('/shared.ttf')}", 0);
+            const inserted = [...set];
+            sheet.deleteRule(0);
+            const remaining = [...set];
+            return [inserted.length, inserted[0] !== original, inserted[1] === original,
+                remaining.length, remaining[0] === original];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!([2, true, true, 1, true])));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn grouped_cssom_rule_can_start_an_existing_font_load() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("grouped-font-demand", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Chosen;src:url('/chosen.ttf')}@media screen{}</style><p id=sample>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            await document.fonts.ready;
+            if (face.status !== 'unloaded') return ['loaded too early'];
+            document.styleSheets[0].cssRules[1].insertRule('#sample{font-family:Chosen}', 0);
+            await face.loaded;
+            await document.fonts.ready;
+            return [face.status, document.fonts.status];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["loaded", "loaded"])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn unused_document_face_does_not_start_a_render_or_fetch() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("unused-font", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Unused;src:url('/unused.ttf')}.hidden{display:none;font-family:Unused}</style><p>Other family</p><p class=hidden>Hidden face</p><details><p style='font-family:Unused'>Closed content</p></details>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            await document.fonts.ready;
+            return [face.status, document.fonts.status];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["unloaded", "loaded"])));
+        assert!(!page.has_pending_render_resources());
+        assert!(wire.try_recv().is_err());
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn single_document_face_loads_without_geometry_read() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("single-font", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Chosen;src:url('/chosen.ttf')}</style><p style='font-family:Chosen'>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            const original = face.loaded;
+            await document.fonts.ready;
+            return [face.status, await original === face];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["loaded", true])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn document_face_loads_after_class_begins_using_it() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("late-class-font", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Chosen;src:url('/chosen.ttf')}.active{font-family:Chosen}</style><p id=sample>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            const original = face.loaded;
+            await document.fonts.ready;
+            if (face.status !== 'unloaded') return ['loaded too early'];
+            document.getElementById('sample').className = 'active';
+            await original;
+            return [face.status, document.fonts.status];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["loaded", "loaded"])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cssom_font_rule_loads_existing_face() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("cssom-font-rule", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Chosen;src:url('/chosen.ttf')}#sample{font-family:serif}</style><p id=sample>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            await document.fonts.ready;
+            if (face.status !== 'unloaded') return ['loaded too early'];
+            document.styleSheets[0].insertRule('#sample{font-family:Chosen}', 2);
+            await face.loaded;
+            await document.fonts.ready;
+            return [face.status, document.fonts.status];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["loaded", "loaded"])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cssom_style_change_loads_existing_face() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("cssom-font-style", &format!("http://{address}/page"),
+            r#"<style>@font-face{font-family:Chosen;src:url('/chosen.ttf')}#sample{font-family:serif}</style><p id=sample>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const face = [...document.fonts][0];
+            await document.fonts.ready;
+            if (face.status !== 'unloaded') return ['loaded too early'];
+            document.styleSheets[0].cssRules[1].style.fontFamily = 'Chosen';
+            await face.loaded;
+            await document.fonts.ready;
+            return [face.status, document.fonts.status];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!(["loaded", "loaded"])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cssom_font_face_insertion_updates_ready() {
+        let (address, wire) = spawn_delayed_bytes_server(0, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("cssom-font-face", &format!("http://{address}/page"),
+            r#"<style>#sample{font-family:Chosen}</style><p id=sample>Visible text</p>"#);
+        let value = page.evaluate_for_cdp_with_timeout(r#"(async () => {
+            const set = document.fonts;
+            await set.ready;
+            const before = set.size;
+            document.styleSheets[0].insertRule('@font-face{font-family:Chosen;src:url(/chosen.ttf)}', 1);
+            await set.ready;
+            return [before, [...set].map(face => face.status)];
+        })()"#, true, true, 3_000).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!([0, ["loaded"]])));
+        assert_eq!(wire.try_iter().count(), 1);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stopping_explicit_font_requests_settles_waiters_without_navigation() {
+        let (address, wire) = spawn_delayed_bytes_server(1_200, 5, "font/ttf", LATE_FONT);
+        let mut page = page_with_transport_and_body("stop-font", &format!("http://{address}/page"), "<body/>");
+        assert_eq!(page.evaluate_script(r#"globalThis.outcome = new FontFace('Slow', 'url(/slow)').load()
+            .then(() => 'loaded', e => e.name); true"#).unwrap(), serde_json::json!(true));
+        let js = page.js.as_mut().unwrap();
+        js.run_event_loop_bounded(100).await.unwrap();
+        assert!(js.has_pending_render_resources());
+        js.stop_render_resource_loading();
+        let value = page.evaluate_for_cdp_with_timeout("outcome", true, true, 500).await.unwrap().value;
+        assert_eq!(value, Some(serde_json::json!("NetworkError")));
+        assert!(!page.has_pending_render_resources());
+        assert!(wire.try_iter().count() <= 1);
+    }
 
     /// A single awaited CDP expression creates the miss (a script-added
     /// `@font-face`), and nothing but the runtime's own promise wait runs
@@ -12382,6 +14168,24 @@ mod tests {
             Some("print"),
             "the fetched sheet must remain available for PDF print selection"
         );
+    }
+
+    #[test]
+    fn readable_linked_faces_follow_stylesheet_lifetime_in_document_fonts() {
+        let mut rt = obscura_js::runtime::ObscuraJsRuntime::new();
+        rt.set_dom(parse_html(r#"<link id=first rel=stylesheet href="face.css">
+            <style>@font-face{font-family:Inline;src:url(i.ttf)}</style>
+            <link id=other rel=stylesheet href="other.css">"#));
+        rt.set_url("https://example.test/");
+        rt.run_page_init();
+        install_linked_stylesheet(&mut rt, 0, "@font-face{font-family:Linked;src:url(a.ttf)}",
+            true, "https://example.test/face.css");
+        install_linked_stylesheet(&mut rt, 1, "@font-face{font-family:Other;src:url(b.ttf)}",
+            false, "https://other.test/other.css");
+        let names = "Array.from(document.fonts, f => f.family)";
+        assert_eq!(rt.evaluate(names).unwrap(), serde_json::json!(["Linked", "Inline"]));
+        rt.evaluate("first.sheet.deleteRule(0)").unwrap();
+        assert_eq!(rt.evaluate(names).unwrap(), serde_json::json!(["Inline"]));
     }
 
     #[test]

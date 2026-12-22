@@ -15,8 +15,10 @@ path = "src/worker.rs"
 
 [features]
 default = []
-stealth = ["obscura-browser/stealth", "obscura-net/stealth", "obscura-mcp/stealth"]
+stealth = ["obscura-browser/stealth", "obscura-cdp/stealth", "obscura-net/stealth", "obscura-mcp/stealth"]
 render = ["obscura-browser/render", "obscura-cdp/render", "obscura-mcp/render"]
+native-webgl = ["render", "obscura-browser/native-webgl"]
+webdriver = ["render", "dep:uuid", "dep:base64"]
 
 [dependencies]
 obscura-browser = { workspace = true }
@@ -33,6 +35,9 @@ anyhow = { workspace = true }
 url = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = "3"
+uuid = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
