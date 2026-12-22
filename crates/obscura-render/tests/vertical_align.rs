@@ -8,6 +8,12 @@
 //! its bottom margin edge on that baseline, so beside a 40px image a 10px
 //! image sits at y=30 and the row grows to `40 + 6.1777` the way Chrome's
 //! reference geometry in the linked issue does (44px at DejaVu metrics).
+//!
+//! Every asserted rect value is pre-rounded to a whole pixel: taffy runs
+//! with its default `use_rounding` configuration, so `layout()` reports the
+//! final geometry rounded to integer pixels with halves rounding up
+//! (`(value + 0.5).floor()`, and sizes via the rounded cumulative edges).
+//! The unrounded derivations are kept in the comments next to each assert.
 
 #![cfg(feature = "paint")]
 
@@ -21,6 +27,11 @@ use obscura_render::VerticalAlign;
 const STRUT_ASCENT: f32 = 16.822_266;
 const STRUT_DESCENT: f32 = 6.177_734;
 const LINE_HEIGHT: f32 = 23.0;
+
+/// Taffy's final-layout pixel rounding: halves round up.
+fn round_px(value: f32) -> f32 {
+    (value + 0.5).floor()
+}
 
 fn assert_close(actual: f32, expected: f32, what: &str) {
     assert!(
@@ -53,10 +64,11 @@ fn baseline_puts_replaced_boxes_on_the_shared_baseline() {
     // line-box top and its bottom margin edge defines the baseline.
     assert_eq!(big.y - row.y, 0.0);
     assert_eq!(small.y - row.y, 30.0, "the small image must sit on the baseline");
-    // The line box keeps the strut's descent below the baseline.
-    assert_close(
+    // The line box keeps the strut's descent below the baseline: unrounded
+    // 40 + 6.177734, which taffy reports as the pixel-rounded 46.
+    assert_eq!(
         row.height,
-        40.0 + STRUT_DESCENT,
+        round_px(40.0 + STRUT_DESCENT),
         "row height reserves the strut descent",
     );
 }
@@ -97,26 +109,30 @@ fn vertical_align_keywords_place_replaced_boxes() {
     assert_eq!(offset("row-baseline", "baseline"), 30.0, "baseline: bottom edge on baseline");
     assert_eq!(offset("row-top", "top"), 0.0, "top: line-box top");
     // `bottom` aligns with the line-box bottom, which the 40px neighbor and
-    // the strut's descent define: 40 + 6.178 tall, so the 10px box ends there.
+    // the strut's descent define: the 10px box ends at unrounded 40 +
+    // 6.177734, pixel-rounded to 46.
     let bottom = rect("bottom");
-    assert_close(
+    assert_eq!(
         bottom.y + bottom.height - rect("row-bottom").y,
-        40.0 + STRUT_DESCENT,
+        round_px(40.0 + STRUT_DESCENT),
         "bottom: line-box bottom",
     );
     // `middle` centers the box on half the parent x-height above the
-    // baseline: midpoint at 40 - 20 * 0.5283 / 2.
+    // baseline: midpoint at unrounded 40 - 20 * 0.5283 / 2 = 34.717; the
+    // 10px box starts at 29.717, which rounds to a 30px top, so the
+    // rounded midpoint is 35.
     let middle = rect("middle");
-    assert_close(
+    assert_eq!(
         middle.y + middle.height / 2.0 - rect("row-middle").y,
-        40.0 - 20.0 * 0.528_320_3 / 2.0,
+        35.0,
         "middle: midpoint at baseline minus half the x-height",
     );
     // `sub` lowers the box's baseline by 0.25em of the parent font: its
     // bottom edge lands 5px below the line baseline.
     assert_eq!(offset("row-sub", "sub"), 35.0, "sub: lowered by 0.25em");
-    // `super` raises by 0.375em of the parent font.
-    assert_close(offset("row-super", "super"), 22.5, "super: raised by 0.375em");
+    // `super` raises by 0.375em of the parent font: unrounded offset 22.5
+    // reports as the pixel-rounded 23 (halves round up).
+    assert_eq!(offset("row-super", "super"), 23.0, "super: raised by 0.375em");
     // `text-top` puts the box's top at the parent font box top: 17px fitted
     // ascent above the baseline.
     assert_eq!(offset("row-text-top", "text-top"), 23.0, "text-top: parent font box top");
@@ -156,47 +172,52 @@ fn vertical_align_lengths_and_percentages_shift_replaced_boxes() {
     // -10px lowers the box by 10px: bottom edge at 40 + 10 = 50, and the
     // line box must grow to hold it instead of clipping the flow.
     assert_eq!(offset("row-negative", "negative"), 40.0, "10px lower");
-    assert_close(
+    assert_eq!(
         rect("row-negative").height,
         50.0,
         "a lowered box grows the line box to fit its bottom edge",
     );
-    // 50% of the element's own 23px line-height raises it by 11.5px.
-    assert_close(offset("row-percent", "percent"), 18.5, "50% of line-height");
+    // 50% of the element's own 23px line-height raises it by 11.5px: the
+    // unrounded offset 18.5 reports as the pixel-rounded 19 (halves round
+    // up), proving the percentage resolved against the used line-height
+    // rather than the font-size (which would sit at 30 - 10 = 20).
+    assert_eq!(offset("row-percent", "percent"), 19.0, "50% of line-height");
     // 0.5em of the element's font-size raises it by 10px.
     assert_eq!(offset("row-em", "em"), 20.0, "0.5em raise");
-    // 0.25ex is a quarter of the Liberation x-height fraction of the em.
-    assert_close(
+    // 0.25ex is a quarter of the Liberation x-height fraction of the em:
+    // unrounded 40 - 10 - 2.642 = 27.358, pixel-rounded to 27.
+    assert_eq!(
         offset("row-ex", "ex"),
-        40.0 - 10.0 - 20.0 * 0.528_320_3 * 0.25,
+        round_px(40.0 - 10.0 - 20.0 * 0.528_320_3 * 0.25),
         "0.25ex raise",
     );
 }
 
 /// `sub`/`super` on inline text must raise/lower the glyphs and grow the
 /// line box; before the fix the line never grew past the plain-run height.
+/// The shift is authored as an inline style so the fixture measures the
+/// line-box model alone, independent of selector matching.
 #[test]
 fn super_and_sub_shift_text_and_grow_the_line_box() {
     let tree = parse_html(
         r#"<style>
             html,body{margin:0}
             .line{font:20px/23px monospace}
-            #raised span{vertical-align:super}
-            #lowered span{vertical-align:sub}
         </style>
         <div class="line" id="plain">x</div>
-        <div class="line" id="raised">x<span>y</span></div>
-        <div class="line" id="lowered">x<span>y</span></div>"#,
+        <div class="line" id="raised">x<span style="vertical-align:super">y</span></div>
+        <div class="line" id="lowered">x<span style="vertical-align:sub">y</span></div>"#,
     );
     let laid = layout_dom(&tree, (800.0, 300.0));
     let height = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()].height;
     assert_eq!(height("plain"), LINE_HEIGHT, "plain text line height");
-    // super raises the span's baseline by 0.375em (7.5px): the line box grows
-    // from 23 to 30.5 the way Chrome grows it for the same markup.
-    assert_close(height("raised"), LINE_HEIGHT + 7.5, "super grows the line box");
-    // sub lowers the span's baseline by 0.25em (5px): the extra descent grows
-    // the line box from 23 to 28.
-    assert_close(height("lowered"), LINE_HEIGHT + 5.0, "sub grows the line box");
+    // super raises the shifted words' baseline by 0.375em (7.5px): the line
+    // box grows from 23 to 30.5 unrounded, reported as the pixel-rounded 31
+    // (halves round up) the way Chrome grows it for the same markup.
+    assert_eq!(height("raised"), 31.0, "super grows the line box");
+    // sub lowers the shifted words' baseline by 0.25em (5px): the extra
+    // descent below the baseline grows the line box from 23 to 28.
+    assert_eq!(height("lowered"), 28.0, "sub grows the line box");
 }
 
 /// An inline-block's baseline is its first line's text baseline, not its
@@ -217,10 +238,11 @@ fn inline_block_text_participates_through_its_own_baseline() {
     let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
     let chip = rect("chip");
     // The chip's content baseline sits at 40 (the image's bottom margin
-    // edge), so its box top is one strut ascent above it.
-    assert_close(
+    // edge), so its box top is one strut ascent above it: unrounded
+    // 40 - 16.822266 = 23.177734, reported as the pixel-rounded 23.
+    assert_eq!(
         chip.y,
-        40.0 - STRUT_ASCENT,
+        round_px(40.0 - STRUT_ASCENT),
         "inline-block top is its first-line baseline minus the strut ascent",
     );
     assert_eq!(chip.height, LINE_HEIGHT, "inline-block keeps its content height");
@@ -309,16 +331,16 @@ fn vertical_align_parses_keywords_lengths_and_rejects_invalid_values() {
 
 /// A `vertical-align` shift on inline text is represented per word: the
 /// raised span's glyphs must actually move up while the baseline text
-/// stays on the shared line baseline.
+/// stays on the shared line baseline. The shift is authored as an inline
+/// style so the fixture measures the line-box model alone.
 #[test]
 fn shifted_span_words_move_against_neighbor_text() {
     let tree = parse_html(
         r#"<style>
             html,body{margin:0}
             .line{font:20px/23px monospace}
-            #raised span{vertical-align:super}
         </style>
-        <div class="line" id="raised">x<span>y</span></div>"#,
+        <div class="line" id="raised">x<span style="vertical-align:super">y</span></div>"#,
     );
     let laid = layout_dom(&tree, (800.0, 300.0));
     let raised_div = tree.get_element_by_id("raised").unwrap();
@@ -329,10 +351,11 @@ fn shifted_span_words_move_against_neighbor_text() {
         runs[0].0
     };
     // The mixed line's baseline sits 24.322px below the line-box top (the
-    // raised word's perceived baseline), so the plain word's box starts
-    // 7.5px below the top and the raised word's box at the top.
+    // raised word's baseline), so the plain word's box starts 7.5px below
+    // the top (pixel-rounded to 8, halves round up) and the raised word's
+    // box at the top.
     let x_rect = word_rect(tree.children(raised_div)[0]);
     let y_rect = word_rect(span_text);
-    assert_close(x_rect.y, 7.5, "the plain word keeps the line baseline");
-    assert_close(x_rect.y - y_rect.y, 7.5, "the raised word moved up by 0.375em");
+    assert_eq!(x_rect.y, 8.0, "the plain word keeps the line baseline");
+    assert_eq!(x_rect.y - y_rect.y, 8.0, "the raised word moved up by 0.375em");
 }
