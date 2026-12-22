@@ -359,3 +359,32 @@ fn shifted_span_words_move_against_neighbor_text() {
     assert_eq!(x_rect.y, 8.0, "the plain word keeps the line baseline");
     assert_eq!(x_rect.y - y_rect.y, 8.0, "the raised word moved up by 0.375em");
 }
+
+/// Stylesheets are the authored path for `vertical-align` on real pages, so
+/// a cascade rule must drive the same shift as an inline style.
+#[test]
+fn stylesheet_rule_shifts_span_words_like_inline_style() {
+    let tree = parse_html(
+        r#"<style>
+            html,body{margin:0}
+            .line{font:20px/23px monospace}
+            #raised span{vertical-align:super}
+        </style>
+        <div class="line" id="raised">x<span>y</span></div>"#,
+    );
+    let laid = layout_dom(&tree, (800.0, 300.0));
+    let raised_div = tree.get_element_by_id("raised").unwrap();
+    let span = tree.children(raised_div)[1];
+    let span_text = tree.children(span)[0];
+    let word_rect = |text_node: obscura_dom::tree::NodeId| -> obscura_render::Rect {
+        let runs = laid.text_runs.get(&text_node).expect("per-word text runs");
+        runs[0].0
+    };
+    let x_rect = word_rect(tree.children(raised_div)[0]);
+    let y_rect = word_rect(span_text);
+    assert_eq!(
+        x_rect.y - y_rect.y,
+        8.0,
+        "a cascade rule must shift the span's words like an inline style"
+    );
+}
