@@ -10533,6 +10533,287 @@ fn blockify_generated_pseudos(styles: &mut HashMap<NodeId, crate::LayoutStyle>) 
     }
 }
 
+/// An IFC stand-in's line box needs the container's strut even when its only
+/// participants are shorter (CSS 2.2 section 10.8.1: every line box starts
+/// with the strut). Taffy has no per-line minimum, so seed each wrapping
+/// inline row with a zero-width baseline-aligned leaf carrying the strut's
+/// ascent and descent. It also keeps taffy's baseline machinery active on
+/// lines that hold a single real baseline participant (it skips baseline
+/// collection for such lines, which would top-align that participant).
+fn new_strut_leaf(
+    taffy_tree: &mut TaffyTree<usize>,
+    engine: &crate::inline::TextEngine,
+    style: &crate::LayoutStyle,
+) -> Option<taffy::NodeId> {
+    let strut = engine.line_strut(style);
+    let strut_style = taffy::Style {
+        size: taffy::Size {
+            width: taffy::Dimension::length(0.0),
+            height: taffy::Dimension::length(strut.ascent.max(0.0)),
+        },
+        margin: taffy::Rect {
+            top: taffy::style::LengthPercentageAuto::length(0.0),
+            right: taffy::style::LengthPercentageAuto::length(0.0),
+            bottom: taffy::style::LengthPercentageAuto::length(strut.descent.max(0.0)),
+            left: taffy::style::LengthPercentageAuto::length(0.0),
+        },
+        align_self: Some(taffy::AlignSelf::BASELINE),
+        flex_grow: 0.0,
+        flex_shrink: 0.0,
+        ..Default::default()
+    };
+    taffy_tree.new_leaf(strut_style).ok()
+}
+
+/// The inline formatting context a participant at `id` lands in: the nearest
+/// rendered ancestor that actually owns the line boxes, plus the baseline
+/// shift accumulated from the transparent inline wrappers between them.
+///
+/// `is_flattenable_inline` wrappers splice their children into the enclosing
+/// context, so their non-initial `vertical-align` cannot position a box of
+/// their own; every descendant participant carries the accumulated shift
+/// instead. `box_height` feeds the shift resolution of the height-dependent
+/// keywords (`middle`, `text-top`); it is the participating box's height
+/// when known and zero otherwise.
+fn inline_flow_shift(
+    tree: &DomTree,
+    id: NodeId,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    box_height: f32,
+) -> (Option<NodeId>, f32) {
+    let mut shifted_wrappers: Vec<NodeId> = Vec::new();
+    let mut container = None;
+    let mut cursor = rendered_parent(tree, id);
+    while let Some(parent) = cursor {
+        let Some(style) = styles.get(&parent) else {
+            break;
+        };
+        if style.display == crate::Display::None {
+            cursor = rendered_parent(tree, parent);
+            continue;
+        }
+        let transparent = is_flattenable_inline(tree, parent, styles)
+            || (style.display_contents && style.display != crate::Display::None);
+        if !transparent {
+            container = Some(parent);
+            break;
+        }
+        if style
+            .vertical_align
+            .is_some_and(|align| align.requires_shift())
+        {
+            shifted_wrappers.push(parent);
+        }
+        cursor = rendered_parent(tree, parent);
+    }
+    let mut shift = 0.0;
+    if let Some(container_style) = container.and_then(|container| styles.get(&container)) {
+        for wrapper in shifted_wrappers {
+            let Some(wrapper_style) = styles.get(&wrapper) else {
+                continue;
+            };
+            if let Some(align) = wrapper_style.vertical_align {
+                shift += crate::inline::vertical_align_shift(
+                    align,
+                    container_style,
+                    wrapper_style,
+                    box_height,
+                )
+                .unwrap_or(0.0);
+            }
+        }
+    }
+    (container, shift)
+}
+
+/// A taffy margin side as a plain length. Percentage margins resolve against
+/// the containing block, which is not known while the tree is being built;
+/// they stay zero here (the flex algorithm still applies the real value).
+fn taffy_margin_length(margin: taffy::style::LengthPercentageAuto) -> f32 {
+    margin.resolve_to_option(0.0, |_, _| 0.0).unwrap_or(0.0)
+}
+
+/// Give an inline-level element's taffy node its CSS line-box participation
+/// (CSS 2.2 section 10.8.1) inside the flex-row inline-formatting-context
+/// stand-in, and return the node the parent row should place.
+///
+/// - `baseline` (the initial value) uses taffy's native baseline alignment:
+///   a leaf's baseline is its bottom margin edge, which is exactly CSS's
+///   default for replaced elements and atomic inline boxes, and a container's
+///   is the baseline taffy derives from its first line.
+/// - `top` and `bottom` remain cross-axis alignment against the line box.
+/// - Every other value (sub, super, text-top, text-bottom, middle, lengths,
+///   percentages) resolves to a baseline-relative shift. Margins cannot
+///   express one under taffy's baseline alignment, so the item is wrapped in
+///   a transparent zero-width carrier leaf whose reported baseline sits the
+///   shift away from the item's own baseline; aligning the carrier to the
+///   line baseline therefore moves the item by the shift.
+///
+/// Baseline participants also reserve the line's strut descent through their
+/// bottom margin, so a line whose tallest item is an image still grows below
+/// the baseline the way browsers grow it.
+#[allow(clippy::too_many_arguments)]
+fn inline_line_participation(
+    tree: &DomTree,
+    id: NodeId,
+    node: taffy::NodeId,
+    taffy_tree: &mut TaffyTree<usize>,
+    engine: &crate::inline::TextEngine,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+) -> taffy::NodeId {
+    let Some(style) = styles
+        .get(&id)
+        .filter(|style| crate::is_inline_level_box(style))
+    else {
+        return node;
+    };
+    // Out-of-flow and floated boxes are not inline participants.
+    if matches!(style.position, Some(taffy::Position::Absolute)) || style.float.is_some() {
+        return node;
+    }
+    let align = style.vertical_align.unwrap_or(crate::VerticalAlign::Baseline);
+    let definite_height = taffy_tree
+        .style(node)
+        .ok()
+        .and_then(|node_style| node_style.size.height.into_option());
+    let (container, inherited_shift) =
+        inline_flow_shift(tree, id, styles, definite_height.unwrap_or(0.0));
+    let container_style = container.and_then(|container| styles.get(&container));
+    let strut_descent = container_style
+        .map(|container_style| engine.line_strut(container_style).descent)
+        .unwrap_or(0.0);
+    // The element's own shift. `middle` and `text-top` place one of the box's
+    // edges, so they need its (definite) height; without one they degrade to
+    // baseline alignment rather than guessing.
+    let own_shift = match align {
+        crate::VerticalAlign::Middle | crate::VerticalAlign::TextTop => {
+            definite_height.and_then(|height| {
+                container_style.and_then(|container_style| {
+                    crate::inline::vertical_align_shift(align, container_style, style, height)
+                })
+            })
+        }
+        _ => container_style.and_then(|container_style| {
+            crate::inline::vertical_align_shift(align, container_style, style, 0.0)
+        }),
+    }
+    .unwrap_or(0.0);
+    let shift = own_shift + inherited_shift;
+
+    let apply_baseline = |taffy_tree: &mut TaffyTree<usize>, node: taffy::NodeId| {
+        if let Ok(current) = taffy_tree.style(node) {
+            let mut adjusted = current.clone();
+            adjusted.align_self = Some(taffy::AlignSelf::BASELINE);
+            // Reserve the strut's descent below leaf boxes, whose bottom
+            // margin edge sits exactly on the line baseline (replaced and
+            // atomic inlines). Container boxes already carry their real
+            // below-baseline extent in their size, so flooring them would
+            // add the strut descent on top of it. An authored auto margin
+            // owns the cross axis instead.
+            let is_leaf = taffy_tree
+                .children(node)
+                .map(|children| children.is_empty())
+                .unwrap_or(true);
+            if is_leaf && !current.margin.bottom.is_auto() {
+                adjusted.margin.bottom = taffy::style::LengthPercentageAuto::length(
+                    taffy_margin_length(current.margin.bottom).max(strut_descent),
+                );
+            }
+            let _ = taffy_tree.set_style(node, adjusted);
+        }
+    };
+
+    if shift == 0.0 {
+        match align {
+            crate::VerticalAlign::Top => {
+                if let Ok(current) = taffy_tree.style(node) {
+                    let mut adjusted = current.clone();
+                    adjusted.align_self = Some(taffy::AlignSelf::FLEX_START);
+                    let _ = taffy_tree.set_style(node, adjusted);
+                }
+            }
+            crate::VerticalAlign::Bottom => {
+                if let Ok(current) = taffy_tree.style(node) {
+                    let mut adjusted = current.clone();
+                    adjusted.align_self = Some(taffy::AlignSelf::FLEX_END);
+                    let _ = taffy_tree.set_style(node, adjusted);
+                }
+            }
+            // Baseline (the initial value) and any shift that resolved to
+            // zero participate directly.
+            _ => apply_baseline(taffy_tree, node),
+        }
+        return node;
+    }
+
+    // The carrier's reported baseline must sit `shift` away from the item's
+    // own baseline. For an atomic box (replaced element, inline-block with a
+    // definite height) the baseline is the bottom margin edge; for a text
+    // inline box it is the first line's strut baseline plus its padding and
+    // border.
+    let margin_top = taffy_tree
+        .style(node)
+        .map(|node_style| taffy_margin_length(node_style.margin.top))
+        .unwrap_or(style.margin.top);
+    let baseline_from_top = if style.is_replaced_box
+        || style.is_inline_block
+        || definite_height.is_some()
+    {
+        definite_height
+    } else {
+        Some(style.padding.top + style.border.top + engine.line_strut(style).ascent)
+    };
+    let Some(item_baseline) = baseline_from_top else {
+        // An auto-height atomic box's baseline is only known after layout;
+        // fall back to baseline alignment rather than misplacing it.
+        apply_baseline(taffy_tree, node);
+        return node;
+    };
+    let carrier_height = (margin_top + item_baseline + shift).max(0.0);
+    let carrier = match taffy_tree.new_leaf(taffy::Style {
+        size: taffy::Size {
+            width: taffy::Dimension::length(0.0),
+            height: taffy::Dimension::length(carrier_height),
+        },
+        flex_grow: 0.0,
+        flex_shrink: 0.0,
+        ..Default::default()
+    }) {
+        Ok(carrier) => carrier,
+        Err(_) => {
+            apply_baseline(taffy_tree, node);
+            return node;
+        }
+    };
+    // A lowered atomic box already extends below the line baseline by the
+    // shift; only reserve what is missing of the strut descent so the line
+    // takes the max of the two, not their sum. Text boxes reserve their own
+    // strut descent through their inner word leaves.
+    let wrapper_descent = if style.is_replaced_box || style.is_inline_block {
+        strut_descent - shift.min(0.0).abs()
+    } else {
+        0.0
+    };
+    let wrapper_style = taffy::Style {
+        display: taffy::style::Display::Flex,
+        flex_direction: taffy::FlexDirection::Row,
+        flex_wrap: taffy::FlexWrap::NoWrap,
+        align_items: Some(taffy::AlignItems::FLEX_START),
+        align_self: Some(taffy::AlignSelf::BASELINE),
+        margin: taffy::Rect {
+            top: taffy::style::LengthPercentageAuto::length(0.0),
+            right: taffy::style::LengthPercentageAuto::length(0.0),
+            bottom: taffy::style::LengthPercentageAuto::length(wrapper_descent.max(0.0)),
+            left: taffy::style::LengthPercentageAuto::length(0.0),
+        },
+        ..Default::default()
+    };
+    match taffy_tree.new_with_children(wrapper_style, &[carrier, node]) {
+        Ok(wrapper) => wrapper,
+        Err(_) => node,
+    }
+}
+
 /// Build whichever of an element or a text node `id` is, returning every
 /// taffy node it produced (usually one, but a text node fans out to one leaf
 /// per word; see `build_text_words`). Callers collecting a container's
@@ -10610,17 +10891,6 @@ fn build_any(
     ) else {
         return Vec::new();
     };
-    let inline_align = styles.get(&id).and_then(|style| {
-        if !crate::is_inline_level_box(style) {
-            return None;
-        }
-        match style.vertical_align {
-            Some(crate::VerticalAlign::Middle) => Some(taffy::AlignSelf::CENTER),
-            Some(crate::VerticalAlign::Bottom) => Some(taffy::AlignSelf::FLEX_END),
-            Some(crate::VerticalAlign::Top) => Some(taffy::AlignSelf::FLEX_START),
-            None => None,
-        }
-    });
     let needs_outer = styles.get(&id).is_some_and(|style| {
         style.is_inline_block
             && matches!(style.display, crate::Display::Flex | crate::Display::Grid)
@@ -10628,14 +10898,7 @@ fn build_any(
             && style.size_expressions[0].is_none()
     });
     if !needs_outer {
-        if let Some(align_self) = inline_align {
-            if let Ok(current) = taffy_tree.style(inner) {
-                let mut adjusted = current.clone();
-                adjusted.align_self = Some(align_self);
-                let _ = taffy_tree.set_style(inner, adjusted);
-            }
-        }
-        return vec![inner];
+        return vec![inline_line_participation(tree, id, inner, taffy_tree, engine, styles)];
     }
 
     // Taffy stores only the inner display mode. If an inline-flex/grid node is
@@ -10675,7 +10938,6 @@ fn build_any(
         flex_direction: taffy::FlexDirection::Row,
         flex_wrap: taffy::FlexWrap::Wrap,
         align_items: Some(taffy::AlignItems::FLEX_START),
-        align_self: inline_align,
         min_size: taffy::Size {
             width: outer_min_width,
             height: taffy::Dimension::auto(),
@@ -10687,8 +10949,8 @@ fn build_any(
         ..Default::default()
     };
     match taffy_tree.new_with_children(outer_style, &[inner]) {
-        Ok(outer) => vec![outer],
-        Err(_) => vec![inner],
+        Ok(outer) => vec![inline_line_participation(tree, id, outer, taffy_tree, engine, styles)],
+        Err(_) => vec![inline_line_participation(tree, id, inner, taffy_tree, engine, styles)],
     }
 }
 
@@ -10749,7 +11011,15 @@ fn build_flex_grid_children(
                 EffectiveGridChild::Generated { host, kind } => {
                     let pseudo = effective_grid_child_style(effective_children[index], styles);
                     if let Some((nodes, _)) = build_in_flow_pseudo(
-                        host, kind, pseudo, taffy_tree, words, engine, ifc_items,
+                        tree,
+                        styles,
+                        host,
+                        kind,
+                        pseudo,
+                        taffy_tree,
+                        words,
+                        engine,
+                        ifc_items,
                     ) {
                         children.extend(nodes);
                     }
@@ -10884,6 +11154,8 @@ fn build_text_words(
     }
     if let Some(style) = rendered_parent(tree, id).and_then(|parent| styles.get(&parent)) {
         let shaped = build_shaped_word_leaves(
+            tree,
+            styles,
             id,
             &display_text,
             style,
@@ -10898,11 +11170,26 @@ fn build_text_words(
     }
 
     display_text = transform_word_leaf_text(&display_text, transform);
+    // The static-font fallback leaf participates through the strut: its
+    // height is the strut ascent (the line baseline sits that far below the
+    // line-box top) and it carries the rest of the line height below as
+    // margin, so a text-only line is exactly `line-height` tall. The static
+    // paint later places glyphs at the grid-fitted font ascent below the
+    // rect top, which stays within the half-leading of that baseline.
+    let fallback_parent = rendered_parent(tree, id).and_then(|parent| styles.get(&parent));
+    let (fallback_ascent, fallback_shift) = fallback_parent
+        .map(|parent_style| {
+            let (_, shift) = inline_flow_shift(tree, id, styles, 0.0);
+            (engine.line_strut(parent_style).ascent, shift)
+        })
+        .unwrap_or((0.0, 0.0));
     build_word_leaves(
         id,
         &display_text,
         fsize,
         line_height,
+        fallback_ascent,
+        fallback_shift,
         is_bold,
         family,
         letter_spacing,
@@ -10919,7 +11206,17 @@ fn build_text_words(
 /// retained `TextEngine`, then reuse that same item at paint time. This keeps
 /// loaded faces, variable axes, optical sizing, transforms, and glyph
 /// rasterization identical to the full inline-formatting-context path.
+///
+/// A leaf participates in its line through taffy's baseline alignment, so it
+/// exposes the shaped item's own baseline offset above the line baseline:
+/// its height is the baseline offset (plus any shift accumulated from
+/// enclosing flattenable `vertical-align` wrappers) and its bottom margin
+/// carries the rest of the item's extent plus the strut descent the line
+/// must reserve.
+#[allow(clippy::too_many_arguments)]
 fn build_shaped_word_leaves(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
     source_id: NodeId,
     text: &str,
     style: &crate::LayoutStyle,
@@ -10944,11 +11241,25 @@ fn build_shaped_word_leaves(
             return Vec::new();
         };
         let (width, height) = engine.measure_word(item);
+        let baseline = engine.word_baseline_offset(item, &token_style);
+        let (container, shift) = inline_flow_shift(tree, source_id, styles, height);
+        let strut_descent = container
+            .and_then(|container| styles.get(&container))
+            .map(|container_style| engine.line_strut(container_style).descent)
+            .unwrap_or(0.0);
+        let below_baseline = (height - baseline - shift).max(strut_descent).max(0.0);
         let taffy_style = taffy::Style {
             size: taffy::Size {
                 width: taffy::Dimension::length(width.max(0.0)),
-                height: taffy::Dimension::length(height.max(0.0)),
+                height: taffy::Dimension::length((baseline + shift).max(0.0)),
             },
+            margin: taffy::Rect {
+                top: taffy::style::LengthPercentageAuto::length(0.0),
+                right: taffy::style::LengthPercentageAuto::length(0.0),
+                bottom: taffy::style::LengthPercentageAuto::length(below_baseline),
+                left: taffy::style::LengthPercentageAuto::length(0.0),
+            },
+            align_self: Some(taffy::AlignSelf::BASELINE),
             ..Default::default()
         };
         let Ok(leaf) = taffy_tree.new_leaf_with_context(taffy_style, item) else {
@@ -11002,11 +11313,21 @@ fn transform_word_leaf_text(text: &str, transform: crate::TextTransform) -> Stri
 /// `source_id` in `words`. Shared by `build_text_words` (a real DOM text
 /// node) and `build_pseudo_content` (a `::before`/`::after` literal, which
 /// has no text node of its own — `source_id` is the host element instead).
+///
+/// Like the shaped path, a leaf exposes its baseline (the strut ascent,
+/// where the line baseline sits below the line-box top) above the line
+/// baseline, carrying the remainder of the line height below as margin, so
+/// a text-only line is exactly `line-height` tall. The static paint later
+/// places glyphs at the grid-fitted font ascent below the rect top, which
+/// stays within the half-leading of the line baseline.
+#[allow(clippy::too_many_arguments)]
 fn build_word_leaves(
     source_id: NodeId,
     text: &str,
     fsize: f32,
     line_height: f32,
+    baseline: f32,
+    shift: f32,
     is_bold: bool,
     family: Option<&str>,
     letter_spacing: f32,
@@ -11024,16 +11345,24 @@ fn build_word_leaves(
             // height, so it never adds a spurious blank row when it lands
             // between block-level siblings (e.g. formatting whitespace
             // around a run of now-collapsed, display:none list items).
-            let height = if token.trim().is_empty() {
-                0.0
+            let (height, below) = if token.trim().is_empty() {
+                (0.0, 0.0)
             } else {
-                line_height.max(0.0)
+                let height = (baseline + shift).max(0.0);
+                (height, (line_height.max(0.0) - height).max(0.0))
             };
             let taffy_style = taffy::Style {
                 size: taffy::Size {
                     width: taffy::Dimension::length(width),
                     height: taffy::Dimension::length(height),
                 },
+                margin: taffy::Rect {
+                    top: taffy::style::LengthPercentageAuto::length(0.0),
+                    right: taffy::style::LengthPercentageAuto::length(0.0),
+                    bottom: taffy::style::LengthPercentageAuto::length(below),
+                    left: taffy::style::LengthPercentageAuto::length(0.0),
+                },
+                align_self: Some(taffy::AlignSelf::BASELINE),
                 ..Default::default()
             };
             let taffy_id = taffy_tree.new_leaf(taffy_style).ok()?;
@@ -11048,7 +11377,10 @@ fn build_word_leaves(
 /// node backing generated content, so its geometry is reported under the
 /// element itself in `DomLayout::text_runs`, and painted the same way a real
 /// text node's words are).
+#[allow(clippy::too_many_arguments)]
 fn build_pseudo_content(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
     id: NodeId,
     content: &str,
     style: &crate::LayoutStyle,
@@ -11057,18 +11389,31 @@ fn build_pseudo_content(
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
 ) -> Vec<taffy::NodeId> {
-    let shaped = build_shaped_word_leaves(id, content, style, taffy_tree, words, engine, ifc_items);
+    let shaped = build_shaped_word_leaves(
+        tree,
+        styles,
+        id,
+        content,
+        style,
+        taffy_tree,
+        words,
+        engine,
+        ifc_items,
+    );
     if !shaped.is_empty() {
         return shaped;
     }
 
     let fsize = style.font_size.unwrap_or(16.0);
     let is_bold = crate::style::used_font_weight(style) >= 600;
+    let (_, shift) = inline_flow_shift(tree, id, styles, 0.0);
     build_word_leaves(
         id,
         content,
         fsize,
         crate::inline::used_line_height(style),
+        engine.line_strut(style).ascent,
+        shift,
         is_bold,
         style.font_family.as_deref(),
         style.letter_spacing.unwrap_or(0.0),
@@ -11116,7 +11461,10 @@ fn has_in_flow_generated_pseudo(pseudo: Option<&crate::LayoutStyle>) -> bool {
 /// pseudo's own box model can affect geometry/paint; ordinary `content:"x"`
 /// remains part of the surrounding inline run and does not allocate an extra
 /// container.
+#[allow(clippy::too_many_arguments)]
 fn build_in_flow_pseudo(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
     host: NodeId,
     kind: GeneratedBoxKind,
     pseudo: Option<&crate::LayoutStyle>,
@@ -11133,8 +11481,17 @@ fn build_in_flow_pseudo(
     }
     let content = pseudo.before_content.as_deref();
     if !pseudo_requires_generated_box(pseudo, content) {
-        let leaves =
-            build_pseudo_content(host, content?, pseudo, taffy_tree, words, engine, ifc_items);
+        let leaves = build_pseudo_content(
+            tree,
+            styles,
+            host,
+            content?,
+            pseudo,
+            taffy_tree,
+            words,
+            engine,
+            ifc_items,
+        );
         return (!leaves.is_empty()).then_some((leaves, false));
     }
 
@@ -11144,7 +11501,19 @@ fn build_in_flow_pseudo(
         // retaining that text as a measured leaf gives the otherwise-empty
         // generated table a spurious space glyph of intrinsic width.
         .filter(|text| !text.is_empty() && !(pseudo.is_table_box && text.trim().is_empty()))
-        .map(|text| build_pseudo_content(host, text, pseudo, taffy_tree, words, engine, ifc_items))
+        .map(|text| {
+            build_pseudo_content(
+                tree,
+                styles,
+                host,
+                text,
+                pseudo,
+                taffy_tree,
+                words,
+                engine,
+                ifc_items,
+            )
+        })
         .unwrap_or_default();
     let mut taffy_style = to_taffy_style(pseudo);
     // A block pseudo's outer participation is block-level, but its generated
@@ -13515,9 +13884,18 @@ fn build(
     // full-width breaker after this mapped marker; keeping that control box
     // anonymous prevents its layout surrogate from leaking into CSSOM/paint.
     if _name.local.as_ref() == "br" {
-        let height = crate::inline::used_line_height(style).max(0.0);
+        // A BR is a zero-inline-size inline box whose block extent is the
+        // strut: it participates through the baseline like any other inline
+        // box, so expose the strut's ascent above the line baseline and
+        // reserve the strut's descent below it (keeping any authored length
+        // bottom margin larger than the strut's).
+        let strut = engine.line_strut(style);
         taffy_style.size.width = taffy::style::Dimension::length(0.0);
-        taffy_style.size.height = taffy::style::Dimension::length(height);
+        taffy_style.size.height = taffy::style::Dimension::length(strut.ascent.max(0.0));
+        taffy_style.margin.bottom = taffy::style::LengthPercentageAuto::length(
+            taffy_margin_length(taffy_style.margin.bottom).max(strut.descent.max(0.0)),
+        );
+        taffy_style.align_self = Some(taffy::AlignSelf::BASELINE);
         taffy_style.flex_grow = 0.0;
         taffy_style.flex_shrink = 0.0;
         let leaf = taffy_tree.new_leaf(taffy_style).ok()?;
@@ -13786,6 +14164,83 @@ fn build(
             let leaf = taffy_tree.new_leaf_with_context(taffy_style, item).ok()?;
             id_map.insert(leaf, id);
             ifc_items.whole.insert(id, item);
+            // An inline-level pure-text container (inline-block label,
+            // button) collapsed to one measured leaf would baseline-align
+            // through taffy's leaf rule: bottom margin edge = baseline. CSS
+            // instead puts an inline-block's baseline at its first line's
+            // baseline. Expose that with the same carrier-leaf pattern the
+            // element participation uses, so the container's text shares the
+            // surrounding line's baseline (and applies its own
+            // `vertical-align` shift) without giving up its measured size.
+            // A percentage inline size must keep resolving against the
+            // surrounding row, which the wrapper would intercept, so those
+            // containers keep the plain leaf (taffy's bottom-edge baseline).
+            if crate::is_inline_level_box(style)
+                && !matches!(style.width, crate::Dimension::Percent(_))
+                && style.size_expressions[0].is_none()
+            {
+                let strut = engine.line_strut(style);
+                let align = style.vertical_align.unwrap_or(crate::VerticalAlign::Baseline);
+                let box_height = strut.ascent + strut.descent;
+                let (container, inherited_shift) =
+                    inline_flow_shift(tree, id, styles, box_height);
+                let container_style = container.and_then(|container| styles.get(&container));
+                let own_shift = match align {
+                    crate::VerticalAlign::Middle | crate::VerticalAlign::TextTop => {
+                        container_style.and_then(|container_style| {
+                            crate::inline::vertical_align_shift(
+                                align,
+                                container_style,
+                                style,
+                                box_height,
+                            )
+                        })
+                    }
+                    _ => container_style.and_then(|container_style| {
+                        crate::inline::vertical_align_shift(align, container_style, style, 0.0)
+                    }),
+                };
+                let shift = own_shift.unwrap_or(0.0) + inherited_shift;
+                let margin_top = taffy_tree
+                    .style(leaf)
+                    .map(|leaf_style| taffy_margin_length(leaf_style.margin.top))
+                    .unwrap_or(style.margin.top);
+                // The shaped item paints from the content box, so the
+                // container's first-line baseline sits its border, padding,
+                // and strut ascent below its margin-box top.
+                let carrier_height = (margin_top
+                    + style.border.top
+                    + style.padding.top
+                    + strut.ascent
+                    + shift)
+                    .max(0.0);
+                if let Ok(carrier) = taffy_tree.new_leaf(taffy::Style {
+                    size: taffy::Size {
+                        width: taffy::Dimension::length(0.0),
+                        height: taffy::Dimension::length(carrier_height),
+                    },
+                    flex_grow: 0.0,
+                    flex_shrink: 0.0,
+                    ..Default::default()
+                }) {
+                    let wrapper_style = taffy::Style {
+                        display: taffy::style::Display::Flex,
+                        flex_direction: taffy::FlexDirection::Row,
+                        flex_wrap: taffy::FlexWrap::NoWrap,
+                        align_items: Some(taffy::AlignItems::FLEX_START),
+                        align_self: match align {
+                            crate::VerticalAlign::Top => Some(taffy::AlignSelf::FLEX_START),
+                            crate::VerticalAlign::Bottom => Some(taffy::AlignSelf::FLEX_END),
+                            _ => Some(taffy::AlignSelf::BASELINE),
+                        },
+                        ..Default::default()
+                    };
+                    if let Ok(wrapper) = taffy_tree.new_with_children(wrapper_style, &[carrier, leaf])
+                    {
+                        return Some(wrapper);
+                    }
+                }
+            }
             return Some(leaf);
         }
     }
@@ -13973,6 +14428,11 @@ fn build(
         );
     }
 
+    // True when this node's taffy style ended up as the flex-row stand-in for
+    // an inline formatting context (either through the promotion above or the
+    // Display::Inline mapping in `to_taffy_style`). Those rows carry the
+    // strut so each line box keeps the container's baseline geometry.
+    let mut seeds_inline_strut = false;
     if stacks_children_vertically
         && has_inline_ish_content
         && !native_float_band
@@ -14001,6 +14461,7 @@ fn build(
             };
         }
         taffy_style.align_items = Some(taffy::AlignItems::FLEX_START);
+        seeds_inline_strut = true;
     }
 
     // An inline-block is a flow-root inside. With only block-level in-flow
@@ -14067,6 +14528,8 @@ fn build(
     };
     if !native_float_band {
         if let Some((mut before, _)) = build_in_flow_pseudo(
+            tree,
+            styles,
             id,
             GeneratedBoxKind::Before,
             style.before_pseudo.as_deref(),
@@ -14079,6 +14542,8 @@ fn build(
             child_ids = before;
         }
         if let Some((mut after, _)) = build_in_flow_pseudo(
+            tree,
+            styles,
             id,
             GeneratedBoxKind::After,
             style.after_pseudo.as_deref(),
@@ -14143,6 +14608,21 @@ fn build(
                         && !matches!(child_style.position, Some(taffy::Position::Absolute))
                 })
         });
+    // A Display::Inline element (span, inline-block, native control) whose
+    // children stayed in the flex-row form is its own inline formatting
+    // context; seed it with the strut like the promoted rows above.
+    let inline_row_standin = !child_ids.is_empty()
+        && style.display == crate::Display::Inline
+        && !style.is_replaced_box
+        && taffy_style.display == taffy::style::Display::Flex
+        && taffy_style.flex_direction == taffy::FlexDirection::Row;
+    if (seeds_inline_strut || inline_row_standin)
+        && multicol_count.filter(|_| atomic_multicol_children).is_none()
+    {
+        if let Some(strut) = new_strut_leaf(taffy_tree, engine, style) {
+            child_ids.insert(0, strut);
+        }
+    }
     let taffy_id = if let Some(column_count) = multicol_count.filter(|_| atomic_multicol_children) {
         // A multicol container keeps its ordinary outer/block box, but its
         // inner formatting context is a horizontal sequence of equal-width
@@ -14346,6 +14826,8 @@ fn build_mixed_block(
     // a real direct child of this block and therefore sits outside the
     // anonymous run wrappers, exactly like an authored block child.
     let before = build_in_flow_pseudo(
+        tree,
+        styles,
         id,
         GeneratedBoxKind::Before,
         style.before_pseudo.as_deref(),
@@ -14355,6 +14837,8 @@ fn build_mixed_block(
         ifc_items,
     );
     let after = build_in_flow_pseudo(
+        tree,
+        styles,
         id,
         GeneratedBoxKind::After,
         style.after_pseudo.as_deref(),
@@ -14522,8 +15006,16 @@ fn build_mixed_block(
                     // Whitespace-only run between blocks: no anonymous box.
                     continue;
                 }
+                // Seed the run's line boxes with the block's strut (see
+                // `new_strut_leaf`): it keeps every line at least
+                // line-height tall and anchors the baseline alignment.
+                let mut line_atoms = Vec::with_capacity(atoms.len() + 1);
+                if let Some(strut) = new_strut_leaf(taffy_tree, engine, style) {
+                    line_atoms.push(strut);
+                }
+                line_atoms.extend(atoms);
                 let wrapper = taffy_tree
-                    .new_with_children(run_wrapper_style(style, has_text_strut), &atoms)
+                    .new_with_children(run_wrapper_style(style, has_text_strut), &line_atoms)
                     .ok()?;
                 child_ids.push(wrapper);
             }
@@ -14531,14 +15023,24 @@ fn build_mixed_block(
     }
     // Pseudo content that found no adjacent run to join.
     if before_pending {
+        let mut line_atoms = Vec::with_capacity(before_leaves.len() + 1);
+        if let Some(strut) = new_strut_leaf(taffy_tree, engine, style) {
+            line_atoms.push(strut);
+        }
+        line_atoms.extend(before_leaves.iter().copied());
         let wrapper = taffy_tree
-            .new_with_children(run_wrapper_style(style, true), &before_leaves)
+            .new_with_children(run_wrapper_style(style, true), &line_atoms)
             .ok()?;
         child_ids.insert(0, wrapper);
     }
     if after_pending {
+        let mut line_atoms = Vec::with_capacity(after_leaves.len() + 1);
+        if let Some(strut) = new_strut_leaf(taffy_tree, engine, style) {
+            line_atoms.push(strut);
+        }
+        line_atoms.extend(after_leaves.iter().copied());
         let wrapper = taffy_tree
-            .new_with_children(run_wrapper_style(style, true), &after_leaves)
+            .new_with_children(run_wrapper_style(style, true), &line_atoms)
             .ok()?;
         child_ids.push(wrapper);
     }
@@ -15346,7 +15848,15 @@ fn build_children_with_native_float_band(
             }
         }
         if let Some((nodes, _)) = build_in_flow_pseudo(
-            parent_id, kind, pseudo, taffy_tree, words, engine, ifc_items,
+            tree,
+            styles,
+            parent_id,
+            kind,
+            pseudo,
+            taffy_tree,
+            words,
+            engine,
+            ifc_items,
         ) {
             if let Some(style) = pseudo {
                 for node in nodes {

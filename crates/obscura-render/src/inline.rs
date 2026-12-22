@@ -738,6 +738,109 @@ pub(crate) fn used_line_height(style: &LayoutStyle) -> f32 {
     used_line_height_with_metrics(style, bundled_face_metrics(family))
 }
 
+/// The strut: where an empty line box places the baseline for `style`'s font
+/// and used line-height (CSS 2.2 section 10.8.1). Every line box is at least
+/// this tall, and its baseline sits `ascent` below the line-box top, so the
+/// strut is what default (baseline) inline alignment measures itself against.
+///
+/// The ascent and descent split the used line-height around the raw face
+/// extents exactly the way [`crate::TextEngine`] shapes a run (cosmic-text
+/// centers the glyph box in the line height:
+/// `line_y = line_top + (line_height - ascent - descent) / 2 + ascent`), so a
+/// strut-sized text leaf and the strut agree on the baseline position.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LineStrut {
+    /// Distance from the line-box top to the baseline.
+    pub ascent: f32,
+    /// Distance from the baseline to the line-box bottom.
+    pub descent: f32,
+}
+
+fn strut_with_metrics(style: &LayoutStyle, metrics: FaceMetrics) -> LineStrut {
+    let font_size = style.font_size.unwrap_or(16.0).max(0.0);
+    let line_height = used_line_height_with_metrics(style, metrics).max(0.0);
+    // Raw (unrounded) face extents: the shaper positions a line's baseline
+    // from the face's own ascent/descent, so the strut must use the same
+    // numbers for a strut-sized line and a shaped run to agree exactly.
+    // (`fitted_font_box_metrics` deliberately rounds for painted fragment
+    // geometry, which is a different contract.)
+    let scale = font_size / metrics.units_per_em.max(1.0);
+    let ascent = metrics.ascent * scale;
+    let descent = metrics.descent * scale;
+    // Half-leading centers the font box in the line height. It can be
+    // negative when the used line-height is shorter than the font box; the
+    // baseline then sits inside the glyphs' extents, as in browsers.
+    let half_leading = (line_height - ascent - descent) / 2.0;
+    let strut_ascent = (half_leading + ascent).max(0.0);
+    LineStrut {
+        ascent: strut_ascent,
+        descent: (line_height - strut_ascent).max(0.0),
+    }
+}
+
+/// The x-height fraction of the em for the deterministic bundled faces
+/// (Liberation Sans/Serif/Mono all carry `sxHeight` 1082/2048). Matches the
+/// `ex` unit handling in [`crate::Dimension::resolve`].
+const X_HEIGHT_EM: f32 = 0.528_320_3;
+
+/// Baseline offset a `vertical-align: sub`/`super` box is shifted by, as a
+/// fraction of the parent's font-size. CSS leaves the offset to the user
+/// agent; these match the offsets browsers that use fixed ratios apply
+/// (Chrome 149 lowers `sub` by 0.25em and raises `super` by 0.375em at
+/// 16px, i.e. 4px and 6px).
+pub(crate) const SUB_OFFSET_EM: f32 = 0.25;
+pub(crate) const SUPER_OFFSET_EM: f32 = 0.375;
+
+/// Resolve a `vertical-align` value into a baseline-relative shift (positive
+/// raises the box), measured against the inline formatting context's `parent`
+/// style. Returns `None` for the alignments the flex-row stand-in expresses
+/// directly (`baseline` natively, `top`/`bottom` as cross-axis alignment).
+///
+/// `box_height` is the participating box's margin-box height; only
+/// `middle`, `text-top`, and `text-bottom` need it (they align one of the
+/// box's edges, not its baseline).
+pub(crate) fn vertical_align_shift(
+    align: crate::VerticalAlign,
+    parent: &LayoutStyle,
+    own: &LayoutStyle,
+    box_height: f32,
+) -> Option<f32> {
+    let parent_font_size = parent.font_size.unwrap_or(16.0);
+    match align {
+        crate::VerticalAlign::Baseline
+        | crate::VerticalAlign::Top
+        | crate::VerticalAlign::Bottom => None,
+        crate::VerticalAlign::Sub => Some(-SUB_OFFSET_EM * parent_font_size),
+        crate::VerticalAlign::Super => Some(SUPER_OFFSET_EM * parent_font_size),
+        crate::VerticalAlign::Middle => {
+            Some((parent_font_size * X_HEIGHT_EM - box_height) / 2.0)
+        }
+        crate::VerticalAlign::TextTop => {
+            let family = resolve_font_family(parent.font_family.as_deref());
+            let (ascent, _) =
+                fitted_font_box_metrics(parent_font_size, bundled_face_metrics(family));
+            Some(ascent - box_height)
+        }
+        crate::VerticalAlign::TextBottom => {
+            let family = resolve_font_family(parent.font_family.as_deref());
+            let (_, descent) =
+                fitted_font_box_metrics(parent_font_size, bundled_face_metrics(family));
+            Some(-descent)
+        }
+        crate::VerticalAlign::Length(dimension) => {
+            let font_size = own.font_size.unwrap_or(16.0);
+            match dimension {
+                crate::Dimension::Px(px) => Some(px),
+                crate::Dimension::Percent(percent) => Some(percent * used_line_height(own)),
+                // The engine's ex is the Liberation x-height fraction.
+                crate::Dimension::Em(value) => Some(value * font_size),
+                crate::Dimension::Ex(value) => Some(value * font_size * X_HEIGHT_EM),
+                _ => None,
+            }
+        }
+    }
+}
+
 type ClipTextFill = (f32, Vec<([u8; 4], Option<f32>)>);
 
 /// Per-glyph flags carried through cosmic-text's metadata. The common
@@ -1485,6 +1588,20 @@ impl TextEngine {
         fitted_font_box_metrics(style.font_size.unwrap_or(16.0), font.metrics)
     }
 
+    /// The strut for shaped line boxes: where an empty line places the
+    /// baseline for `style`'s font and used line-height. Resolves the same
+    /// loaded face the shaper picks, so the strut and shaped word leaves
+    /// agree on the baseline position even when webfonts are in play.
+    pub(crate) fn line_strut(&self, style: &LayoutStyle) -> LineStrut {
+        let font = resolve_loaded_font(
+            style.font_family.as_deref(),
+            crate::style::used_font_weight(style),
+            style.font_style_italic.unwrap_or(false),
+            &self.loaded_families,
+        );
+        strut_with_metrics(style, font.metrics)
+    }
+
     /// Used line-height for the same selected face. Kept beside
     /// [`inline_font_box_height`](Self::inline_font_box_height) so layout can
     /// distribute leading around the raw fragment using one font decision.
@@ -2166,6 +2283,25 @@ impl TextEngine {
             height = height.max(run.line_top + run.line_height);
         }
         (width, height.max(item.forced_min_height))
+    }
+
+    /// Baseline offset within an already-shaped word item: where the first
+    /// (and for a token, only) line places its baseline relative to the
+    /// buffer's top. This is the distance a word leaf must expose above the
+    /// line baseline for taffy's baseline alignment to pin the glyphs' own
+    /// baseline, rather than the leaf's bottom edge, onto the line box's
+    /// baseline. Falls back to the leaf style's strut ascent when the buffer
+    /// has not produced a run (defensive; `measure_word` shapes first).
+    pub(crate) fn word_baseline_offset(&self, idx: usize, style: &LayoutStyle) -> f32 {
+        self.items
+            .get(idx)
+            .and_then(|item| {
+                item.buffer
+                    .layout_runs()
+                    .next()
+                    .map(|run| run.line_y.max(0.0))
+            })
+            .unwrap_or_else(|| self.line_strut(style).ascent)
     }
 
     /// Register a replaced element's intrinsic size as a taffy measure
@@ -3805,6 +3941,17 @@ pub(crate) fn inline_child_ok(
                 && style.before_pseudo.is_none()
                 && style.after_pseudo.is_none();
             if !foldable_inline {
+                return false;
+            }
+            // A shaped buffer lays every span of a line on one shared
+            // baseline, so a non-initial `vertical-align` (which moves the
+            // box relative to that baseline, and can grow the line box)
+            // cannot be represented once folded. Keep such a box on the
+            // flex-row path, where it aligns per the CSS line-box model.
+            if style
+                .vertical_align
+                .is_some_and(|align| align != crate::VerticalAlign::Baseline)
+            {
                 return false;
             }
             if style.margin != crate::Edges::default()
