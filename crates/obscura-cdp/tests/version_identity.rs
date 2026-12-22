@@ -47,7 +47,9 @@ async fn browser_version_matches_the_configured_page_identity() {
 
         ws.send(Message::Text(json!({"id":2,"method":"Target.createTarget","params":{"url":"about:blank"}}).to_string().into())).await.unwrap();
         let target = response_for(&mut ws, 2).await["result"]["targetId"].as_str().unwrap().to_string();
-        ws.send(Message::Text(json!({"id":3,"sessionId":format!("{target}-session"),"method":"Runtime.evaluate","params":{"expression":"navigator.userAgent","returnByValue":true}}).to_string().into())).await.unwrap();
+        ws.send(Message::Text(json!({"id":20,"method":"Target.attachToTarget","params":{"targetId":target,"flatten":true}}).to_string().into())).await.unwrap();
+        let session = response_for(&mut ws, 20).await["result"]["sessionId"].as_str().unwrap().to_string();
+        ws.send(Message::Text(json!({"id":3,"sessionId":session,"method":"Runtime.evaluate","params":{"expression":"navigator.userAgent","returnByValue":true}}).to_string().into())).await.unwrap();
         let page_ua = response_for(&mut ws, 3).await;
         assert_eq!(page_ua["result"]["result"]["value"], ua);
         ws.close(None).await.unwrap();

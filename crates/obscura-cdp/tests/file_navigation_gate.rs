@@ -73,6 +73,7 @@ async fn cdp_cannot_reach_local_files_without_allow_file_access() {
             let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}/devtools/browser"))
                 .await
                 .expect("connect");
+            call(&mut ws, 100, "Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}), None).await;
             let (_, session) = call(&mut ws, 1, "Target.createTarget", json!({"url": "about:blank"}), None).await;
             let session = session.expect("attached session");
             let sid = session.as_str();
@@ -114,6 +115,7 @@ async fn local_navigation_denials_offer_operator_opt_in() {
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
         let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}/devtools/browser")).await.unwrap();
+        call(&mut ws, 100, "Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}), None).await;
         let (_, session) = call(&mut ws, 1, "Target.createTarget", json!({"url":"about:blank"}), None).await;
         let session = session.unwrap();
         for (id, url) in [(2, "http://localhost:8911/"), (3, "http://127.0.0.1:8911/")] {
