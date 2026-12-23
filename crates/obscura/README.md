@@ -7,9 +7,9 @@ in-process; the opt-in WebGL preview starts a sandboxed helper when used.
 
 ## Install
 
-This crate is not published to crates.io, so depend on it via git. Building it
-compiles Obscura from source, including its embedded V8 (`deno_core`), so the
-first build is large and slow.
+This crate is not published to crates.io, so depend on it via git.
+Cargo builds Obscura from source. On supported targets, the `v8` crate uses
+a [prebuilt library](../../docs/Build-from-source.md#requirements) by default.
 
 For the Linux-only WebGL 1 preview, enable the `native-webgl` feature and
 follow the [helper and runtime setup](../../docs/WebGL-preview.md).
