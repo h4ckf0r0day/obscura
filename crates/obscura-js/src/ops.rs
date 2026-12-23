@@ -10100,6 +10100,7 @@ pub fn build_extension() -> Extension {
         ops.push(op_resize_observer_measurements());
         ops.push(op_intersection_observer_measurements());
         ops.push(op_computed_style());
+        ops.push(op_css_animation_scan());
         ops.push(op_check_visibility());
         ops.push(op_inner_text());
         ops.push(op_set_hovered());
@@ -11950,6 +11951,82 @@ fn op_computed_style(
         }
     }
     serde_json::json!([true, object]).to_string()
+}
+
+/// Running CSS animations of the elements in the given subtrees (a JSON array
+/// of disjoint root node ids), as a JSON array of
+/// `[nid, name, durationMs, delayMs, iterations, paused]` rows (`iterations`
+/// is -1 for `infinite`). Only animations whose `@keyframes` exist on rendered
+/// elements are reported. The script-side animation event clock passes the
+/// subtrees a task mutated and diffs the rows against its running set.
+#[cfg(feature = "render")]
+#[op2]
+#[string]
+fn op_css_animation_scan(state: &OpState, #[string] roots: String, frame_id: u32) -> String {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        css_animation_scan_impl(state, &roots, frame_id)
+    }))
+    .unwrap_or_else(|_| "[]".to_string())
+}
+
+#[cfg(feature = "render")]
+fn css_animation_scan_impl(state: &OpState, roots: &str, frame_id: u32) -> String {
+    let roots: Vec<u32> = serde_json::from_str(roots).unwrap_or_default();
+    let shared = frame_state(state, frame_id);
+    let mut gs = shared.borrow_mut();
+    let base_url = document_base_url_for_javascript_task(&gs);
+    let nodes: Vec<NodeId> = match gs.dom.as_ref() {
+        Some(dom) => roots
+            .into_iter()
+            .map(NodeId::new)
+            .filter(|&root| dom.is_connected(root))
+            .flat_map(|root| std::iter::once(root).chain(dom.descendants(root)))
+            .filter(|&id| dom.get_node(id).is_some_and(|node| node.is_element()))
+            .collect(),
+        None => return "[]".to_string(),
+    };
+    if nodes.is_empty() {
+        return "[]".to_string();
+    }
+    let row = |nid: NodeId, name: &str, timing: &obscura_render::AnimationTiming| {
+        serde_json::json!([
+            nid.raw(),
+            name,
+            timing.duration_ms,
+            timing.delay_ms,
+            if timing.iteration_count.is_infinite() { -1.0 } else { timing.iteration_count },
+            timing.play_state == obscura_render::AnimationPlayState::Paused,
+        ])
+    };
+    let mut rows = Vec::new();
+    // The cascade-only cache answers without layout, including under live
+    // animation effects. The prepared render covers only what the cache
+    // declines (shadow trees, display inheritance, query containers).
+    let mut unresolved = nodes;
+    if let Some(mut cache) = take_cascade_style_cache(&mut gs, "animation-name", base_url.as_deref()) {
+        if let Some(dom) = gs.dom.as_ref() {
+            unresolved.retain(|&nid| match cache.cascade.resolve_active_animation(dom, nid) {
+                Some(active) => {
+                    if let Some((name, timing)) = active {
+                        rows.push(row(nid, &name, &timing));
+                    }
+                    false
+                }
+                None => true,
+            });
+        }
+        gs.style_query_cache = Some(cache);
+    }
+    if !unresolved.is_empty() {
+        if let Some(prepared) = ensure_prepared_render_with_base_url(&mut gs, base_url) {
+            for nid in unresolved {
+                if let Some(Some((name, timing))) = prepared.active_animation(nid) {
+                    rows.push(row(nid, name, timing));
+                }
+            }
+        }
+    }
+    serde_json::Value::Array(rows).to_string()
 }
 
 #[op2(fast)]

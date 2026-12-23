@@ -2181,6 +2181,15 @@ impl PreparedRender {
         Some(non_geometric_computed_style(self.layout.styles.get(&id)?))
     }
 
+    /// The running CSS animation of `id`. The outer `None` means the node has
+    /// no resolved style; the inner one that no animation runs on it.
+    pub fn active_animation(
+        &self,
+        id: obscura_dom::tree::NodeId,
+    ) -> Option<Option<&(String, crate::AnimationTiming)>> {
+        Some(self.layout.styles.get(&id)?.active_animation.as_ref())
+    }
+
     /// The `display` and `visibility` entries of `computed_non_geometric_style`
     /// without building the other ten. Callers that walk a whole subtree for
     /// these two values (`innerText`) would otherwise format and hash a full
@@ -2987,7 +2996,61 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
         .to_string(),
     );
     out.insert("color", css_color(style.color.unwrap_or([0, 0, 0, 255])));
+    insert_animation_longhands(&mut out, style);
     out
+}
+
+/// Computed values of the first CSS animation. Only the first entry of a
+/// comma-separated list is modeled, matching what the cascade retains.
+fn insert_animation_longhands(out: &mut HashMap<&'static str, String>, style: &crate::LayoutStyle) {
+    let timing = &style.animation_timing;
+    out.insert(
+        "animation-name",
+        style.animation_name.clone().unwrap_or_else(|| "none".to_string()),
+    );
+    out.insert("animation-duration", css_seconds(timing.duration_ms));
+    out.insert("animation-delay", css_seconds(timing.delay_ms));
+    out.insert(
+        "animation-iteration-count",
+        if timing.iteration_count.is_infinite() {
+            "infinite".to_string()
+        } else {
+            css_number(timing.iteration_count)
+        },
+    );
+    out.insert(
+        "animation-direction",
+        match timing.direction {
+            crate::AnimationDirection::Normal => "normal",
+            crate::AnimationDirection::Reverse => "reverse",
+            crate::AnimationDirection::Alternate => "alternate",
+            crate::AnimationDirection::AlternateReverse => "alternate-reverse",
+        }
+        .to_string(),
+    );
+    out.insert(
+        "animation-fill-mode",
+        match timing.fill_mode {
+            crate::AnimationFillMode::None => "none",
+            crate::AnimationFillMode::Forwards => "forwards",
+            crate::AnimationFillMode::Backwards => "backwards",
+            crate::AnimationFillMode::Both => "both",
+        }
+        .to_string(),
+    );
+    out.insert(
+        "animation-play-state",
+        match timing.play_state {
+            crate::AnimationPlayState::Running => "running",
+            crate::AnimationPlayState::Paused => "paused",
+        }
+        .to_string(),
+    );
+}
+
+/// CSS `<time>` serialization used by computed values (`0.3s`, `0s`).
+fn css_seconds(milliseconds: f32) -> String {
+    format!("{}s", css_number(milliseconds / 1000.0))
 }
 
 pub(crate) fn computed_visibility(style: &crate::LayoutStyle) -> &'static str {

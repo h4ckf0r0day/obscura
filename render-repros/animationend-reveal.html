@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>animationend reveals content</title>
+  <style>
+    html, body { margin: 0; }
+    #view { width: 360px; height: 180px; background: #a22; }
+    #view.ready { background: #18723a; }
+    @keyframes slide-in {
+      from { transform: translateX(20px); opacity: 0; }
+      to { transform: none; opacity: 1; }
+    }
+    #panel.entering { width: 10px; height: 10px; animation: slide-in 100ms ease-out; }
+  </style>
+</head>
+<body>
+  <div id="view"><div id="panel"></div></div>
+  <script>
+    // Sign-in pages paginate this way: the next view is shown only after the
+    // outgoing panel's CSS animation reports animationend to an ancestor.
+    const view = document.getElementById("view");
+    view.addEventListener("animationend", () => view.classList.add("ready"));
+    document.getElementById("panel").classList.add("entering");
+  </script>
+</body>
+</html>

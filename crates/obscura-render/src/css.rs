@@ -4340,6 +4340,7 @@ impl Stylesheet {
                 .any(|&(_, _, i)| self.rules[i].important_flags.has_animation);
         style.animation_has_render_effect = false;
         style.animation_effect_impact = crate::AnimationEffectImpact::None;
+        style.active_animation = None;
         if !self.keyframes.is_empty() && (style.animation_name.is_some() || important_has_animation)
         {
             let mut animation_style = style.clone();
@@ -4362,6 +4363,7 @@ impl Stylesheet {
                 animation_timeline.suppress_css_animation(nid, animation_sample);
             } else if let Some(name) = animation_style.animation_name.as_deref() {
                 if let Some(keyframes) = self.keyframes.get(name) {
+                    style.active_animation = Some((name.to_string(), animation_style.animation_timing));
                     style.animation_has_render_effect = !keyframes.tracks.is_empty();
                     style.animation_effect_impact = keyframes
                         .tracks
