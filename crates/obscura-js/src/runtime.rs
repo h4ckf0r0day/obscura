@@ -2881,6 +2881,10 @@ impl ObscuraJsRuntime {
                     })
                 },
             ))
+            // Bounded concurrent stream, not one task per load: up to
+            // RENDER_RESOURCE_CONCURRENCY loads of this batch are in flight
+            // at once, and the page-wide semaphore above keeps repeated
+            // scans and service steps inside the same budget.
             .buffer_unordered(crate::ops::RENDER_RESOURCE_CONCURRENCY);
             deno_core::futures::pin_mut!(loads);
             while let Some(load) = loads.next().await {
@@ -31419,5 +31423,276 @@ mod tests {
             rt.evaluate("document.querySelector('x-inner') instanceof globalThis.Inner").unwrap(),
             serde_json::json!(true)
         );
+    }
+
+    // ── Parallel page-transport subresource loads (issue #46, upstream
+    // h4ckf0r0day/obscura#1151) ────────────────────────────────────────────
+    // The load stream in `start_shared_render_loads` must keep a batch's
+    // requests running concurrently under the page-wide permit budget
+    // (`RENDER_RESOURCE_CONCURRENCY`), fold duplicate URLs into the running
+    // load through the per-URL in-flight slot, and never let one hanging or
+    // panicking request strand the rest of its batch. Kept at the end of the
+    // module so parallel branches adding tests elsewhere do not conflict.
+
+    /// Two fixture resources that each take ~300ms server-side must finish in
+    /// about the time of one load: the stream driver polls the batch's loads
+    /// concurrently instead of awaiting them one after the other, so heavy
+    /// pages are not network-bound by serial round trips.
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn page_transport_render_resource_loads_run_concurrently() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_accepted = accepted.clone();
+        let server_active = active.clone();
+        let server_max_active = max_active.clone();
+        let png = two_by_three_png();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                server_accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let active = server_active.clone();
+                let max_active = server_max_active.clone();
+                let png = png.clone();
+                std::thread::spawn(move || {
+                    use std::io::{Read as _, Write as _};
+                    let mut request = [0u8; 2048];
+                    let _ = stream.read(&mut request);
+                    let concurrent =
+                        active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    max_active.fetch_max(concurrent, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.write_all(&png);
+                    active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+        });
+
+        let base = format!("http://{address}");
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_http_client(std::sync::Arc::new(
+            obscura_net::ObscuraHttpClient::with_full_options(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+                None,
+                true,
+            ),
+        ));
+        rt.set_dom(parse_html("<html><body></body></html>"));
+        rt.set_url(&format!("{base}/page.html"));
+        let first = format!("{base}/first.png");
+        let second = format!("{base}/second.png");
+        let requests = rt.mark_render_resources_in_flight(vec![
+            (first.clone(), None, false),
+            (second.clone(), None, false),
+        ]);
+        assert_eq!(requests.len(), 2, "two distinct URLs must both start");
+        let started = std::time::Instant::now();
+        assert_eq!(rt.start_render_resource_loads(requests), 2);
+        let mut loaded = 0;
+        for _ in 0..120 {
+            loaded += rt.apply_render_resource_results();
+            if rt.render_resource_is_known(&first) && rt.render_resource_is_known(&second) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            rt.render_resource_is_known(&first) && rt.render_resource_is_known(&second),
+            "both slow resources must store their bytes"
+        );
+        assert_eq!(loaded, 2, "each URL must store its bytes exactly once");
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "each URL must produce exactly one request"
+        );
+        assert!(
+            max_active.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "the two slow loads did not overlap"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(300),
+            "the fixture must keep its per-request delay: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(550),
+            "two 300ms loads took the time of a serial pair: {elapsed:?}"
+        );
+        assert!(!rt.has_pending_render_resources());
+    }
+
+    /// A resource whose server never answers must not delay its batch
+    /// siblings: the responsive load completes and stores its bytes while the
+    /// hanging one keeps exactly its own in-flight slot, and neither strands
+    /// the other.
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_never_answering_render_resource_does_not_block_its_batch() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let hang_arrived = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_hang_arrived = hang_arrived.clone();
+        let png = two_by_three_png();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let hang_arrived = server_hang_arrived.clone();
+                let png = png.clone();
+                std::thread::spawn(move || {
+                    use std::io::{Read as _, Write as _};
+                    let mut request = [0u8; 2048];
+                    let read = stream.read(&mut request).unwrap_or(0);
+                    if String::from_utf8_lossy(&request[..read]).contains("/hang.png") {
+                        hang_arrived.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        // Never answer: hold the connection open far past
+                        // every assertion of this test.
+                        std::thread::sleep(std::time::Duration::from_secs(60));
+                        return;
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.write_all(&png);
+                });
+            }
+        });
+
+        let base = format!("http://{address}");
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_http_client(std::sync::Arc::new(
+            obscura_net::ObscuraHttpClient::with_full_options(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+                None,
+                true,
+            ),
+        ));
+        rt.set_dom(parse_html("<html><body></body></html>"));
+        rt.set_url(&format!("{base}/page.html"));
+        let hang = format!("{base}/hang.png");
+        let ok = format!("{base}/ok.png");
+        let requests = rt.mark_render_resources_in_flight(vec![
+            (hang.clone(), None, false),
+            (ok.clone(), None, false),
+        ]);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(rt.start_render_resource_loads(requests), 2);
+        for _ in 0..120 {
+            rt.apply_render_resource_results();
+            if rt.render_resource_is_known(&ok)
+                && hang_arrived.load(std::sync::atomic::Ordering::SeqCst) >= 1
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            rt.render_resource_is_known(&ok),
+            "the responsive load must complete while its sibling hangs"
+        );
+        assert_eq!(
+            hang_arrived.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the hanging load must have reached the server"
+        );
+        assert!(
+            !rt.render_resource_is_known(&hang),
+            "the hanging load has no outcome yet"
+        );
+        assert!(
+            rt.has_pending_render_resources(),
+            "the hanging load keeps exactly its own in-flight slot"
+        );
+        // Release the hanging transport task so the test process can end.
+        rt.abandon_render_resources();
+        assert!(!rt.has_pending_render_resources());
+    }
+
+    /// Two concurrent scans asking for the same URL must share the running
+    /// load: the per-URL in-flight slot folds the duplicate, so the URL
+    /// still produces exactly one network request.
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_duplicate_render_resource_requests_share_one_load() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_accepted = accepted.clone();
+        let png = two_by_three_png();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                server_accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let png = png.clone();
+                std::thread::spawn(move || {
+                    use std::io::{Read as _, Write as _};
+                    let mut request = [0u8; 2048];
+                    let _ = stream.read(&mut request);
+                    // Slow enough that the duplicate scan below is guaranteed
+                    // to land while the first load is still running.
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.write_all(&png);
+                });
+            }
+        });
+
+        let base = format!("http://{address}");
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_http_client(std::sync::Arc::new(
+            obscura_net::ObscuraHttpClient::with_full_options(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+                None,
+                true,
+            ),
+        ));
+        rt.set_dom(parse_html("<html><body></body></html>"));
+        rt.set_url(&format!("{base}/page.html"));
+        let shared = format!("{base}/shared.png");
+        let first = rt.mark_render_resources_in_flight(vec![(shared.clone(), None, false)]);
+        assert_eq!(first.len(), 1);
+        assert_eq!(rt.start_render_resource_loads(first), 1);
+        // A second scan while the first load is still running asks for the
+        // same URL: the in-flight slot must fold it into the running load
+        // instead of starting a second request.
+        let second = rt.mark_render_resources_in_flight(vec![(shared.clone(), None, false)]);
+        assert!(
+            second.is_empty(),
+            "a concurrent duplicate must join the running load"
+        );
+        assert_eq!(rt.start_render_resource_loads(second), 0);
+        let mut loaded = 0;
+        for _ in 0..120 {
+            loaded += rt.apply_render_resource_results();
+            if rt.render_resource_is_known(&shared) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(loaded, 1, "the shared URL must store its bytes exactly once");
+        assert!(
+            rt.render_resource_is_known(&shared),
+            "the joined load must deliver the bytes"
+        );
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the duplicate must not reach the server"
+        );
+        assert!(!rt.has_pending_render_resources());
     }
 }
