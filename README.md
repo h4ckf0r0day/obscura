@@ -416,7 +416,8 @@ The full benchmark suite (WPT conformance, obstacle course, real-world corpus, a
 Build with `--features render,stealth`, then enable stealth at runtime with the
 global `--stealth` flag. The stealth build includes the complete rendering
 engine; enabling stealth does not remove screenshot, screencast, PDF, CDP, or
-MCP functionality.
+MCP functionality. The global `--platform` flag picks the OS family the
+identity claims: `windows` (the default), `macos`, `linux`, or `host`.
 
 Use `--stealth --platform android` to test a [phone layout](docs/Configure-stealth-and-proxies.md#android-and-viewport-size)
 with a 412 × 839 viewport, touch input, an Android User-Agent and mobile client hints.
@@ -516,9 +517,9 @@ Fetch and render a single page.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--dump` | `html` | Output: `html`, `text`, `links`, `markdown`, `assets` (NDJSON of every sub-resource URL the page references), or `original` (raw response body) |
+| `--dump` | `html` | Output format; see the formats below |
 | `--eval` | — | JavaScript expression to evaluate |
-| `--wait-until` | `load` | Wait: `load`, `domcontentloaded`, `networkidle0`. Network idle counts normal and stealth requests and requires a 500 ms quiet window within `--timeout`; an expired deadline is an error. |
+| `--wait-until` | `load` | Readiness level; see the levels below |
 | `--timeout` | `30` | Maximum navigation time in seconds |
 | `--wait` | adaptive, up to `5` | Post-load settling; an explicit value is a fixed delay in seconds |
 | `--selector` | — | Wait for CSS selector |
@@ -527,6 +528,14 @@ Fetch and render a single page.
 | `--output` | — | Write dump or eval output to a file |
 | `--quiet` | off | Suppress banner |
 | `--proxy` | — | Inherited global HTTP/SOCKS5 proxy URL |
+
+Formats for `--dump`: `html`, `text`, `links`, `markdown`, `assets`,
+`cookies` (the cookie jar as JSON, including HttpOnly cookies), and
+`original` (the raw response body).
+
+Wait levels for `--wait-until`: `load`, `domcontentloaded`, `networkidle2`,
+`networkidle0`. Network idle requires a 500 ms quiet window within
+`--timeout`; an expired deadline is an error.
 
 ### `obscura fetch --file <path>`
 
@@ -605,19 +614,48 @@ Optional flags (both transports):
 | Tool | Description |
 |------|-------------|
 | `browser_navigate` | Navigate to a URL (`url`, optional `waitUntil`: `load` / `domcontentloaded` / `networkidle0`) |
+| `browser_back` | Go back in history |
+| `browser_forward` | Go forward in history |
+| `browser_reload` | Reload the page |
 | `browser_snapshot` | Return the current page URL, title, readable body text, and element references |
+| `browser_markdown` | Page as Markdown |
+| `browser_links` | List the page's links |
+| `browser_extract` | Structured page content |
+| `browser_interactive_elements` | Actionable elements |
+| `browser_detect_forms` | Detect form fields |
+| `browser_get_attribute` | Read an element attribute |
+| `browser_count` | Count selector matches |
+| `browser_search` | Find text on the page |
 | `browser_screenshot` | Return the current page as an MCP PNG image (render-enabled build) |
 | `browser_pdf` | Return the current page as an embedded PDF resource (render-enabled build) |
 | `browser_click` | Click by current snapshot reference or CSS selector |
 | `browser_fill` | Set an input value by reference or selector (triggers `input` + `change`) |
+| `browser_fill_form` | Fill several fields and submit |
 | `browser_type` | Append text to an input |
 | `browser_press_key` | Dispatch a keyboard event (`key`, optional `selector`) |
 | `browser_select_option` | Select an `<option>` by value or text |
+| `browser_scroll` | Scroll the page |
 | `browser_evaluate` | Evaluate a JavaScript expression and return the result |
 | `browser_wait_for` | Wait for a CSS selector to appear (`selector`, optional `timeout` in seconds) |
+| `browser_wait_for_text` | Wait for text to appear |
+| `browser_wait_for_function` | Wait for a JS expression to turn truthy |
 | `browser_network_requests` | List network requests made by the current page |
 | `browser_console_messages` | Return console messages logged by the page |
+| `browser_get_cookies` | Read cookies |
+| `browser_set_cookie` | Set a cookie |
+| `browser_clear_cookies` | Clear cookies |
+| `browser_storage_state` | Export cookies and storage |
+| `browser_set_storage_state` | Restore cookies and storage |
+| `browser_tab_new` | Open a new tab |
+| `browser_tab_list` | List tabs |
+| `browser_tab_switch` | Switch to a tab |
+| `browser_tab_close` | Close a tab |
 | `browser_close` | Close the page and reset browser state |
+
+Setting `OBSCURA_WEB_SEARCH=keenable` adds an optional `web_search` tool
+(`query`, `limit`). See the [MCP guide](docs/Use-the-MCP-server.md) for
+each tool's arguments and limits, and `obscura mcp --slim` for a compact
+advertised tool list.
 
 The MCP server exposes still-image and PDF output. Use CDP when you need the
 streaming `Page.startScreencast` protocol.
