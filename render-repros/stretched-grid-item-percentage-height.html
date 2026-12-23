@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; }
+  .grid { display: grid; grid-template-rows: 1fr; height: 400px; }
+  #main { overflow: auto; background: #eee; }
+  #fill { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+  #scroll { flex: 1; min-height: 0; overflow: auto; background: #cdf; }
+</style>
+<div class="grid">
+  <main id="main">
+    <div id="fill">
+      <div id="scroll"><div style="height: 1000px">content</div></div>
+    </div>
+  </main>
+</div>
+<div style="display: grid; grid-template-rows: 120px; grid-template-columns: 1fr 1fr; align-items: start">
+  <div style="align-self: stretch; padding: 10px">
+    <div id="half" style="height: 50%; background: teal"></div>
+  </div>
+  <div>
+    <div id="unstretched" style="height: 100%; background: coral"><div style="height: 30px"></div></div>
+  </div>
+</div>

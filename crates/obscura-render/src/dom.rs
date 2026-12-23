@@ -5728,7 +5728,7 @@ fn layout_dom_once(
             /// resolving them against a synthetic zero height collapses
             /// content-heavy modern UI wrappers such as code editors.
             cb_height_definite: bool,
-            /// A definite post-flexing height whose numeric basis is only
+            /// A definite height whose numeric basis is only
             /// available during layout. Keep descendant percentages intact.
             cb_height_deferred: bool,
         }
@@ -5851,6 +5851,14 @@ fn layout_dom_once(
                                         ))
                                 })
                     })
+                // A stretched grid item's content height becomes definite
+                // once the grid tracks are sized. Keep percentages until then.
+                || styles.get(&id).is_some_and(|style| {
+                    style.height == crate::Dimension::Auto
+                        && !style.display_contents
+                        && container_auto_block_size(tree, id, style, &styles)
+                            == ContainerAutoBlockSize::StretchedGridItem
+                })
                 // CSS Flexbox 9.4 step 11: a stretched item's used cross size
                 // is definite, so percentage heights inside a row flex item
                 // resolve against the line, even under an auto-height row.
