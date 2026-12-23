@@ -4830,7 +4830,7 @@ fn paint_laid_dom_scrolled(
         }
     }
 
-    for (paint_index, nid) in paint_order.into_iter().enumerate() {
+    for (paint_index, nid) in paint_order.iter().copied().enumerate() {
         if svg_subtree_skip.contains(&nid) {
             continue;
         }
@@ -6011,34 +6011,71 @@ fn paint_laid_dom_scrolled(
             // control renders empty however it was filled in — from markup,
             // from script, or by typing — while its `value` reads back
             // correctly, so only a screenshot or PDF shows anything wrong.
-            // `<textarea>` is unaffected: its value *is* a text node.
-            if has_value && name.local.as_ref() == "input" {
-                if let Some(value) = value {
-                    if !value.is_empty() {
+            //
+            // `<textarea>` has the same symptom now: native controls are leaf
+            // nodes in layout (no child layout), so its text-node content is
+            // never shaped or painted. Paint its value directly too, one line
+            // at a time (`\n` separated), using the control's line height.
+            if has_value {
+                let display_value: Option<String> = value.map(|v| v.to_string()).or_else(|| {
+                    if name.local.as_ref() == "textarea" {
+                        let text = tree.text_content(nid);
+                        if text.is_empty() { None } else { Some(text) }
+                    } else {
+                        None
+                    }
+                });
+                if let Some(shown_owned) = display_value {
+                    if !shown_owned.is_empty() {
                         let color = style.color.unwrap_or([0, 0, 0, 255]);
                         let masked;
                         let shown = if input_type
                             .is_some_and(|kind| kind.eq_ignore_ascii_case("password"))
                         {
-                            masked = "\u{2022}".repeat(value.chars().count());
+                            masked = "\u{2022}".repeat(shown_owned.chars().count());
                             masked.as_str()
                         } else {
-                            value
+                            shown_owned.as_str()
                         };
                         if color[3] != 0 {
-                            laid.text_engine.paint_direct_text(
-                                &mut pixmap,
-                                shown,
-                                text_x,
-                                text_y,
-                                color,
-                                fsize,
-                                Some(style),
-                                false,
-                                Some(text_clip),
-                                element_clip_mask,
-                                raster_scale,
-                            );
+                            if single_line {
+                                laid.text_engine.paint_direct_text(
+                                    &mut pixmap,
+                                    shown,
+                                    text_x,
+                                    text_y,
+                                    color,
+                                    fsize,
+                                    Some(style),
+                                    false,
+                                    Some(text_clip),
+                                    element_clip_mask,
+                                    raster_scale,
+                                );
+                            } else {
+                                // One `paint_direct_text` per line, clipped by
+                                // the content box. (WeCom's IP dialog has a
+                                // one-line value; multi-line text still works.)
+                                let lh = line_height.max(1.0);
+                                for (i, line) in shown.split('\n').enumerate() {
+                                    if line.is_empty() {
+                                        continue;
+                                    }
+                                    laid.text_engine.paint_direct_text(
+                                        &mut pixmap,
+                                        line,
+                                        text_x,
+                                        text_y + i as f32 * lh,
+                                        color,
+                                        fsize,
+                                        Some(style),
+                                        false,
+                                        Some(text_clip),
+                                        element_clip_mask,
+                                        raster_scale,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -6087,70 +6124,67 @@ fn paint_laid_dom_scrolled(
                 raster_scale,
             );
         }
-    }
 
-    // Inline formatting contexts shaped by cosmic-text (paragraphs, headings,
-    // cells, labels) draw last, in tree order, so their glyphs sit above the
-    // box backgrounds/borders painted in the loop above. Each item already
-    // carries its final origin and clip from `TextEngine::finalize`.
-    for nid in paint_nodes {
-        if svg_subtree_skip.contains(&nid) || opacity_subtree_skip.contains(&nid) {
-            continue;
-        }
-        let whole = laid.ifc_items.get(&nid).copied();
-        let run_items = laid.run_ifc_items.get(&nid).cloned();
-        if whole.is_none() && run_items.is_none() {
-            continue;
-        }
-        if laid
-            .styles
-            .get(&nid)
-            .map(|s| s.effectively_invisible)
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        // Shift the shaped glyphs by the same accumulated translate as the
-        // container's box so text under a transformed ancestor moves with
-        // it. Computed before the mutable `paint_item` borrow.
-        let off = scroll_state.translation_for(laid, nid);
-        let overflow_clip = scroll_state.shaped_text_overflow_clip_for(laid, nid);
-        let clip = overflow_clip
-            .as_ref()
-            .map(|clip| clip.viewport_rect(scroll_state.surface_extent.unwrap_or(viewport)));
-        let clip_mask = overflow_clip.as_ref().and_then(|clip| {
-            cached_overflow_clip_mask(
-                &mut overflow_mask_cache,
-                pixmap.width(),
-                pixmap.height(),
-                clip,
-                scroll_state.surface_extent.unwrap_or(viewport),
-            )
-        });
-        if let Some(idx) = whole {
-            laid.text_engine.paint_item_with_clip_mask_scaled_for_print(
-                idx,
-                &mut pixmap,
-                off,
-                clip,
-                clip_mask.as_deref(),
-                raster_scale,
-                print_economy,
-            );
-        }
-        // Anonymous inline-run leaves of a mixed block (see
-        // `build_mixed_block`), pinned to their own boxes at finalize.
-        if let Some(items) = run_items {
-            for idx in items {
-                laid.text_engine.paint_item_with_clip_mask_scaled_for_print(
-                    idx,
-                    &mut pixmap,
-                    off,
-                    clip,
-                    clip_mask.as_deref(),
-                    raster_scale,
-                    print_economy,
-                );
+        // Paint this node's shaped text immediately after its own box, so the
+        // glyphs sit in the same z-order as the box they belong to.
+        //
+        // Painting every IFC in one final pass (in DOM order) let normal-flow
+        // page text (z=auto) land on top of a later stacking unit such as a
+        // modal with `z-index:120`. WeCom's「企业可信IP」dialog hit exactly
+        // that: its white background painted correctly, yet the page's card
+        // titles showed through it, which read as "the dialog is transparent".
+        // Stacking units `continue` above (they repaint their whole subtree,
+        // text included), so this only handles nodes painted in place.
+        if !svg_subtree_skip.contains(&nid) && !opacity_subtree_skip.contains(&nid) {
+            let text_whole = laid.ifc_items.get(&nid).copied();
+            let text_runs = laid.run_ifc_items.get(&nid).cloned();
+            let text_visible = !laid
+                .styles
+                .get(&nid)
+                .map(|s| s.effectively_invisible)
+                .unwrap_or(false);
+            if text_visible && (text_whole.is_some() || text_runs.is_some()) {
+                let text_off = scroll_state.translation_for(laid, nid);
+                let text_clip = scroll_state
+                    .shaped_text_overflow_clip_for(laid, nid)
+                    .as_ref()
+                    .map(|c| c.viewport_rect(scroll_state.surface_extent.unwrap_or(viewport)));
+                let text_mask = scroll_state
+                    .shaped_text_overflow_clip_for(laid, nid)
+                    .as_ref()
+                    .and_then(|c| {
+                        cached_overflow_clip_mask(
+                            &mut overflow_mask_cache,
+                            pixmap.width(),
+                            pixmap.height(),
+                            c,
+                            scroll_state.surface_extent.unwrap_or(viewport),
+                        )
+                    });
+                if let Some(idx) = text_whole {
+                    laid.text_engine.paint_item_with_clip_mask_scaled_for_print(
+                        idx,
+                        &mut pixmap,
+                        text_off,
+                        text_clip,
+                        text_mask.as_deref(),
+                        raster_scale,
+                        print_economy,
+                    );
+                }
+                if let Some(items) = text_runs {
+                    for idx in items {
+                        laid.text_engine.paint_item_with_clip_mask_scaled_for_print(
+                            idx,
+                            &mut pixmap,
+                            text_off,
+                            text_clip,
+                            text_mask.as_deref(),
+                            raster_scale,
+                            print_economy,
+                        );
+                    }
+                }
             }
         }
     }
