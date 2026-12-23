@@ -3697,6 +3697,22 @@ function _documentBase() {
   }
   return _domParse("document_base_url") || _domParse("document_url") || "";
 }
+// ServiceWorkerContainer.getRegistration(clientURL). No service worker is ever
+// registered, so a valid same-origin lookup resolves undefined. Like Chrome, an
+// unparsable URL rejects with TypeError and a cross-origin one with SecurityError.
+// <base href> only resolves the URL; the origin check uses the document origin.
+function _swGetRegistration(clientURL) {
+  let target;
+  try {
+    target = new URL(clientURL === undefined ? '' : `${clientURL}`, _documentBase() || 'about:blank');
+  } catch (e) {
+    return Promise.reject(new TypeError("Failed to execute 'getRegistration' on 'ServiceWorkerContainer': The URL provided is invalid."));
+  }
+  if (target.origin !== _realmOrigin()) {
+    return Promise.reject(new DOMException("Failed to execute 'getRegistration' on 'ServiceWorkerContainer': The origin of the provided documentURL does not match the current origin.", 'SecurityError'));
+  }
+  return Promise.resolve(undefined);
+}
 // HTMLHyperlinkElementUtils helpers (the <a>/<area> URL-decomposition members).
 // The element's href attribute is parsed against the document base URL via the
 // WHATWG url op; component getters read it, setters rewrite the href attribute.
@@ -8784,7 +8800,7 @@ globalThis.navigator = {
     },
     toJSON() { return {brands:this.brands,mobile:this.mobile,platform:this.platform}; },
   },
-  serviceWorker: { ready: new Promise(() => {}), register(){return Promise.resolve();}, getRegistrations(){return Promise.resolve([]);}, controller: null, oncontrollerchange: null, onmessage: null, addEventListener(){}, removeEventListener(){}, dispatchEvent(event){_demoteAuthorEvent(event);return true;} },
+  serviceWorker: { ready: new Promise(() => {}), register(){return Promise.resolve();}, getRegistration(){return _swGetRegistration(arguments[0]);}, getRegistrations(){return Promise.resolve([]);}, controller: null, oncontrollerchange: null, onmessage: null, addEventListener(){}, removeEventListener(){}, dispatchEvent(event){_demoteAuthorEvent(event);return true;} },
   mediaDevices: {
     enumerateDevices() {
       return Promise.resolve([
@@ -17168,7 +17184,7 @@ _markNative(globalThis.Selection);
   navigator.getBattery, navigator.getGamepads, navigator.sendBeacon,
   navigator.javaEnabled, navigator.geolocation?.getCurrentPosition,
   navigator.geolocation?.watchPosition,
-  navigator.serviceWorker?.register,
+  navigator.serviceWorker?.register, navigator.serviceWorker?.getRegistration,
   navigator.permissions?.query, navigator.credentials?.get,
   navigator.storage?.estimate, navigator.storage?.persist, navigator.storage?.persisted,
   globalThis.fetch, globalThis.matchMedia, globalThis.getComputedStyle,
@@ -21132,7 +21148,7 @@ if (typeof SharedWorker === 'undefined') {
   };
 }
 if (typeof ServiceWorkerContainer === 'undefined') {
-  globalThis.ServiceWorkerContainer = class { register(){return Promise.resolve();} getRegistrations(){return Promise.resolve([]);} };
+  globalThis.ServiceWorkerContainer = class { register(){return Promise.resolve();} getRegistration(){return _swGetRegistration(arguments[0]);} getRegistrations(){return Promise.resolve([]);} };
 }
 
 if (typeof URLPattern === 'undefined') {
