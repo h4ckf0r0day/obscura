@@ -1341,6 +1341,19 @@ impl ObscuraJsRuntime {
             .unwrap_or(false)
     }
 
+    /// How many `CompressionStream` / `DecompressionStream` codecs are still
+    /// open in the resource table. Lets tests check that streams let go of them.
+    #[cfg(test)]
+    pub(crate) fn open_compression_codecs(&self) -> usize {
+        self.js_runtime
+            .op_state()
+            .borrow()
+            .resource_table
+            .names()
+            .filter(|(_, name)| name.contains("CompressionResource"))
+            .count()
+    }
+
     /// The table ops consult to find the calling realm's document.
     pub(crate) fn realm_states(&self) -> Rc<RefCell<crate::ops::RealmStates>> {
         // `op_state` is a plain Rust-side table; no V8 access, no guard.
@@ -8612,7 +8625,8 @@ mod tests {
             globalThis.__workerReplies = [];
             const source = `
                 const names = ['Object', 'Array', 'Promise', 'JSON', 'Uint8Array', 'Date', 'Reflect', 'WebAssembly', 'Headers', 'AbortController',
-                               'ByteLengthQueuingStrategy', 'CountQueuingStrategy'];
+                               'ByteLengthQueuingStrategy', 'CountQueuingStrategy',
+                               'CompressionStream', 'DecompressionStream'];
                 postMessage({
                     missing: names.filter(n => typeof self[n] === 'undefined'),
                     viaGlobalThis: names.filter(n => typeof globalThis[n] === 'undefined'),

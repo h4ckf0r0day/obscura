@@ -1,4 +1,5 @@
 pub mod cdp_watchdog;
+mod compression;
 pub mod frame;
 mod import_map;
 pub mod indexed_db;
@@ -17,6 +18,8 @@ mod namespaced_attribute_tests;
 mod inner_text_tests;
 #[cfg(test)]
 mod webcrypto_tests;
+#[cfg(test)]
+mod compression_tests;
 
 pub use markdown::HTML_TO_MARKDOWN_JS;
 pub use v8_flags::set_v8_flags;
