@@ -25,6 +25,22 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 /// Override via tool args.
 const DEFAULT_TEXT_LIMIT: usize = 4000;
 
+/// Process-wide opt-in for the local file-access gate on the MCP path. The
+/// `serve` subcommand exposes `--allow-file-access`; the MCP server reads the
+/// environment instead, the same opt-in model as OBSCURA_ALLOW_PRIVATE_NETWORK
+/// (issue #1987, #1406).
+fn env_allows_file_access() -> bool {
+    matches!(
+        std::env::var("OBSCURA_ALLOW_FILE_ACCESS")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1") | Some("true") | Some("yes") | Some("on")
+    )
+}
+
 #[derive(Deserialize)]
 struct RpcMessage {
     #[allow(dead_code)]
@@ -117,6 +133,15 @@ impl BrowserState {
             storage_dir,
         );
         context.stealth_platform = platform;
+        // The file-access gate is off by default, like every route that can
+        // read local files (CDP's DOM.setFileInputFiles, file:// navigation).
+        // `obscura serve` opts in with --allow-file-access; the `mcp`
+        // subcommand builds its context here, so the opt-in arrives through
+        // the environment, the same model as OBSCURA_STORAGE_DIR and
+        // OBSCURA_ALLOW_PRIVATE_NETWORK.
+        if env_allows_file_access() {
+            context.set_allow_file_access(true);
+        }
         BrowserState {
             tabs: std::collections::BTreeMap::new(),
             active_tab: None,
@@ -478,6 +503,19 @@ fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
                         "value": { "type": "string", "description": "Value or text of the option to select" }
                     },
                     "required": ["selector", "value"]
+                }
+            },
+            {
+                "name": "browser_upload_file",
+                "description": "Attach local files to an <input type=file> element, like a real file selection. Pass `ref` (preferred, from browser_snapshot) OR a `selector`, plus `files` (local file paths). Requires the local file-access opt-in (OBSCURA_ALLOW_FILE_ACCESS=1).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "ref": { "type": "string", "description": "Element ref like 'e3' from a recent snapshot" },
+                        "selector": { "type": "string", "description": "CSS selector (fallback if ref unavailable)" },
+                        "files": { "type": "array", "items": { "type": "string" }, "description": "Local file paths to attach; a multi-file upload needs the input's `multiple` attribute" }
+                    },
+                    "required": ["files"]
                 }
             },
             {
@@ -876,6 +914,7 @@ async fn handle_tool_call(id: Value, params: &Value, state: &mut BrowserState) -
         "browser_type" => tool_type(args, state).await,
         "browser_press_key" => tool_press_key(args, state).await,
         "browser_select_option" => tool_select_option(args, state),
+        "browser_upload_file" => tool_upload_file(args, state).await,
         "browser_evaluate" => tool_evaluate(args, state).await,
         "browser_wait_for" => tool_wait_for(args, state).await,
         "browser_wait_for_function" => tool_wait_for_function(args, state).await,
@@ -1257,6 +1296,152 @@ fn tool_select_option(args: &Value, state: &mut BrowserState) -> Result<String, 
         Some("error:option not found") => Err(format!("Option not found: {value}")),
         _ => Ok(format!("Selected '{value}' in '{selector}'")),
     }
+}
+
+/// Standard base64 (with padding). Ferries file bytes to the page's JS layer
+/// for browser_upload_file, like the CDP DOM domain does for
+/// DOM.setFileInputFiles. Local copy because the base64 crate is an optional
+/// (render-only) dependency of this crate.
+fn encode_base64(input: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// Best-effort MIME type from a file extension, for the File objects
+/// browser_upload_file creates. Defaults to application/octet-stream.
+/// Mirrors the CDP DOM domain's guess_mime (issue #1987).
+fn guess_mime(path: &str) -> &'static str {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "csv" => "text/csv",
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Attach local files to an `<input type=file>` (issue #1987): the MCP
+/// counterpart of CDP's DOM.setFileInputFiles. Each file is read locally and
+/// its bytes handed to the page's `__obscura_setInputFiles` helper, which
+/// installs real File objects in `input.files` and fires trusted `input` and
+/// `change` events, so page code sees a genuine selection.
+///
+/// Reading local files on a page's behalf is the same local-file-read threat
+/// as CDP's DOM.setFileInputFiles, so the tool honours the same context-level
+/// `allow_file_access` opt-in and refuses while the gate is off.
+async fn tool_upload_file(args: &Value, state: &mut BrowserState) -> Result<String, String> {
+    if !state.context.allow_file_access {
+        return Err("browser_upload_file is disabled. Restart with OBSCURA_ALLOW_FILE_ACCESS=1 to enable local file uploads.".to_string());
+    }
+    let files = args.get("files").and_then(Value::as_array)
+        .ok_or("Missing files parameter")?;
+    if files.is_empty() {
+        return Err("files must contain at least one path".to_string());
+    }
+    let paths: Vec<&str> = files.iter().map(|file| file.as_str()
+        .ok_or_else(|| "files must be string file paths".to_string()))
+        .collect::<Result<_, _>>()?;
+    let selector = resolve_target(args, state)?;
+
+    // Validate before touching the disk, like the CDP domain: the target must
+    // be an <input type=file>, and uploading several files requires the
+    // `multiple` attribute (__obscura_setInputFiles would otherwise keep only
+    // the first file, hiding the truncation from the caller).
+    let validate = format!(
+        r#"(function(){{
+            var el = document.querySelector({sel});
+            if (!el) return "error:element not found";
+            if (typeof globalThis.__obscura_setInputFiles !== "function") return "error:helper unavailable";
+            if (globalThis.__obscura_setInputFiles(el, [], true) !== true) return "error:not a file input";
+            if ({multiple} && !el.hasAttribute("multiple")) return "error:multiple required";
+            return "ok";
+        }})()"#,
+        sel = serde_json::to_string(&selector).unwrap(),
+        multiple = paths.len() > 1,
+    );
+    match evaluate_tool_script(state.page_mut(), &validate)?.as_str() {
+        Some("ok") => {}
+        Some("error:element not found") => return Err(format!("Element not found: {selector}")),
+        Some("error:helper unavailable") => return Err("File input helper unavailable".to_string()),
+        Some("error:not a file input") => return Err(format!("Element is not an <input type=file>: {selector}")),
+        Some("error:multiple required") => return Err(format!(
+            "Element '{selector}' accepts one file; add the multiple attribute to upload {} files",
+            paths.len()
+        )),
+        _ => return Err("Could not validate the file input".to_string()),
+    }
+
+    let mut specs = Vec::with_capacity(paths.len());
+    let mut attached = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("browser_upload_file: cannot read '{path}': {e}"))?;
+        let name = std::path::Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let mime = guess_mime(path);
+        specs.push(json!({ "name": name, "type": mime, "b64": encode_base64(&bytes) }));
+        attached.push(format!("{name} ({mime}, {} bytes)", bytes.len()));
+    }
+
+    let set = format!(
+        r#"(function(){{
+            var el = document.querySelector({sel});
+            if (!el) return "error:element not found";
+            return globalThis.__obscura_setInputFiles(el, {specs}, false) === true ? "ok" : "error:set failed";
+        }})()"#,
+        sel = serde_json::to_string(&selector).unwrap(),
+        specs = serde_json::to_string(&specs).unwrap()
+    );
+    if evaluate_tool_script(state.page_mut(), &set)?.as_str() != Some("ok") {
+        return Err("Could not set files on the input element".to_string());
+    }
+    state.settle_synthetic_navigation().await?;
+    Ok(format!(
+        "Uploaded {} file{} to '{selector}': {}",
+        paths.len(),
+        if paths.len() == 1 { "" } else { "s" },
+        attached.join(", ")
+    ))
 }
 
 async fn tool_evaluate(args: &Value, state: &mut BrowserState) -> Result<String, String> {
@@ -3801,5 +3986,225 @@ mod tests {
             actual,
             json!(r#"{"domChecked":true,"checkedCommitted":true,"checkTrusted":true,"selValue":"b","selectTrusted":true}"#),
         );
+    }
+
+    /// Serves the local fixture form the upload tests run against: single- and
+    /// multi-file inputs plus a text input. The page records what it observed
+    /// when the file input's input/change events fired, so a test can assert
+    /// the page saw a genuine selection, not a bare property write.
+    fn spawn_upload_form_server() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let page = "<!doctype html><meta charset=utf-8>\
+                    <form id=f method=POST action=/upload enctype=multipart/form-data>\
+                    <input name=doc id=single type=file aria-label='Single document'>\
+                    <input name=docs id=multi type=file multiple aria-label='Document set'>\
+                    <input name=q id=q aria-label='Query'></form>\
+                    <script>\
+                    window.events = [];\
+                    var single = document.getElementById('single');\
+                    single.addEventListener('input', function (event) {\
+                        window.events.push(['input', event.isTrusted]);\
+                    });\
+                    single.addEventListener('change', function (event) {\
+                        window.events.push(['change', event.isTrusted]);\
+                        window.filesAtChange = single.files.length\
+                            ? [single.files[0].name, single.files[0].size, single.files[0].type]\
+                            : null;\
+                    });\
+                    </script>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    page.len(),
+                    page
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        base
+    }
+
+    fn write_upload_fixture(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        // The pid goes before the name so the extension stays clean:
+        // guess_mime keys off everything after the last dot.
+        let path = std::env::temp_dir()
+            .join(format!("obscura-mcp-upload-{}-{name}", std::process::id()));
+        std::fs::write(&path, bytes).expect("write upload fixture");
+        path
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn upload_file_is_gated_behind_the_file_access_opt_in() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        std::env::remove_var("OBSCURA_ALLOW_FILE_ACCESS");
+        let base = spawn_upload_form_server();
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate(&base).await.expect("fixture page");
+        let path = write_upload_fixture("gated.txt", b"local-secret");
+        let error = tool_upload_file(
+            &json!({ "selector": "#single", "files": [path.to_str().unwrap()] }),
+            &mut state,
+        )
+        .await
+        .expect_err("an upload must be refused while the file-access gate is off");
+        assert!(error.contains("browser_upload_file is disabled"), "{error}");
+        assert!(error.contains("OBSCURA_ALLOW_FILE_ACCESS=1"), "{error}");
+        assert_eq!(
+            state.page_mut().evaluate("document.getElementById('single').files.length").as_f64(),
+            Some(0.0),
+            "no file may reach the page while the gate is off"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn upload_file_sets_input_files_and_fires_trusted_events() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        std::env::set_var("OBSCURA_ALLOW_FILE_ACCESS", "1");
+        let base = spawn_upload_form_server();
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate(&base).await.expect("fixture page");
+        // Resolve the input the way an agent does: through a snapshot ref.
+        let snapshot = tool_snapshot(&json!({}), &mut state).unwrap();
+        let reference = snapshot.lines()
+            .find(|line| line.starts_with("ref=") && line.contains("Single document"))
+            .and_then(|line| line.split_whitespace().next())
+            .expect("the snapshot must reference the file input")
+            .strip_prefix("ref=").unwrap().to_string();
+        let path = write_upload_fixture("notes.txt", b"hello upload");
+        let name = path.file_name().unwrap().to_str().unwrap().to_string();
+        let summary = tool_upload_file(
+            &json!({ "ref": reference, "files": [path.to_str().unwrap()] }),
+            &mut state,
+        )
+        .await
+        .expect("an opted-in upload must succeed");
+        assert!(summary.starts_with("Uploaded 1 file to "), "{summary}");
+        assert!(
+            summary.ends_with(&format!("{name} (text/plain, 12 bytes)")),
+            "{summary}"
+        );
+        let actual = state.page_mut().evaluate(
+            r#"(function(){
+                var input = document.getElementById('single');
+                return JSON.stringify({
+                    count: input.files.length,
+                    entry: [input.files[0].name, input.files[0].size, input.files[0].type],
+                    isFile: input.files[0] instanceof File,
+                    isFileList: input.files instanceof FileList,
+                    value: input.value,
+                    events: window.events,
+                    filesAtChange: window.filesAtChange
+                });
+            })()"#,
+        );
+        assert_eq!(
+            actual,
+            json!(format!(
+                r#"{{"count":1,"entry":["{name}",12,"text/plain"],"isFile":true,"isFileList":true,"value":"C:\\fakepath\\{name}","events":[["input",true],["change",true]],"filesAtChange":["{name}",12,"text/plain"]}}"#
+            )),
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn upload_file_attaches_multiple_files_when_the_input_allows_it() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        std::env::set_var("OBSCURA_ALLOW_FILE_ACCESS", "1");
+        let base = spawn_upload_form_server();
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate(&base).await.expect("fixture page");
+        let first = write_upload_fixture("multi-a.txt", b"first file");
+        let second = write_upload_fixture("brand.png", &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A]);
+        let first_name = first.file_name().unwrap().to_str().unwrap().to_string();
+        let second_name = second.file_name().unwrap().to_str().unwrap().to_string();
+        let summary = tool_upload_file(
+            &json!({ "selector": "#multi", "files": [first.to_str().unwrap(), second.to_str().unwrap()] }),
+            &mut state,
+        )
+        .await
+        .expect("a multiple input must accept several files");
+        assert!(summary.contains("Uploaded 2 files to '#multi'"), "{summary}");
+        assert!(
+            summary.contains(&format!("{first_name} (text/plain, 10 bytes)")),
+            "{summary}"
+        );
+        assert!(
+            summary.contains(&format!("{second_name} (image/png, 6 bytes)")),
+            "{summary}"
+        );
+        let actual = state.page_mut().evaluate(
+            r#"(function(){
+                var input = document.getElementById('multi');
+                return JSON.stringify({
+                    count: input.files.length,
+                    first: [input.files[0].name, input.files[0].size, input.files[0].type],
+                    second: [input.files[1].name, input.files[1].size, input.files[1].type]
+                });
+            })()"#,
+        );
+        assert_eq!(
+            actual,
+            json!(format!(
+                r#"{{"count":2,"first":["{first_name}",10,"text/plain"],"second":["{second_name}",6,"image/png"]}}"#
+            )),
+        );
+        let _ = std::fs::remove_file(first);
+        let _ = std::fs::remove_file(second);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn upload_file_rejects_invalid_targets_and_unreadable_paths() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        std::env::set_var("OBSCURA_ALLOW_FILE_ACCESS", "1");
+        let base = spawn_upload_form_server();
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate(&base).await.expect("fixture page");
+        let path = write_upload_fixture("errors.txt", b"x");
+
+        let error = tool_upload_file(&json!({ "selector": "#single" }), &mut state).await
+            .expect_err("a missing files parameter must be refused");
+        assert!(error.contains("Missing files parameter"), "{error}");
+        let error = tool_upload_file(&json!({ "selector": "#single", "files": [] }), &mut state).await
+            .expect_err("an empty files list must be refused");
+        assert!(error.contains("at least one path"), "{error}");
+        let error = tool_upload_file(
+            &json!({ "selector": "#q", "files": [path.to_str().unwrap()] }),
+            &mut state,
+        ).await
+        .expect_err("a text input must be refused");
+        assert!(error.contains("not an <input type=file>"), "{error}");
+        let error = tool_upload_file(
+            &json!({ "selector": "#single", "files": [path.to_str().unwrap(), path.to_str().unwrap()] }),
+            &mut state,
+        ).await
+        .expect_err("several files need the multiple attribute");
+        assert!(error.contains("multiple"), "{error}");
+        let error = tool_upload_file(
+            &json!({ "selector": "#nope", "files": [path.to_str().unwrap()] }),
+            &mut state,
+        ).await
+        .expect_err("a missing element must be refused");
+        assert!(error.contains("Element not found: #nope"), "{error}");
+        let missing = std::env::temp_dir()
+            .join(format!("obscura-mcp-upload-{}-absent", std::process::id()));
+        let error = tool_upload_file(
+            &json!({ "selector": "#single", "files": [missing.to_str().unwrap()] }),
+            &mut state,
+        ).await
+        .expect_err("an unreadable path must be refused");
+        assert!(error.contains("cannot read"), "{error}");
+        assert_eq!(
+            state.page_mut().evaluate("document.getElementById('single').files.length").as_f64(),
+            Some(0.0),
+            "failed uploads must leave the input untouched"
+        );
+        let _ = std::fs::remove_file(path);
     }
 }
