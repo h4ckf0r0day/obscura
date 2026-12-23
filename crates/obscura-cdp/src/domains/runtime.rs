@@ -441,7 +441,17 @@ pub async fn handle(
                     "(function() {{\
                         var obj = {retrieval};\
                         if (!obj || typeof obj !== 'object') return [];\
+                        var domList = function(o) {{\
+                            try {{\
+                                var tag = Object.prototype.toString.call(o);\
+                                return tag === '[object NodeList]' || tag === '[object DOMTokenList]' || tag === '[object HTMLCollection]' ? tag.slice(8, -1) : '';\
+                            }} catch (_) {{ return ''; }}\
+                        }};\
                         var keys = Object.keys(obj);\
+                        if (domList(obj)) {{\
+                            keys = [];\
+                            for (var i = 0; i < obj.length; i++) keys.push(String(i));\
+                        }}\
                         return keys.map(function(k) {{\
                             var v = obj[k];\
                             var t = typeof v;\
@@ -462,9 +472,11 @@ pub async fn handle(
                                 item.description = item.className + '(' + v.length + ')';\
                             }} else {{\
                                 item.className = (v.constructor && v.constructor.name) || 'Object';\
-                                if ((item.className === 'NodeList' || item.className === 'DOMTokenList') && typeof v.length === 'number') {{\
+                                var list = domList(v);\
+                                if ((list === 'NodeList' || list === 'DOMTokenList') && typeof v.length === 'number') {{\
                                     item.subtype = 'array';\
-                                    item.description = item.className + '(' + v.length + ')';\
+                                    item.className = list;\
+                                    item.description = list + '(' + v.length + ')';\
                                 }} else {{ item.description = item.className; }}\
                             }}\
                             return item;\
@@ -802,6 +814,48 @@ mod tests {
         let other_value = handle("evaluate", &json!({"expression":"globalThis"}), &mut ctx, &other).await.unwrap();
         assert_ne!(object_context(&main).0, object_context(&other_value).0);
         assert!(handle("callFunctionOn", &json!({"objectId":oid,"functionDeclaration":"function(){return 1}"}), &mut ctx, &other).await.is_err());
+    }
+
+    // go-rod reads a list's elements with getProperties after it sees the
+    // array subtype. Chrome lists the elements of a DOM list by index and
+    // nothing else: a DOMTokenList listed none, and a NodeList also listed
+    // its length as if it were an element.
+    #[tokio::test(flavor = "current_thread")]
+    async fn get_properties_lists_the_elements_of_dom_lists() {
+        let mut ctx = CdpContext::new();
+        let (_, session) = object_page(&mut ctx);
+        crate::domains::page::handle("navigate",
+            &json!({"url":"data:text/html,<p class='a b'>x</p><a href='/1'>1</a><a href='/2'>2</a>"}), &mut ctx, &session).await.unwrap();
+        for (expression, names, element_type) in [
+            ("document.querySelectorAll('a')", vec!["0", "1"], "object"),
+            ("document.querySelector('p').classList", vec!["0", "1"], "string"),
+            ("document.body.children", vec!["0", "1", "2"], "object"),
+            ("document.querySelectorAll('zz')", vec![], "object"),
+        ] {
+            let list = handle("evaluate", &json!({"expression":expression}), &mut ctx, &session).await.unwrap();
+            assert_eq!(list["result"]["subtype"], "array", "{expression}");
+            let props = handle("getProperties", &json!({"objectId":list["result"]["objectId"],"ownProperties":true}),
+                &mut ctx, &session).await.unwrap();
+            let props = props["result"].as_array().unwrap();
+            let found: Vec<_> = props.iter().map(|p| p["name"].as_str().unwrap()).collect();
+            assert_eq!(found, names, "{expression}");
+            assert!(props.iter().all(|p| p["value"]["type"] == element_type), "{expression}: {props:?}");
+        }
+        // An object that only looks like a list keeps its own properties, and
+        // one held in a property is described as the object it is.
+        let holder = handle("evaluate", &json!({"expression":
+            "({fake: {length: 2, constructor: {name: 'NodeList'}}, real: document.querySelector('p').classList})"}),
+            &mut ctx, &session).await.unwrap();
+        let props = handle("getProperties", &json!({"objectId":holder["result"]["objectId"],"ownProperties":true}),
+            &mut ctx, &session).await.unwrap();
+        let described: Vec<_> = props["result"].as_array().unwrap().iter().map(|p| (
+            p["name"].as_str().unwrap().to_string(), p["value"]["subtype"].as_str().unwrap_or("").to_string(),
+            p["value"]["description"].as_str().unwrap().to_string(),
+        )).collect();
+        assert_eq!(described, [
+            ("fake".to_string(), String::new(), "NodeList".to_string()),
+            ("real".to_string(), "array".to_string(), "DOMTokenList(2)".to_string()),
+        ]);
     }
 
     #[tokio::test(flavor = "current_thread")]

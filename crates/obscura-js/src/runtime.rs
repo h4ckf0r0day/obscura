@@ -5121,8 +5121,14 @@ impl ObscuraJsRuntime {
                 }}
                 else if (t === 'object') {{
                     cn = (v.constructor && v.constructor.name) || 'Object';
-                    if ((cn === 'NodeList' || cn === 'DOMTokenList') &&
+                    // A DOM list is recognised by its tag. A constructor that
+                    // is merely named NodeList, or an object that claims one,
+                    // is an ordinary object, as it is in Chrome.
+                    var tag = '';
+                    try {{ tag = Object.prototype.toString.call(v); }} catch (_) {{}}
+                    if ((tag === '[object NodeList]' || tag === '[object DOMTokenList]') &&
                         (v.length | 0) === v.length) {{
+                        cn = tag.slice(8, -1);
                         st = 'array'; desc = cn + '(' + v.length + ')';
                     }} else {{ desc = cn; }}
                 }}
@@ -23207,6 +23213,31 @@ mod tests {
         assert_eq!(result.subtype.as_deref(), Some("node"));
         assert_eq!(result.js_type, "object");
         assert!(result.object_id.is_some());
+    }
+
+    // A DOM list is recognised by its tag. An object that has a length and a
+    // constructor named like a list, or an instance of a page's own class of
+    // that name, is an ordinary object in Chrome and must be one here.
+    #[tokio::test(flavor = "current_thread")]
+    async fn evaluate_for_cdp_does_not_take_look_alikes_for_dom_lists() {
+        let mut rt = setup_runtime("<html><body class='a b'><a href='/f'>one</a></body></html>");
+        for expression in [
+            "({length: 2, constructor: {name: 'NodeList'}})",
+            "(() => { class NodeList { constructor() { this.length = 3; } } return new NodeList(); })()",
+            "(() => { class DOMTokenList { constructor() { this.length = 1; } } return new DOMTokenList(); })()",
+        ] {
+            let plain = rt.evaluate_for_cdp(expression, false, false).await.unwrap();
+            assert_eq!(plain.subtype, None, "{expression}");
+            assert!(!plain.description.contains('('), "{expression}: {}", plain.description);
+        }
+        for (expression, description) in [
+            ("document.querySelectorAll('a')", "NodeList(1)"),
+            ("document.body.classList", "DOMTokenList(2)"),
+        ] {
+            let list = rt.evaluate_for_cdp(expression, false, false).await.unwrap();
+            assert_eq!(list.subtype.as_deref(), Some("array"), "{expression}");
+            assert_eq!(list.description, description, "{expression}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
