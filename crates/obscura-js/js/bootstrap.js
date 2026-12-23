@@ -8756,19 +8756,22 @@ globalThis.navigator = {
   connection: new NetworkInformation(),
   pdfViewerEnabled: true,
   userAgentData: {
-    mobile: false,
+    get mobile() {
+      return this.platform === "Android" && /(?:^|\s)Mobile(?:\s|$)/.test(globalThis.__obscura_ua);
+    },
     get brands() { return _uaBrands(); },
     get platform() { return globalThis.__obscura_ua_platform || "Windows"; },
     getHighEntropyValues(hints) {
       var brands = _uaBrands();
+      var android = this.platform === "Android";
       return Promise.resolve({
-        architecture: "x86",
-        bitness: "64",
+        architecture: android ? "" : "x86",
+        bitness: android ? "" : "64",
         brands: brands,
         fullVersionList: brands.map(function(b) { return {brand: b.brand, version: b.version + ".0.0.0"}; }),
-        mobile: false,
+        mobile: this.mobile,
         model: "",
-        platform: globalThis.__obscura_ua_platform || "Windows",
+        platform: this.platform,
         platformVersion: globalThis.__obscura_ua_platform_version || "15.0.0",
         uaFullVersion: _chromeMajor() + ".0.0.0",
         wow64: false,

@@ -40,10 +40,9 @@ struct Args {
     #[arg(long, global = true)]
     stealth: bool,
 
-    /// The OS family the stealth identity claims: windows, macos, linux, or
-    /// host (the OS family this binary runs on). Defaults to windows, the
-    /// identity --stealth has always used. The identity is always x86_64.
-    /// Global. In builds without stealth transport support, it has no effect.
+    /// OS for --stealth. Choose windows (default), macos, linux, android
+    /// (phone), or host. This leaves viewport size and touch input unchanged.
+    /// Global. Requires a build with stealth transport support.
     #[arg(long, value_name = "PLATFORM", global = true)]
     platform: Option<String>,
 

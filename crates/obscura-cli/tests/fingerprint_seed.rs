@@ -185,6 +185,34 @@ async fn named_identity_reuses_platform_and_seed_in_fetch_and_scrape_workers() {
 }
 
 #[tokio::test]
+async fn saved_android_platform_reaches_scrape_workers_and_frames() {
+    let root = tempfile::tempdir().unwrap();
+    let add = identity_command(root.path(), &[
+        "identity", "add", "phone", "--platform", "android", "--stealth",
+    ]).await;
+    assert!(add.status.success(), "{}", String::from_utf8_lossy(&add.stderr));
+    let url = "data:text/html,<body></body>";
+    let expr = r#"(() => {
+        const frame = document.body.appendChild(document.createElement('iframe'));
+        return [window, frame.contentWindow].map(w =>
+            [w.navigator.userAgentData.platform, w.navigator.userAgentData.mobile]);
+    })()"#;
+    let result = output_json(identity_command(root.path(), &[
+        "--identity", "phone", "scrape", url, url, "--concurrency", "2", "--quiet", "--eval", expr,
+    ]).await);
+    let pages = result["results"].as_array().unwrap();
+    assert_eq!(pages.len(), 2);
+    let expected = if cfg!(feature = "stealth") {
+        serde_json::json!(["Android", true])
+    } else {
+        serde_json::json!(["Windows", false])
+    };
+    for page in pages {
+        assert_eq!(page["eval"], serde_json::json!([expected, expected]), "{page}");
+    }
+}
+
+#[tokio::test]
 async fn identity_proxy_errors_redact_credentials_and_explicit_proxy_wins() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();

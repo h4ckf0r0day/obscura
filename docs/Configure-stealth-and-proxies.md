@@ -78,6 +78,26 @@ obscura serve --user-agent "Mozilla/5.0 (...) ..."
 The default profile uses a Windows Chrome identity. `--user-agent` overrides
 the User-Agent; it does not change the host operating system or TLS profile.
 
+## Android and viewport size
+
+Use `--platform android` with `--stealth` to test pages that choose a phone
+layout from the User-Agent or client hints. The profile reports Android 15
+through `platformVersion`. The reduced Chrome User-Agent uses `Android 10; K`.
+
+```bash
+obscura --stealth --platform android fetch https://example.com \
+  --eval 'navigator.userAgentData.toJSON()'
+```
+
+The profile leaves viewport size, device scale and touch input unchanged.
+For a 390 × 844 screenshot, set the viewport separately. The page sees these
+dimensions during navigation.
+
+```bash
+OBSCURA_SHOT_W=390 OBSCURA_SHOT_H=844 obscura --stealth --platform android \
+  fetch https://example.com --screenshot phone.png
+```
+
 ## Browser profile, timezone, and geolocation
 
 The built-in browser profiles set `navigator.platform`,
