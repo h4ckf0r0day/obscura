@@ -646,10 +646,12 @@ pub async fn handle(
         }
         "getBoxModel" => {
             let page = ctx.get_session_page_mut(session_id).ok_or("No page")?;
-            let node_id = match resolve_node_id(page, params) {
-                Ok(nid) => nid,
-                Err(_) => return Ok(json!(null)),
-            };
+            // A node that cannot be resolved, or whose box cannot be measured,
+            // is a protocol error in Chrome ("Could not compute box model.").
+            // A silent placeholder quad instead sends clients clicking at a
+            // phantom 100x20 box at the viewport origin (#807).
+            let node_id = resolve_node_id(page, params)
+                .map_err(|_| "Could not compute box model.".to_string())?;
             let code = format!(
                 "(function() {{\
                     var el = globalThis._wrap && globalThis._wrap({0});\
@@ -667,10 +669,10 @@ pub async fn handle(
                     let q: Vec<Value> = nums[..8].iter().map(|n| coord_value(*n)).collect();
                     (q, nums[8], nums[9])
                 } else {
-                    (vec![json!(8),json!(8),json!(108),json!(8),json!(108),json!(28),json!(8),json!(28)], 100.0, 20.0)
+                    return Err("Could not compute box model.".to_string());
                 }
             } else {
-                (vec![json!(8),json!(8),json!(108),json!(8),json!(108),json!(28),json!(8),json!(28)], 100.0, 20.0)
+                return Err("Could not compute box model.".to_string());
             };
             Ok(json!({
                 "model": {
@@ -684,10 +686,11 @@ pub async fn handle(
         }
         "getContentQuads" => {
             let page = ctx.get_session_page_mut(session_id).ok_or("No page")?;
-            let node_id = match resolve_node_id(page, params) {
-                Ok(nid) => nid,
-                Err(_) => return Ok(json!(null)),
-            };
+            // Chrome raises "Could not compute content quads." when the node
+            // cannot be resolved or measured; a placeholder quad would send
+            // clients clicking at a fake box (#807).
+            let node_id = resolve_node_id(page, params)
+                .map_err(|_| "Could not compute content quads.".to_string())?;
             let code = format!(
                 "(function() {{\
                     var el = globalThis._wrap && globalThis._wrap({0});\
@@ -700,10 +703,13 @@ pub async fn handle(
             let val = page.evaluate(&code);
             let quad = if let Some(arr) = val.as_array() {
                 let nums: Vec<f64> = arr.iter().filter_map(|v| v.as_f64()).collect();
-                if nums.len() == 8 { nums.iter().map(|n| coord_value(*n)).collect::<Vec<_>>() }
-                else { vec![json!(8),json!(8),json!(108),json!(8),json!(108),json!(28),json!(8),json!(28)] }
+                if nums.len() == 8 {
+                    nums.iter().map(|n| coord_value(*n)).collect::<Vec<_>>()
+                } else {
+                    return Err("Could not compute content quads.".to_string());
+                }
             } else {
-                vec![json!(8),json!(8),json!(108),json!(8),json!(108),json!(28),json!(8),json!(28)]
+                return Err("Could not compute content quads.".to_string());
             };
             Ok(json!({ "quads": [quad] }))
         }
@@ -966,6 +972,80 @@ mod tests {
         assert!(
             res.is_err(),
             "resolveNode must error on an unresolvable objectId, got: {res:?}"
+        );
+    }
+
+    // #807: getBoxModel/getContentQuads used to answer an unresolvable or
+    // unmeasurable node with a hardcoded 100x20 placeholder quad at (8,8)
+    // (or a null result), instead of the protocol error Chrome raises. A
+    // silent fake quad sends clients clicking at a phantom box and defeats
+    // element-stability polling; a measured element must still report its
+    // real layout box.
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(feature = "render")]
+    async fn box_model_reports_protocol_errors_and_real_geometry() {
+        let mut ctx = CdpContext::new();
+        let page_id = ctx.create_page();
+        let session = Some(format!("{page_id}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), page_id.clone());
+
+        crate::domains::page::handle(
+            "navigate",
+            &json!({ "url": "data:text/html,<div id=d style='position:absolute;left:50px;top:40px;width:120px;height:30px'></div>", "waitUntil": "load" }),
+            &mut ctx,
+            &session,
+        )
+        .await
+        .expect("navigate should succeed");
+
+        let qs = handle("querySelector", &json!({ "selector": "#d" }), &mut ctx, &session)
+            .await
+            .expect("querySelector should succeed");
+        let nid = qs["nodeId"].as_u64().expect("div nodeId");
+
+        // A real element reports its own box, never the placeholder quad.
+        let model = handle("getBoxModel", &json!({ "nodeId": nid }), &mut ctx, &session)
+            .await
+            .expect("getBoxModel on a laid-out element must succeed");
+        let content = model["model"]["content"].as_array().expect("content quad");
+        assert_eq!(content.len(), 8, "the content quad has four points: {content:?}");
+        assert_eq!(content[0].as_f64(), Some(50.0), "quad left must be the element's left edge");
+        assert_eq!(content[1].as_f64(), Some(40.0), "quad top must be the element's top edge");
+        assert_eq!(model["model"]["width"].as_f64(), Some(120.0), "model width");
+        assert_eq!(model["model"]["height"].as_f64(), Some(30.0), "model height");
+
+        let quads = handle("getContentQuads", &json!({ "nodeId": nid }), &mut ctx, &session)
+            .await
+            .expect("getContentQuads on a laid-out element must succeed");
+        let quad = quads["quads"][0].as_array().expect("content quad");
+        assert_eq!(quad[0].as_f64(), Some(50.0), "quad left");
+        assert_eq!(quad[3].as_f64(), Some(40.0), "quad top");
+
+        // An unresolvable node is a protocol error, not a fake quad and not null.
+        let err = handle(
+            "getBoxModel",
+            &json!({ "objectId": "no-such-object" }),
+            &mut ctx,
+            &session,
+        )
+        .await
+        .expect_err("getBoxModel must error on an unresolvable node");
+        assert!(
+            err.contains("Could not compute box model"),
+            "error must match Chrome's message, got: {err}"
+        );
+
+        let err = handle(
+            "getContentQuads",
+            &json!({ "objectId": "no-such-object" }),
+            &mut ctx,
+            &session,
+        )
+        .await
+        .expect_err("getContentQuads must error on an unresolvable node");
+        assert!(
+            err.contains("Could not compute content quads"),
+            "error must match Chrome's message, got: {err}"
         );
     }
 
