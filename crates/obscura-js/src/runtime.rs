@@ -21133,7 +21133,11 @@ mod tests {
             "#,
         )
         .unwrap();
-        rt.run_event_loop_bounded(100).await.unwrap();
+        // A build that compiles a second TLS backend into the process (the
+            // legacy-tls feature) pays a one-time system trust-store init on
+            // the first fetch path, which raced this phase's old 100ms
+            // budget. 500ms still bounds the localhost fixture tightly.
+            rt.run_event_loop_bounded(500).await.unwrap();
         assert_eq!(
             rt.evaluate("[image.complete, image.naturalWidth, __profileEvents]")
                 .unwrap(),

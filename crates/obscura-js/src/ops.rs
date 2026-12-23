@@ -4376,6 +4376,12 @@ fn build_request_client(proxy_url: Option<&str>) -> Result<reqwest::Client, Stri
     // into an XHR `error`/`loadend`. 30s matches the other clients in the
     // workspace; OBSCURA_FETCH_TIMEOUT_MS overrides it for tighter cloud limits.
     let mut builder = reqwest::Client::builder()
+        // The JS fetch/XHR transport stays rustls even when another crate
+        // compiles the native-tls backend into reqwest: with both backends
+        // present reqwest would default this client to OpenSSL, which loads
+        // the system root store on first use and shifts first-request
+        // latency past callers' event-loop bounds.
+        .use_rustls_tls()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(fetch_timeout())
         // SSRF guard: also reject hostnames that resolve to a private/loopback IP.

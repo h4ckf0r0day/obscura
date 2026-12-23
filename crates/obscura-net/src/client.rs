@@ -951,6 +951,12 @@ async fn read_reqwest_body_into(
 
 pub struct ObscuraHttpClient {
     client: tokio::sync::OnceCell<Client>,
+    /// Second transport for servers that only speak legacy TLS 1.2 with CBC
+    /// cipher suites, which rustls cannot negotiate (issue #769). Built
+    /// lazily on the first failed bodyless GET/HEAD, only with the
+    /// `legacy-tls` feature.
+    #[cfg(feature = "legacy-tls")]
+    legacy_client: tokio::sync::OnceCell<Client>,
     proxy_url: Option<String>,
     pub cookie_jar: Arc<CookieJar>,
     pub user_agent: RwLock<String>,
@@ -1243,6 +1249,8 @@ impl ObscuraHttpClient {
     ) -> Self {
         ObscuraHttpClient {
             client: tokio::sync::OnceCell::new(),
+            #[cfg(feature = "legacy-tls")]
+            legacy_client: tokio::sync::OnceCell::new(),
             proxy_url: proxy_url.map(|s| s.to_string()),
             cookie_jar,
             user_agent: RwLock::new(
@@ -1272,6 +1280,11 @@ impl ObscuraHttpClient {
         self.client.get_or_try_init(|| async {
             let proxy = self.proxy_url.as_deref().map(reqwest_proxy).transpose()?;
             let mut builder = Client::builder()
+                // The primary transport stays rustls even when the legacy-tls
+                // feature compiles the native-tls backend in: with both
+                // backends present reqwest would pick OpenSSL by default and
+                // change certificate-trust behaviour for every request.
+                .use_rustls_tls()
                 .redirect(Policy::none())
                 .timeout(self.timeout)
                 .danger_accept_invalid_certs(false)
@@ -1297,6 +1310,101 @@ impl ObscuraHttpClient {
                 .build()
                 .map_err(|err| ObscuraNetError::Network(format!("failed to build HTTP client: {err}")))
         }).await
+    }
+
+    /// The legacy-TLS transport (native-tls) for servers that only accept
+    /// TLS 1.2 with CBC cipher suites, which rustls has no support for
+    /// (issue #769). Mirrors the primary client: no redirects, the same
+    /// timeout, the same SSRF resolver, the same root certificates, and the
+    /// same proxy posture. A SOCKS proxy disables the fallback entirely:
+    /// the second stack cannot speak SOCKS, and silently bypassing the
+    /// proxy would be worse than failing the handshake.
+    #[cfg(feature = "legacy-tls")]
+    async fn get_legacy_client(&self) -> Result<&Client, ObscuraNetError> {
+        self.legacy_client.get_or_try_init(|| async {
+            let proxy = match self.proxy_url.as_deref() {
+                Some(url) if url.starts_with("socks") => {
+                    return Err(ObscuraNetError::Network(
+                        "legacy TLS transport is disabled behind a SOCKS proxy".to_string(),
+                    ));
+                }
+                Some(url) => Some(reqwest_proxy(url)?),
+                None => None,
+            };
+            let mut builder = Client::builder()
+                .use_native_tls()
+                .redirect(Policy::none())
+                .timeout(self.timeout)
+                .danger_accept_invalid_certs(false)
+                .http1_allow_obsolete_multiline_headers_in_responses(true)
+                .dns_resolver(Arc::new(SsrfGuardResolver::new(self.allow_private_network)));
+            if std::env::var_os("SSL_CERT_FILE").is_some()
+                || std::env::var_os("SSL_CERT_DIR").is_some()
+            {
+                for certificate in configured_root_certificates() {
+                    builder = builder.add_root_certificate(certificate.clone());
+                }
+            }
+            if let Some(proxy) = proxy {
+                builder = builder.proxy(proxy);
+            }
+            builder
+                .build()
+                .map_err(|err| ObscuraNetError::Network(format!("failed to build legacy HTTP client: {err}")))
+        }).await
+    }
+
+    /// One retry through the legacy-TLS transport after the primary transport
+    /// failed to send a document navigation (issue #769): rustls cannot
+    /// handshake servers that only accept TLS 1.2 with CBC cipher suites, so
+    /// a bodyless GET/HEAD navigation over https gets a single retry through
+    /// native-tls. Only the navigation itself qualifies: subresource fetches
+    /// are never retried, because engine invariants such as the script
+    /// prefetch and the image lifecycle cache rely on transport failures
+    /// being final. The URL is re-validated first: the SSRF gate's rejections
+    /// and transport failures travel as the same error variant, and a
+    /// fallback that skipped re-validation would reopen every private-address
+    /// denial the primary path enforces. Returns the response, or `None` when
+    /// the retry does not apply or also fails.
+    #[cfg(feature = "legacy-tls")]
+    async fn retry_once_via_legacy_tls(
+        &self,
+        method: Method,
+        url: &Url,
+        headers: &HeaderMap,
+    ) -> Option<reqwest::Response> {
+        if !matches!(method, Method::GET | Method::HEAD) {
+            return None;
+        }
+        if url.scheme() != "https" {
+            return None;
+        }
+        if let Err(error) = validate_url(url, self.allow_private_network) {
+            tracing::warn!("legacy TLS retry blocked for {url}: {error}");
+            return None;
+        }
+        let legacy = match self.get_legacy_client().await {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::warn!("legacy TLS transport unavailable: {error}");
+                return None;
+            }
+        };
+        tracing::warn!(
+            "primary transport failed for {url}; retrying once via legacy TLS transport"
+        );
+        match legacy
+            .request(method, url.as_str())
+            .headers(headers.clone())
+            .send()
+            .await
+        {
+            Ok(response) => Some(response),
+            Err(error) => {
+                tracing::warn!("legacy TLS retry failed for {url}: {error}");
+                None
+            }
+        }
     }
 
     /// Clone the request client owned by this browser context.
@@ -1814,6 +1922,8 @@ impl ObscuraHttpClient {
 
             drop(extra_headers);
             let default_form_type = method == Method::POST && !headers.contains_key(reqwest::header::CONTENT_TYPE);
+            #[cfg(feature = "legacy-tls")]
+            let retry_headers = headers.clone();
             let mut req_builder = self.get_client().await?.request(method.clone(), current_url.as_str())
                 .headers(headers);
 
@@ -1828,9 +1938,28 @@ impl ObscuraHttpClient {
             }
 
             let in_flight = InFlightGuard::new(&self.in_flight);
-            let resp = req_builder.send().await.map_err(|e| {
-                request_error(&current_url, &e)
-            })?;
+            let resp = match req_builder.send().await {
+                Ok(resp) => resp,
+                Err(error) => {
+                    #[cfg(feature = "legacy-tls")]
+                    if body.is_none() && request.resource_type == ResourceType::Document {
+                        if let Some(response) = self
+                            .retry_once_via_legacy_tls(method.clone(), &current_url, &retry_headers)
+                            .await
+                        {
+                            response
+                        } else {
+                            return Err(request_error(&current_url, &error));
+                        }
+                    } else {
+                        return Err(request_error(&current_url, &error));
+                    }
+                    #[cfg(not(feature = "legacy-tls"))]
+                    {
+                        return Err(request_error(&current_url, &error));
+                    }
+                }
+            };
 
             let status = resp.status();
             validate_reqwest_cors_response(
