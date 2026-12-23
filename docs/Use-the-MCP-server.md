@@ -170,14 +170,23 @@ CDP `Page.startScreencast` for activity-driven screencasting.
 
 The browser tools act on pages the agent already has a URL for. To let it find
 pages first, set `OBSCURA_WEB_SEARCH=keenable` in the server's environment.
-This adds a `web_search` tool (`query`, optional `limit`, default 5, max 50)
-that returns one JSON object per line with `title`, `url`, and `snippet`.
+This adds a `web_search` tool (`query`, optional `limit`, default 5, max 50,
+optional `objective`) that returns one JSON object per line with `title`,
+`url`, and `snippet`.
 Responses larger than 1 MiB after decompression return a tool error.
 
 The tool is not listed unless the variable is set. Each call sends the query
 to the Keenable search API (`api.keenable.ai`) through the configured proxy.
 No account is needed. The public endpoint is rate limited per IP; set
 `KEENABLE_API_KEY` to raise the limit.
+
+An optional `objective` argument (two or three sentences about what a useful
+result would state) is forwarded to rank matches, and each search carries an
+`x-keenable-session-id` header that groups one server session's searches.
+Send only public task context in `objective`: no personal or confidential
+details, and never the conversation itself. Set
+`OBSCURA_WEB_SEARCH_CONTEXT=off` to send neither; `objective` then disappears
+from the tool schema.
 
 ```json
 {
