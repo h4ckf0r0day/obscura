@@ -5554,6 +5554,33 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
     )
 }
 
+/// Estimate the content width inherited by descendants resolving contextual
+/// lengths before layout. Apply resolved width constraints in the declared box
+/// sizing coordinate space before exposing that width as a percentage basis.
+fn estimated_content_width(style: &crate::LayoutStyle, containing_width: f32) -> f32 {
+    let resolve = |dimension| match dimension {
+        crate::Dimension::Px(width) => Some(width),
+        crate::Dimension::Percent(percent) => Some(percent * containing_width),
+        _ => None,
+    };
+    let edges = style.padding.left + style.padding.right + style.border.left + style.border.right;
+    let content_box = style.box_sizing == crate::BoxSizing::ContentBox;
+    let mut width = resolve(style.width).unwrap_or_else(|| {
+        let available = containing_width - style.margin.left - style.margin.right;
+        if content_box { available - edges } else { available }
+    });
+    if let Some(max_width) = resolve(style.max_width) {
+        width = width.min(max_width);
+    }
+    if let Some(min_width) = resolve(style.min_width) {
+        width = width.max(min_width);
+    }
+    if !content_box {
+        width -= edges;
+    }
+    width.max(0.0)
+}
+
 fn layout_dom_once(
     tree: &DomTree,
     viewport: (f32, f32),
@@ -6012,26 +6039,7 @@ fn layout_dom_once(
                         definite_height_nodes.insert(id);
                     }
                     let cb_w = inh.cb_width;
-                    let used_w = match style.width {
-                        crate::Dimension::Px(width) => width,
-                        crate::Dimension::Percent(percent) => percent * cb_w,
-                        _ => (cb_w - style.margin.left - style.margin.right).max(0.0),
-                    };
-                    let definite_content_box = matches!(
-                        style.width,
-                        crate::Dimension::Px(_) | crate::Dimension::Percent(_)
-                    ) && style.box_sizing
-                        == crate::BoxSizing::ContentBox;
-                    child_cb_width = if definite_content_box {
-                        used_w.max(0.0)
-                    } else {
-                        (used_w
-                            - style.padding.left
-                            - style.padding.right
-                            - style.border.left
-                            - style.border.right)
-                            .max(0.0)
-                    };
+                    child_cb_width = estimated_content_width(style, cb_w);
                 }
                 inh.cb_width = child_cb_width;
                 inh.cb_height = child_cb_height;
@@ -6823,25 +6831,7 @@ fn layout_dom_once(
                 // its own content-box width. A definite content-box width is
                 // already that value; a border-box or auto width includes
                 // padding and border, which must be removed.
-                let used_w = match style.width {
-                    crate::Dimension::Px(w) => w,
-                    crate::Dimension::Percent(p) => p * cb_w,
-                    _ => (cb_w - style.margin.left - style.margin.right).max(0.0),
-                };
-                let definite_content_box = matches!(
-                    style.width,
-                    crate::Dimension::Px(_) | crate::Dimension::Percent(_)
-                ) && style.box_sizing == crate::BoxSizing::ContentBox;
-                child_cb_width = if definite_content_box {
-                    used_w.max(0.0)
-                } else {
-                    (used_w
-                        - style.padding.left
-                        - style.padding.right
-                        - style.border.left
-                        - style.border.right)
-                        .max(0.0)
-                };
+                child_cb_width = estimated_content_width(style, cb_w);
                 if child_cb_height_definite {
                     let used_height = match style.height {
                         crate::Dimension::Px(height) => height,
