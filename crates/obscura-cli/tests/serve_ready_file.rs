@@ -24,6 +24,10 @@ struct Server {
 
 impl Server {
     fn spawn() -> Self {
+        Self::spawn_with_args(&[])
+    }
+
+    fn spawn_with_args(args: &[&str]) -> Self {
         let dir = temp_dir();
         std::fs::create_dir(&dir).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_obscura"))
@@ -37,8 +41,9 @@ impl Server {
                 "1",
                 "--max-connections",
                 "1",
-                "--ready-file",
             ])
+            .args(args)
+            .arg("--ready-file")
             .arg(dir.join("ready.json"))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -151,4 +156,134 @@ fn ready_file_rejects_multiple_workers() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--ready-file"));
+}
+
+#[tokio::test]
+async fn cached_scripts_execute_on_new_pages_and_after_restart() {
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let scripts = Arc::new(AtomicUsize::new(0));
+    let calls = scripts.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = String::new();
+            let mut reader = tokio::io::BufReader::new(&mut stream);
+            while !request.ends_with("\r\n\r\n")
+                && reader.read_line(&mut request).await.unwrap() > 0
+            {}
+            if request.is_empty() {
+                continue;
+            }
+            let (headers, body) = if request.starts_with("GET /app.js?v=1 ") {
+                calls.fetch_add(1, Ordering::SeqCst);
+                (
+                    "Content-Type: text/javascript\r\nCache-Control: public, max-age=60",
+                    "document.title = 'executed';",
+                )
+            } else {
+                ("Content-Type: text/html\r\nCache-Control: no-store\r\nSet-Cookie: id=1; Path=/",
+                 "<title>initial</title><script src='/app.js?v=1'></script>")
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\n{headers}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+
+    let profile = tempfile::tempdir().unwrap();
+    for restart in [false, true] {
+        let mut server = Server::spawn_with_args(&[
+            "--allow-private-network",
+            "--cache-scripts",
+            "--storage-dir",
+            profile.path().to_str().unwrap(),
+        ]);
+        let port = server.wait_ready().port;
+        let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}{WS_PATH}"))
+            .await
+            .unwrap();
+        let mut id = 0u64;
+        let mut call = async |session: &Value, method: &str, params: Value| {
+            id += 1;
+            let request = json!({"method":method, "params":params, "id":id, "sessionId":session});
+            ws.send(Message::Text(request.to_string().into()))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let Message::Text(text) = ws.next().await.unwrap().unwrap() else {
+                        continue;
+                    };
+                    let reply: Value = serde_json::from_str(&text).unwrap();
+                    if reply["id"] == id {
+                        assert!(reply.get("error").is_none(), "{reply}");
+                        break reply["result"].clone();
+                    }
+                }
+            })
+            .await
+            .expect(method)
+        };
+        let target = call(
+            &Value::Null,
+            "Target.createTarget",
+            json!({"url":"about:blank"}),
+        )
+        .await;
+        let attached = call(
+            &Value::Null,
+            "Target.attachToTarget",
+            json!({"targetId":target["targetId"], "flatten":true}),
+        )
+        .await;
+        let session = &attached["sessionId"];
+        for path in ["one", "two"] {
+            call(
+                session,
+                "Page.navigate",
+                json!({"url":format!("{origin}/{path}")}),
+            )
+            .await;
+            let value = call(
+                session,
+                "Runtime.evaluate",
+                json!({"expression":"document.title", "returnByValue":true}),
+            )
+            .await;
+            assert_eq!(value["result"]["value"], "executed");
+            assert_eq!(scripts.load(Ordering::SeqCst), 1);
+        }
+        if restart {
+            call(
+                session,
+                "Network.setCacheDisabled",
+                json!({"cacheDisabled":true}),
+            )
+            .await;
+            call(
+                session,
+                "Page.navigate",
+                json!({"url":format!("{origin}/bypass")}),
+            )
+            .await;
+            assert_eq!(scripts.load(Ordering::SeqCst), 2);
+        }
+        ws.close(None).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !profile.path().join("classic-scripts-v1.json").exists() {
+            assert!(Instant::now() < deadline, "missing profile snapshot");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 }
