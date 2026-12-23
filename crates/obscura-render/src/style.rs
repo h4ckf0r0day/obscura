@@ -39,7 +39,7 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
         "span" | "a" | "b" | "i" | "strong" | "em" | "font" | "code" | "small" | "sub" | "sup"
         | "mark" | "abbr" | "cite" | "var" | "dfn" | "kbd" | "samp" | "q" | "time" | "s" | "u"
         | "del" | "ins" | "tt" | "big" | "bdi" | "bdo" | "br" | "wbr" | "data" | "output"
-        | "label" | "ruby" | "rt" | "rp" | "picture" => Display::Inline,
+        | "label" | "ruby" | "rt" | "rp" | "picture" | "strike" => Display::Inline,
         "tr" => Display::Flex,
         _ => Display::Block,
     };
@@ -88,8 +88,10 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
         // which otherwise paints an empty box the size of the image).
         style.display = crate::Display::None;
     } else if tag == "pre" {
-        // HTML's UA sheet preserves source whitespace in preformatted blocks.
+        // HTML's UA sheet preserves source whitespace in preformatted blocks
+        // and renders them in the monospace default family.
         style.white_space = Some(crate::WhiteSpace::Pre);
+        style.font_family = Some("monospace".to_string());
     } else if tag == "body" {
         style.margin = Edges {
             top: 8.0,
@@ -156,6 +158,37 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
     } else if tag == "a" {
         style.color = Some([0, 0, 238, 255]); // blue
         style.underline = Some(true); // UA default: links are underlined
+    } else if tag == "u" || tag == "ins" {
+        // HTML's UA sheet underlines these; author CSS still overrides.
+        style.underline = Some(true);
+    } else if tag == "s" || tag == "del" || tag == "strike" {
+        // HTML's UA sheet strikes no-longer-accurate or deleted text.
+        style.line_through = Some(true);
+    } else if tag == "small" || tag == "sub" || tag == "sup" {
+        // HTML's UA sheet sizes these one step below the parent. The
+        // vertical offset of sub/sup is vertical-align work and stays out
+        // of the font-size default.
+        style.font_size = None;
+        style.font_size_raw = None;
+        style.font_size_expression = Some("smaller".to_string());
+    } else if tag == "big" {
+        // HTML's UA sheet sizes big one step above the parent.
+        style.font_size = None;
+        style.font_size_raw = None;
+        style.font_size_expression = Some("larger".to_string());
+    } else if matches!(tag, "code" | "kbd" | "samp" | "tt") {
+        // HTML's UA sheet renders these in the monospace default family.
+        style.font_family = Some("monospace".to_string());
+    } else if tag == "mark" {
+        // Chrome's UA sheet: mark { background: yellow; color: black }.
+        style.background_color = Some([255, 255, 0, 255]);
+        style.color = Some([0, 0, 0, 255]);
+    } else if tag == "blockquote" {
+        // Chrome's UA sheet: blockquote { margin: 1em 40px }.
+        style.margin_relative[0] = Some(crate::Dimension::Em(1.0));
+        style.margin_relative[2] = Some(crate::Dimension::Em(1.0));
+        style.margin.left = 40.0;
+        style.margin.right = 40.0;
     } else if tag == "iframe" {
         // HTML's UA sheet gives frames a two-pixel inset border. The paint
         // and geometry models share the same four-side used state.
@@ -7152,6 +7185,45 @@ fn font_size_keyword(v: &str) -> Option<f32> {
     })
 }
 
+/// Relative keyword font-sizes step the engine's absolute keyword ladder
+/// from the parent's computed size; browsers scale 1.2x past the ends.
+fn relative_font_size(parent_fs: f32, larger: bool) -> f32 {
+    const LADDER: [f32; 8] = [9.0, 10.0, 13.0, 16.0, 18.0, 24.0, 32.0, 48.0];
+    if larger {
+        for &step in LADDER.iter() {
+            if step > parent_fs + f32::EPSILON {
+                return step;
+            }
+        }
+        parent_fs * 1.2
+    } else {
+        for &step in LADDER.iter().rev() {
+            if step < parent_fs - f32::EPSILON {
+                return step;
+            }
+        }
+        parent_fs * 0.833
+    }
+}
+
+/// Resolve a deferred font-size value where the parent's computed size is
+/// known: the relative keywords step the keyword ladder, and everything else
+/// flows through the contextual length machinery unchanged.
+pub(crate) fn resolve_font_size_expression(
+    value: &str,
+    parent_fs: f32,
+    rem_px: f32,
+    vw: f32,
+    vh: f32,
+) -> Option<f32> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "smaller" => return Some(relative_font_size(parent_fs, false)),
+        "larger" => return Some(relative_font_size(parent_fs, true)),
+        _ => {}
+    }
+    resolve_contextual_length(value, parent_fs, rem_px, vw, vh, parent_fs)
+}
+
 fn apply_font_size(style: &mut LayoutStyle, value: &str) {
     let value = value.trim();
     match value.to_ascii_lowercase().as_str() {
@@ -7172,6 +7244,14 @@ fn apply_font_size(style: &mut LayoutStyle, value: &str) {
         // the already-applied lower-origin value instead of treating revert
         // as inherit or initial.
         "revert" | "revert-layer" => return,
+        "smaller" | "larger" => {
+            // Relative keywords resolve against the parent's computed size
+            // at layout time, so they defer like other contextual values.
+            style.font_size = None;
+            style.font_size_raw = None;
+            style.font_size_expression = Some(value.to_ascii_lowercase());
+            return;
+        }
         _ => {}
     }
     if value.contains('(') {
@@ -9573,6 +9653,64 @@ mod tests {
         assert_eq!(reset.line_height, Some(crate::LineHeight::Normal));
         assert_eq!(reset.font_weight.as_deref(), Some("400"));
         assert_eq!(reset.font_style_italic, Some(false));
+    }
+
+    #[test]
+    fn ua_sheet_gives_inline_typography_tags_their_html_defaults() {
+        let strike = compute_style("strike", None);
+        assert!(matches!(strike.display, crate::Display::Inline));
+        assert_eq!(strike.line_through, Some(true));
+
+        assert_eq!(compute_style("u", None).underline, Some(true));
+        assert_eq!(compute_style("ins", None).underline, Some(true));
+        assert_eq!(compute_style("s", None).line_through, Some(true));
+        assert_eq!(compute_style("del", None).line_through, Some(true));
+
+        for tag in ["code", "kbd", "samp", "tt", "pre"] {
+            assert_eq!(
+                compute_style(tag, None).font_family.as_deref(),
+                Some("monospace"),
+                "{tag}"
+            );
+        }
+
+        let mark = compute_style("mark", None);
+        assert_eq!(mark.background_color, Some([255, 255, 0, 255]));
+        assert_eq!(mark.color, Some([0, 0, 0, 255]));
+
+        for tag in ["small", "sub", "sup"] {
+            let s = compute_style(tag, None);
+            assert_eq!(s.font_size, None, "{tag}");
+            assert_eq!(s.font_size_expression.as_deref(), Some("smaller"), "{tag}");
+        }
+        let big = compute_style("big", None);
+        assert_eq!(big.font_size, None);
+        assert_eq!(big.font_size_expression.as_deref(), Some("larger"));
+
+        let quote = compute_style("blockquote", None);
+        assert_eq!(quote.margin_relative[0], Some(crate::Dimension::Em(1.0)));
+        assert_eq!(quote.margin_relative[2], Some(crate::Dimension::Em(1.0)));
+        assert_eq!(quote.margin.left, 40.0);
+        assert_eq!(quote.margin.right, 40.0);
+    }
+
+    #[test]
+    fn smaller_and_larger_font_sizes_defer_to_layout_resolution() {
+        let s = compute_style("span", Some("font-size:smaller"));
+        assert_eq!(s.font_size, None);
+        assert_eq!(s.font_size_expression.as_deref(), Some("smaller"));
+        let l = compute_style("span", Some("font-size: LARGER"));
+        assert_eq!(l.font_size_expression.as_deref(), Some("larger"));
+
+        assert_eq!(relative_font_size(16.0, false), 13.0);
+        assert_eq!(relative_font_size(13.0, false), 10.0);
+        assert_eq!(relative_font_size(10.0, false), 9.0);
+        assert_eq!(relative_font_size(16.0, true), 18.0);
+        assert_eq!(relative_font_size(18.0, true), 24.0);
+        assert_eq!(relative_font_size(20.0, false), 18.0);
+        assert_eq!(relative_font_size(20.0, true), 24.0);
+        assert!((relative_font_size(50.0, true) - 60.0).abs() < 0.001);
+        assert!((relative_font_size(8.0, false) - 6.664).abs() < 0.001);
     }
 
     #[test]

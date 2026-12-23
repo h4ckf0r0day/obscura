@@ -5799,7 +5799,7 @@ fn layout_dom_once(
             ) {
                 (Some(px), _, _) => px,
                 (None, _, Some(expression)) => {
-                    crate::style::resolve_contextual_length(expression, 16.0, 16.0, vw, vh, 16.0)
+                    crate::style::resolve_font_size_expression(expression, 16.0, 16.0, vw, vh)
                         .unwrap_or(16.0)
                 }
                 (None, Some(d), _) => match d.resolve(16.0, 16.0, vw, vh) {
@@ -6117,8 +6117,8 @@ fn layout_dom_once(
                 // ROOT (rem) font-size before inheriting it downward.
                 let parent_fs = inh.font_size.unwrap_or(16.0);
                 if let Some(expression) = style.font_size_expression.as_deref() {
-                    style.font_size = crate::style::resolve_contextual_length(
-                        expression, parent_fs, root_fs, vw, vh, parent_fs,
+                    style.font_size = crate::style::resolve_font_size_expression(
+                        expression, parent_fs, root_fs, vw, vh,
                     );
                 } else if let Some(raw) = style.font_size_raw {
                     let resolved = match raw {
@@ -6627,13 +6627,8 @@ fn layout_dom_once(
                     }
                     crate::style::recompute_overflow(pseudo);
                     if let Some(expression) = pseudo.font_size_expression.as_deref() {
-                        pseudo.font_size = crate::style::resolve_contextual_length(
-                            expression,
-                            host_font_size,
-                            root_fs,
-                            vw,
-                            vh,
-                            host_font_size,
+                        pseudo.font_size = crate::style::resolve_font_size_expression(
+                            expression, host_font_size, root_fs, vw, vh,
                         );
                     } else if let Some(raw) = pseudo.font_size_raw {
                         pseudo.font_size = Some(match raw {
@@ -21402,6 +21397,41 @@ mod tests {
         for (index, (keyword, expected)) in cases.iter().enumerate() {
             let node = tree.get_element_by_id(&format!("k{index}")).unwrap();
             assert_eq!(laid.styles[&node].font_size, Some(*expected), "{keyword}");
+        }
+    }
+
+    #[test]
+    fn smaller_and_larger_font_sizes_resolve_against_the_parent() {
+        // Relative keywords and the small/big UA defaults step the absolute
+        // keyword ladder from the parent's computed size.
+        let mut html = String::from(
+            "<!doctype html><style>.p16{font-size:16px}.p20{font-size:20px}</style>",
+        );
+        html.push_str("<div class=p16>");
+        html.push_str("<span id=a1 style='font-size:smaller'>x</span>");
+        html.push_str("<span id=a2 style='font-size:larger'>x</span>");
+        html.push_str("<small id=a3>x</small><big id=a4>x</big>");
+        html.push_str("</div>");
+        html.push_str("<div class=p20>");
+        html.push_str("<span id=b1 style='font-size:smaller'>x</span>");
+        html.push_str("<span id=b2 style='font-size:larger'>x</span>");
+        html.push_str("<small id=b3>x</small><big id=b4>x</big>");
+        html.push_str("</div>");
+        let tree = parse_html(&html);
+        let laid = layout_dom(&tree, (640.0, 480.0));
+        let cases = [
+            ("a1", 13.0), // 16px parent: one ladder step down
+            ("a2", 18.0), // 16px parent: one ladder step up
+            ("a3", 13.0), // <small> UA default resolves like smaller
+            ("a4", 18.0),  // <big> UA default resolves like larger
+            ("b1", 18.0), // 20px parent: next ladder value below
+            ("b2", 24.0), // 20px parent: next ladder value above
+            ("b3", 18.0),
+            ("b4", 24.0),
+        ];
+        for (id, expected) in cases {
+            let node = tree.get_element_by_id(id).unwrap();
+            assert_eq!(laid.styles[&node].font_size, Some(expected), "{id}");
         }
     }
 

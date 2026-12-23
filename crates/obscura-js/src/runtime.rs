@@ -12749,7 +12749,7 @@ mod tests {
                     width:90px; height:25px; padding:0; border:0
                 }
             </style></head><body>
-                <p id="host">A <code id="token">token</code> <span id="after">after</span></p>
+                <p id="host">A <span id="token">token</span> <span id="after">after</span></p>
                 <span id="atomic"></span>
                 <input id="replaced">
                 <div id="items"><span id="item"></span></div>

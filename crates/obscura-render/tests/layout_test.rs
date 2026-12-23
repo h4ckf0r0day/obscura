@@ -2281,7 +2281,7 @@ fn non_replaced_inline_ignores_used_width_height_and_min_max_sizes() {
           }
           #after{position:relative;background:blue}
         </style>
-        <p id="host">A <code id="token">token</code> <span id="after">after</span></p>"#,
+        <p id="host">A <span id="token">token</span> <span id="after">after</span></p>"#,
     );
     let laid = layout_dom(&tree, (400.0, 200.0));
     let token_id = tree.get_element_by_id("token").unwrap();
