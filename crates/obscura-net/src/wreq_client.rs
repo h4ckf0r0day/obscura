@@ -175,6 +175,7 @@ async fn read_wreq_body_into(
 async fn send_get_with_connection_reset_retry(
     request: wreq::RequestBuilder,
     url: &Url,
+    document: &crate::DocumentRequest,
 ) -> Result<wreq::Response, wreq::Error> {
     let retry = request.try_clone();
     match request.send().await {
@@ -183,7 +184,13 @@ async fn send_get_with_connection_reset_retry(
                 return Err(error);
             };
             tracing::debug!(%url, "retrying GET after connection reset");
-            retry.send().await
+            // The outer navigation deadline can cancel this await before the retry has an error.
+            document.set_retry_after_connection_reset(true);
+            let result = retry.send().await;
+            if !result.as_ref().is_err_and(|e| e.is_timeout()) {
+                document.set_retry_after_connection_reset(false);
+            }
+            result
         }
         result => result,
     }
@@ -534,7 +541,7 @@ impl StealthHttpClient {
 
             let in_flight = InFlightGuard::new(&self.in_flight);
             let resp = if method == wreq::Method::GET {
-                send_get_with_connection_reset_retry(req, &current_url).await
+                send_get_with_connection_reset_retry(req, &current_url, &document_request).await
             } else { req.send().await }
 
                 .map_err(|e| {
@@ -1122,10 +1129,13 @@ mod tests {
         let (port, server) = reset_fixture(true);
         let client = wreq::Client::builder().no_proxy().build().unwrap();
         let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
-        let response = send_get_with_connection_reset_retry(client.get(url.as_str()), &url)
-            .await
-            .expect("an idempotent GET should recover from one connection reset");
+        let progress = crate::DocumentProgress::default();
+        let response = progress.scope(async {
+            let document = crate::DocumentRequest::claim(crate::ResourceType::Document);
+            send_get_with_connection_reset_retry(client.get(url.as_str()), &url, &document).await
+        }).await.expect("an idempotent GET should recover from one connection reset");
 
+        assert!(!progress.retry_after_connection_reset());
         assert_eq!(response.status(), wreq::StatusCode::OK);
         assert_eq!(response.text().await.unwrap(), "ok");
         assert_eq!(server.join().unwrap(), 2);
