@@ -120,6 +120,18 @@ pub async fn handle(
             // screen-size pair must reject a malformed or out-of-range member.
             let screen_width = optional_metric_dimension(params, "screenWidth")?;
             let screen_height = optional_metric_dimension(params, "screenHeight")?;
+            let orientation = if let Some(value) = params.get("screenOrientation") {
+                let kind = match value["type"].as_str() {
+                    Some("portraitPrimary") => "portrait-primary",
+                    Some("portraitSecondary") => "portrait-secondary",
+                    Some("landscapePrimary") => "landscape-primary",
+                    Some("landscapeSecondary") => "landscape-secondary",
+                    _ => return Err("Invalid screen orientation type".into()),
+                };
+                let angle = value["angle"].as_u64().filter(|n| *n < 360)
+                    .ok_or("Invalid screen orientation angle")?;
+                Some((kind, angle as u16))
+            } else { None };
             let screen_size = match (screen_width, screen_height) {
                 (Some(screen_width), Some(screen_height))
                     if screen_width > 0 && screen_height > 0 =>
@@ -138,6 +150,7 @@ pub async fn handle(
                 screen_size,
                 mobile,
             );
+            page.set_screen_orientation(orientation);
             Ok(json!({}))
         }
         "clearDeviceMetricsOverride" => {
@@ -191,9 +204,17 @@ pub async fn handle(
             page.set_locale_override((!locale.is_empty()).then(|| locale.to_string()));
             Ok(json!({}))
         }
-        // Touch emulation does not affect layout yet, but acknowledging it is
-        // compatible with clients that pair it with a metrics override.
-        "setTouchEmulationEnabled" => Ok(json!({})),
+        "setTouchEmulationEnabled" => {
+            let enabled = params["enabled"].as_bool().ok_or("Expected boolean enabled")?;
+            let points = match params.get("maxTouchPoints") {
+                None => 1,
+                Some(n) => n.as_u64().filter(|v| (1..=16).contains(v))
+                    .ok_or("maxTouchPoints must be between 1 and 16")? as u8,
+            };
+            ctx.get_session_page_mut_without_js(session_id).ok_or("No page for session")?
+                .set_touch_points(if enabled { points } else { 0 });
+            Ok(json!({}))
+        }
         _ => Ok(json!({})),
     }
 }
@@ -201,6 +222,59 @@ pub async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn touch_emulation_survives_navigation_and_updates_live_media_queries() {
+        let mut ctx = CdpContext::new();
+        let id = ctx.create_page();
+        let session = Some(format!("{id}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), id);
+        let touch = "setTouchEmulationEnabled";
+        handle(touch, &json!({"enabled":true}), &mut ctx, &session).await.unwrap();
+        assert!(!ctx.get_session_page(&session).unwrap().has_js());
+        for invalid in [json!({}), json!({"enabled":true, "maxTouchPoints":0})] {
+            assert!(handle(touch, &invalid, &mut ctx, &session).await.is_err());
+        }
+        let page = ctx.get_session_page_mut(&session).unwrap();
+        page.navigate("data:text/html,<style>div{width:16px}@media(pointer:fine){div{width:20px}}@media(pointer:coarse) and (hover:none){div{width:32px}}</style><div></div>").await.unwrap();
+        let query = "return [navigator.maxTouchPoints,matchMedia('(pointer:coarse) and (any-hover:none)').matches];";
+        assert_eq!(page.evaluate(query), json!([1,true]));
+        assert_eq!(page.evaluate("return 'ontouchstart' in window && 'ontouchend' in document.body;"), json!(true));
+        #[cfg(feature = "render")]
+        assert_eq!(page.evaluate("return document.querySelector('div').offsetWidth;").as_f64(), Some(32.0));
+        page.evaluate_script("window.q=matchMedia('(hover:hover)'); q.onchange=e=>window.changed=e.matches; void 0").unwrap();
+        handle(touch, &json!({"enabled":false}), &mut ctx, &session).await.unwrap();
+        let page = ctx.get_session_page_mut(&session).unwrap();
+        page.js.as_mut().unwrap().run_event_loop_bounded(30).await.unwrap();
+        assert_eq!(page.evaluate(query), json!([0,false]));
+        assert_eq!(page.evaluate("return window.changed;"), json!(true));
+        #[cfg(feature = "render")]
+        assert_eq!(page.evaluate("return document.querySelector('div').offsetWidth;").as_f64(), Some(20.0));
+    }
+
+    #[tokio::test]
+    async fn screen_rotation_and_resolution_reach_css_and_existing_frames() {
+        let mut ctx = CdpContext::new();
+        let id = ctx.create_page();
+        let session = Some(format!("{id}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), id);
+        let page = ctx.get_session_page_mut(&session).unwrap();
+        page.navigate("data:text/html,<style>div{height:10px}@media(min-resolution:192dpi){div{height:25px}}</style><div></div>").await.unwrap();
+        page.evaluate("window.child=document.body.appendChild(document.createElement('iframe')).contentWindow");
+        let query = "return [window,child].map(w=>[w.screen.orientation.angle,w.matchMedia('(min-resolution:2dppx)').matches]);";
+        let metrics = json!({"width":839,"height":412,"mobile":true,"deviceScaleFactor":2.625,
+            "screenOrientation":{"type":"landscapePrimary","angle":90}});
+        handle("setDeviceMetricsOverride", &metrics, &mut ctx, &session).await.unwrap();
+        let page = ctx.get_session_page_mut(&session).unwrap();
+        assert_eq!(page.evaluate(query), json!([[90,true],[90,true]]));
+        #[cfg(feature = "render")]
+        assert_eq!(page.evaluate("return document.querySelector('div').offsetHeight;").as_f64(), Some(25.0));
+        handle("clearDeviceMetricsOverride", &json!({}), &mut ctx, &session).await.unwrap();
+        let page = ctx.get_session_page_mut(&session).unwrap();
+        assert_eq!(page.evaluate(query), json!([[0,false],[0,false]]));
+        #[cfg(feature = "render")]
+        assert_eq!(page.evaluate("return document.querySelector('div').offsetHeight;").as_f64(), Some(10.0));
+    }
 
     #[tokio::test]
     async fn media_emulation_on_a_new_page_does_not_build_a_runtime() {

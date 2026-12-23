@@ -1219,8 +1219,7 @@ pub(crate) fn chrome_client_hints(ua: &str) -> (String, String, &'static str) {
         .collect::<Vec<_>>()
         .join(", ");
     let platform = crate::StealthPlatform::from_user_agent(ua);
-    // Android tablet user agents omit the Mobile token.
-    let mobile = platform == crate::StealthPlatform::Android && ua.split_ascii_whitespace().any(|s| s == "Mobile");
+    let mobile = platform.is_phone(ua);
     (sec_ch_ua, format!("\"{}\"", platform.ua_platform()), if mobile { "?1" } else { "?0" })
 }
 

@@ -7,6 +7,34 @@ use obscura_dom::tree_sink::parse_html;
 use obscura_render::{layout_dom, layout_dom_with_images};
 use std::collections::HashMap;
 
+#[cfg(feature = "paint")]
+#[test]
+fn cached_media_rules_follow_touch_and_density_at_a_fixed_viewport() {
+    use obscura_render::{CssMediaType, RenderResourceCache, StylesheetCache};
+    let tree = parse_html(r#"<style>
+        #target { width:26px; height:26px }
+        @media (pointer:coarse) and (hover:none) { #target { height:48px } }
+        @media (min-resolution:252dpi) { #target { width:48px } }
+        </style><div id="target"></div>"#);
+    let id = tree.get_element_by_id("target").unwrap();
+    let mut resources = RenderResourceCache::default();
+    let mut sheets = StylesheetCache::default();
+    for (touch, scale, size) in [
+        (false, 1.0, (26.0, 26.0)),
+        (true, 1.0, (26.0, 48.0)),
+        (true, 2.625, (48.0, 48.0)),
+        (false, 2.625, (48.0, 26.0)),
+        (false, 1.0, (26.0, 26.0)),
+    ] {
+        let prepared = obscura_render::prepare_dom_with_dynamic_fonts_and_stylesheet_cache_for_media_with_animation_state(
+            &tree, (412.0, 839.0), None, &mut resources, &[], &mut sheets,
+            CssMediaType::Screen.with_device(touch, scale), Default::default(), &mut Default::default(),
+        ).unwrap();
+        let rect = prepared.layout().rects[&id];
+        assert_eq!((rect.width, rect.height), size, "touch={touch}, scale={scale}");
+    }
+}
+
 #[test]
 fn word_spacing_changes_intrinsic_width() {
     let tree = parse_html(r#"<style>

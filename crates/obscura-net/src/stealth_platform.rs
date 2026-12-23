@@ -38,6 +38,11 @@ impl StealthPlatform {
         }
     }
 
+    /// Android tablet User-Agents omit the Mobile token.
+    pub fn is_phone(self, ua: &str) -> bool {
+        self == Self::Android && ua.split_ascii_whitespace().any(|s| s == "Mobile")
+    }
+
     /// CLI/env name.
     pub const fn name(self) -> &'static str {
         match self {

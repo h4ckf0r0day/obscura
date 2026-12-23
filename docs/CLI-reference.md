@@ -32,11 +32,13 @@ subcommand.
 `--platform` selects the OS for the HTTP transport, User-Agent, client hints
 and `navigator`. It requires both a build with the `stealth` feature and the
 `--stealth` flag. The default is `windows`. Use `host` for the OS the binary
-was built for or `android` for an Android phone.
+was built for or `android` for a phone with a 412 × 839 CSS viewport,
+412 × 915 screen, 2.625 device scale and touch input.
 
 `--user-agent` overrides the UA and its associated hints while keeping the
 selected transport. An Android UA without the `Mobile` token reports
-`mobile: false`, as on a tablet. See [Android and viewport size](Configure-stealth-and-proxies.md#android-and-viewport-size).
+`mobile: false`, as on a tablet. A tablet or desktop override leaves the
+phone viewport and touch defaults off. See [Android and viewport size](Configure-stealth-and-proxies.md#android-and-viewport-size).
 
 ## `obscura fetch <URL>`
 
@@ -63,8 +65,8 @@ Load a URL and print its content or an evaluated expression.
 -v, --verbose                Enable debug logging
 ```
 
-`--screenshot` requires a render-enabled build. It uses a 1280×720 viewport by
-default and may be combined with `--eval`; the expression runs before capture,
+`--screenshot` requires a render-enabled build. It uses a 1280×720 viewport
+by default or 412×839 for the Android phone. With `--eval` the expression runs before capture,
 which is useful for scrolling or preparing page state. It is not available in
 `--file` batch mode.
 

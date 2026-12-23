@@ -100,7 +100,7 @@ impl BrowserBuilder {
         self
     }
     /// Select the OS for stealth requests and navigator APIs. Defaults to Windows.
-    /// `StealthPlatform::Android` selects a phone profile without changing the viewport.
+    /// `StealthPlatform::Android` selects a phone viewport, display scale and touch input.
     /// `StealthPlatform::host()` matches the host OS family.
     pub fn stealth_platform(mut self, platform: StealthPlatform) -> Self {
         self.stealth_platform = platform;

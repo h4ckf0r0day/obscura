@@ -504,6 +504,21 @@ pub struct PendingNavigation {
     pub content_type: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, serde::Serialize)]
+pub struct DevicePreferences {
+    pub reduce: bool,
+    pub dark: bool,
+    pub points: u8,
+    pub scale: f32,
+    pub orientation: Option<(&'static str, u16)>,
+}
+
+impl Default for DevicePreferences {
+    fn default() -> Self {
+        Self { reduce: false, dark: false, points: 0, scale: 1.0, orientation: None }
+    }
+}
+
 pub struct ObscuraState {
     pub dom: Option<DomTree>,
     pub(crate) current_script: Option<NodeId>,
@@ -524,8 +539,7 @@ pub struct ObscuraState {
     /// must not report `text/html` just because the URL has no extension.
     pub content_type: String,
     pub title: String,
-    /// (reduced motion, dark scheme), shared by every document in this page.
-    pub(crate) media_preferences: Rc<Cell<(bool, bool)>>,
+    pub(crate) media_preferences: Rc<Cell<DevicePreferences>>,
     /// URL of the document that initiated this document's navigation. Direct
     /// browser/API navigations leave this empty; document-initiated
     /// navigations set it to the source document URL.
@@ -553,6 +567,7 @@ pub struct ObscuraState {
     #[cfg(feature = "stealth")]
     pub stealth_client: Option<Arc<StealthHttpClient>>,
     pub pending_navigation: Option<PendingNavigation>,
+    pub(crate) pending_navigation_reason: &'static str,
     /// The tab's session history as the owning page sees it: entry URLs, the
     /// index of this document's first entry, and the current index. Empty
     /// for frames and for runtimes outside a page, where `history` only
@@ -840,8 +855,9 @@ impl ObscuraState {
         self.media_preferences = parent.media_preferences.clone();
         #[cfg(feature = "render")]
         {
-            let (reduce, dark) = parent.media_preferences.get();
-            self.render_media = self.render_media.with_reduced_motion(reduce).with_dark_color_scheme(dark);
+            let prefs = parent.media_preferences.get();
+            self.render_media = self.render_media.with_reduced_motion(prefs.reduce)
+                .with_dark_color_scheme(prefs.dark).with_device(prefs.points > 0, prefs.scale);
         }
         self.cookie_jar = parent.cookie_jar.clone();
         // A frame shares its page's Web Storage Arcs. The ops key by the frame
@@ -883,7 +899,7 @@ impl ObscuraState {
             encoding: "UTF-8".to_string(),
             content_type: String::new(),
             title: String::new(),
-            media_preferences: Rc::new(Cell::new((false, false))),
+            media_preferences: Rc::default(),
             referrer: String::new(),
             navigation_timing: NavigationTiming::default(),
             blocked_urls: Vec::new(),
@@ -897,6 +913,7 @@ impl ObscuraState {
             #[cfg(feature = "stealth")]
             stealth_client: None,
             pending_navigation: None,
+            pending_navigation_reason: "scriptInitiated",
             session_history: SessionHistory::default(),
             pending_history_traversal: None,
             intercept_tx: None,
@@ -2946,11 +2963,14 @@ fn op_dom(
 }
 
 fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) -> String {
-    if cmd == "prefers_reduced_motion" {
-        return shared.borrow().media_preferences.get().0.to_string();
-    }
-    if cmd == "prefers_dark" {
-        return shared.borrow().media_preferences.get().1.to_string();
+    if cmd == "media_preferences" {
+        let prefs = shared.borrow().media_preferences.get();
+        // A fresh realm already has the desktop defaults. Avoid allocating and
+        // parsing a device object for each iframe. Live resets still need it.
+        if arg1 == "init" && prefs == DevicePreferences::default() {
+            return "null".into();
+        }
+        return serde_json::to_string(&prefs).unwrap_or_default();
     }
     if cmd == "performance_time_origin" {
         return shared.borrow().navigation_timing.time_origin.to_string();
@@ -8000,6 +8020,7 @@ fn op_history_traverse(state: &OpState, index: u32, frame_id: u32) -> bool {
         url, method: "GET".into(), body: Vec::new(), content_type: None,
     });
     gs.pending_history_traversal = Some(index);
+    gs.pending_navigation_reason = "scriptInitiated";
     true
 }
 
@@ -8015,9 +8036,17 @@ fn op_navigate(
     #[string] method: &str,
     #[string] body: &str,
     frame_id: u32,
+    #[string] reason: &str,
 ) {
     let Some(gs) = navigation_state(state, frame_id) else { return; };
     let mut gs = gs.borrow_mut();
+    gs.pending_navigation_reason = match reason {
+        "anchorClick" => "anchorClick",
+        "formSubmissionGet" => "formSubmissionGet",
+        "formSubmissionPost" => "formSubmissionPost",
+        "reload" => "reload",
+        _ => "scriptInitiated",
+    };
     // Only queue the navigation — do NOT change the realm URL here. The URL is
     // updated on commit via `set_url` once the navigation is actually performed.
     // Moving it early let synchronous JS run between two navigations read and
@@ -8039,7 +8068,9 @@ fn op_navigate_post(
     // Frame navigations currently re-enter author-observable parent JavaScript.
     if frame_id != 0 { return false; }
     let Some(gs) = navigation_state(state, frame_id) else { return false; };
-    gs.borrow_mut().pending_navigation = Some(PendingNavigation {
+    let mut gs = gs.borrow_mut();
+    gs.pending_navigation_reason = "formSubmissionPost";
+    gs.pending_navigation = Some(PendingNavigation {
         url: url.into(), method: "POST".into(), body: body.to_vec(),
         content_type: Some(content_type.into()),
     });
