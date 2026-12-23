@@ -11382,7 +11382,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             result,
-            serde_json::json!(["SVGElement", "SVGElement", "SVGElement", "SVGElement", "Element"])
+            serde_json::json!(["SVGElement", "SVGElement", "SVGElement", "SVGElement", "HTMLElement"])
         );
     }
 
