@@ -83,7 +83,10 @@ async fn reported_user_agents(
 
 #[tokio::test(flavor = "current_thread")]
 async fn stealth_reports_the_platform_identity_user_agent() {
-    for platform in [StealthPlatform::Windows, StealthPlatform::MacOS, StealthPlatform::Linux] {
+    for platform in [
+        StealthPlatform::Windows, StealthPlatform::MacOS,
+        StealthPlatform::Linux, StealthPlatform::Android,
+    ] {
         let expected = platform.user_agent();
         let (cdp, http) = reported_user_agents(true, None, platform).await;
         assert_eq!(cdp, expected, "Browser.getVersion for {platform:?}");

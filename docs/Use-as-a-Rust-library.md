@@ -53,7 +53,15 @@ async fn main() -> anyhow::Result<()> {
 
 `Browser::builder()` configures the engine: `.stealth(bool)`, `.stealth_platform(platform)`, `.proxy(url)`, `.user_agent(ua)`, `.storage_dir(dir)`, then `.build()`. `Browser::new()` uses defaults.
 
-`.stealth_platform(StealthPlatform::Windows | MacOS | Linux)` picks the OS family the stealth identity claims (User-Agent, client hints, HTTP/2 fingerprint, `navigator`). Omitted, it is Windows (the historical identity); `StealthPlatform::host()` picks the host OS family. The identity is always x86_64. It only matters with `.stealth(true)` in a `stealth` build. A `.user_agent(ua)` override supplies the UA and determines the exposed client hints and navigator OS, but does not select the transport profile. Use `Browser::build_with_platform(config, platform)` if you construct `BrowserConfig` directly.
+With the `stealth` feature and `.stealth(true)`, use
+`.stealth_platform(StealthPlatform::Android)` for an Android phone profile.
+The other choices are `Windows` (default), `MacOS`, `Linux` and
+`StealthPlatform::host()`. The profile sets the transport, User-Agent,
+client hints and `navigator`. The [Android phone profile](Configure-stealth-and-proxies.md#android-and-viewport-size)
+also sets a 412 × 839 CSS viewport, a device scale of 2.625 and touch input.
+`.user_agent(ua)` overrides the UA and its hints while keeping the selected
+transport. Use `Browser::build_with_platform(config, platform)` if you
+construct `BrowserConfig` directly.
 
 ```rust
 use obscura::{Browser, StealthPlatform};

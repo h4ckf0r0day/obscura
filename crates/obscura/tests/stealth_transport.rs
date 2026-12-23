@@ -139,15 +139,27 @@ async fn stealth_platform_linux_identity() {
     );
 }
 
-/// Navigate and return what navigator claims: `[platform, userAgent,
-/// userAgentData.platform, high-entropy platform, platformVersion,
-/// architecture]`.
+#[tokio::test(flavor = "current_thread")]
+async fn android_phone_profile_requires_stealth() {
+    std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+    std::env::set_var("OBSCURA_PROFILE", "0");
+    let android = StealthPlatform::Android;
+    let (ua, platform) = navigate_identity(true, Some(android)).await;
+    assert_eq!(ua, android.user_agent());
+    assert!(ua.contains("Android 10; K") && ua.contains(" Mobile Safari/"));
+    assert_eq!(platform.as_deref(), Some("\"Android\""));
+    assert_eq!(navigate_identity(false, Some(android)).await.0, ORDINARY_USER_AGENT);
+}
+
 async fn navigator_identity(
-    platform: StealthPlatform,
+    platform: Option<StealthPlatform>,
     user_agent: Option<&str>,
-) -> Vec<String> {
-    let (url, _request_rx) = spawn_server();
-    let mut builder = Browser::builder().stealth(true).stealth_platform(platform);
+) -> serde_json::Value {
+    let (url, request_rx) = spawn_server();
+    let mut builder = Browser::builder().stealth(platform.is_some());
+    if let Some(platform) = platform {
+        builder = builder.stealth_platform(platform);
+    }
     if let Some(ua) = user_agent {
         builder = builder.user_agent(ua);
     }
@@ -155,15 +167,28 @@ async fn navigator_identity(
     let mut page = browser.new_page().await.unwrap();
     page.goto(&url).await.unwrap();
     page.evaluate(
-        "navigator.userAgentData.getHighEntropyValues(['platform','platformVersion','architecture'])\
+        "navigator.userAgentData.getHighEntropyValues(['platform','platformVersion','architecture','bitness'])\
          .then(function (v) { globalThis.__hev = v; })",
     );
     page.settle(200).await;
     let value = page.evaluate(
         "JSON.stringify([navigator.platform, navigator.userAgent, navigator.userAgentData.platform, \
-         __hev.platform, __hev.platformVersion, __hev.architecture])",
+         __hev.platform, __hev.platformVersion, __hev.architecture, __hev.bitness, \
+         navigator.userAgentData.mobile, __hev.mobile, navigator.userAgentData.toJSON().mobile])",
     );
-    serde_json::from_str(value.as_str().expect("JSON string")).unwrap()
+    let values: serde_json::Value = serde_json::from_str(value.as_str().expect("JSON string")).unwrap();
+    let request = request_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    for (header, expected) in [
+        ("user-agent", values[1].as_str().unwrap().to_owned()),
+        ("sec-ch-ua-platform", values[2].to_string()),
+        ("sec-ch-ua-mobile", if values[7] == true { "?1" } else { "?0" }.to_owned()),
+    ] {
+        let actual = request.lines().filter_map(|line| line.split_once(':'))
+            .filter(|(name, _)| name.eq_ignore_ascii_case(header))
+            .map(|(_, value)| value.trim()).collect::<Vec<_>>();
+        assert_eq!(actual, [expected], "{header} for {platform:?}");
+    }
+    values
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -175,15 +200,15 @@ async fn navigator_matches_each_platform_identity() {
         (StealthPlatform::Linux, "Linux x86_64", "Linux", "6.8.0"),
     ] {
         assert_eq!(
-            navigator_identity(platform, None).await,
-            [
+            navigator_identity(Some(platform), None).await,
+            serde_json::json!([
                 nav_platform,
                 platform.user_agent(),
                 ua_platform,
                 ua_platform,
                 platform_version,
-                "x86",
-            ],
+                "x86", "64", false, false, false,
+            ]),
             "navigator identity for {platform:?}"
         );
     }
@@ -193,16 +218,35 @@ async fn navigator_matches_each_platform_identity() {
 async fn navigator_follows_the_user_agent_override_os() {
     std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
     let linux_ua = StealthPlatform::Linux.user_agent();
-    assert_eq!(
-        navigator_identity(StealthPlatform::Windows, Some(linux_ua)).await,
-        [
-            "Linux x86_64",
-            linux_ua,
-            "Linux",
-            "Linux",
-            "6.8.0",
-            "x86",
-        ],
-        "a Linux --user-agent override must not leak the Windows platformVersion"
-    );
+    for platform in [StealthPlatform::Windows, StealthPlatform::Android] {
+        assert_eq!(
+            navigator_identity(Some(platform), Some(linux_ua)).await,
+            serde_json::json!([
+                "Linux x86_64", linux_ua, "Linux", "Linux", "6.8.0",
+                "x86", "64", false, false, false,
+            ]),
+            "a Linux --user-agent override must replace the {platform:?} profile"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn android_phone_and_tablet_have_different_mobile_hints() {
+    std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+    let phone = StealthPlatform::Android.user_agent();
+    let tablet = phone.replace(" Mobile ", " ");
+    for (profile, ua, mobile) in [
+        (Some(StealthPlatform::Android), None, true),
+        (Some(StealthPlatform::Windows), Some(phone), true),
+        (Some(StealthPlatform::Android), Some(tablet.as_str()), false),
+        (None, Some(phone), true),
+    ] {
+        assert_eq!(
+            navigator_identity(profile, ua).await,
+            serde_json::json!([
+                "Linux armv81", ua.unwrap_or(phone), "Android", "Android", "15.0.0",
+                "", "", mobile, mobile, mobile,
+            ]),
+        );
+    }
 }

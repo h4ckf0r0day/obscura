@@ -78,6 +78,70 @@ obscura serve --user-agent "Mozilla/5.0 (...) ..."
 The default profile uses a Windows Chrome identity. `--user-agent` overrides
 the User-Agent; it does not change the host operating system or TLS profile.
 
+## Android and viewport size
+
+Use `--platform android` with `--stealth` to test mobile navigation, responsive
+layouts and touch controls. The profile reports Android 15 through
+`platformVersion`. The reduced Chrome User-Agent uses `Android 10; K`.
+
+```bash
+obscura --stealth --platform android fetch https://example.com \
+  --eval '[navigator.userAgentData.toJSON(), innerWidth, innerHeight, devicePixelRatio, navigator.maxTouchPoints]'
+```
+
+The defaults match Playwright's Pixel 7 dimensions. The browser has 412 × 839
+CSS pixels on a 412 × 915 screen with a device scale factor of 2.625. The
+page starts with one touch point. Both CSS and `matchMedia()` match
+`(pointer: coarse) and (hover: none)`. A desktop or tablet User-Agent
+override disables these phone defaults.
+
+On navigation, a page with `<meta name="viewport" content="width=device-width">`
+gets the phone width. Obscura fits a desktop layout of up to 980 CSS pixels
+onto the phone when the HTML has no viewport declaration. Check
+`visualViewport.scale` for the scale used to fit the page.
+
+CLI screenshots use CSS pixels. Set a fixed viewport before navigation to
+override the automatic fit and capture a different size.
+
+```bash
+OBSCURA_SHOT_W=390 OBSCURA_SHOT_H=844 obscura --stealth --platform android \
+  fetch https://example.com --screenshot phone.png
+```
+
+Start the server with `obscura --stealth --platform android serve`.
+Playwright supplies its own viewport by default. To use `locator.tap()`,
+give the context matching dimensions and enable touch.
+
+```js
+import { chromium } from 'playwright'
+
+const browser = await chromium.connectOverCDP('http://127.0.0.1:9222')
+const context = await browser.newContext({
+  viewport: { width: 412, height: 839 },
+  screen: { width: 412, height: 915 },
+  deviceScaleFactor: 2.625,
+  isMobile: true,
+  hasTouch: true,
+})
+const page = await context.newPage()
+await page.setContent('<label><input type="checkbox"> Send receipts</label>')
+const receipts = page.getByRole('checkbox')
+await receipts.tap()
+console.log(await receipts.isChecked())
+await browser.close()
+```
+
+CDP clients can override the display with `Emulation.setDeviceMetricsOverride`
+and restore the profile with `Emulation.clearDeviceMetricsOverride`.
+`Emulation.setTouchEmulationEnabled` controls touch separately.
+`Input.dispatchTouchEvent` supports taps, cancelled touches, drag scrolling
+and multiple contacts supplied together up to the configured limit.
+
+This profile runs Obscura's own engine. It does not run Android or provide
+a soft keyboard, pinch zoom or inertial scrolling. Viewport handling reads
+the initial HTML. Dynamic changes to the viewport tag, numeric width hints
+and author zoom limits are not supported.
+
 ## Browser profile, timezone, and geolocation
 
 The built-in browser profiles set `navigator.platform`,

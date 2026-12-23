@@ -201,7 +201,7 @@ pub struct StealthHttpClient {
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
     platform: StealthPlatform,
     user_agent: Option<String>,
-    user_agent_hints: Option<(String, String)>,
+    user_agent_hints: Option<(String, String, &'static str)>,
 }
 
 /// Scripted fetch exposes these headers before consuming the bounded body.
@@ -337,7 +337,7 @@ impl StealthHttpClient {
     }
 
     /// Overrides the emulation's User-Agent for every request (`--user-agent`),
-    /// with `sec-ch-ua`/`sec-ch-ua-platform` derived from it. `None` keeps the
+    /// with client hints derived from it. `None` keeps the
     /// Chrome145 emulation UA and hints of the chosen platform untouched.
     pub fn with_user_agent(mut self, user_agent: Option<String>) -> Self {
         self.user_agent_hints = user_agent.as_deref().map(chrome_client_hints);
@@ -489,12 +489,15 @@ impl StealthHttpClient {
             if let Some(ua) = header_ua.or(self.user_agent.as_deref()) {
                 let computed_hints = header_ua.map(chrome_client_hints);
                 req = req.header("user-agent", ua);
-                if let Some((sec_ch_ua, sec_ch_ua_platform)) = computed_hints.as_ref().or(self.user_agent_hints.as_ref()) {
-                    if !effective_headers.keys().any(|name| name.eq_ignore_ascii_case("sec-ch-ua")) {
-                        req = req.header("sec-ch-ua", sec_ch_ua.as_str());
-                    }
-                    if !effective_headers.keys().any(|name| name.eq_ignore_ascii_case("sec-ch-ua-platform")) {
-                        req = req.header("sec-ch-ua-platform", sec_ch_ua_platform.as_str());
+                if let Some((brands, platform, mobile)) = computed_hints.as_ref().or(self.user_agent_hints.as_ref()) {
+                    for (name, value) in [
+                        ("sec-ch-ua", brands.as_str()),
+                        ("sec-ch-ua-platform", platform.as_str()),
+                        ("sec-ch-ua-mobile", *mobile),
+                    ] {
+                        if !effective_headers.keys().any(|key| key.eq_ignore_ascii_case(name)) {
+                            req = req.header(name, value);
+                        }
                     }
                 }
             }
@@ -703,17 +706,21 @@ impl StealthHttpClient {
         if let Some(ua) = header_ua.or(self.user_agent.as_deref()) {
             let computed_hints = header_ua.map(chrome_client_hints);
             req = req.header("user-agent", ua);
-            if let Some((sec_ch_ua, sec_ch_ua_platform)) = computed_hints.as_ref().or(self.user_agent_hints.as_ref()) {
-                if !headers.keys().chain(extra_headers.keys()).any(|name| name.eq_ignore_ascii_case("sec-ch-ua")) {
-                    req = req.header("sec-ch-ua", sec_ch_ua.as_str());
-                }
-                if !headers.keys().chain(extra_headers.keys()).any(|name| name.eq_ignore_ascii_case("sec-ch-ua-platform")) {
-                    req = req.header("sec-ch-ua-platform", sec_ch_ua_platform.as_str());
+            if let Some((brands, platform, mobile)) = computed_hints.as_ref().or(self.user_agent_hints.as_ref()) {
+                for (name, value) in [
+                    ("sec-ch-ua", brands.as_str()),
+                    ("sec-ch-ua-platform", platform.as_str()),
+                    ("sec-ch-ua-mobile", *mobile),
+                ] {
+                    if !headers.keys().chain(extra_headers.keys()).any(|key| key.eq_ignore_ascii_case(name)) {
+                        req = req.header(name, value);
+                    }
                 }
             }
         }
         for (k, v) in extra_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
-            if (k.eq_ignore_ascii_case("sec-ch-ua") || k.eq_ignore_ascii_case("sec-ch-ua-platform"))
+            if (k.eq_ignore_ascii_case("sec-ch-ua") || k.eq_ignore_ascii_case("sec-ch-ua-platform")
+                || k.eq_ignore_ascii_case("sec-ch-ua-mobile"))
                 && headers.keys().any(|name| name.eq_ignore_ascii_case(k)) {
                 continue;
             }
@@ -882,10 +889,12 @@ mod tests {
             client.extra_headers.write().await.extend([
                 ("sec-ch-ua".into(), "\"Custom\";v=\"1\"".into()),
                 ("sec-ch-ua-platform".into(), "\"Custom OS\"".into()),
+                ("sec-ch-ua-mobile".into(), "?1".into()),
             ]);
             let request_headers = if scripted { [
                 ("Sec-CH-UA".into(), "\"Request\";v=\"2\"".into()),
                 ("Sec-CH-UA-Platform".into(), "\"Request OS\"".into()),
+                ("Sec-CH-UA-Mobile".into(), "?0".into()),
             ].into() } else { std::collections::HashMap::new() };
             let status = if scripted {
                 client.send_single("GET", &url, &request_headers, &[], true, true).await.unwrap().status
@@ -897,6 +906,7 @@ mod tests {
             for (name, expected) in [
                 ("sec-ch-ua", if scripted { "\"Request\";v=\"2\"" } else { "\"Custom\";v=\"1\"" }),
                 ("sec-ch-ua-platform", if scripted { "\"Request OS\"" } else { "\"Custom OS\"" }),
+                ("sec-ch-ua-mobile", if scripted { "?0" } else { "?1" }),
             ] {
                 let values = wire.lines().filter_map(|line| line.split_once(':'))
                     .filter(|(key, _)| key.eq_ignore_ascii_case(name))

@@ -418,6 +418,9 @@ global `--stealth` flag. The stealth build includes the complete rendering
 engine; enabling stealth does not remove screenshot, screencast, PDF, CDP, or
 MCP functionality.
 
+Use `--stealth --platform android` to test a [phone layout](docs/Configure-stealth-and-proxies.md#android-and-viewport-size)
+with a 412 × 839 viewport, touch input, an Android User-Agent and mobile client hints.
+
 ### Anti-fingerprinting
 - Per-session fingerprint randomization (GPU, screen, canvas, audio, battery)
 - Realistic `navigator.userAgentData` (Chrome 145, high-entropy values)

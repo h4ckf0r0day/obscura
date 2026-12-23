@@ -40,10 +40,9 @@ struct Args {
     #[arg(long, global = true)]
     stealth: bool,
 
-    /// The OS family the stealth identity claims: windows, macos, linux, or
-    /// host (the OS family this binary runs on). Defaults to windows, the
-    /// identity --stealth has always used. The identity is always x86_64.
-    /// Global. In builds without stealth transport support, it has no effect.
+    /// OS for --stealth. Choose windows (default), macos, linux, android
+    /// (phone with a 412 x 839 CSS viewport and touch input), or host.
+    /// Global. Requires a build with stealth transport support.
     #[arg(long, value_name = "PLATFORM", global = true)]
     platform: Option<String>,
 
@@ -1530,14 +1529,16 @@ async fn run_fetch(
         let width = std::env::var("OBSCURA_SHOT_W")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(1280.0);
+            .unwrap_or(page.viewport.0);
         let height = std::env::var("OBSCURA_SHOT_H")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(720.0);
+            .unwrap_or(page.viewport.1);
         (width, height)
     });
-    if let Some(viewport) = screenshot_viewport {
+    if let Some(viewport) = screenshot_viewport.filter(|_| {
+        std::env::var_os("OBSCURA_SHOT_W").is_some() || std::env::var_os("OBSCURA_SHOT_H").is_some()
+    }) {
         page.set_viewport(viewport);
     }
 
@@ -1715,7 +1716,7 @@ async fn run_fetch(
             // Default CSS-pixel viewport, matching the engine's innerWidth/Height.
             // OBSCURA_SHOT_W / OBSCURA_SHOT_H override it (e.g. a tall viewport to
             // capture below-the-fold content in one shot).
-            let viewport = screenshot_viewport.unwrap_or((1280.0, 720.0));
+            let viewport = screenshot_viewport.unwrap_or(page.viewport);
             // Ordinary screenshots sample the live document timeline. The
             // comparison harness can request an exact instant (normally T=0)
             // so both engines paint the same animation frame.

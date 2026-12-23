@@ -373,6 +373,8 @@ struct CdpObjectRecord {
 
 pub struct ObscuraJsRuntime {
     state: Rc<RefCell<ObscuraState>>,
+    // A contact stays in its starting document until release or cancellation.
+    touch_frame: Option<(u32, f64, f64)>,
     object_store: HashMap<String, CdpObjectRecord>,
     evaluation_recipes: HashMap<String, String>,
     object_namespace: u128,
@@ -873,6 +875,7 @@ impl ObscuraJsRuntime {
         let mut instance = ObscuraJsRuntime {
             state,
             object_store: HashMap::new(),
+            touch_frame: None,
             evaluation_recipes: HashMap::new(),
             object_namespace: (u128::from(std::process::id()) << 64)
                 | u128::from(NEXT_CDP_OBJECT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
@@ -1163,7 +1166,7 @@ impl ObscuraJsRuntime {
     ) {
         use deno_core::v8;
 
-        const IDENTITY_GLOBALS: [&str; 7] = [
+        const IDENTITY_GLOBALS: [&str; 10] = [
             "__obscura_ua",
             "__obscura_platform",
             "__obscura_ua_platform",
@@ -1171,6 +1174,9 @@ impl ObscuraJsRuntime {
             "__obscura_stealth",
             "__obscura_geo_lat",
             "__obscura_geo_lon",
+            "__obscura_screen_w",
+            "__obscura_screen_h",
+            "__obscura_screen_emulated",
         ];
 
         let main = self.runtime().main_context();
@@ -1188,7 +1194,7 @@ impl ObscuraJsRuntime {
                     continue;
                 };
                 match global.get(scope, key.into()) {
-                    Some(value) if !value.is_undefined() => {
+                    Some(value) if value.is_number() || value.is_boolean() || value.is_string() => {
                         carried.push((name, v8::Global::new(scope, value)));
                     }
                     _ => {}
@@ -1615,6 +1621,11 @@ impl ObscuraJsRuntime {
         self.state.borrow().pending_navigation.is_some()
     }
 
+    pub fn pending_navigation_info(&self) -> Option<(String, &'static str)> {
+        let state = self.state.borrow();
+        Some((state.pending_navigation.as_ref()?.url.clone(), state.pending_navigation_reason))
+    }
+
     pub fn take_pending_binding_calls(&self) -> Vec<(String, String)> {
         std::mem::take(&mut self.state.borrow_mut().pending_binding_calls)
     }
@@ -1857,19 +1868,38 @@ impl ObscuraJsRuntime {
         );
     }
 
+    pub fn set_page_scale(&mut self, scale: f32, viewport: (f32, f32)) {
+        if scale.is_finite() && scale > 0.0 {
+            let _ = self.execute_runtime_script("<visual-viewport>", format!(
+                "globalThis.visualViewport.scale={scale};globalThis.outerWidth={};globalThis.outerHeight={};",
+                viewport.0, viewport.1,
+            ));
+        }
+    }
+
     /// Apply preference overrides together so compound query listeners observe
     /// one media change, including in existing child documents.
     pub fn set_media_preferences(&mut self, reduce: bool, dark: bool) {
-        self.state.borrow().media_preferences.set((reduce, dark));
+        let prefs = self.state.borrow().media_preferences.get();
+        self.set_device_preferences(crate::ops::DevicePreferences { reduce, dark, ..prefs });
+    }
+
+    pub fn set_device_preferences(&mut self, prefs: crate::ops::DevicePreferences) {
+        if prefs.points == 0 {
+            self.touch_frame = None;
+        }
+        self.state.borrow().media_preferences.set(prefs);
         let realms = self.realm_states().borrow().media_realms();
         #[cfg(feature = "render")]
         {
             let media = self.state.borrow().render_media
-                .with_reduced_motion(reduce).with_dark_color_scheme(dark);
+                .with_reduced_motion(prefs.reduce).with_dark_color_scheme(prefs.dark)
+                .with_device(prefs.points > 0, prefs.scale);
             self.set_render_media(media);
             for (_, state) in &realms {
                 let mut state = state.borrow_mut();
-                let media = state.render_media.with_reduced_motion(reduce).with_dark_color_scheme(dark);
+                let media = state.render_media.with_reduced_motion(prefs.reduce)
+                    .with_dark_color_scheme(prefs.dark).with_device(prefs.points > 0, prefs.scale);
                 if state.render_media != media {
                     state.render_media = media;
                     state.prepared_render = None;
@@ -1886,12 +1916,12 @@ impl ObscuraJsRuntime {
 
     #[cfg(feature = "render")]
     pub fn prefers_dark_color_scheme(&self) -> bool {
-        self.state.borrow().media_preferences.get().1
+        self.state.borrow().media_preferences.get().dark
     }
 
     /// Keep JavaScript media queries and CSS selection on the same preference.
     pub fn set_reduced_motion(&mut self, reduce: bool) {
-        let dark = self.state.borrow().media_preferences.get().1;
+        let dark = self.state.borrow().media_preferences.get().dark;
         self.set_media_preferences(reduce, dark);
     }
 
@@ -1908,7 +1938,15 @@ impl ObscuraJsRuntime {
             }
             _ => format!("globalThis.__obscura_set_screen_override(null,null,{emulated});"),
         };
-        let _ = self.execute_runtime_script("<set-screen-size>", script);
+        self.apply_display_setting(script);
+    }
+
+    fn apply_display_setting(&mut self, script: String) {
+        let realms = self.realm_states().borrow().media_realms();
+        for (context, _) in realms {
+            let _ = self.eval_in_realm(&context, &script, false);
+        }
+        let _ = self.execute_runtime_script("<device-metrics>", script);
     }
 
     /// Current clamped root scroll offset shared by CSSOM geometry and paint.
@@ -4758,6 +4796,42 @@ impl ObscuraJsRuntime {
             return (frame, x, y, hit);
         }
         (frame, x, y, None)
+    }
+
+    #[doc(hidden)]
+    pub fn dispatch_touch(
+        &mut self, kind: &str, points: &[serde_json::Value], modifiers: u64,
+    ) -> Result<(), String> {
+        let start = kind == "touchStart";
+        let end = matches!(kind, "touchEnd" | "touchCancel");
+        let (frame, dx, dy) = if start {
+            if self.touch_frame.is_some() {
+                return Err("Touch already active".into());
+            }
+            #[cfg(feature = "render")]
+            {
+                let point = points.first().ok_or("Missing touch point")?;
+                let x = point["x"].as_f64().ok_or("Missing x")?;
+                let y = point["y"].as_f64().ok_or("Missing y")?;
+                let (id, local_x, local_y, _) = self.frame_mouse_target(x, y, None);
+                (id, x - local_x, y - local_y)
+            }
+            #[cfg(not(feature = "render"))]
+            (0, 0.0, 0.0)
+        } else {
+            self.touch_frame.ok_or("No active touch")?
+        };
+        if end || (frame != 0 && !self.frame_is_active(frame)) {
+            self.touch_frame = None;
+        }
+        let points = serde_json::to_string(points).map_err(|e| e.to_string())?;
+        let code = format!("globalThis.__obscura_dispatchTouch({},JSON.parse({}),{modifiers},{dx},{dy})",
+            js_string_literal(kind), js_string_literal(&points));
+        self.dispatch_mouse_script(frame, &code)?;
+        if start {
+            self.touch_frame = Some((frame, dx, dy));
+        }
+        Ok(())
     }
 
     #[doc(hidden)]

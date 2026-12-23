@@ -213,6 +213,9 @@ impl StoredResponseBody {
 struct DeviceMetricsBaseline {
     viewport: (f32, f32),
     device_scale_factor: f32,
+    screen: Option<(f32, f32)>,
+    emulated: bool,
+    mobile: bool,
 }
 
 enum PendingFrameWork {
@@ -285,8 +288,9 @@ pub struct Page {
     /// keeps this baseline across subsequent override calls and restores it
     /// only when the override is cleared.
     device_metrics_baseline: Option<DeviceMetricsBaseline>,
-    reduced_motion: bool,
-    dark_color_scheme: bool,
+    device: obscura_js::ops::DevicePreferences,
+    mobile_layout: bool,
+    wide_document: bool,
     /// Output device pixels per CSS pixel for CDP surface capture. Layout and
     /// CSSOM stay in CSS pixels; Emulation.setDeviceMetricsOverride owns this
     /// independent raster scale.
@@ -1456,6 +1460,15 @@ impl Page {
             None
         };
 
+        // Use Playwright's Pixel 7 CSS dimensions. Explicit metrics override them.
+        #[cfg(feature = "stealth")]
+        let phone = stealth_client.is_some()
+            && context.stealth_platform == obscura_net::StealthPlatform::Android
+            && context.user_agent_override.as_deref().is_none_or(|ua| {
+                obscura_net::StealthPlatform::from_user_agent(ua).is_phone(ua)
+            });
+        #[cfg(not(feature = "stealth"))]
+        let phone = false;
         Page {
             id,
             frame_id,
@@ -1469,14 +1482,17 @@ impl Page {
             session_storage: Arc::new(OriginStorage::default()),
             title: String::new(),
             referrer: String::new(),
-            viewport: (1280.0, 720.0),
-            screen_size_override: None,
-            screen_metrics_emulated: false,
+            viewport: if phone { (412.0, 839.0) } else { (1280.0, 720.0) },
+            screen_size_override: phone.then_some((412.0, 915.0)),
+            screen_metrics_emulated: phone,
             locale_override: None,
             device_metrics_baseline: None,
-            reduced_motion: false,
-            dark_color_scheme: false,
-            device_scale_factor: 1.0,
+            device: obscura_js::ops::DevicePreferences {
+                points: u8::from(phone), ..Default::default()
+            },
+            mobile_layout: phone,
+            wide_document: false,
+            device_scale_factor: if phone { 2.625 } else { 1.0 },
             default_background_color_override: None,
             encoding: "UTF-8".to_string(),
             content_type: String::new(),
@@ -2033,6 +2049,24 @@ impl Page {
     /// responsive scripts observe it from their first instruction; calling it
     /// on a live page mirrors CDP's device-metrics override surfaces.
     pub fn set_viewport(&mut self, viewport: (f32, f32)) {
+        self.set_widget_viewport(viewport, false);
+    }
+
+    // Mobile browsers fit a wide layout onto a narrow screen for desktop documents.
+    pub fn page_scale_factor(&self) -> f32 {
+        if self.mobile_layout && self.wide_document {
+            (self.viewport.0 / 980.0).clamp(0.25, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    pub fn layout_viewport(&self) -> (f32, f32) {
+        let scale = self.page_scale_factor();
+        (self.viewport.0 / scale, self.viewport.1 / scale)
+    }
+
+    fn set_widget_viewport(&mut self, viewport: (f32, f32), mobile: bool) {
         if !viewport.0.is_finite()
             || !viewport.1.is_finite()
             || viewport.0 <= 0.0
@@ -2040,9 +2074,16 @@ impl Page {
         {
             return;
         }
+        let was_scaled = self.page_scale_factor() != 1.0;
         self.viewport = viewport;
+        self.mobile_layout = mobile;
+        let layout = self.layout_viewport();
+        let scale = self.page_scale_factor();
         if let Some(js) = &mut self.js {
-            js.set_viewport(viewport.0 as f64, viewport.1 as f64);
+            js.set_viewport(layout.0 as f64, layout.1 as f64);
+            if was_scaled || scale != 1.0 {
+                js.set_page_scale(scale, viewport);
+            }
         }
     }
 
@@ -2084,12 +2125,15 @@ impl Page {
             .get_or_insert(DeviceMetricsBaseline {
                 viewport: self.viewport,
                 device_scale_factor: self.device_scale_factor,
+                screen: self.screen_size_override,
+                emulated: self.screen_metrics_emulated,
+                mobile: self.mobile_layout,
             });
         let viewport = (
             width.unwrap_or(baseline.viewport.0),
             height.unwrap_or(baseline.viewport.1),
         );
-        self.set_viewport(viewport);
+        self.set_widget_viewport(viewport, mobile && baseline.mobile);
 
         // Blink uses the effective widget size as the screen size for mobile
         // emulation when no complete explicit screen size was supplied.
@@ -2104,26 +2148,41 @@ impl Page {
         let Some(baseline) = self.device_metrics_baseline.take() else {
             return;
         };
-        self.set_viewport(baseline.viewport);
-        self.set_screen_size_override(None, false);
+        self.device.orientation = None;
+        self.set_widget_viewport(baseline.viewport, baseline.mobile);
+        self.set_screen_size_override(baseline.screen, baseline.emulated);
         self.set_device_scale_factor(baseline.device_scale_factor);
+    }
+
+    pub fn set_touch_points(&mut self, points: u8) {
+        self.device.points = points;
+        self.sync_device_preferences();
+    }
+
+    pub fn set_screen_orientation(&mut self, orientation: Option<(&'static str, u16)>) {
+        if self.device.orientation != orientation {
+            self.device.orientation = orientation;
+            self.sync_device_preferences();
+        }
+    }
+
+    fn sync_device_preferences(&mut self) {
+        self.device.scale = self.device_scale_factor;
+        if let Some(js) = &mut self.js {
+            js.set_device_preferences(self.device);
+        }
     }
 
     /// Override reduced-motion and dark color-scheme preferences together.
     /// The pair persists across navigation and is shared with child documents.
     pub fn set_media_preferences(&mut self, reduce: bool, dark: bool) {
-        self.reduced_motion = reduce;
-        self.dark_color_scheme = dark;
-        if let Some(js) = &mut self.js {
-            js.set_media_preferences(reduce, dark);
-        }
+        self.device.reduce = reduce;
+        self.device.dark = dark;
+        self.sync_device_preferences();
     }
 
     pub fn set_reduced_motion(&mut self, reduce: bool) {
-        self.reduced_motion = reduce;
-        if let Some(js) = &mut self.js {
-            js.set_reduced_motion(reduce);
-        }
+        self.set_media_preferences(reduce, self.device.dark);
     }
 
     /// Set the screenshot surface density without changing CSS layout. CDP
@@ -2138,12 +2197,7 @@ impl Page {
         } else {
             device_scale_factor
         };
-        if let Some(js) = &mut self.js {
-            let _ = js.execute_script(
-                "<device-metrics>",
-                &format!("globalThis.devicePixelRatio={};", self.device_scale_factor),
-            );
-        }
+        self.sync_device_preferences();
     }
 
     pub fn set_default_background_color_override(&mut self, color: Option<[u8; 4]>) {
@@ -2329,6 +2383,17 @@ impl Page {
     }
     fn init_js(&mut self) {
         let incomplete = self.dom.as_ref().is_some_and(DomTree::is_document_incomplete);
+        // shortcut: evaluate viewport metadata at document load. Dynamic meta edits
+        // and author zoom limits need a live visual viewport implementation.
+        self.wide_document = (self.mobile_layout || self.device_metrics_baseline.is_some_and(|b| b.mobile))
+            && self.content_type == "text/html"
+            && self.dom.as_ref().is_some_and(|dom| {
+                !dom.query_selector_all("meta[name]").unwrap_or_default().into_iter().any(|id| {
+                    dom.get_node(id).is_some_and(|node|
+                        node.get_attribute("name").is_some_and(|name| name.eq_ignore_ascii_case("viewport"))
+                        && node.get_attribute("content").is_some_and(|value| !value.trim().is_empty()))
+                })
+            });
         // init_js is also the new-document path.  Only resume_js explicitly
         // takes these IDs out before entering here and restores them after the
         // same DomTree is installed; a navigation must never inherit IDs from
@@ -2409,7 +2474,8 @@ impl Page {
         if let Some((lat, lon)) = env_geolocation() {
             rt.set_geolocation(lat, lon);
         }
-        rt.set_viewport(self.viewport.0 as f64, self.viewport.1 as f64);
+        let layout = self.layout_viewport();
+        rt.set_viewport(layout.0 as f64, layout.1 as f64);
         rt.set_screen_size_override(
             self.screen_size_override
                 .map(|(width, height)| (width as f64, height as f64)),
@@ -2451,11 +2517,11 @@ impl Page {
         rt.set_navigation_timing(self.navigation_timing.clone());
         rt.set_frame_preload_scripts(&self.preload_scripts);
         if incomplete { rt.run_incomplete_page_init(); } else { rt.run_page_init(); }
-        rt.set_media_preferences(self.reduced_motion, self.dark_color_scheme);
-        let _ = rt.execute_script(
-            "<device-metrics>",
-            &format!("globalThis.devicePixelRatio={};", self.device_scale_factor),
-        );
+        self.device.scale = self.device_scale_factor;
+        rt.set_device_preferences(self.device);
+        if self.page_scale_factor() != 1.0 {
+            rt.set_page_scale(self.page_scale_factor(), self.viewport);
+        }
 
         self.js = Some(rt);
     }
@@ -5356,6 +5422,13 @@ impl Page {
         viewport: (f32, f32),
         animation_sample: obscura_js::AnimationSample,
     ) -> Option<Vec<u8>> {
+        let scale = self.page_scale_factor();
+        if viewport == self.viewport && scale != 1.0 {
+            let scroll = self.screenshot_scroll_offset_with_animation_sample(animation_sample);
+            let layout = self.layout_viewport();
+            let region = obscura_js::CaptureRegion::new(scroll.0, scroll.1, layout.0, layout.1, scale);
+            return self.screenshot_region_with_animation_sample(region, animation_sample).ok();
+        }
         // Needed to resolve the relative image URLs ("logo.svg") that make up
         // the overwhelming majority of real markup.
         let base_url = self.resolve_base_url();

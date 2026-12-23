@@ -314,8 +314,10 @@ fn chromium_clip_region(
         return Err("Screenshot clip is too small at the requested scale.".to_string());
     }
     let effective_scale = clip.scale * device_scale_factor;
-    let output_width = (width * effective_scale).round();
-    let output_height = (height * effective_scale).round();
+    // Chromium rounds the scaled size at float precision. A mobile page scale
+    // can otherwise leave a half-pixel boundary just below the midpoint.
+    let output_width = f64::from(((width * effective_scale) as f32).round());
+    let output_height = f64::from(((height * effective_scale) as f32).round());
     if !effective_scale.is_finite()
         || effective_scale <= 0.0
         || !output_width.is_finite()
@@ -731,7 +733,7 @@ pub(crate) fn queue_screencast_frame(
         state.clone()
     };
     let attached_session = Some(cdp_session_id.to_string());
-    let (viewport, scroll, raster, activity_generation) = {
+    let (viewport, scroll, raster, activity_generation, page_scale) = {
         // An automatic capture must not activate a deferred document's realm.
         let page = ctx
             .get_session_page(&attached_session)
@@ -739,7 +741,13 @@ pub(crate) fn queue_screencast_frame(
         let animation_sample = page.live_animation_sample();
         let viewport = page.viewport;
         let scroll = page.screenshot_scroll_offset_with_animation_sample(animation_sample);
-        let (region, output) = screencast_capture_region(viewport, scroll, &state);
+        let (mut region, output) = screencast_capture_region(viewport, scroll, &state);
+        if page.page_scale_factor() != 1.0 {
+            let layout = page.layout_viewport();
+            region = obscura_browser::CaptureRegion::new(
+                scroll.0, scroll.1, layout.0, layout.1, page.page_scale_factor(),
+            );
+        }
         let raster = if page.js.is_none() {
             // Recovered HTML can be painted without activating its scripts.
             // Keep the viewport allocation bound before the DOM-only fallback.
@@ -762,7 +770,7 @@ pub(crate) fn queue_screencast_frame(
             .as_ref()
             .map(|js| js.activity_generation())
             .unwrap_or(0);
-        (viewport, scroll, raster, activity_generation)
+        (viewport, scroll, raster, activity_generation, page.page_scale_factor())
     };
     let encoded = encode_screencast_frame(&raster, &state)?;
     use base64::Engine as _;
@@ -781,7 +789,7 @@ pub(crate) fn queue_screencast_frame(
         params: json!({
             "data": data,
             "metadata": {
-                "offsetTop": 0.0, "pageScaleFactor": 1.0,
+                "offsetTop": 0.0, "pageScaleFactor": page_scale,
                 "deviceWidth": viewport.0, "deviceHeight": viewport.1,
                 "scrollOffsetX": scroll.0, "scrollOffsetY": scroll.1,
                 "timestamp": timestamp(),
@@ -1723,10 +1731,13 @@ pub async fn handle(
         "getLayoutMetrics" => {
             // Playwright calls this before every page.screenshot(). Report the
             // same live CSS viewport that responsive page code and paint use.
-            let (width, height) = ctx
+            let (width, height, page_scale) = ctx
                 .get_session_page(session_id)
-                .map(|page| (page.viewport.0 as f64, page.viewport.1 as f64))
-                .unwrap_or((1280.0, 720.0));
+                .map(|page| {
+                    let layout = page.layout_viewport();
+                    (layout.0 as f64, layout.1 as f64, page.page_scale_factor())
+                })
+                .unwrap_or((1280.0, 720.0, 1.0));
             let mut page_x = 0.0;
             let mut page_y = 0.0;
             let mut content_width = width;
@@ -1763,7 +1774,7 @@ pub async fn handle(
                 "offsetX": 0.0, "offsetY": 0.0,
                 "pageX": page_x, "pageY": page_y,
                 "clientWidth": width, "clientHeight": height,
-                "scale": 1.0, "zoom": 1.0,
+                "scale": page_scale, "zoom": 1.0,
             });
             let content_size = json!({
                 "x": 0.0, "y": 0.0,
@@ -1983,7 +1994,8 @@ pub async fn handle(
                 let page = ctx
                     .get_session_page_mut(session_id)
                     .ok_or("No page for session")?;
-                let viewport = page.viewport;
+                let viewport = page.layout_viewport();
+                let surface_scale = page.device_scale_factor * page.page_scale_factor();
                 let device_scale_factor = f64::from(page.device_scale_factor);
                 let clip_region = options
                     .clip
@@ -2022,13 +2034,13 @@ pub async fn handle(
                         content_size.1,
                         page.device_scale_factor,
                     ))
-                } else if page.device_scale_factor != 1.0 {
+                } else if surface_scale != 1.0 {
                     Some(obscura_browser::CaptureRegion::new(
                         scroll.0 as f32,
                         scroll.1 as f32,
                         viewport.0,
                         viewport.1,
-                        page.device_scale_factor,
+                        surface_scale,
                     ))
                 } else {
                     None
@@ -4119,6 +4131,12 @@ mod tests {
         let page = ctx.get_session_page(&session).expect("page");
         assert_eq!(page.viewport, (100.0, 80.0));
         assert_eq!(page.device_scale_factor, 2.0);
+
+        ctx.get_session_page_mut(&session).unwrap().set_device_scale_factor(2.625);
+        let fit = handle("captureScreenshot", &json!({
+            "clip":{"x":0,"y":0,"width":980,"height":60,"scale":412.0_f32 / 980.0}
+        }), &mut ctx, &session).await.unwrap();
+        assert_eq!(decode_capture(&fit).1.dimensions(), (1082, 66));
     }
 
     #[tokio::test]

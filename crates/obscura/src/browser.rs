@@ -99,9 +99,9 @@ impl BrowserBuilder {
         self.config.storage_dir = Some(dir.into());
         self
     }
-    /// The OS family the stealth identity claims (`StealthPlatform::Windows`,
-    /// `MacOS`, or `Linux`). Omitted keeps the Windows
-    /// default (always x86_64); `StealthPlatform::host()` matches the host OS family.
+    /// Select the OS for stealth requests and navigator APIs. Defaults to Windows.
+    /// `StealthPlatform::Android` selects a phone viewport, display scale and touch input.
+    /// `StealthPlatform::host()` matches the host OS family.
     pub fn stealth_platform(mut self, platform: StealthPlatform) -> Self {
         self.stealth_platform = platform;
         self
