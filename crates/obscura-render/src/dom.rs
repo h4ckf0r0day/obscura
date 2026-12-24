@@ -7119,7 +7119,22 @@ fn layout_dom_once(
                 style.padding.left + style.padding.right + style.border.left + style.border.right;
             let vertical_edges =
                 style.padding.top + style.padding.bottom + style.border.top + style.border.bottom;
-            let default_height = crate::inline::used_line_height(style).max(1.0) + vertical_edges;
+            // Single-line text controls keep the font's normal line box as
+            // their intrinsic height floor: an inherited `line-height: 0`
+            // (common in tag-input wrappers) must not collapse them to 1px.
+            // A larger authored line-height still grows the control, and
+            // button-like types keep respecting it.
+            let text_control = !matches!(
+                input_type.as_str(),
+                "checkbox" | "radio" | "range" | "color" | "file"
+                    | "submit" | "reset" | "button" | "image"
+            );
+            let line_height = crate::inline::used_line_height(style).max(1.0);
+            let default_height = if text_control {
+                line_height.max(crate::inline::font_normal_line_height(style)) + vertical_edges
+            } else {
+                line_height + vertical_edges
+            };
 
             let (intrinsic_width, intrinsic_height) = match input_type.as_str() {
                 "checkbox" | "radio" => (13.0, 13.0),
