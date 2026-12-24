@@ -1384,7 +1384,7 @@ async fn do_navigate(
     let preload_page = ctx.get_session_page(session_id).ok_or("No page for session")?.id.clone();
     let preload_scripts = ctx.preload_sources_for_page(&preload_page);
 
-    let (frame_id, loader_id, network_events, page_url, page_id, reached_network_idle, result, committed) = {
+    let (frame_id, loader_id, network_events, downloads, page_url, page_id, reached_network_idle, result, committed) = {
         let page = ctx
             .get_session_page_mut(session_id)
             .ok_or("No page for session")?;
@@ -1419,12 +1419,14 @@ async fn do_navigate(
         // emit as Network events alongside static subresources (#406).
         page.sync_js_network_events();
         let network_events: Vec<_> = page.network_events.drain(..).collect();
+        let downloads: Vec<_> = page.downloads.drain(..).collect();
         let page_url = page.url_string();
         let page_id = page.id.clone();
         (
             frame_id,
             loader_id,
             network_events,
+            downloads,
             page_url,
             page_id,
             reached_network_idle,
@@ -1432,6 +1434,19 @@ async fn do_navigate(
             committed,
         )
     };
+
+    // An attachment response is a download, not a navigation: the page stayed
+    // on its document, so save the bytes and report the download instead of
+    // emitting navigation lifecycle events for a load that never happened.
+    if !downloads.is_empty() {
+        for download in downloads {
+            emit_download(ctx, session_id, &frame_id, download);
+        }
+        return Ok(json!({
+            "frameId": frame_id,
+            "loaderId": loader_id,
+        }));
+    }
 
     if result.is_err() && !committed {
         let error = result.as_ref().unwrap_err();
@@ -1461,6 +1476,68 @@ async fn do_navigate(
         "frameId": frame_id,
         "loaderId": loader_id,
     }))
+}
+
+/// Save and report one download according to the connection's configured
+/// download behavior. Chrome names the file by GUID for `allowAndName` and by
+/// the suggested filename otherwise; `deny` saves nothing but still reports
+/// the events when they are enabled.
+fn emit_download(
+    ctx: &mut CdpContext,
+    session_id: &Option<String>,
+    frame_id: &str,
+    download: obscura_browser::DownloadRecord,
+) {
+    use crate::dispatch::DownloadBehavior;
+    let DownloadBehavior { behavior, download_path, events_enabled } = ctx.download_behavior.clone();
+    let guid = uuid::Uuid::new_v4().to_string();
+    let total_bytes = download.body.len();
+    if behavior != "deny" {
+        if let Some(directory) = download_path {
+            let name = if behavior == "allowAndName" {
+                guid.clone()
+            } else {
+                sanitize_download_filename(&download.suggested_filename)
+            };
+            if let Err(error) = std::fs::create_dir_all(&directory)
+                .and_then(|()| std::fs::write(directory.join(name), &download.body))
+            {
+                tracing::warn!(%error, "failed to save download");
+            }
+        }
+    }
+    if !events_enabled {
+        return;
+    }
+    let will_begin = json!({
+        "frameId": frame_id,
+        "guid": guid,
+        "url": download.url,
+        "suggestedFilename": download.suggested_filename,
+    });
+    let progress = json!({
+        "guid": guid,
+        "totalBytes": total_bytes,
+        "receivedBytes": total_bytes,
+        "state": "completed",
+    });
+    let with_page_session = |method: &str, params: Value| match session_id {
+        Some(session) => CdpEvent::with_session(method, params, session.clone()),
+        None => CdpEvent::new(method, params),
+    };
+    ctx.pending_events.push(with_page_session("Page.downloadWillBegin", will_begin.clone()));
+    ctx.pending_events.push(with_page_session("Page.downloadProgress", progress.clone()));
+    ctx.pending_events.push(CdpEvent::new("Browser.downloadWillBegin", will_begin));
+    ctx.pending_events.push(CdpEvent::new("Browser.downloadProgress", progress));
+}
+
+fn sanitize_download_filename(name: &str) -> String {
+    std::path::Path::new(name)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+        .unwrap_or("download")
+        .to_string()
 }
 
 pub async fn handle(
@@ -1714,9 +1791,11 @@ pub async fn handle(
             Ok(json!({}))
         }
         "setInterceptFileChooserDialog" => Ok(json!({})),
-        // Obscura does not download files to disk, so there is no behavior to
-        // configure; ack it so clients that set it do not warn (issue #340).
-        "setDownloadBehavior" => Ok(json!({})),
+        // Deprecated Page alias for Browser.setDownloadBehavior (issue #1541).
+        "setDownloadBehavior" => {
+            super::browser::configure_download_behavior(ctx, params)?;
+            Ok(json!({}))
+        }
         // Obscura never enforces Content-Security-Policy: it reports no
         // securitypolicyviolation and blocks no resource, so a document's CSP
         // already has no effect on fetches or script execution. There is
