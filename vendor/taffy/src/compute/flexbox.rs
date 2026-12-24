@@ -134,13 +134,6 @@ struct FlexItem {
     offset_cross: f32,
 }
 
-impl FlexItem {
-    /// Returns true if the item is a <https://www.w3.org/TR/css-overflow-3/#scroll-container>
-    fn is_scroll_container(&self) -> bool {
-        self.overflow.x.is_scroll_container() | self.overflow.y.is_scroll_container()
-    }
-}
-
 /// A line of [`FlexItem`] used for intermediate computation
 struct FlexLine<'a> {
     /// The slice of items to iterate over during computation of this line
@@ -1121,12 +1114,17 @@ fn determine_container_main_size(
                                 pref.min(max).max(min) + item.margin.main_axis_sum(constants.dir)
                             }
                             (min, _, max) if max <= min => min + item.margin.main_axis_sum(constants.dir),
-
-                            // Else compute the min- or -max content size and apply the full formula for computing the
-                            // min- or max- content contribution
-                            _ if item.is_scroll_container() => {
-                                item.flex_basis + item.margin.main_axis_sum(constants.dir)
+                            (min, Some(pref), max) if !content_basis => {
+                                let preferred = if constants.is_row { pref } else { pref.max(item.flex_basis) };
+                                let item_padding_border = (item.padding + item.border).main_axis_sum(constants.dir);
+                                preferred.min(max).max(min).max(item_padding_border)
+                                    + item.margin.main_axis_sum(constants.dir)
                             }
+
+                            // Else compute the min- or max-content size and apply the full formula for computing the
+                            // min- or max-content contribution. Scroll containers only zero their automatic minimum size
+                            // (handled in determine_flex_base_size); their intrinsic contributions still measure contents
+                            // unless already clamped by min/max/flex-basis above.
                             _ => {
                                 // Parent size for child sizing
                                 let cross_axis_parent_size = constants.node_inner_size.cross(dir);
@@ -1159,6 +1157,8 @@ fn determine_container_main_size(
                                 // Either the min- or max- content size depending on which constraint we are sizing under.
                                 // TODO: Optimise by using already computed values where available
                                 debug_log!("COMPUTE CHILD BASE SIZE (for intrinsic main size):");
+                                let item_padding_border = (item.padding + item.border).main_axis_sum(constants.dir);
+                                let item_margin = item.margin.main_axis_sum(constants.dir);
                                 let content_main_size = tree.measure_child_size(
                                     item.node,
                                     child_known_dimensions,
@@ -1167,7 +1167,7 @@ fn determine_container_main_size(
                                     if content_basis { SizingMode::ContentSize } else { SizingMode::InherentSize },
                                     dir.main_axis(),
                                     Line::FALSE,
-                                ) + item.margin.main_axis_sum(constants.dir);
+                                );
 
                                 // This is somewhat bizarre in that it's asymmetrical depending whether the flex container is a column or a row.
                                 //
@@ -1181,14 +1181,19 @@ fn determine_container_main_size(
                                 //
                                 // Ultimately, this was not found by reading the spec, but by trial and error fixing tests to align with Webkit/Firefox output.
                                 // (see the `flex_basis_unconstraint_row` and `flex_basis_uncontraint_column` generated tests which demonstrate this)
-                                if constants.is_row {
-                                    content_main_size.maybe_clamp(style_min, style_max).max(main_content_box_inset)
+                                let clamped_main_size = if constants.is_row {
+                                    content_main_size
+                                        .min(max_main_size)
+                                        .max(min_main_size)
+                                        .max(item_padding_border)
                                 } else {
                                     content_main_size
                                         .max(item.flex_basis)
-                                        .maybe_clamp(style_min, style_max)
-                                        .max(main_content_box_inset)
-                                }
+                                        .min(max_main_size)
+                                        .max(min_main_size)
+                                        .max(item_padding_border)
+                                };
+                                clamped_main_size + item_margin
                             }
                         };
                         item.content_flex_fraction = {
@@ -1196,14 +1201,7 @@ fn determine_container_main_size(
                             if diff > 0.0 {
                                 diff / f32_max(1.0, item.flex_grow)
                             } else if diff < 0.0 {
-                                let scaled_shrink_factor = if content_basis {
-                                    // Match the reconstruction below even when
-                                    // an inflexible item's content contribution
-                                    // is smaller than its ratio-derived basis.
-                                    f32_max(1.0, item.flex_shrink) * item.inner_flex_basis
-                                } else {
-                                    f32_max(1.0, item.flex_shrink * item.inner_flex_basis)
-                                };
+                                let scaled_shrink_factor = f32_max(1.0, item.flex_shrink) * item.inner_flex_basis;
                                 if scaled_shrink_factor > 0.0 { diff / scaled_shrink_factor } else { 0.0 }
                             } else {
                                 // We are assuming that diff is 0.0 here and that we haven't accidentally introduced a NaN
