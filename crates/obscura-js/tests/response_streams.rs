@@ -116,3 +116,30 @@ async fn response_stream_clone_preserves_default_stream_chunk_identity() {
     })()"#).await;
     assert_eq!(value, json!([9]));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn consumed_response_body_attribute_is_a_locked_stream() {
+    let value = evaluate(r#"(async () => {
+        const failure = async action => { try { await action(); return 'none'; } catch (e) { return e.name; } };
+        const untouched = new Response('x');
+        await untouched.text();
+        const touched = new Response('y');
+        const stream = touched.body;
+        const text = await touched.text();
+        return {
+            type: Object.prototype.toString.call(untouched.body),
+            state: [untouched.bodyUsed, untouched.body.locked, untouched.body === untouched.body],
+            sameStream: [touched.body === stream, stream.locked, text],
+            rereads: [await failure(() => untouched.text()), await failure(() => untouched.body.getReader()),
+                await failure(() => stream.getReader()), await failure(() => new Response(untouched.body))],
+            nullBody: new Response(null).body,
+        };
+    })()"#).await;
+    assert_eq!(value, json!({
+        "type": "[object ReadableStream]",
+        "state": [true, true, true],
+        "sameStream": [true, true, "y"],
+        "rereads": ["TypeError", "TypeError", "TypeError", "TypeError"],
+        "nullBody": null
+    }));
+}
