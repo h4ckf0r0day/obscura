@@ -20717,6 +20717,17 @@ if (typeof FontFace === 'undefined') {
     return out;
   };
 
+  const _nativeLoadedFontFamilies = () => {
+    try {
+      const op = __obscuraCore?.ops?.op_loaded_font_families;
+      if (typeof op !== 'function') return null;
+      const families = JSON.parse(op(_realmFrameId) || '[]');
+      return Array.isArray(families) ? families : null;
+    } catch (_) {
+      return null;
+    }
+  };
+
   globalThis.FontFace = class FontFace {
     constructor(family, source, descriptors={}) {
       if (arguments.length < 2) throw new TypeError('FontFace requires family and source');
@@ -20748,6 +20759,17 @@ if (typeof FontFace === 'undefined') {
         }
       }
     }
+    // A CSS-connected face is loaded by native layout, not by this object.
+    // Reflect that once layout has run so `status` matches what was painted.
+    _syncNativeLoaded() {
+      if (!this._cssConnected || this._status === 'loaded') return;
+      const families = _nativeLoadedFontFamilies();
+      if (!families) return;
+      const family = this._family.trim().replace(/^(['"])(.*)\1$/, '$2').trim().toLowerCase();
+      if (!families.some(name => String(name).trim().toLowerCase() === family)) return;
+      this._status = 'loaded';
+      this._resolveLoaded?.(this);
+    }
     _changed() { for (const set of this._sets) set._faceChanged(this); }
     _setDescriptor(slot, value) {
       this[slot] = String(value);
@@ -20777,13 +20799,16 @@ if (typeof FontFace === 'undefined') {
     set descentOverride(value) { this._setDescriptor('_descentOverride', value); }
     get lineGapOverride() { return this._lineGapOverride; }
     set lineGapOverride(value) { this._setDescriptor('_lineGapOverride', value); }
-    get status() { return this._status; }
+    get status() { this._syncNativeLoaded(); return this._status; }
     get loaded() {
+      this._syncNativeLoaded();
       if (!this._loadedPromise) {
-        this._loadedPromise = new Promise((resolve, reject) => {
-          this._resolveLoaded = resolve;
-          this._rejectLoaded = reject;
-        });
+        this._loadedPromise = this._status === 'loaded'
+          ? Promise.resolve(this)
+          : new Promise((resolve, reject) => {
+              this._resolveLoaded = resolve;
+              this._rejectLoaded = reject;
+            });
       }
       return this._loadedPromise;
     }

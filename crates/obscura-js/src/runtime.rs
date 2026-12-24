@@ -14190,6 +14190,36 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "render")]
+    #[test]
+    fn css_connected_font_face_reports_loaded_after_layout_uses_it() {
+        let encoded: String =
+            include_str!("../../obscura-render/tests/fonts/obscura-vf-test.woff2.b64")
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect();
+        let mut rt = setup_runtime(&format!(
+            r#"<html><head><style>
+                @font-face {{ font-family: "Css Face"; src: url(data:font/woff2;base64,{encoded}) }}
+                #box {{ font: 20px/1 "Css Face"; }}
+            </style></head><body><div id="box">AMam</div></body></html>"#
+        ));
+        let result = rt
+            .evaluate(
+                r#"(() => {
+                    const box = document.getElementById("box");
+                    void box.getClientRects()[0].height;
+                    return Array.from(document.fonts, face => [face.family, face.status]);
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([["Css Face", "loaded"]]),
+            "a CSS-connected face used by layout must report loaded"
+        );
+    }
+
     #[test]
     fn animation_frame_requires_a_callable_callback() {
         let mut rt = setup_runtime("<html><body></body></html>");
