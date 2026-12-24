@@ -4986,7 +4986,9 @@ fn animation_value_from_style(
                 MaxHeight => 5,
                 _ => unreachable!(),
             };
-            if matches!(property, Width) && style.width_fit_content {
+            if (matches!(property, Width) && style.width_fit_content)
+                || (matches!(property, Height) && style.height_fit_content)
+            {
                 return None;
             }
             let dimension = match property {
@@ -5304,6 +5306,7 @@ fn set_size_animation_value(
         Height => {
             style.height = dimension;
             style.height_set = true;
+            style.height_fit_content = false;
         }
         MinWidth => style.min_width = dimension,
         MinHeight => style.min_height = dimension,
