@@ -5785,9 +5785,8 @@ class Element extends Node {
     return null;
   }
   get options() {
-    if (this.localName !== 'select') return [];
     return HTMLCollection._from(this.namespaceURI === 'http://www.w3.org/1999/xhtml'
-      ? _selectOptions(this) : this.querySelectorAll('option'));
+      && this.localName === 'select' ? _selectOptions(this) : this.querySelectorAll('option'));
   }
   add(item, before = null) {
     _selectApply(_validateSelect, this, []);
@@ -15572,6 +15571,15 @@ for (const [name, tags] of Object.entries({
     Object.defineProperty(Interface.prototype, 'form', descriptor);
   }
   delete Element.prototype.form;
+}
+
+// Only selects and datalists have `options`, and only selects `selectedIndex`.
+// On other elements both are ordinary expando properties.
+for (const [name, interfaces] of [['options', [HTMLSelectElement, HTMLDataListElement]],
+    ['selectedIndex', [HTMLSelectElement]]]) {
+  const descriptor = { ...Object.getOwnPropertyDescriptor(Element.prototype, name), enumerable: true };
+  for (const Interface of interfaces) Object.defineProperty(Interface.prototype, name, descriptor);
+  delete Element.prototype[name];
 }
 
 // URL members on ordinary elements make detached roots look like shadow hosts.
