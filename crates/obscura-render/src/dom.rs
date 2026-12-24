@@ -2171,6 +2171,9 @@ struct IfcRegistry {
     whole: HashMap<NodeId, usize>,
     runs: HashMap<NodeId, Vec<usize>>,
     word_items: HashMap<NodeId, Vec<usize>>,
+    /// Taffy leaf to shaped item, for leaves that carry text rather than an
+    /// atomic box. Used to give inline text its real baseline.
+    leaf_items: HashMap<taffy::NodeId, usize>,
     /// Zero-sized inline placeholders retain out-of-flow source positions
     /// without changing the real box's percentage containing block.
     static_positions: HashMap<NodeId, taffy::NodeId>,
@@ -10776,6 +10779,7 @@ fn build_flex_grid_children(
                 ..Default::default()
             };
             if let Ok(leaf) = taffy_tree.new_leaf_with_context(style, item) {
+                ifc_items.leaf_items.insert(leaf, item);
                 ifc_items.runs.entry(parent).or_default().push(item);
                 children.push(leaf);
                 continue;
@@ -10964,6 +10968,7 @@ fn build_shaped_word_leaves(
                 ),
             ),
         );
+        ifc_items.leaf_items.insert(leaf, item);
         ifc_items
             .word_items
             .entry(source_id)
@@ -13973,11 +13978,11 @@ fn build(
         );
     }
 
-    if stacks_children_vertically
+    let inline_flex_standin = stacks_children_vertically
         && has_inline_ish_content
         && !native_float_band
-        && !(has_float_child && has_in_flow_block_child)
-    {
+        && !(has_float_child && has_in_flow_block_child);
+    if inline_flex_standin {
         taffy_style.display = taffy::style::Display::Flex;
         taffy_style.flex_direction = taffy::FlexDirection::Row;
         // The row-flex stand-in is our inline formatting context. A nowrap
@@ -14000,7 +14005,11 @@ fn build(
                 _ => taffy_style.justify_content,
             };
         }
-        taffy_style.align_items = Some(taffy::AlignItems::FLEX_START);
+        // This row is our inline formatting context. Align children on a
+        // shared baseline instead of their top edges;
+        // apply_inline_baseline_metrics gives text leaves a real baseline and
+        // reserves the descent.
+        taffy_style.align_items = Some(taffy::AlignItems::BASELINE);
     }
 
     // An inline-block is a flow-root inside. With only block-level in-flow
@@ -14122,6 +14131,12 @@ fn build(
         }
     }
 
+    if inline_flex_standin {
+        apply_inline_baseline_metrics(
+            &child_ids, taffy_tree, id_map, words, styles, engine, ifc_items, style,
+        );
+    }
+
     let multicol_count = style
         .column_count
         .filter(|count| *count > 1)
@@ -14192,6 +14207,74 @@ fn build(
     };
     id_map.insert(taffy_id, id);
     Some(taffy_id)
+}
+
+/// Place inline-level boxes on a shared baseline inside the flex-row stand-in.
+/// Taffy aligns flex items by the baseline reported for their layout: text
+/// leaves normally report their border-box bottom, a descent below the glyph
+/// baseline. Shrinking a text leaf to its first-line ascent and carrying the
+/// rest as a bottom margin makes that reported baseline the real one, and the
+/// margin keeps the line box tall enough for the descent. Atomic boxes
+/// (images, inline-blocks) keep their natural baseline (bottom margin edge)
+/// and need the same descent as margin so the line box reserves it.
+fn apply_inline_baseline_metrics(
+    child_ids: &[taffy::NodeId],
+    taffy_tree: &mut TaffyTree<usize>,
+    id_map: &HashMap<taffy::NodeId, NodeId>,
+    words: &HashMap<taffy::NodeId, (NodeId, String)>,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    engine: &mut crate::inline::TextEngine,
+    ifc_items: &IfcRegistry,
+    container_style: &crate::LayoutStyle,
+) {
+    let (font_ascent, font_descent) = engine.inline_font_box_metrics(container_style);
+    let line_height = engine.selected_line_height(container_style);
+    let leading = (line_height - (font_ascent + font_descent)).max(0.0);
+    let strut_ascent = font_ascent + leading * 0.5;
+    let strut_descent = (line_height - strut_ascent).max(0.0);
+    for &child in child_ids {
+        if let Some(&idx) = ifc_items.leaf_items.get(&child) {
+            let Some((ascent, height)) = engine.baseline_metrics(idx) else {
+                continue;
+            };
+            engine.set_baseline_ascent(idx, ascent);
+            if let Ok(current) = taffy_tree.style(child) {
+                let mut item_style = current.clone();
+                item_style.size.height = taffy::Dimension::length(ascent);
+                item_style.margin.bottom =
+                    taffy::LengthPercentageAuto::length((height - ascent).max(0.0));
+                let _ = taffy_tree.set_style(child, item_style);
+            }
+        } else if words.contains_key(&child) {
+            // Layout-only builds have no shaper, so this word leaf has no
+            // measured baseline to probe. Keep it top-aligned and reserve its
+            // descent so it does not drag the baseline down.
+            if let Ok(current) = taffy_tree.style(child) {
+                let mut item_style = current.clone();
+                item_style.size.height = taffy::Dimension::length(strut_ascent);
+                item_style.margin.bottom =
+                    taffy::LengthPercentageAuto::length(strut_descent);
+                item_style.align_self = Some(taffy::AlignSelf::FLEX_START);
+                let _ = taffy_tree.set_style(child, item_style);
+            }
+        } else if let Some(dom_id) = id_map.get(&child) {
+            let baseline_aligned = styles
+                .get(dom_id)
+                .map_or(true, |style| style.vertical_align.is_none());
+            if baseline_aligned {
+                if let Ok(current) = taffy_tree.style(child) {
+                    let mut item_style = current.clone();
+                    let authored = styles
+                        .get(dom_id)
+                        .map(|style| style.margin.bottom.max(0.0))
+                        .unwrap_or(0.0);
+                    item_style.margin.bottom =
+                        taffy::LengthPercentageAuto::length(authored + strut_descent);
+                    let _ = taffy_tree.set_style(child, item_style);
+                }
+            }
+        }
+    }
 }
 
 fn inline_wrapper_float(
@@ -14522,6 +14605,9 @@ fn build_mixed_block(
                     // Whitespace-only run between blocks: no anonymous box.
                     continue;
                 }
+                apply_inline_baseline_metrics(
+                    &atoms, taffy_tree, id_map, words, styles, engine, ifc_items, style,
+                );
                 let wrapper = taffy_tree
                     .new_with_children(run_wrapper_style(style, has_text_strut), &atoms)
                     .ok()?;
@@ -14802,7 +14888,9 @@ fn run_wrapper_style(parent: &crate::LayoutStyle, has_text_strut: bool) -> taffy
         display: taffy::style::Display::Flex,
         flex_direction: taffy::FlexDirection::Row,
         flex_wrap: taffy::FlexWrap::Wrap,
-        align_items: Some(taffy::AlignItems::FLEX_START),
+        // This wrapper is our inline formatting context; align its children
+        // on a shared baseline (see apply_inline_baseline_metrics).
+        align_items: Some(taffy::AlignItems::BASELINE),
         justify_content: justify,
         size: taffy::Size {
             width: taffy::style::Dimension::percent(1.0),
