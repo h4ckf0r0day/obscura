@@ -8803,9 +8803,9 @@ globalThis.navigator = {
     var n = params && params.name;
     // Chrome defaults privacy-sensitive permissions to "prompt", not "granted";
     // returning "granted" for camera/microphone is a bot tell.
-    if (n === 'notifications') return Promise.resolve({state: (globalThis.Notification && Notification.permission === 'granted') ? 'granted' : 'prompt', onchange: null});
-    if (n === 'geolocation' || n === 'camera' || n === 'microphone' || n === 'midi') return Promise.resolve({state: 'prompt', onchange: null});
-    return Promise.resolve({state: 'granted', onchange: null});
+    if (n === 'notifications') return Promise.resolve(new PermissionStatus(_permissionStatusToken, n, (globalThis.Notification && Notification.permission === 'granted') ? 'granted' : 'prompt'));
+    if (n === 'geolocation' || n === 'camera' || n === 'microphone' || n === 'midi') return Promise.resolve(new PermissionStatus(_permissionStatusToken, n, 'prompt'));
+    return Promise.resolve(new PermissionStatus(_permissionStatusToken, n, 'granted'));
   } },
   getBattery() { return Promise.resolve({ charging: _fp('batteryCharging'), chargingTime: _fp('batteryCharging') ? 0 : Infinity, dischargingTime: _fp('batteryCharging') ? Infinity : Math.floor(3600 + _fpRand(250) * 7200), level: _fp('batteryLevel'), addEventListener(){} }); },
   getGamepads() { return []; },
@@ -8985,6 +8985,28 @@ class ScreenOrientation {
   removeEventListener(type, fn, opts) { _eventTargetRemove(this, type, fn, opts); }
   dispatchEvent(event) { return _eventTargetDispatch(this, event, true); }
 }
+const _permissionStatusToken = {};
+class PermissionStatus {
+  #name;
+  #state;
+  #change = null;
+  constructor(token, name, state) {
+    if (token !== _permissionStatusToken) throw new TypeError('Illegal constructor');
+    this.#name = name;
+    this.#state = state;
+  }
+  get name() { return this.#name; }
+  get state() { return this.#state; }
+  get onchange() { return this.#change; }
+  set onchange(fn) {
+    if (this.#change) this.removeEventListener('change', this.#change);
+    this.#change = typeof fn === 'function' ? fn : null;
+    if (this.#change) this.addEventListener('change', this.#change);
+  }
+  get [Symbol.toStringTag]() { return 'PermissionStatus'; }
+}
+Object.defineProperty(PermissionStatus, 'length', {value: 0, configurable: true});
+Object.defineProperty(globalThis, 'PermissionStatus', {value: PermissionStatus, writable: true, configurable: true});
 class Screen {
   constructor(w, h, availW, availH) {
     this._w = w; this._h = h;
@@ -20522,6 +20544,9 @@ globalThis.MediaQueryList = class MediaQueryList {
   get [Symbol.toStringTag]() { return 'MediaQueryList'; }
 };
 Object.setPrototypeOf(MediaQueryList.prototype, EventTarget.prototype);
+for (const Interface of [Screen, Performance, PermissionStatus]) {
+  Object.setPrototypeOf(Interface.prototype, EventTarget.prototype);
+}
 
 if (typeof ImageData === 'undefined') {
   globalThis.ImageData = class ImageData {
