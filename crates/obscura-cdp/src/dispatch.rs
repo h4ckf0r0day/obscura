@@ -956,11 +956,18 @@ pub(crate) async fn dispatch_with_deferred(
                 None => Err("No JavaScript runtime".to_string()),
             }
         }
+        // These CDP commands require a `result` array. Obscura has no coverage
+        // instrumentation; an empty success breaks clients that read
+        // `coverage.result` (Vitest coverage-v8, for example).
+        "Profiler" if matches!(method, "takePreciseCoverage" | "getBestEffortCoverage") => {
+            Err("JavaScript coverage is not supported by Obscura: no coverage instrumentation".to_string())
+        }
+        "Profiler" => Ok(json!({})),
         // Accepted but no-op. Puppeteer's FrameManager.initialize calls
         // Audits.enable on connect — refusing it breaks puppeteer.connect()
         // before any user code runs.
         "Log" | "Performance" | "Security" | "CSS" | "ServiceWorker" | "Inspector" | "Debugger"
-        | "Profiler" | "HeapProfiler" | "Overlay" | "Audits" => Ok(json!({})),
+        | "HeapProfiler" | "Overlay" | "Audits" => Ok(json!({})),
         _ => Err(format!("Unknown domain: {}", domain)),
     };
 
@@ -1440,6 +1447,44 @@ mod tests {
             resp.error
         );
         assert_eq!(resp.result, Some(json!({})));
+    }
+
+    // CDP requires a `result` array on coverage-returning commands. Answering
+    // with `{}` made coverage-v8 read `coverage.result` from nothing; report the
+    // unsupported capability instead of an invalid success.
+    #[tokio::test]
+    async fn profiler_coverage_results_report_unsupported_instead_of_empty_object() {
+        let mut ctx = CdpContext::new();
+        for method in [
+            "Profiler.takePreciseCoverage",
+            "Profiler.getBestEffortCoverage",
+        ] {
+            let resp = dispatch(&req(method), &mut ctx).await;
+            assert!(
+                resp.error.is_some(),
+                "{method} must not acknowledge unsupported coverage with {:?}",
+                resp.result
+            );
+            let err = resp.error.unwrap();
+            assert_eq!(err.code, -32601);
+            assert!(
+                err.message.contains("not supported"),
+                "{method}: {}",
+                err.message
+            );
+        }
+
+        // These commands have no required result in CDP; clients still rely on
+        // the connection-time and start/stop handshake succeeding.
+        for method in [
+            "Profiler.enable",
+            "Profiler.startPreciseCoverage",
+            "Profiler.stopPreciseCoverage",
+        ] {
+            let resp = dispatch(&req(method), &mut ctx).await;
+            assert!(resp.error.is_none(), "{method}: {:?}", resp.error);
+            assert_eq!(resp.result, Some(json!({})));
+        }
     }
 
     // Playwright sends Page.setBypassCSP for every new page of a context
