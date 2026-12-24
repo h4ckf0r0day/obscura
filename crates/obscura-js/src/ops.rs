@@ -596,6 +596,7 @@ pub struct ObscuraState {
     pub runtime_exception_counter: u64,
     pub network_response_bodies: HashMap<String, CachedNetworkResponseBody>,
     pub network_response_body_order: VecDeque<String>,
+    pub network_request_bodies: RequestBodyStore,
     // Absolute URLs requested via JS fetch() / XHR (op_fetch_url), in request
     // order. Surfaced by `--dump assets` so resources pulled in by script, not
     // just static DOM attributes, are listed (issue #301).
@@ -928,6 +929,7 @@ impl ObscuraState {
             runtime_exception_counter: 0,
             network_response_bodies: HashMap::new(),
             network_response_body_order: VecDeque::new(),
+            network_request_bodies: RequestBodyStore::default(),
             fetched_urls: Vec::new(),
             js_network_events: Vec::new(),
             pending_frames: Vec::new(),
@@ -1147,6 +1149,54 @@ fn response_body_byte_limit() -> usize {
         .unwrap_or(2 * 1024 * 1024)
 }
 
+/// Request bodies kept for Network.getRequestPostData, oldest first, under the
+/// same entry and byte limits as response bodies.
+#[derive(Default)]
+pub struct RequestBodyStore(VecDeque<(String, Vec<u8>)>);
+
+impl RequestBodyStore {
+    pub fn insert(&mut self, request_id: &str, body: &[u8]) {
+        if body.is_empty() || body.len() > response_body_byte_limit() {
+            return;
+        }
+        self.0.push_back((request_id.to_string(), body.to_vec()));
+        self.evict();
+    }
+
+    pub fn get(&self, request_id: &str) -> Option<&[u8]> {
+        self.0.iter().find(|(id, _)| id == request_id).map(|(_, body)| body.as_slice())
+    }
+
+    pub fn append(&mut self, mut newer: Self) {
+        self.0.append(&mut newer.0);
+        self.evict();
+    }
+
+    pub fn remove(&mut self, request_id: &str) {
+        self.0.retain(|(id, _)| id != request_id);
+    }
+
+    pub fn rename(&mut self, from_id: &str, to_id: &str) {
+        if let Some((id, _)) = self.0.iter_mut().find(|(id, _)| id == from_id) {
+            *id = to_id.to_string();
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn evict(&mut self) {
+        let excess = self.0.len().saturating_sub(response_body_entry_limit());
+        self.0.drain(..excess);
+    }
+}
+
+/// A redirect that turns the request into a GET leaves it without post data.
+fn forget_request_body(state: &RefCell<OpState>, request_id: &str) {
+    state.borrow().borrow::<SharedState>().borrow_mut().network_request_bodies.remove(request_id);
+}
+
 fn record_js_network_completion(
     state: &RefCell<OpState>,
     event: JsNetworkEvent,
@@ -1225,6 +1275,33 @@ mod retained_body_tests {
         let body = state.network_response_bodies.remove("two").unwrap();
         assert_eq!(body.decoded().body, "AP+A");
         assert_eq!(body.into_bytes().unwrap(), [0, 255, 128]);
+    }
+
+    #[test]
+    fn request_bodies_obey_the_retention_limits() {
+        std::env::set_var("OBSCURA_NETWORK_BODY_BUFFER_ENTRIES", "2");
+        std::env::set_var("OBSCURA_NETWORK_BODY_BUFFER_BYTES", "3");
+        let mut store = RequestBodyStore::default();
+        store.insert("empty", b"");
+        store.insert("oversized", b"1234");
+        for id in ["one", "two", "three"] {
+            store.insert(id, b"123");
+        }
+        for id in ["empty", "oversized", "one"] {
+            assert_eq!(store.get(id), None, "{id}");
+        }
+        assert_eq!(store.get("two"), Some(b"123".as_slice()));
+
+        let mut newer = RequestBodyStore::default();
+        newer.insert("four", b"4");
+        store.append(newer);
+        assert_eq!(store.get("two"), None);
+        assert_eq!(store.get("three"), Some(b"123".as_slice()));
+        assert_eq!(store.get("four"), Some(b"4".as_slice()));
+
+        std::env::set_var("OBSCURA_NETWORK_BODY_BUFFER_ENTRIES", "0");
+        store.insert("disabled", b"1");
+        assert_eq!(store.get("disabled"), None);
     }
 }
 
@@ -5270,6 +5347,9 @@ async fn fetch_url_inner(
         }),
         cancel: cancel.clone(),
     };
+    // Kept from the start so a paused or pending request can be read too.
+    state.borrow().borrow::<SharedState>().borrow_mut()
+        .network_request_bodies.insert(&request_id, &body);
     let credentials = FetchCredentials::parse(&credentials);
 
     // Slots the interception channel can override via Continue so a consumer
@@ -5768,6 +5848,7 @@ async fn fetch_url_inner(
         if downgraded_to_get {
             current_method = reqwest::Method::GET;
             current_body.clear();
+            forget_request_body(&state, &request_id);
         }
 
         // Do not forward the caller's credentials to a different origin, and
@@ -6097,6 +6178,7 @@ async fn stealth_fetch_all(
         if downgraded_to_get {
             current_method = "GET".to_string();
             current_body.clear();
+            forget_request_body(&state, &request_id);
         }
         // Do not forward credentials to a different origin (#967).
         let crosses_origin = parsed_current.origin() != next_url.origin();

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use obscura_dom::{parse_html, DomTree};
 use obscura_js::frame::FrameRealm;
-use obscura_js::ops::{CachedNetworkResponseBody, OriginStorage, max_live_frames, NavigationTiming, StoredNetworkResponseBody};
+use obscura_js::ops::{CachedNetworkResponseBody, OriginStorage, max_live_frames, NavigationTiming, RequestBodyStore, StoredNetworkResponseBody};
 use obscura_js::runtime::{HistoryUpdate, ObscuraJsRuntime};
 use obscura_net::{
     CallbackRegistry, DocumentInterruption, DocumentProgress, DocumentRequest, InterruptedDocument,
@@ -336,6 +336,7 @@ pub struct Page {
     pub network_events: Vec<NetworkEvent>,
     response_bodies: std::collections::HashMap<String, CachedNetworkResponseBody>,
     response_body_order: std::collections::VecDeque<String>,
+    request_bodies: RequestBodyStore,
     network_event_counter: u32,
     pub intercept_enabled: bool,
     pub intercept_block_patterns: Vec<String>,
@@ -1509,6 +1510,7 @@ impl Page {
             network_events: Vec::new(),
             response_bodies: std::collections::HashMap::new(),
             response_body_order: std::collections::VecDeque::new(),
+            request_bodies: RequestBodyStore::default(),
             network_event_counter: 0,
             intercept_enabled: false,
             intercept_block_patterns: Vec::new(),
@@ -4664,6 +4666,7 @@ impl Page {
             &response.headers,
             response.body.len(),
         );
+        if method == "POST" { self.request_bodies.insert(&request_id, body); }
         self.store_response_body_with(request_id, response.body.len(), || {
             CachedNetworkResponseBody::raw(&response.body, response.content_type())
         });
@@ -6119,6 +6122,14 @@ impl Page {
         })
     }
 
+    /// The bytes a request sent, for Network.getRequestPostData. None when the
+    /// request is unknown, had no body, or its body was evicted or oversized.
+    pub fn get_request_body(&self, request_id: &str) -> Option<Vec<u8>> {
+        self.request_bodies.get(request_id).map(<[u8]>::to_vec).or_else(|| {
+            self.js.as_ref()?.get_network_request_body(request_id)
+        })
+    }
+
     /// Transfer original response bytes to a CDP stream, removing the cached
     /// entry. The body's MIME type and charset affect only the text getter.
     /// Returns None for unknown, evicted, or oversized bodies.
@@ -6136,8 +6147,9 @@ impl Page {
     /// requestId (Chrome's `requestId === loaderId` convention). Without this
     /// alias, `Network.getResponseBody(loaderId)` misses and a client navigating
     /// straight to an image or other resource cannot read the main-response body
-    /// (issue #340).
+    /// (issue #340). The body of a POST navigation moves to `to_id` too.
     pub fn alias_response_body(&mut self, from_id: &str, to_id: &str) {
+        self.request_bodies.rename(from_id, to_id);
         if from_id == to_id || self.response_bodies.contains_key(to_id) {
             return;
         }
@@ -6147,7 +6159,9 @@ impl Page {
         }
     }
 
+    /// Drop the retained response bodies and the request bodies kept with them.
     pub fn clear_response_bodies(&mut self) {
+        self.request_bodies.clear();
         self.response_bodies.clear();
         self.response_body_order.clear();
         if let Some(js) = &self.js {
@@ -6169,6 +6183,7 @@ impl Page {
         }
         // Completed module and JS requests must survive the realm's teardown.
         self.sync_js_network_events();
+        self.request_bodies.append(self.js.as_ref().unwrap().take_network_request_bodies());
         let max_entries = response_body_entry_limit();
         for (id, body) in self.js.as_ref().unwrap().take_cached_network_response_bodies() {
             self.response_bodies.insert(id.clone(), body);

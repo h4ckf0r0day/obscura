@@ -195,6 +195,13 @@ legacy text encodings.
 For Rust callers, `Page::get_response_body` keeps raw bytes;
 `Page::get_response_body_for_cdp` returns the decoded CDP presentation.
 
+## Request bodies
+
+`Network.getRequestPostData` returns the body of a `fetch`, XHR, or form POST by
+request ID: UTF-8 text as is, anything else as Base64. The body of a `fetch` or
+XHR can be read while the request is still pending or paused. Request bodies are
+kept under the same limits as response bodies.
+
 ## Current limits
 
 - Pages on one CDP connection serialize JavaScript work. Separate connections
