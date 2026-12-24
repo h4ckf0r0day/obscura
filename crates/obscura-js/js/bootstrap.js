@@ -18186,6 +18186,47 @@ const _canvasBlendPixel = (buf, idx, r, g, b, alpha, multiply) => {
   buf[idx+3] = Math.round(outAlpha * 255);
 };
 const _canvasPixelEdge = value => Math.ceil(value - 0.5);
+// Curves are flattened into line segments so every existing consumer (fill span
+// scan, Bresenham stroke, clip) keeps working on the M/L path commands it already
+// understands. 16 steps per curve keeps the chord error under a pixel on the
+// chart-sized canvases this engine targets.
+const _CANVAS_CURVE_STEPS = 16;
+// The current point is the last moveTo/lineTo. Arc and rect commands store no end
+// point here, so a curve started after them falls back to its first control point,
+// matching the simplified geometry those commands already produce.
+function _canvasPathPoint(path) {
+  for (let i = path.length - 1; i >= 0; i--) {
+    const seg = path[i];
+    if (seg.t === 'M' || seg.t === 'L') return seg;
+  }
+  return null;
+}
+function _canvasAppendCubic(path, x1, y1, x2, y2, x3, y3) {
+  x1 = +x1; y1 = +y1; x2 = +x2; y2 = +y2; x3 = +x3; y3 = +y3;
+  if (![x1, y1, x2, y2, x3, y3].every(Number.isFinite)) return;
+  const start = _canvasPathPoint(path) || { x: x1, y: y1 };
+  for (let i = 1; i <= _CANVAS_CURVE_STEPS; i++) {
+    const t = i / _CANVAS_CURVE_STEPS, u = 1 - t;
+    path.push({
+      t: 'L',
+      x: u * u * u * start.x + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t * t * t * x3,
+      y: u * u * u * start.y + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t * y3,
+    });
+  }
+}
+function _canvasAppendQuadratic(path, x1, y1, x2, y2) {
+  x1 = +x1; y1 = +y1; x2 = +x2; y2 = +y2;
+  if (![x1, y1, x2, y2].every(Number.isFinite)) return;
+  const start = _canvasPathPoint(path) || { x: x1, y: y1 };
+  for (let i = 1; i <= _CANVAS_CURVE_STEPS; i++) {
+    const t = i / _CANVAS_CURVE_STEPS, u = 1 - t;
+    path.push({
+      t: 'L',
+      x: u * u * start.x + 2 * u * t * x1 + t * t * x2,
+      y: u * u * start.y + 2 * u * t * y1 + t * t * y2,
+    });
+  }
+}
 function _canvasPathGeometry(path) {
   const edges = [], circles = [];
   let top = Infinity, bottom = -Infinity;
@@ -18529,7 +18570,12 @@ class _Canvas2D {
     x = +x; y = +y;
     if (Number.isFinite(x) && Number.isFinite(y)) this._path.push({t:'L',x,y});
   }
-  bezierCurveTo() {} quadraticCurveTo() {}
+  bezierCurveTo(x1, y1, x2, y2, x3, y3) {
+    _canvasAppendCubic(this._path, x1, y1, x2, y2, x3, y3);
+  }
+  quadraticCurveTo(x1, y1, x2, y2) {
+    _canvasAppendQuadratic(this._path, x1, y1, x2, y2);
+  }
   arc(x, y, r, s, e) {
     x = +x; y = +y; r = +r;
     if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(r) && r >= 0) {
@@ -18544,11 +18590,15 @@ class _Canvas2D {
       this._path.push({t:'R',x,y,right,bottom});
     }
   }
-  fill(rule = 'nonzero') {
+  fill(pathOrRule, ruleArg) {
+    const path = pathOrRule instanceof Path2D ? pathOrRule : null;
+    let rule = path ? ruleArg : pathOrRule;
+    if (rule === undefined) rule = 'nonzero';
     if (typeof rule !== 'string') return;
     if (rule !== 'nonzero' && rule !== 'evenodd') throw new TypeError('Invalid CanvasFillRule');
-    if (!this._path.length) return;
-    const rect = this._path.length === 1 && this._path[0];
+    const commands = path ? path._path : this._path;
+    if (!commands.length) return;
+    const rect = commands.length === 1 && commands[0];
     if (rect && rect.t === 'R') {
       const x = _canvasPixelEdge(Math.min(rect.x, rect.right));
       const y = _canvasPixelEdge(Math.min(rect.y, rect.bottom));
@@ -18557,7 +18607,7 @@ class _Canvas2D {
       this.fillRect(x, y, right - x, bottom - y);
       return;
     }
-    const shape = _canvasPathGeometry(this._path);
+    const shape = _canvasPathGeometry(commands);
     shape.evenOdd = rule === 'evenodd';
     const style = this._resolvePaint(this.fillStyle);
     const alpha = this.globalAlpha;
@@ -18576,8 +18626,9 @@ class _Canvas2D {
   // the shape most dashboards actually use was the one that disappeared.
   // Bresenham per segment, thickened perpendicular to the run so lineWidth is
   // honoured; arcs are stroked as a circle outline of the same width.
-  stroke() {
-    if (!this._path || this._path.length === 0) return;
+  stroke(path) {
+    const commands = path instanceof Path2D ? path._path : this._path;
+    if (!commands || commands.length === 0) return;
     const style = this._resolvePaint(this.strokeStyle);
     const lw = Math.max(1, Math.round(this.lineWidth || 1));
     const half = (lw - 1) / 2;
@@ -18615,7 +18666,7 @@ class _Canvas2D {
       }
     };
     let cur = null, sub = null;
-    for (const seg of this._path) {
+    for (const seg of commands) {
       if (seg.t === 'M') { cur = seg; sub = seg; }
       else if (seg.t === 'L') {
         if (cur) segment(cur.x, cur.y, seg.x, seg.y);
@@ -18643,21 +18694,25 @@ class _Canvas2D {
     }
     this._markPaintDamage();
   }
-  clip(rule = 'nonzero') {
+  clip(pathOrRule, ruleArg) {
+    const path = pathOrRule instanceof Path2D ? pathOrRule : null;
+    let rule = path ? ruleArg : pathOrRule;
+    if (rule === undefined) rule = 'nonzero';
     if (typeof rule !== 'string') return;
     if (rule !== 'nonzero' && rule !== 'evenodd') throw new TypeError('Invalid CanvasFillRule');
+    const commands = path ? path._path : this._path;
     const current = this._clip;
     if (current && (current.left >= current.right || current.top >= current.bottom)) return;
     let {left, top, right, bottom, shapes} = current
       || {left: 0, top: 0, right: this._w, bottom: this._h, shapes: null};
-    const rect = this._path.length === 1 && this._path[0];
+    const rect = commands.length === 1 && commands[0];
     if (rect && rect.t === 'R') {
       left = Math.max(left, _canvasPixelEdge(Math.min(rect.x, rect.right)));
       right = Math.min(right, _canvasPixelEdge(Math.max(rect.x, rect.right)));
       top = Math.max(top, _canvasPixelEdge(Math.min(rect.y, rect.bottom)));
       bottom = Math.min(bottom, _canvasPixelEdge(Math.max(rect.y, rect.bottom)));
     } else {
-      const shape = _canvasPathGeometry(this._path);
+      const shape = _canvasPathGeometry(commands);
       top = Math.max(top, shape.top);
       bottom = Math.min(bottom, shape.bottom);
       shape.evenOdd = rule === 'evenodd';
@@ -20550,7 +20605,44 @@ if (typeof OffscreenCanvas === 'undefined') {
 }
 
 if (typeof Path2D === 'undefined') {
-  globalThis.Path2D = class Path2D { constructor(){} moveTo(){} lineTo(){} arc(){} rect(){} closePath(){} addPath(){} };
+  // Path commands use the same shape as the context path so fill, stroke and clip
+  // can consume either source without a translation step.
+  globalThis.Path2D = class Path2D {
+    constructor(other) {
+      this._path = [];
+      if (other && Array.isArray(other._path)) this._path.push(...other._path);
+    }
+    moveTo(x, y) {
+      x = +x; y = +y;
+      if (Number.isFinite(x) && Number.isFinite(y)) this._path.push({t:'M',x,y});
+    }
+    lineTo(x, y) {
+      x = +x; y = +y;
+      if (Number.isFinite(x) && Number.isFinite(y)) this._path.push({t:'L',x,y});
+    }
+    bezierCurveTo(x1, y1, x2, y2, x3, y3) {
+      _canvasAppendCubic(this._path, x1, y1, x2, y2, x3, y3);
+    }
+    quadraticCurveTo(x1, y1, x2, y2) {
+      _canvasAppendQuadratic(this._path, x1, y1, x2, y2);
+    }
+    arc(x, y, r) {
+      x = +x; y = +y; r = +r;
+      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(r) && r >= 0) {
+        this._path.push({t:'A',x,y,r});
+      }
+    }
+    arcTo() {}
+    rect(x, y, w, h) {
+      x = +x; y = +y;
+      const right = x + +w, bottom = y + +h;
+      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(right) && Number.isFinite(bottom)) {
+        this._path.push({t:'R',x,y,right,bottom});
+      }
+    }
+    closePath() { if (this._path.length) this._path.push({t:'Z'}); }
+    addPath(other) { if (other && Array.isArray(other._path)) this._path.push(...other._path); }
+  };
 }
 
 if (typeof ImageBitmap === 'undefined') {
