@@ -547,7 +547,8 @@ fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "max_chars": { "type": "number", "description": "Truncate to this many characters (default 4000)" }
+                        "max_chars": { "type": "number", "description": "Truncate to this many characters (default 4000)" },
+                        "offset": { "type": "number", "description": "Start at this character, to continue a page that was truncated (default 0)" }
                     }
                 }
             },
@@ -1423,10 +1424,72 @@ fn tool_close(state: &mut BrowserState) -> Result<String, String> {
 fn tool_markdown(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let max_chars = args.get("max_chars").and_then(Value::as_u64).map(|n| n as usize)
         .unwrap_or(DEFAULT_TEXT_LIMIT);
+    let offset = args.get("offset").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(0);
     let page = state.page_mut();
     let result = evaluate_tool_script(page, obscura_browser::HTML_TO_MARKDOWN_JS)?;
-    let md = result.as_str().unwrap_or_default();
-    Ok(truncate(md, max_chars))
+    let markdown = collapse_blank_runs(result.as_str().unwrap_or_default());
+    Ok(markdown_window(&markdown, offset, max_chars))
+}
+
+/// Markdown without the whitespace a page's markup leaves behind.
+///
+/// Nested layout elements turn into runs of lines that hold nothing, or only
+/// indentation: on an article page most of the lines can be such. They carry
+/// no meaning in Markdown, where one blank line separates blocks as well as
+/// twenty do, and they are paid for out of the caller's character budget.
+/// Trailing whitespace is dropped and each run of blank lines becomes one.
+/// Fenced code blocks are left exactly as they are.
+fn collapse_blank_runs(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    // The marker that opened the code block being copied, if one is open.
+    let mut in_fence: Option<&str> = None;
+    let mut pending_blank = false;
+    for line in markdown.lines() {
+        let start = line.trim_start();
+        let marker = ["```", "~~~"].into_iter().find(|marker| start.starts_with(marker));
+        // A block closes only with the marker that opened it.
+        let fence = match in_fence { Some(open) => marker == Some(open), None => marker.is_some() };
+        if in_fence.is_some() && !fence {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            pending_blank = !out.is_empty();
+            continue;
+        }
+        if pending_blank {
+            out.push('\n');
+            pending_blank = false;
+        }
+        out.push_str(line);
+        out.push('\n');
+        if fence {
+            in_fence = if in_fence.is_some() { None } else { marker };
+        }
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+/// `max_chars` characters of `markdown` from character `offset`, with a
+/// closing note that says how to ask for what follows. Without it a page
+/// longer than the budget could only be read by asking for all of it at once.
+fn markdown_window(markdown: &str, offset: usize, max_chars: usize) -> String {
+    let total = markdown.chars().count();
+    if offset >= total {
+        return if total == 0 { String::new() } else {
+            format!("(offset {offset} is past the end of the page's {total} characters)")
+        };
+    }
+    let window: String = markdown.chars().skip(offset).take(max_chars).collect();
+    let end = offset + window.chars().count();
+    if end < total {
+        format!("{window}\n...(truncated, {} more chars; continue with offset={end})", total - end)
+    } else {
+        window
+    }
 }
 
 /// Enumerate every `<a href>` on the page. One JSON object per line so
@@ -2577,6 +2640,58 @@ mod tests {
         assert!(snapshot.lines().any(|line| line.starts_with("ref=") && line.contains("Work email")), "associated labels must name fields: {snapshot}");
         tool_click(&json!({"ref":reference}), &mut state).await.unwrap();
         assert_eq!(state.page_mut().evaluate("window.saved"), json!(true));
+    }
+
+    #[test]
+    fn markdown_blank_runs_collapse_outside_code_fences() {
+        let raw = "\n\t\n  \n# Title  \n\n\t\t\n   \n\nFirst paragraph.\t\n\n\n\n- one\n- two\n \n```\nfn main() {\n\n\n    body();  \n}\n```\n\n\n\nLast.\n\n \n";
+        assert_eq!(collapse_blank_runs(raw),
+            "# Title\n\nFirst paragraph.\n\n- one\n- two\n\n```\nfn main() {\n\n\n    body();  \n}\n```\n\nLast.");
+        assert_eq!(collapse_blank_runs(" \n\t\n"), "");
+        // A tilde fence works the same, and backticks inside it do not close it.
+        assert_eq!(collapse_blank_runs("~~~\na\n\n\n```\n\n\nb\n~~~\n\n\n\nafter"), "~~~\na\n\n\n```\n\n\nb\n~~~\n\nafter");
+        assert_eq!(collapse_blank_runs("already\n\ntidy"), "already\n\ntidy");
+    }
+
+    #[test]
+    fn markdown_window_says_how_to_continue() {
+        let text = "abcdefghij";
+        assert_eq!(markdown_window(text, 0, 100), "abcdefghij");
+        assert_eq!(markdown_window(text, 0, 4), "abcd\n...(truncated, 6 more chars; continue with offset=4)");
+        assert_eq!(markdown_window(text, 4, 4), "efgh\n...(truncated, 2 more chars; continue with offset=8)");
+        assert_eq!(markdown_window(text, 8, 4), "ij");
+        assert_eq!(markdown_window(text, 10, 4), "(offset 10 is past the end of the page's 10 characters)");
+        assert_eq!(markdown_window("", 0, 4), "");
+        // Characters, not bytes.
+        assert_eq!(markdown_window("h\u{e9}llo", 1, 2), "\u{e9}l\n...(truncated, 2 more chars; continue with offset=3)");
+    }
+
+    // Reading a page in pieces returns all of it, once, in order.
+    #[tokio::test(flavor = "current_thread")]
+    async fn markdown_offset_continues_a_truncated_page() {
+        let mut state = BrowserState::new(None, None, false);
+        let paragraphs: String = (0..40).map(|n| format!("<div>\n\n   <div>\n  <p>Paragraph number {n} of the article.</p>\n\n  </div>\n\n</div>")).collect();
+        state.page_mut().navigate(&format!("data:text/html,<h1>Long article</h1>{paragraphs}")).await.unwrap();
+        let whole = tool_markdown(&json!({"max_chars": 1_000_000}), &mut state).unwrap();
+        assert!(whole.starts_with("# Long article\n\nParagraph number 0 of the article.\n\nParagraph number 1 "), "{whole}");
+        assert!(!whole.contains("\n\n\n") && !whole.contains("truncated"), "{whole}");
+
+        let mut pieces = String::new();
+        let mut offset = 0;
+        for _ in 0..50 {
+            let piece = tool_markdown(&json!({"max_chars": 300, "offset": offset}), &mut state).unwrap();
+            match piece.rsplit_once("\n...(truncated, ") {
+                Some((text, note)) => {
+                    pieces.push_str(text);
+                    offset = note.rsplit_once("offset=").unwrap().1.trim_end_matches(')').parse().unwrap();
+                }
+                None => { pieces.push_str(&piece); break; }
+            }
+        }
+        assert_eq!(pieces, whole);
+        // The default call is unchanged in shape: the first 4000 characters.
+        let first = tool_markdown(&json!({}), &mut state).unwrap();
+        assert!(first.starts_with("# Long article") && first.chars().count() <= 4000 + 80);
     }
 
     #[tokio::test(flavor = "current_thread")]
