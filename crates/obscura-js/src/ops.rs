@@ -11,6 +11,7 @@ use deno_core::OpState;
 use deno_core::{AsyncResult, CancelFuture, CancelHandle, Resource};
 use deno_core::op2;
 use deno_core::v8;
+use futures_util::{SinkExt as _, StreamExt as _};
 use obscura_dom::tree::{AttachShadowError, ShadowRootMode};
 use obscura_dom::{DomTree, NodeData, NodeId};
 #[cfg(feature = "stealth")]
@@ -21,7 +22,16 @@ use obscura_net::{
 };
 #[cfg(feature = "render")]
 use obscura_net::{RequestCredentials, RequestMode, ResourceRequest};
+use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::Mutex;
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, client_async_tls,
+    tungstenite::{
+        client::IntoClientRequest,
+        protocol::{CloseFrame, frame::coding::CloseCode},
+        Message as WebSocketMessage,
+    },
+};
 
 #[cfg(feature = "render")]
 use serde::Deserialize;
@@ -9996,6 +10006,304 @@ fn op_frame_name(state: &OpState, context_id: u32, #[string] value: Option<Strin
     })
 }
 
+type ObscuraWebSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+struct WebSocketResource {
+    sink: Mutex<futures_util::stream::SplitSink<ObscuraWebSocket, WebSocketMessage>>,
+    stream: Mutex<futures_util::stream::SplitStream<ObscuraWebSocket>>,
+    cancel: Rc<CancelHandle>,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl Resource for WebSocketResource {
+    fn close(self: Rc<Self>) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.cancel.cancel();
+    }
+}
+
+fn ws_resource(
+    state: &OpState,
+    rid: u32,
+) -> Result<Rc<WebSocketResource>, deno_error::JsErrorBox> {
+    state.resource_table.get::<WebSocketResource>(rid)
+        .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))
+}
+
+fn validate_ws_addresses(
+    addresses: &[std::net::SocketAddr],
+    allow_private_network: bool,
+    host: &str,
+) -> Result<(), String> {
+    if addresses.is_empty() {
+        return Err("WebSocket host resolved to no addresses".to_string());
+    }
+    if !allow_private_network {
+        if let Some(bad) = addresses.iter().find(|addr| obscura_net::is_forbidden_ip(addr.ip())) {
+            return Err(format!(
+                "SSRF blocked: '{host}' resolves to forbidden address {}",
+                bad.ip()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[op2]
+#[string]
+async fn op_ws_connect(
+    state: Rc<RefCell<OpState>>,
+    #[string] url: String,
+) -> Result<String, deno_error::JsErrorBox> {
+    let mut gate_url = url::Url::parse(&url)
+        .map_err(|error| deno_error::JsErrorBox::generic(format!("Invalid WebSocket URL: {error}")))?;
+    let scheme = match gate_url.scheme() {
+        "ws" => "http",
+        "wss" => "https",
+        other => return Err(deno_error::JsErrorBox::generic(format!(
+            "Forbidden WebSocket scheme '{other}' - only ws and wss are allowed"
+        ))),
+    };
+    gate_url.set_scheme(scheme).map_err(|_| {
+        deno_error::JsErrorBox::generic("Could not validate WebSocket URL")
+    })?;
+    let allow_private_network = {
+        let op_state = state.borrow();
+        let shared = op_state.borrow::<SharedState>().clone();
+        let allowed = shared.borrow().http_client.as_ref().is_some_and(|client| client.allow_private_network);
+        allowed
+    };
+    if let Err(reason) = validate_fetch_url(&gate_url, allow_private_network) {
+        return Err(deno_error::JsErrorBox::generic(reason));
+    }
+
+    let host = gate_url.host_str()
+        .ok_or_else(|| deno_error::JsErrorBox::generic("WebSocket URL has no host"))?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let port = gate_url.port_or_known_default()
+        .ok_or_else(|| deno_error::JsErrorBox::generic("WebSocket URL has no port"))?;
+    let addresses: Vec<std::net::SocketAddr> = lookup_host((host.as_str(), port))
+        .await
+        .map_err(|error| deno_error::JsErrorBox::generic(format!(
+            "WebSocket host resolution failed: {error}"
+        )))?
+        .collect();
+    let allow_ws_private = allow_private_network || obscura_net::env_allows_private_network();
+    if let Err(reason) = validate_ws_addresses(&addresses, allow_ws_private, &host) {
+        return Err(deno_error::JsErrorBox::generic(reason));
+    }
+
+    let mut socket = None;
+    let mut last_error = None;
+    for address in addresses {
+        match TcpStream::connect(address).await {
+            Ok(stream) => { socket = Some(stream); break; }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let socket = socket.ok_or_else(|| {
+        deno_error::JsErrorBox::generic(match last_error {
+            Some(error) => format!("WebSocket connection failed: {error}"),
+            None => "WebSocket connection failed".to_string(),
+        })
+    })?;
+    let normalized_url = url::Url::parse(&url)
+        .map_err(|error| deno_error::JsErrorBox::generic(format!("Invalid WebSocket URL: {error}")))?
+        .to_string();
+    let request = normalized_url.into_client_request().map_err(|error| {
+        deno_error::JsErrorBox::generic(format!("Invalid WebSocket request: {error}"))
+    })?;
+    let (ws, _) = client_async_tls(request, socket).await.map_err(|error| {
+        deno_error::JsErrorBox::generic(format!("WebSocket handshake failed: {error}"))
+    })?;
+    let (sink, stream) = ws.split();
+    let rid = state.borrow_mut().resource_table.add(WebSocketResource {
+        sink: Mutex::new(sink),
+        stream: Mutex::new(stream),
+        cancel: CancelHandle::new_rc(),
+        closed: std::sync::atomic::AtomicBool::new(false),
+    });
+    Ok(rid.to_string())
+}
+
+#[op2]
+#[string]
+async fn op_ws_next(
+    state: Rc<RefCell<OpState>>,
+    rid: u32,
+) -> Result<String, deno_error::JsErrorBox> {
+    let resource = {
+        let op_state = state.borrow();
+        ws_resource(&op_state, rid)?
+    };
+    loop {
+        if resource.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok("null".to_string());
+        }
+        let message = async {
+            let mut stream = resource.stream.lock().await;
+            stream.next().await
+        }
+        .or_cancel(resource.cancel.clone())
+        .await;
+        let message = match message {
+            Ok(message) => message,
+            Err(_) => return Ok("null".to_string()),
+        };
+        match message {
+            None => {
+                resource.close();
+                return Ok("null".to_string());
+            }
+            Some(Err(error)) => {
+                resource.close();
+                return Ok(serde_json::json!({
+                    "type": "error",
+                    "message": error.to_string(),
+                }).to_string());
+            }
+            Some(Ok(WebSocketMessage::Ping(payload))) => {
+                let mut sink = resource.sink.lock().await;
+                let _ = sink.send(WebSocketMessage::Pong(payload)).await;
+            }
+            Some(Ok(WebSocketMessage::Pong(_))) | Some(Ok(WebSocketMessage::Frame(_))) => {}
+            Some(Ok(WebSocketMessage::Text(text))) => {
+                return Ok(serde_json::json!({
+                    "type": "text",
+                    "text": text.as_str(),
+                }).to_string());
+            }
+            Some(Ok(WebSocketMessage::Binary(bytes))) => {
+                return Ok(serde_json::json!({
+                    "type": "binary",
+                    "data": BASE64.encode(&bytes[..]),
+                }).to_string());
+            }
+            Some(Ok(WebSocketMessage::Close(frame))) => {
+                let (code, reason) = frame.as_ref()
+                    .map(|frame| (u16::from(frame.code), frame.reason.to_string()))
+                    .unwrap_or((u16::from(CloseCode::Normal), String::new()));
+                let reply = frame.unwrap_or(CloseFrame {
+                    code: CloseCode::Normal,
+                    reason: "".into(),
+                });
+                {
+                    let mut sink = resource.sink.lock().await;
+                    let _ = sink.send(WebSocketMessage::Close(Some(reply))).await;
+                }
+                resource.close();
+                let mut reply = serde_json::json!({ "type": "close" });
+                reply["code"] = serde_json::json!(code);
+                reply["reason"] = serde_json::json!(reason);
+                return Ok(reply.to_string());
+            }
+        }
+    }
+}
+
+async fn ws_send(
+    state: Rc<RefCell<OpState>>,
+    rid: u32,
+    message: WebSocketMessage,
+) -> Result<(), deno_error::JsErrorBox> {
+    let resource = {
+        let op_state = state.borrow();
+        ws_resource(&op_state, rid)?
+    };
+    let result = async {
+        let mut sink = resource.sink.lock().await;
+        sink.send(message).await
+    }
+    .or_cancel(resource.cancel.clone())
+    .await;
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(deno_error::JsErrorBox::generic(error.to_string())),
+        Err(_) => Err(deno_error::JsErrorBox::generic("WebSocket send was cancelled")),
+    }
+}
+
+#[op2]
+async fn op_ws_send_text(
+    state: Rc<RefCell<OpState>>,
+    rid: u32,
+    #[string] text: String,
+) -> Result<(), deno_error::JsErrorBox> {
+    ws_send(state, rid, WebSocketMessage::Text(text.into())).await
+}
+
+#[op2]
+async fn op_ws_send_binary(
+    state: Rc<RefCell<OpState>>,
+    rid: u32,
+    #[string] data_base64: String,
+) -> Result<(), deno_error::JsErrorBox> {
+    let bytes = BASE64.decode(data_base64.as_bytes())
+        .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?;
+    ws_send(state, rid, WebSocketMessage::Binary(bytes.into())).await
+}
+
+#[op2]
+async fn op_ws_send_close(
+    state: Rc<RefCell<OpState>>,
+    rid: u32,
+    code: u32,
+    #[string] reason: String,
+) -> Result<(), deno_error::JsErrorBox> {
+    if !matches!(code, 1000..=1004 | 1007..=1014 | 3000..=4999) {
+        return Err(deno_error::JsErrorBox::generic(format!(
+            "Invalid WebSocket close code {code}"
+        )));
+    }
+    let resource = {
+        let op_state = state.borrow();
+        ws_resource(&op_state, rid)?
+    };
+    let frame = CloseFrame {
+        code: CloseCode::from(code as u16),
+        reason: reason.into(),
+    };
+    let result = async {
+        let mut sink = resource.sink.lock().await;
+        sink.send(WebSocketMessage::Close(Some(frame))).await
+    }
+    .or_cancel(resource.cancel.clone())
+    .await;
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(deno_error::JsErrorBox::generic(error.to_string())),
+        Err(_) => Err(deno_error::JsErrorBox::generic("WebSocket close was cancelled")),
+    }
+}
+
+#[op2(fast)]
+fn op_ws_close(state: &mut OpState, rid: u32) {
+    if let Ok(resource) = state.resource_table.take_any(rid) {
+        resource.close();
+    }
+}
+
+#[cfg(test)]
+mod ws_tests {
+    use super::validate_ws_addresses;
+
+    #[test]
+    fn ws_addresses_reject_private_and_mixed_address_sets() {
+        let private: Vec<std::net::SocketAddr> = vec!["127.0.0.1:443".parse().unwrap()];
+        let mixed: Vec<std::net::SocketAddr> = vec![
+            "8.8.8.8:443".parse().unwrap(),
+            "10.0.0.5:443".parse().unwrap(),
+        ];
+
+        assert!(validate_ws_addresses(&private, false, "public.test").is_err());
+        assert!(validate_ws_addresses(&mixed, false, "public.test").is_err());
+        assert!(validate_ws_addresses(&private, true, "public.test").is_ok());
+        assert!(validate_ws_addresses(&[], true, "public.test").is_err());
+    }
+}
+
 pub fn build_extension() -> Extension {
     let mut ops = vec![
         op_dom(),
@@ -10027,6 +10335,12 @@ pub fn build_extension() -> Extension {
         op_abort_signal_state(),
         op_fetch_body(),
         op_get_cookies(),
+        op_ws_connect(),
+        op_ws_next(),
+        op_ws_send_text(),
+        op_ws_send_binary(),
+        op_ws_send_close(),
+        op_ws_close(),
         op_set_cookie(),
         op_storage_access(),
         op_indexed_db(),
