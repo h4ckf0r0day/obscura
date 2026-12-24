@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; background: #fff; }
+  /* Nine independent assertion cells. Each one nests the same shape: a
+     .panel > .inner(flex column, auto height) > .body(flex:1, overflow
+     hidden, min-height floor). Exactly one element per cell is painted, so
+     the solid-colour block that check.py finds is the height under test. */
+  .cell { position: absolute; width: 280px; }
+  .panel { }
+  .inner { display: flex; flex-direction: column; height: 100%; }
+  .body { flex: 1; overflow: hidden; }
+  .cell .body { min-height: 60px; }
+
+  /* Row 1: content taller than the min-height floor (200 > 60). */
+  .r1 { top: 20px; }
+  /* Row 2: content shorter than the floor (40 < 60), the floor wins. */
+  .r2 { top: 320px; }
+  /* Row 3: the flex container has a definite height, so the authored zero
+     basis keeps clipping the content at the container height. */
+  .r3 { top: 620px; }
+
+  .c1 { left: 20px; }
+  .c2 { left: 320px; }
+  .c3 { left: 620px; }
+
+  .tall { height: 200px; }
+  .short { height: 40px; }
+  .definite { height: 120px; }
+</style>
+
+<!-- Row 1: content 200px, floor 60px -> every level is 200px. -->
+<div class="cell r1 c1"><div class="panel" id="r1-panel" style="background:#1971c2"><div class="inner"><div class="body"><div class="tall"></div></div></div></div></div>
+<div class="cell r1 c2"><div class="panel"><div class="inner" id="r1-inner" style="background:#087f5b"><div class="body"><div class="tall"></div></div></div></div></div>
+<div class="cell r1 c3"><div class="panel"><div class="inner"><div class="body" id="r1-body" style="background:#e8590c"><div class="tall"></div></div></div></div></div>
+
+<!-- Row 2: content 40px, floor 60px -> every level is 60px. -->
+<div class="cell r2 c1"><div class="panel" id="r2-panel" style="background:#c2255c"><div class="inner"><div class="body"><div class="short"></div></div></div></div></div>
+<div class="cell r2 c2"><div class="panel"><div class="inner" id="r2-inner" style="background:#7048e8"><div class="body"><div class="short"></div></div></div></div></div>
+<div class="cell r2 c3"><div class="panel"><div class="inner"><div class="body" id="r2-body" style="background:#0b7285"><div class="short"></div></div></div></div></div>
+
+<!-- Row 3: definite 120px container clips the 200px content. -->
+<div class="cell r3 c1"><div class="panel" id="r3-panel" style="background:#ae3ec9"><div class="inner definite"><div class="body"><div class="tall"></div></div></div></div></div>
+<div class="cell r3 c2"><div class="panel"><div class="inner definite" id="r3-inner" style="background:#f59f00"><div class="body"><div class="tall"></div></div></div></div></div>
+<div class="cell r3 c3"><div class="panel"><div class="inner definite"><div class="body" id="r3-body" style="background:#2f9e44"><div class="tall"></div></div></div></div></div>
