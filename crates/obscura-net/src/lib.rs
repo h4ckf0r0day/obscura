@@ -7,6 +7,7 @@ pub mod interceptor;
 pub mod robots;
 pub mod blocklist;
 pub mod stealth_platform;
+pub mod websocket;
 #[cfg(feature = "stealth")]
 pub mod wreq_client;
 
