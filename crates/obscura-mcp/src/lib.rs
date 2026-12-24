@@ -242,6 +242,22 @@ impl BrowserState {
         Ok(())
     }
 
+    /// Settle scroll, resize, and intersection tasks queued by `browser_scroll`,
+    /// along with any fetches or navigations they initiate, before replying.
+    ///
+    /// Scrolling schedules the `scroll` event on a 0ms timer and runs the
+    /// rendering and IntersectionObserver checkpoint on the next 16ms refresh
+    /// opportunity. Because [`Self::advance_active_page_tasks`] sits behind
+    /// `read_line` in a `biased` select, a client that pipelines a read right
+    /// after `browser_scroll` would otherwise observe the pre-scroll DOM before
+    /// lazy loaders fire.
+    async fn settle_post_scroll(&mut self) -> Result<(), String> {
+        if let Some(js) = self.page_mut().js.as_mut() {
+            let _ = js.run_event_loop_until_quiescent(1_500, 50).await;
+        }
+        self.settle_synthetic_navigation().await
+    }
+
     /// Resolve `ref=eN` to a CSS selector that uniquely targets the
     /// element. Snapshot writes `data-obscura-ref="eN"` onto every
     /// interactable, so the attribute survives across calls as long as
@@ -896,7 +912,7 @@ async fn handle_tool_call(id: Value, params: &Value, state: &mut BrowserState) -
         // Tier 2 agent-UX additions
         "browser_detect_forms" => tool_detect_forms(state),
         "browser_fill_form" => tool_fill_form(args, state).await,
-        "browser_scroll" => tool_scroll(args, state),
+        "browser_scroll" => tool_scroll(args, state).await,
         "browser_get_attribute" => tool_get_attribute(args, state),
         "browser_count" => tool_count(args, state),
         "browser_extract" => tool_extract(args, state),
@@ -1867,7 +1883,7 @@ async fn tool_fill_form(args: &Value, state: &mut BrowserState) -> Result<String
 /// Scroll the page (or an element) by direction + amount, or scroll an
 /// element into view. Used to trigger infinite-scroll loaders or to
 /// reach off-viewport content. Returns the new scroll position.
-fn tool_scroll(args: &Value, state: &mut BrowserState) -> Result<String, String> {
+async fn tool_scroll(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let direction = args.get("direction").and_then(Value::as_str).unwrap_or("down");
     let amount = args.get("amount").and_then(Value::as_f64);
 
@@ -1884,12 +1900,13 @@ fn tool_scroll(args: &Value, state: &mut BrowserState) -> Result<String, String>
         if res.as_str() == Some("error:not found") {
             return Err(format!("Element not found: {selector}"));
         }
-        return Ok(format!("Scrolled element into view. {}", res.as_str().unwrap_or("")));
+        let summary = format!("Scrolled element into view. {}", res.as_str().unwrap_or(""));
+        state.settle_post_scroll().await?;
+        return Ok(summary);
     }
 
-    // Page-level scroll. Also dispatch a 'scroll' event so infinite-
-    // scroll handlers fire (we don't have a real layout engine, so the
-    // window.scrollY value won't change but the event is what matters).
+    // Page-level scroll. Also dispatch a 'scroll' event so listeners on
+    // window or document fire in both render and no-render builds.
     let amt = amount.unwrap_or(720.0);
     let js = format!(r#"(function(){{
         var dir = {dir};
@@ -1910,7 +1927,9 @@ fn tool_scroll(args: &Value, state: &mut BrowserState) -> Result<String, String>
         amt = amt,
     );
     let res = evaluate_tool_script(state.page_mut(), &js)?;
-    Ok(format!("Scrolled {direction}. {}", res.as_str().unwrap_or("")))
+    let summary = format!("Scrolled {direction}. {}", res.as_str().unwrap_or(""));
+    state.settle_post_scroll().await?;
+    Ok(summary)
 }
 
 fn tool_get_attribute(args: &Value, state: &mut BrowserState) -> Result<String, String> {
@@ -3801,5 +3820,101 @@ mod tests {
             actual,
             json!(r#"{"domChecked":true,"checkedCommitted":true,"checkTrusted":true,"selValue":"b","selectTrusted":true}"#),
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn scroll_settles_lazy_fetch_before_next_tool_call() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let mut reader = tokio::io::BufReader::new(&mut stream);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).await.unwrap_or(0) == 0 || header == "\r\n" {
+                        break;
+                    }
+                }
+                let body = if req_line.starts_with("GET /expanded_assets ") {
+                    r#"<a href="/releases/download/v1/asset.img">asset.img</a>"#
+                } else {
+                    r#"<!doctype html><html><body>
+                        <div style="height:2200px">Top content</div>
+                        <div id="lazy" style="height:60px">Loading</div>
+                        <script>
+                            var loaded = false;
+                            function loadAssets() {
+                                if (loaded) return;
+                                loaded = true;
+                                setTimeout(function() {
+                                    fetch('/expanded_assets')
+                                        .then(function(r) { return r.text(); })
+                                        .then(function(html) {
+                                            document.getElementById('lazy').innerHTML = html;
+                                        });
+                                }, 10);
+                            }
+                            if (typeof IntersectionObserver === 'function') {
+                                var io = new IntersectionObserver(function(entries) {
+                                    for (var i = 0; i < entries.length; i++) {
+                                        if (entries[i].isIntersecting) loadAssets();
+                                    }
+                                });
+                                io.observe(document.getElementById('lazy'));
+                            }
+                            window.addEventListener('scroll', loadAssets, { once: true });
+                        </script>
+                    </body></html>"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut state = BrowserState::new(None, None, false);
+        let nav = dispatch(
+            "tools/call",
+            json!(1),
+            &json!({"name": "browser_navigate", "arguments": {"url": format!("http://127.0.0.1:{port}/")}}),
+            &mut state,
+        )
+        .await;
+        assert_ne!(nav.result.unwrap()["isError"], json!(true));
+
+        let scroll = dispatch(
+            "tools/call",
+            json!(2),
+            &json!({"name": "browser_scroll", "arguments": {"direction": "bottom"}}),
+            &mut state,
+        )
+        .await;
+        assert_ne!(scroll.result.unwrap()["isError"], json!(true));
+
+        let links = dispatch(
+            "tools/call",
+            json!(3),
+            &json!({"name": "browser_links", "arguments": {"internal_only": true}}),
+            &mut state,
+        )
+        .await;
+        let text = links.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            text.contains("/releases/download/v1/asset.img"),
+            "scroll-triggered fetch must settle before the next tool reads links: {text}"
+        );
+        let _ = server.await;
     }
 }
