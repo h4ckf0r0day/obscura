@@ -203,6 +203,7 @@ fn context_nodes_resolvers_and_documents_match_chromium() {
       const xml = document.implementation.createDocument(null, "r");
       const named = xml.createElementNS("urn:n", "n:a");
       named.id = "n";
+      named.setAttributeNS("urn:n", "flag", "v");
       xml.documentElement.append(xml.createElementNS(null, "c"), named);
       const detached = document.createElement("div");
       detached.innerHTML = '<b id="b1"></b><b id="b2"></b>';
@@ -218,10 +219,13 @@ fn context_nodes_resolvers_and_documents_match_chromium() {
         list("//c", xml, null, xml),
         list("//a", xml, null, xml),
         list("/b", detached, null),
+        list("self::*[@flag]", named, null, xml),
+        list("self::*[@n:flag]", named, () => "urn:n", xml),
+        list("//p[@ID='p1']", document, null),
       ];
     })()"#).unwrap();
     assert_eq!(result, serde_json::json!([
-        "g", "s2 s3", "s1 s2 s3", "p1", "s2", "c", "g c", "n", "c", "", "b1 b2",
+        "g", "s2 s3", "s1 s2 s3", "p1", "s2", "c", "g c", "n", "c", "", "b1 b2", "", "n", "p1",
     ]));
 }
 

@@ -6749,10 +6749,14 @@ const _xpathCompile = (() => {
     attribute: (n, test) => {
       if (n.nodeType !== 1) return [];
       if (!test.attr) return Array.from(n.attributes).filter((a) => a.namespaceURI !== XMLNS);
-      return n.getAttribute(test.attr) === null ? [] : [n.getAttributeNode(test.attr)];
+      if (plainAttribute(n, test.attr) === null) return [];
+      const found = n.getAttributeNode(test.attr);
+      return [found.namespaceURI ? Array.from(n.attributes).find((a) => !a.namespaceURI && a.name === found.name) : found];
     },
     namespace: () => [],
   };
+  // An unprefixed attribute name finds only attributes without a namespace.
+  const plainAttribute = (n, name) => n.getAttributeNS(null, _htmlAttrName(n, name));
   const REVERSE = /^(?:parent|ancestor|preceding)/;
 
   // Sort into document order and drop duplicates. The attribute map hands out a
@@ -6893,7 +6897,7 @@ const _xpathCompile = (() => {
     const need = (text) => { if (!take(text)) fail(); };
     // Building an Attr is slow and most expressions only read its value.
     const valueOf = (e) => e.attr === undefined ? e : (c) => {
-      const value = c.node.nodeType === 1 ? c.node.getAttribute(e.attr) : null;
+      const value = c.node.nodeType === 1 ? plainAttribute(c.node, e.attr) : null;
       return value === null ? [] : [{ nodeType: 2, textContent: value }];
     };
     const nodeSet = (e) => (c) => { const v = e(c); return isSet(v) ? v : fail(); };
