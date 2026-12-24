@@ -15359,6 +15359,59 @@ fn build_children_with_native_float_band(
     result
 }
 
+/// Content-box width of a block whose inline size is already a used pixel
+/// value. Percentage margins were resolved against this same basis during
+/// style computation, so percentage widths must use it too instead of the
+/// anonymous shrink-to-fit wrapper a legacy float is placed in.
+fn definite_content_width(style: &crate::LayoutStyle) -> Option<f32> {
+    let crate::Dimension::Px(width) = style.width else {
+        return None;
+    };
+    let horizontal_edges =
+        style.padding.left + style.padding.right + style.border.left + style.border.right;
+    Some(if style.box_sizing == crate::BoxSizing::ContentBox {
+        width
+    } else {
+        (width - horizontal_edges).max(0.0)
+    })
+}
+
+/// A legacy float is built inside an auto-width wrapper, so Taffy resolves its
+/// percentage width against the wrapper (which shrinks to the float content)
+/// rather than the real containing block. Resolve definite percentages to
+/// pixels when the containing block width is known, matching the basis
+/// percentage margins already use.
+fn resolve_float_percentage_width(
+    taffy_tree: &mut TaffyTree<usize>,
+    float_node: taffy::NodeId,
+    float_style: &crate::LayoutStyle,
+    parent_style: &crate::LayoutStyle,
+) {
+    let Some(containing_width) = definite_content_width(parent_style) else {
+        return;
+    };
+    let has_percentage = matches!(float_style.width, crate::Dimension::Percent(_))
+        || matches!(float_style.min_width, crate::Dimension::Percent(_))
+        || matches!(float_style.max_width, crate::Dimension::Percent(_));
+    if !has_percentage {
+        return;
+    }
+    let Ok(current) = taffy_tree.style(float_node) else {
+        return;
+    };
+    let mut resolved = current.clone();
+    let resolve = |dimension: crate::Dimension, fallback: taffy::Dimension| match dimension {
+        crate::Dimension::Percent(percent) if percent.is_finite() => {
+            taffy::Dimension::length(percent * containing_width)
+        }
+        _ => fallback,
+    };
+    resolved.size.width = resolve(float_style.width, current.size.width);
+    resolved.min_size.width = resolve(float_style.min_width, current.min_size.width);
+    resolved.max_size.width = resolve(float_style.max_width, current.max_size.width);
+    let _ = taffy_tree.set_style(float_node, resolved);
+}
+
 fn build_children_with_float_zone(
     tree: &DomTree,
     parent_id: NodeId,
@@ -15945,6 +15998,13 @@ fn build_children_with_float_zone(
         ifc_items,
         styles,
     );
+    if let (Some(float_id), Some(float_style), Some(parent_style)) = (
+        float_taffy,
+        styles.get(&dom_children[float_idx]),
+        styles.get(&parent_id),
+    ) {
+        resolve_float_percentage_width(taffy_tree, float_id, float_style, parent_style);
+    }
     // Cap an auto-width float at its widest definite-width descendant so a long
     // wrappable caption cannot inflate it to the caption's one-line max-content
     // width and starve the flow column beside it (the Wikipedia-thumbnail /

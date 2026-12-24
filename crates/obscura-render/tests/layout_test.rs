@@ -5784,3 +5784,30 @@ fn a_functional_zero_basis_preserves_intrinsic_column_content() {
         assert_eq!(rect.height, 100.0, "{basis}: {rect:?}");
     }
 }
+
+// #757: a floated box with a percentage width was laid out inside an
+// auto-width wrapper, so Taffy resolved the percentage against the float
+// content instead of the containing block. Percentage margins already used
+// the containing block, which made the width and the offset disagree. The
+// legacy float band must resolve both on the same basis.
+#[test]
+fn percentage_float_width_resolves_against_definite_containing_block() {
+    let tree = parse_html(
+        r#"<style>
+            body{margin:0}
+            .row{width:1600px}
+            .plain{float:left;width:83.33333333%}
+            .offset{float:left;width:83.33333333%;margin-left:8.33333333%}
+            .inner{width:370px}
+        </style>
+        <div class="row"><div class="plain" id="plain"><div class="inner"></div></div></div>
+        <div class="row"><div class="offset" id="offset"><div class="inner"></div></div></div>"#,
+    );
+    let layout = layout_dom(&tree, (1700.0, 400.0));
+    let plain = layout.rects[&tree.get_element_by_id("plain").unwrap()];
+    let offset = layout.rects[&tree.get_element_by_id("offset").unwrap()];
+    let expected = 1600.0 * 0.8333333333;
+    assert!((plain.width - expected).abs() < 1.0, "plain: {plain:?}");
+    assert!((offset.width - expected).abs() < 1.0, "offset: {offset:?}");
+    assert!((offset.x - 1600.0 * 0.0833333333).abs() < 1.0, "offset: {offset:?}");
+}
