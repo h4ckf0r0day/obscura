@@ -9833,12 +9833,18 @@ if (typeof Response === 'undefined') {
     _consumeBody() {
       if (this.bodyUsed || this._streamSource?.locked || this._bodyStream?.locked) throw new TypeError("Body is already consumed or locked");
       this._bodyUsed = true;
+      if (this._bodyStream) this._bodyStream.locked = this._bodyStream._disturbed = true;
       if (this._bodyAborted) throw this._bodyAbortReason;
     }
     get body() {
       if (this._streamSource) return this._streamSource;
       if (this._bodyNull) return null;
-      if (this._bodyUsed) throw new TypeError("Body is already consumed");
+      if (!this._bodyStream && this._bodyUsed) {
+        // Reading the attribute never throws: a consumed body is exposed as a
+        // locked, disturbed stream, so only reading it again fails.
+        this._bodyStream = new ReadableStream({ start(controller) { controller.close(); } });
+        this._bodyStream.locked = this._bodyStream._disturbed = true;
+      }
       if (!this._bodyStream) {
         this._bodyStream = new ReadableStream({
           start: (controller) => {
@@ -19618,6 +19624,7 @@ if (typeof ReadableStream === 'undefined') {
         writer.releaseLock();
       }
     }
+    get [Symbol.toStringTag]() { return 'ReadableStream'; }
     pipeThrough(transform) {
       this.pipeTo(transform.writable).catch((error) => {
         try { transform.readable._controller?.error(error); } catch {}
