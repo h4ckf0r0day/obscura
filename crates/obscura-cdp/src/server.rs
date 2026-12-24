@@ -1291,9 +1291,7 @@ fn handle_http_json_blocking(
             "url": "about:blank",
             "webSocketDebuggerUrl": format!("ws://{}/devtools/page/page-1", authority),
         }]))?,
-        "protocol" => {
-            serde_json::to_string_pretty(&json!({ "version": { "major": "1", "minor": "3" } }))?
-        }
+        "protocol" => crate::protocol::JSON.to_string(),
         _ => "{}".to_string(),
     };
 
@@ -3435,10 +3433,10 @@ mod tests {
             ("/json/version/?client=test", "", Some("Browser")),
             ("/json/list/", "", Some("webSocketDebuggerUrl")),
             ("/json/", "", Some("webSocketDebuggerUrl")),
-            ("/json/protocol/", "", Some("version")),
+            ("/json/protocol/", "", Some("\"domains\"")),
             ("/json/list", "", Some("webSocketDebuggerUrl")),
             ("/json", "", Some("webSocketDebuggerUrl")),
-            ("/json/protocol", "", Some("version")),
+            ("/json/protocol", "", Some("\"domains\"")),
             ("/devtools/browser", "X-Route: /json/list\r\n", None),
             ("/devtools/browser?next=/json/version", "", None),
             ("/json/versionify", "", None),
