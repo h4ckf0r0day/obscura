@@ -145,7 +145,9 @@ async fn navigating_one_page_preserves_the_other_pages_isolated_context() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn attached_isolated_context_ids_share_the_current_page_global_for_now() {
+async fn isolated_context_has_its_own_global_object() {
+    // #1934: an isolated world is a separate V8 realm. It shares the frame's
+    // DOM but neither reads nor writes the page world's globals.
     let mut ctx = CdpContext::new();
     let (_, session) = create_and_attach(&mut ctx, "about:blank", 1).await;
     cdp(
@@ -154,12 +156,12 @@ async fn attached_isolated_context_ids_share_the_current_page_global_for_now() {
     ).await;
     let isolated = cdp(
         &mut ctx, 4, "Page.createIsolatedWorld",
-        json!({"worldName": "bookkeeping-only"}), Some(&session),
+        json!({"worldName": "isolated-probe"}), Some(&session),
     ).await.result.unwrap()["executionContextId"].as_i64().unwrap();
     let isolated_response = cdp(
         &mut ctx, 5, "Runtime.evaluate",
         json!({
-            "expression": "(function(){ globalThis.realmProbe += '-isolated'; return globalThis.realmProbe; })()",
+            "expression": "(function(){ globalThis.realmProbe = (globalThis.realmProbe || 'unset') + '-isolated'; return globalThis.realmProbe; })()",
             "contextId": isolated,
             "returnByValue": true,
         }),
@@ -167,13 +169,19 @@ async fn attached_isolated_context_ids_share_the_current_page_global_for_now() {
     ).await;
     assert!(isolated_response.error.is_none(), "isolated evaluate failed: {:?}", isolated_response.error);
     let isolated_value = isolated_response.result.unwrap();
-    assert_eq!(isolated_value["result"]["value"], "default-isolated");
+    assert_eq!(
+        isolated_value["result"]["value"], "unset-isolated",
+        "the isolated world must not see the page world's global",
+    );
     let default_value = cdp(
         &mut ctx, 6, "Runtime.evaluate",
         json!({"expression": "globalThis.realmProbe", "returnByValue": true}),
         Some(&session),
     ).await.result.unwrap();
-    assert_eq!(default_value["result"]["value"], "default-isolated");
+    assert_eq!(
+        default_value["result"]["value"], "default",
+        "isolated-world writes must not reach the page world",
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -274,4 +282,93 @@ async fn runtime_and_binding_events_use_the_owning_pages_default_context() {
             && event.session_id.as_deref() == Some(second.as_str())
     }).expect("missing binding event");
     assert_eq!(binding.params["executionContextId"], second_context);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn isolated_world_has_its_own_global_and_intrinsics() {
+    // #1934: Page.createIsolatedWorld returned a context id, but evaluations
+    // targeting it ran in the frame's main world, so page globals and
+    // prototype patches were visible from the "isolated" world and vice versa.
+    let mut ctx = CdpContext::new();
+    let (_, session) = create_and_attach(
+        &mut ctx, "data:text/html,<div id=box>ok</div>", 1,
+    ).await;
+    cdp(&mut ctx, 3, "Runtime.enable", json!({}), Some(&session)).await;
+    let install = cdp(
+        &mut ctx, 4, "Runtime.evaluate",
+        json!({
+            "expression": "window.__pageMarker = 'PAGE_SECRET'; window.__qsCalls = 0; \
+                const orig = Document.prototype.querySelector; \
+                Document.prototype.querySelector = function (...args) { \
+                    window.__qsCalls++; return orig.apply(this, args); }; 'installed'",
+            "returnByValue": true,
+        }),
+        Some(&session),
+    ).await;
+    assert_eq!(install.result.unwrap()["result"]["value"], "installed");
+
+    let isolated = cdp(
+        &mut ctx, 5, "Page.createIsolatedWorld",
+        json!({"worldName": "probe"}), Some(&session),
+    ).await.result.unwrap()["executionContextId"].as_i64().unwrap();
+
+    let marker = cdp(
+        &mut ctx, 6, "Runtime.evaluate",
+        json!({"expression": "typeof window.__pageMarker", "contextId": isolated, "returnByValue": true}),
+        Some(&session),
+    ).await;
+    assert_eq!(
+        marker.result.unwrap()["result"]["value"], "undefined",
+        "the isolated world must not see the page world's globals",
+    );
+
+    let query = cdp(
+        &mut ctx, 7, "Runtime.evaluate",
+        json!({
+            "expression": "window.__worldMarker = 'LEAKED'; document.querySelector('#box') !== null",
+            "contextId": isolated, "returnByValue": true,
+        }),
+        Some(&session),
+    ).await;
+    assert_eq!(query.result.unwrap()["result"]["value"], true);
+
+    let leaked = cdp(
+        &mut ctx, 8, "Runtime.evaluate",
+        json!({
+            "expression": "JSON.stringify({worldMarker: typeof window.__worldMarker, qsCalls: window.__qsCalls})",
+            "returnByValue": true,
+        }),
+        Some(&session),
+    ).await;
+    assert_eq!(
+        leaked.result.unwrap()["result"]["value"],
+        "{\"worldMarker\":\"undefined\",\"qsCalls\":0}",
+        "isolated-world writes and DOM calls must not reach the page world",
+    );
+
+    let awaited = cdp(
+        &mut ctx, 9, "Runtime.evaluate",
+        json!({
+            "expression": "Promise.resolve(41).then(value => value + 1)",
+            "contextId": isolated, "awaitPromise": true, "returnByValue": true,
+        }),
+        Some(&session),
+    ).await;
+    assert_eq!(awaited.result.unwrap()["result"]["value"], 42.0);
+
+    let object = cdp(
+        &mut ctx, 10, "Runtime.evaluate",
+        json!({"expression": "({answer: 42})", "contextId": isolated}),
+        Some(&session),
+    ).await;
+    let object_id = object.result.unwrap()["result"]["objectId"].as_str().unwrap().to_string();
+    let called = cdp(
+        &mut ctx, 11, "Runtime.callFunctionOn",
+        json!({
+            "functionDeclaration": "function() { return this.answer; }",
+            "objectId": object_id, "returnByValue": true,
+        }),
+        Some(&session),
+    ).await;
+    assert_eq!(called.result.unwrap()["result"]["value"], 42.0);
 }

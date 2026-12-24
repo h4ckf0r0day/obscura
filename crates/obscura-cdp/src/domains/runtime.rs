@@ -307,6 +307,7 @@ pub async fn handle(
                 .unwrap_or(false);
 
             let (frame_id, context_id) = validate_context(params, "contextId", ctx, session_id, "evaluate")?;
+            prepare_isolated_world(ctx, session_id, context_id, frame_id)?;
 
             let await_promise = params
                 .get("awaitPromise")
@@ -371,6 +372,7 @@ pub async fn handle(
             // `objectId` is supplied — in that case context validation is a
             // no-op and the native call uses the handle's recorded evaluation realm.
             let (frame_id, context_id) = validate_context(params, "executionContextId", ctx, session_id, "callFunctionOn")?;
+            prepare_isolated_world(ctx, session_id, context_id, frame_id)?;
 
             // Keep awaitPromise alive for the same command budget as evaluate.
             // Playwright implements waits with callFunctionOn on some utility
@@ -690,6 +692,29 @@ pub(super) fn validate_context(
         ));
     }
     Ok((None, id.unwrap_or(1)))
+}
+
+/// Back a CDP isolated world with a real V8 realm before evaluating in it.
+///
+/// The context record alone is bookkeeping: without a realm the evaluation
+/// runs in the frame's main world and sees its globals and prototype patches.
+/// The realm is created lazily because the runtime that owns it is replaced on
+/// every navigation, while persistent world ids outlive that runtime.
+fn prepare_isolated_world(
+    ctx: &mut crate::dispatch::CdpContext,
+    session_id: &Option<String>,
+    context_id: i64,
+    frame_id: Option<u32>,
+) -> Result<(), String> {
+    let isolated = ctx.context_by_id(context_id).is_some_and(|context| !context.is_default);
+    if !isolated {
+        return Ok(());
+    }
+    let page = ctx.get_session_page_mut(session_id).ok_or("No page")?;
+    if let Some(js) = page.js.as_mut() {
+        js.ensure_isolated_world(context_id, frame_id.unwrap_or(0))?;
+    }
+    Ok(())
 }
 
 /// Shape one `Runtime.evaluate` or `Runtime.callFunctionOn` reply.
