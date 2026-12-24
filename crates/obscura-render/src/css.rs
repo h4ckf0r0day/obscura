@@ -1718,6 +1718,7 @@ struct DeclarationStreamFlags {
     has_color_scheme: bool,
     has_animation: bool,
     has_transform: bool,
+    has_display_rollback: bool,
     has_opacity: bool,
 }
 
@@ -1733,7 +1734,10 @@ fn declaration_stream_flags(css: &str) -> DeclarationStreamFlags {
         };
         let name = name.trim();
         flags.has_custom_properties |= name.starts_with("--") && name.len() > 2;
-        flags.has_var |= value.contains("var(");
+        let has_var = value.contains("var(");
+        flags.has_var |= has_var;
+        flags.has_display_rollback |= name.eq_ignore_ascii_case("display")
+            && (has_var || value.trim().eq_ignore_ascii_case("revert-layer"));
         if name.eq_ignore_ascii_case("color-scheme") {
             flags.has_color_scheme = true;
         }
@@ -1752,6 +1756,75 @@ fn declaration_stream_flags(css: &str) -> DeclarationStreamFlags {
         }
     }
     flags
+}
+
+type MatchedRule = (u32, usize, usize);
+
+/// Find the layers discarded by a winning display rollback, walking in reverse
+/// cascade order so a later valid display declaration can override the keyword.
+fn rolled_back_display_layers<'a>(
+    rules: &'a [Rule],
+    matched: &[MatchedRule],
+    important: bool,
+    upper_layer: Option<&Option<&LayerOrder>>,
+    props: &HashMap<String, String>,
+) -> Vec<Option<&'a LayerOrder>> {
+    let mut rolled_back = Vec::new();
+    for &(_, _, index) in matched.iter().rev() {
+        let rule = &rules[index];
+        let layer = rule.layer.as_ref();
+        if rolled_back.contains(&layer)
+            || upper_layer.is_some_and(|upper| compare_layer_order(layer, *upper).is_ge())
+        {
+            continue;
+        }
+        let (css, flags) = if important {
+            (&rule.important_decls, rule.important_flags)
+        } else {
+            (&rule.normal_decls, rule.normal_flags)
+        };
+        let expanded = substitute_declarations(css, props, flags.has_var);
+        let display = crate::style::split_declarations(&expanded)
+            .into_iter()
+            .rev()
+            .filter_map(|declaration| {
+                let (name, value) = declaration.split_once(':')?;
+                name.trim().eq_ignore_ascii_case("display").then_some(value.trim())
+            })
+            .find(|value| {
+                !value.eq_ignore_ascii_case("revert")
+                    && crate::style::supports_declaration("display", value)
+            });
+        match display {
+            Some(value) if value.eq_ignore_ascii_case("revert-layer") => {
+                rolled_back.push(layer);
+                if important {
+                    // Resume before this layer's normal level, skipping the
+                    // weaker important layers between its two priorities.
+                    break;
+                }
+            }
+            Some(_) => break,
+            None => {}
+        }
+    }
+    rolled_back
+}
+
+fn skip_display_in_stream(css: Cow<'_, str>, skip: bool) -> Cow<'_, str> {
+    if !skip {
+        return css;
+    }
+    let mut remaining = String::new();
+    for declaration in crate::style::split_declarations(&css) {
+        if declaration
+            .split_once(':')
+            .is_some_and(|(name, _)| !name.trim().eq_ignore_ascii_case("display"))
+        {
+            append_declaration_stream(&mut remaining, declaration);
+        }
+    }
+    Cow::Owned(remaining)
 }
 
 struct PseudoRule {
@@ -3947,8 +4020,9 @@ impl Stylesheet {
         // stylesheet has very few important declarations, so cloning and
         // sorting every matching normal-only rule into an empty important pass
         // is substantial wasted work on every element.
-        let mut normal_matched: Vec<(u32, usize, usize)> = Vec::new();
-        let mut important_matched: Vec<(u32, usize, usize)> = Vec::new();
+        let mut normal_matched: Vec<MatchedRule> = Vec::new();
+        let mut important_matched: Vec<MatchedRule> = Vec::new();
+        let mut has_display_rollback = false;
         if self.candidate_slot_count != 0 {
             matcher.begin_candidate_collection(self.candidate_slot_count);
         }
@@ -3975,6 +4049,8 @@ impl Stylesheet {
                             )
                         {
                             let matched = (rule.specificity, rule.order, i);
+                            has_display_rollback |= rule.normal_flags.has_display_rollback
+                                || rule.important_flags.has_display_rollback;
                             if !rule.normal_decls.is_empty() {
                                 normal_matched.push(matched);
                             }
@@ -4311,6 +4387,32 @@ impl Stylesheet {
             );
         }
 
+        // The usual cascade does not allocate or rescan rules for rollback.
+        // An important rollback also crosses the normal layers between its
+        // two priority levels, including unlayered and inline normal display.
+        let (normal_display_rollback, important_display_rollback) = if has_display_rollback {
+            let important =
+                rolled_back_display_layers(&self.rules, &important_matched, true, None, props);
+            let normal = rolled_back_display_layers(
+                &self.rules,
+                &normal_matched,
+                false,
+                important.first(),
+                props,
+            );
+            (normal, important)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let skip_important_display = |layer: Option<&LayerOrder>| {
+            important_display_rollback
+                .first()
+                .is_some_and(|upper| compare_layer_order(layer, *upper).is_ge())
+        };
+        let skip_normal_display = |layer: Option<&LayerOrder>| {
+            normal_display_rollback.contains(&layer) || skip_important_display(layer)
+        };
+
         // Pass 2: apply normal declarations with `var()` substituted against
         // the resolved custom-property map.
         let expanded = substitute_declarations(
@@ -4323,9 +4425,11 @@ impl Stylesheet {
             let rule = &self.rules[i];
             let expanded =
                 substitute_declarations(&rule.normal_decls, props, rule.normal_flags.has_var);
+            let expanded = skip_display_in_stream(expanded, skip_normal_display(rule.layer.as_ref()));
             crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
         }
         let expanded = substitute_declarations(&inline_normal, props, inline_normal_flags.has_var);
+        let expanded = skip_display_in_stream(expanded, !important_display_rollback.is_empty());
         crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
 
         // Animation control properties from author !important participate in
@@ -4349,6 +4453,10 @@ impl Stylesheet {
                 let rule = &self.rules[i];
                 let expanded = substitute_declarations(
                     &rule.important_decls, props, rule.important_flags.has_var,
+                );
+                let expanded = skip_display_in_stream(
+                    expanded,
+                    skip_important_display(rule.layer.as_ref()),
                 );
                 crate::style::apply_animation_declarations(&mut animation_style, &expanded);
             }
@@ -4424,6 +4532,10 @@ impl Stylesheet {
             let rule = &self.rules[i];
             let expanded =
                 substitute_declarations(&rule.important_decls, props, rule.important_flags.has_var);
+            let expanded = skip_display_in_stream(
+                expanded,
+                skip_important_display(rule.layer.as_ref()),
+            );
             crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
         }
         let expanded =
@@ -8511,6 +8623,47 @@ mod tests {
             None,
         );
         assert_eq!(style.width, crate::Dimension::Px(320.0));
+    }
+
+    #[test]
+    fn display_revert_layer_rolls_back_only_display_in_the_winning_layer() {
+        let css = r#"
+            @layer layout { #target { display:grid; width:100px } }
+            @layer overrides {
+                #target { display:none; width:240px }
+                @media (width >= 576px) {
+                    #target { display:ReVeRt-LaYeR; display:invalid }
+                }
+            }
+        "#;
+        let (restored, _, _) = cascade_layer_target(&[css], None);
+        assert_eq!(restored.display, crate::Display::Grid);
+        assert_eq!(restored.width, crate::Dimension::Px(240.0));
+
+        let (later, _, _) = cascade_layer_target(&[css, "#target { display:flex }"], None);
+        assert_eq!(later.display, crate::Display::Flex);
+    }
+
+    #[test]
+    fn important_display_revert_layer_skips_intervening_normal_layers() {
+        let css = r#"
+            @layer layout, overrides, utilities;
+            @layer layout { #target { display:grid } }
+            @layer overrides { #target { display:none; display:revert-layer !important } }
+            @layer utilities { #target { display:block } }
+        "#;
+        let (restored, _, _) = cascade_layer_target(&[css], Some("display:flex"));
+        assert_eq!(restored.display, crate::Display::Grid);
+        let (weaker_important, _, _) = cascade_layer_target(
+            &[css, "@layer utilities { #target { display:inline !important } }"],
+            Some("display:flex"),
+        );
+        assert_eq!(weaker_important.display, crate::Display::Grid);
+        let (stronger_important, _, _) = cascade_layer_target(
+            &[css, "@layer layout { #target { display:inline !important } }"],
+            Some("display:flex"),
+        );
+        assert_eq!(stronger_important.display, crate::Display::Inline);
     }
 
     #[test]
