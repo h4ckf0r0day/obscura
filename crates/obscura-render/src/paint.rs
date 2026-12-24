@@ -8823,9 +8823,10 @@ impl ureq::Resolver for SsrfGuardResolver {
         use std::net::ToSocketAddrs;
         let addrs: Vec<std::net::SocketAddr> = netloc.to_socket_addrs()?.collect();
         if !obscura_ssrf::env_allows_private_network() {
+            let allowed = obscura_ssrf::env_allowed_networks();
             if let Some(bad) = addrs
                 .iter()
-                .find(|addr| obscura_ssrf::is_forbidden_ip(addr.ip()))
+                .find(|addr| obscura_ssrf::is_forbidden_ip_allowing(addr.ip(), &allowed))
             {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
