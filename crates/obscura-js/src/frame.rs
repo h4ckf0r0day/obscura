@@ -232,6 +232,16 @@ impl FrameRealm {
         self.frame_id
     }
 
+    /// Borrow the frame's current document for read-only inspection.
+    ///
+    /// The closure runs while the realm state is borrowed, so it must not run
+    /// script or otherwise re-enter the runtime.
+    pub fn with_dom<R>(&self, inspect: impl FnOnce(&obscura_dom::DomTree) -> R) -> Option<R> {
+        let state = self.realms.borrow().by_frame_id(self.frame_id)?;
+        let state = state.borrow();
+        state.dom.as_ref().map(inspect)
+    }
+
     /// Sets the frame document's viewport before any of its scripts run.
     pub fn set_viewport(
         &self,
