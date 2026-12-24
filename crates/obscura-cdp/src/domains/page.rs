@@ -943,7 +943,20 @@ pub fn emit_navigation_events(
         }
     }
 
+    let before_commit = ctx.pending_events.len();
     let contexts = ctx.commit_default_context(page_id, frame_id, page_url);
+    // Chrome announces the replaced document after the frame that now holds
+    // it. chromedp keeps the document on the frame it was told about last, so
+    // an announcement that comes first is attached to a frame it then drops.
+    let mut document_updates = Vec::new();
+    let mut index = before_commit;
+    while index < ctx.pending_events.len() {
+        if ctx.pending_events[index].method == "DOM.documentUpdated" {
+            document_updates.push(ctx.pending_events.remove(index));
+        } else {
+            index += 1;
+        }
+    }
     let runtime_sessions = ctx.runtime_sessions_for_page(page_id);
     let mut phase1 = vec![CdpEvent {
         method: "Page.lifecycleEvent".into(),
@@ -962,6 +975,7 @@ pub fn emit_navigation_events(
         params: json!({"frame": frame_value(frame_id, None, loader_id, page_url, &nav_mime), "type": "Navigation"}),
         session_id: es.clone(),
     });
+    phase1.extend(document_updates);
     for runtime_session in runtime_sessions {
         for context in &contexts {
             phase1.push(super::runtime::execution_context_created_event(
