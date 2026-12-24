@@ -7151,6 +7151,7 @@ class Document extends Node {
       'htmlevents': Event, 'svgevents': Event,
       'customevent': CustomEvent, 'customevents': CustomEvent,
       'mouseevent': MouseEvent,   'mouseevents': MouseEvent,
+      'dragevent': DragEvent,
       'keyboardevent': KeyboardEvent, 'keyboardevents': KeyboardEvent,
       'focusevent': FocusEvent,
       'hashchangeevent': HashChangeEvent,
@@ -12909,7 +12910,32 @@ globalThis.ProgressEvent = class ProgressEvent extends Event {
     this.total = i.total != null ? Number(i.total) : 0;
   }
 };
-globalThis.ClipboardEvent = class extends Event {};
+// Paste and drop handlers read their data from the event. Browsers accept a
+// DataTransfer or null there and reject anything else.
+function _dataTransferMember(iface, member, init) {
+  const value = init == null ? null : init[member];
+  if (value == null) return null;
+  if (typeof globalThis.DataTransfer === "function" && value instanceof globalThis.DataTransfer) return value;
+  throw new TypeError(`Failed to construct '${iface}': Failed to read the '${member}' property from '${iface}Init': Failed to convert value to 'DataTransfer'.`);
+}
+globalThis.ClipboardEvent = class ClipboardEvent extends Event {
+  #clipboardData;
+  constructor(type, init) {
+    super(type, init || {});
+    this.#clipboardData = _dataTransferMember("ClipboardEvent", "clipboardData", init);
+  }
+  get clipboardData() { return this.#clipboardData; }
+};
+_markNative(globalThis.ClipboardEvent);
+globalThis.DragEvent = class DragEvent extends MouseEvent {
+  #dataTransfer;
+  constructor(type, init) {
+    super(type, init || {});
+    this.#dataTransfer = _dataTransferMember("DragEvent", "dataTransfer", init);
+  }
+  get dataTransfer() { return this.#dataTransfer; }
+};
+_markNative(globalThis.DragEvent);
 globalThis.SubmitEvent = class extends Event {};
 
 // ToggleEvent backs the popover beforetoggle/toggle events. oldState and
