@@ -8175,13 +8175,13 @@ fn collect_font_sources(
 
     let mut rules = Vec::new();
 
-    let mut collect = |css: &str| {
+    let mut collect = |css: &str, sheet_base: Option<&str>| {
         for face in font_face_blocks(css) {
             if !font_face_covers_ascii(face) {
                 continue;
             }
             let Some(src) = font_face_declaration(face, "src") else { continue };
-            let sources = resolved_font_sources(src, base_url);
+            let sources = resolved_font_sources(src, sheet_base);
             if sources.is_empty() {
                 continue;
             }
@@ -8208,16 +8208,27 @@ fn collect_font_sources(
             && !crate::css::media_query_applies_for_viewport_and_type(m, viewport, media_type)) {
             continue;
         }
+        // Authored url()s in a linked sheet resolve against the sheet, not the
+        // document; inline style text keeps the document base.
+        let sheet_base = linked
+            .then(|| node.get_attribute("href"))
+            .flatten()
+            .map(|href| font_base_url(base_url, &href))
+            .or_else(|| base_url.map(str::to_owned));
         drop(node);
         if let Some(sheet) = tree.external_font_stylesheet(nid) {
             if !linked || sheet.cssom_rules.is_none() {
                 for css in &sheet.sources {
-                    if ExternalStylesheet::may_have_font_face(css) { collect(css); }
+                    if ExternalStylesheet::may_have_font_face(css) {
+                        collect(css, sheet_base.as_deref());
+                    }
                 }
             }
             if let Some(edited) = sheet.cssom_rules {
                 for css in &edited {
-                    if ExternalStylesheet::may_have_font_face(css) { collect(css); }
+                    if ExternalStylesheet::may_have_font_face(css) {
+                        collect(css, sheet_base.as_deref());
+                    }
                 }
                 continue;
             }
@@ -8239,7 +8250,7 @@ fn collect_font_sources(
             continue;
         }
         let css = tree.text_content(nid);
-        collect(&css);
+        collect(&css, sheet_base.as_deref());
     }
     for face in dynamic_fonts {
         let descriptor_block = format!(
@@ -8386,6 +8397,18 @@ fn font_source_may_be_supported(src: &str) -> bool {
         .unwrap_or(src)
         .to_ascii_lowercase();
     !path.ends_with(".eot") && !path.ends_with(".svg")
+}
+
+/// Base URL for `url()`s authored in a stylesheet: the sheet's own URL when it
+/// is absolute, otherwise the document base joined with the authored href.
+fn font_base_url(document_base: Option<&str>, href: &str) -> String {
+    if let Ok(url) = url::Url::parse(href) {
+        return url.to_string();
+    }
+    document_base
+        .and_then(|base| url::Url::parse(base).ok()?.join(href).ok())
+        .map(|url| url.to_string())
+        .unwrap_or_else(|| href.to_string())
 }
 
 fn fetch_and_decode_font(
@@ -19346,6 +19369,41 @@ mod tests {
         assert_eq!(*loads.lock().unwrap(), vec![
             "https://example.test/second.ttf", "https://example.test/first.ttf",
             "https://example.test/shadow.ttf"], "warm resources must not reload or discover unslotted fonts");
+    }
+
+    #[test]
+    fn linked_stylesheet_font_faces_use_the_sheet_as_their_base() {
+        let tree = parse_html(r#"<link id=sheet rel=stylesheet href="/css/face.css"><p>text</p>"#);
+        let owner = tree.get_element_by_id("sheet").unwrap();
+        assert!(tree.replace_external_stylesheet(
+            owner,
+            "@font-face{font-family:Linked;src:url(Ahem.ttf)}".into(),
+            true,
+        ));
+        let loads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = loads.clone();
+        let mut resources = RenderResourceCache::with_loader(move |url: &str| {
+            observed.lock().unwrap().push(url.to_owned());
+            Some(SERIF_FONT_BYTES.to_vec())
+        });
+        let fonts = collect_web_fonts(
+            &tree,
+            (800.0, 600.0),
+            crate::CssMediaType::Screen,
+            Some("https://example.test/app/page"),
+            &mut resources,
+            &[],
+        );
+        assert_eq!(
+            fonts.iter().map(|font| font.family.as_deref().unwrap()).collect::<Vec<_>>(),
+            vec!["Linked"],
+            "an @font-face in a linked stylesheet must reach layout like an inline one"
+        );
+        assert_eq!(
+            *loads.lock().unwrap(),
+            vec!["https://example.test/css/Ahem.ttf"],
+            "a font in a linked sheet resolves against the sheet URL"
+        );
     }
 
     #[test]
