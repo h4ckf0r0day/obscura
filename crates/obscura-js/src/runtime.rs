@@ -1341,6 +1341,70 @@ impl ObscuraJsRuntime {
             .unwrap_or(false)
     }
 
+    /// Hands a same-origin frame realm its parent's and top's real globals.
+    ///
+    /// The frame already shares the page's security token, so V8's access
+    /// checks decide what it may read through them. The frame element wrapper
+    /// comes from the page realm's registry, so `window.frameElement` is the
+    /// same object the page sees instead of a null.
+    pub(crate) fn publish_parent_objects(
+        &mut self,
+        realm: &deno_core::v8::Global<deno_core::v8::Context>,
+        frame_id: u32,
+        parent_frame_id: u32,
+    ) -> bool {
+        use deno_core::v8;
+
+        let parent_context = if parent_frame_id == 0 {
+            None
+        } else {
+            match self.realm_states().borrow().context(parent_frame_id) {
+                Some(context) => Some(context),
+                None => return false,
+            }
+        };
+        let main = self.runtime().main_context();
+        let mut entered = self.runtime();
+        let isolate = entered.v8_isolate();
+        v8::scope!(let scope, isolate);
+
+        let realm_context = v8::Local::new(scope, realm);
+        let parent_context = parent_context
+            .map(|context| v8::Local::new(scope, context))
+            .unwrap_or_else(|| v8::Local::new(scope, main.clone()));
+        let top_context = v8::Local::new(scope, main);
+
+        let scope = &mut v8::ContextScope::new(scope, realm_context);
+        let global = realm_context.global(scope);
+        let parent_global = parent_context.global(scope);
+        let top_global = top_context.global(scope);
+
+        let Some(key) = v8::String::new(scope, "__obscura_parentWindow") else { return false };
+        if global.set(scope, key.into(), parent_global.into()) != Some(true) {
+            return false;
+        }
+        let Some(key) = v8::String::new(scope, "__obscura_topWindow") else { return false };
+        if global.set(scope, key.into(), top_global.into()) != Some(true) {
+            return false;
+        }
+
+        // The page realm keeps frame id -> <iframe> wrapper in this registry.
+        let mut element = None;
+        if let Some(key) = v8::String::new(scope, "__obscura_frameElements") {
+            if let Some(registry) = parent_global.get(scope, key.into())
+                .and_then(|value| value.to_object(scope)) {
+                let index = v8::Integer::new_from_unsigned(scope, frame_id);
+                element = registry.get(scope, index.into());
+            }
+        }
+        if let Some(element) = element {
+            if let Some(key) = v8::String::new(scope, "__obscura_frameElement") {
+                global.set(scope, key.into(), element);
+            }
+        }
+        true
+    }
+
     /// The table ops consult to find the calling realm's document.
     pub(crate) fn realm_states(&self) -> Rc<RefCell<crate::ops::RealmStates>> {
         // `op_state` is a plain Rust-side table; no V8 access, no guard.
