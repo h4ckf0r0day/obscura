@@ -10621,12 +10621,7 @@ fn build_any(
             None => None,
         }
     });
-    let needs_outer = styles.get(&id).is_some_and(|style| {
-        style.is_inline_block
-            && matches!(style.display, crate::Display::Flex | crate::Display::Grid)
-            && matches!(style.width, crate::Dimension::Auto)
-            && style.size_expressions[0].is_none()
-    });
+    let needs_outer = styles.get(&id).is_some_and(inline_flex_uses_outer);
     if !needs_outer {
         if let Some(align_self) = inline_align {
             if let Ok(current) = taffy_tree.style(inner) {
@@ -10648,6 +10643,7 @@ fn build_any(
             || style.max_width != crate::Dimension::Auto
             || style.size_expressions[2].is_some()
             || style.size_expressions[4].is_some()
+            || (style.deferred_inline_slots & ((1 << 2) | (1 << 4))) != 0
     });
     let (outer_min_width, outer_max_width) = if transfers_inline_constraint {
         taffy_tree
@@ -10690,6 +10686,36 @@ fn build_any(
         Ok(outer) => vec![outer],
         Err(_) => vec![inner],
     }
+}
+
+fn inline_flex_uses_outer(style: &crate::LayoutStyle) -> bool {
+    style.is_inline_block
+        && matches!(style.display, crate::Display::Flex | crate::Display::Grid)
+        && matches!(style.width, crate::Dimension::Auto)
+        && style.size_expressions[0].is_none()
+        && (style.deferred_inline_slots & (1 << 0)) == 0
+}
+
+fn deferred_inline_target(
+    taffy_tree: &TaffyTree<usize>,
+    id_map: &HashMap<taffy::NodeId, NodeId>,
+    style: Option<&crate::LayoutStyle>,
+    taffy_id: taffy::NodeId,
+    slot: usize,
+) -> taffy::NodeId {
+    if slot != 0
+        && style.is_some_and(inline_flex_uses_outer)
+        && taffy_tree
+            .style(taffy_id)
+            .is_ok_and(|current| current.size.width == taffy::Dimension::percent(1.0))
+    {
+        if let Some(parent) = taffy_tree.parent(taffy_id) {
+            if !id_map.contains_key(&parent) && taffy_tree.child_count(parent) == 1 {
+                return parent;
+            }
+        }
+    }
+    taffy_id
 }
 
 /// Build the direct children of a genuine flex/grid container.
@@ -13012,6 +13038,9 @@ fn defer_cyclic_flex_inline_sizes(
     vw: f32,
     vh: f32,
 ) -> Vec<DeferredCyclicInlineSize> {
+    for style in styles.values_mut() {
+        style.deferred_inline_slots = 0;
+    }
     let candidates: Vec<(NodeId, usize, DeferredCyclicInlineSource)> = styles
         .iter()
         .filter(|(_, style)| !style.ignores_used_box_sizes())
@@ -13131,6 +13160,7 @@ fn defer_cyclic_flex_inline_sizes(
                 4 => style.max_width = crate::Dimension::Auto,
                 _ => unreachable!(),
             }
+            style.deferred_inline_slots |= 1 << slot;
         }
         deferred.push(DeferredCyclicInlineSize {
             node: id,
@@ -13256,7 +13286,14 @@ where
         let Some(&taffy_id) = taffy_by_dom.get(&entry.node) else {
             continue;
         };
-        if let Ok(current) = taffy_tree.style(taffy_id) {
+        let target_id = deferred_inline_target(
+            taffy_tree,
+            id_map,
+            styles.get(&entry.node),
+            taffy_id,
+            entry.slot,
+        );
+        if let Ok(current) = taffy_tree.style(target_id) {
             let mut restored = current.clone();
             let value = taffy::Dimension::percent(*percent);
             match entry.slot {
@@ -13268,7 +13305,7 @@ where
             if let Some(maximum) = restore_maximum {
                 restored.max_size.width = maximum;
             }
-            let _ = taffy_tree.set_style(taffy_id, restored);
+            let _ = taffy_tree.set_style(target_id, restored);
         }
     }
     relayout(taffy_tree, styles, DeferredFlexReflowPhase::Layout);
@@ -13377,7 +13414,14 @@ where
             let Some(&taffy_id) = taffy_by_dom.get(&entry.node) else {
                 continue;
             };
-            if let Ok(current) = taffy_tree.style(taffy_id) {
+            let target_id = deferred_inline_target(
+                taffy_tree,
+                id_map,
+                styles.get(&entry.node),
+                taffy_id,
+                entry.slot,
+            );
+            if let Ok(current) = taffy_tree.style(target_id) {
                 let mut resolved = current.clone();
                 match entry.slot {
                     0 => resolved.size.width = taffy::Dimension::length(value),
@@ -13385,11 +13429,16 @@ where
                     4 => resolved.max_size.width = taffy::Dimension::length(value),
                     _ => unreachable!(),
                 }
-                let _ = taffy_tree.set_style(taffy_id, resolved);
+                let _ = taffy_tree.set_style(target_id, resolved);
             }
         }
         relayout(taffy_tree, styles, DeferredFlexReflowPhase::Layout);
         start = end;
+    }
+    for entry in deferred {
+        if let Some(style) = styles.get_mut(&entry.node) {
+            style.deferred_inline_slots = 0;
+        }
     }
     true
 }
@@ -13551,7 +13600,10 @@ fn build(
         if flex_or_grid_item {
             taffy_style.display = taffy::style::Display::Block;
             taffy_style.flex_wrap = taffy::FlexWrap::NoWrap;
-        } else if style.width == crate::Dimension::Auto {
+        } else if style.width == crate::Dimension::Auto
+            && style.size_expressions[0].is_none()
+            && (style.deferred_inline_slots & (1 << 0)) == 0
+        {
             // An auto-width inline-block shrink-fits to its max-content width
             // when that fits the available line. Taffy's wrapping flex
             // approximation otherwise chooses a min-content width first,
