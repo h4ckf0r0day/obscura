@@ -2765,6 +2765,13 @@ function _mutationError(method, message, name, context) {
   return new Ctor(`Failed to execute '${method}' on 'Node': ${message}`, name);
 }
 
+// The node's parent in the tree. Pages may redefine `parentNode` on a node
+// (fragment emulations do), which must not affect the mutation algorithms.
+// A node of another realm answers through its own accessor.
+function _treeParentOf(node) {
+  return _nodeCacheGet(node._nid) === node ? _styleReflectApply(_nodeParentGetter, node, []) : node.parentNode;
+}
+
 function _isHostIncludingInclusiveAncestor(node, parent) {
   if (node === parent) return true;
   const type = node.nodeType;
@@ -2786,11 +2793,11 @@ function _ensureInsertionValidity(parent, node, child, method, replacing) {
   // native insert, whose cycle guard rejects the same case with the same
   // error, so the walk is only needed when ordering or side effects matter.
   const needsAncestorCheck = child !== null || node.nodeType === 11
-    || node._shadowParent || node.parentNode !== null;
+    || node._shadowParent || _treeParentOf(node) !== null;
   if (needsAncestorCheck ? _isHostIncludingInclusiveAncestor(node, parent) : node === parent) {
     throw _mutationError(method, "The new child element contains the parent.", "HierarchyRequestError", parent);
   }
-  if (child !== null && child.parentNode !== parent) {
+  if (child !== null && _treeParentOf(child) !== parent) {
     throw _mutationError(
       method,
       replacing
@@ -2886,7 +2893,7 @@ function _preInsertConverted(parent, args, context, reference, method) {
   if (args.length > 1 && (parentType === 1 || parentType === 11) && !(parent instanceof ShadowRoot)) {
     const nodes = _plainInsertionNodes(parent, args, context);
     const child = nodes && reference();
-    if (nodes && (child === null || (!nodes.includes(child) && child.parentNode === parent))) {
+    if (nodes && (child === null || (!nodes.includes(child) && _treeParentOf(child) === parent))) {
       const observed = _hasMutationObservers();
       const previousSibling = observed
         ? (child === null ? parent.lastChild : _recordSiblings(child)[0])
@@ -2911,7 +2918,7 @@ function _plainInsertionNodes(parent, args, context) {
     } else {
       const type = n.nodeType;
       if (type !== 1 && type !== 3 && type !== 4 && type !== 7 && type !== 8) return null;
-      if (seen.has(n) || n.parentNode === parent || n._shadowParent) return null;
+      if (seen.has(n) || _treeParentOf(n) === parent || n._shadowParent) return null;
       if (type === 1 && _isHostIncludingInclusiveAncestor(n, parent)) return null;
       seen.add(n);
     }
@@ -2977,7 +2984,7 @@ function _insertOneNode(parent, node, child, method, queueOldParentRecord) {
   if (node._shadowParent) {
     node._shadowParent.removeChild(node);
   } else {
-    const oldParent = node.parentNode;
+    const oldParent = _treeParentOf(node);
     if (oldParent) {
       if (queueOldParentRecord && _hasMutationObservers()) {
         const [previousSibling, nextSibling] = _recordSiblings(node);
@@ -3045,11 +3052,11 @@ function _replaceChildNode(parent, node, child, method) {
   // Adopting node removes it from its parent before child is removed, so its
   // old parent (possibly this one) sees that removal first.
   if (node.nodeType !== 11) {
-    const oldParent = node._shadowParent || node.parentNode;
+    const oldParent = node._shadowParent || _treeParentOf(node);
     if (oldParent) oldParent.removeChild(node);
   }
   const removedNodes = [];
-  if (child.parentNode === parent) {
+  if (_treeParentOf(child) === parent) {
     removedNodes.push(child);
     _removeNode(parent, child, true, method);
   }
@@ -3210,7 +3217,7 @@ class Node {
   }
   removeChild(child) {
     _requireNodeArgument(child, "removeChild", 1);
-    if (child.parentNode !== this) {
+    if (_treeParentOf(child) !== this) {
       throw _mutationError("removeChild", "The node to be removed is not a child of this node.", "NotFoundError", this);
     }
     _removeNode(this, child, false);
@@ -3396,6 +3403,7 @@ class Node {
     return _eventTargetDispatch(this, event, true);
   }
 }
+const _nodeParentGetter = Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode').get;
 class CharacterData extends Node {
   get data() {
     return _domTextContent(this._nid);
