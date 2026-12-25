@@ -31,6 +31,7 @@ jobs:
       base-sha: ${{ steps.base.outputs.sha }}
       runtime: ${{ steps.changes.outputs.runtime }}
       audit: ${{ steps.changes.outputs.audit }}
+      android: ${{ steps.changes.outputs.android }}
     steps:
       - name: Checkout merge result
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -85,8 +86,14 @@ jobs:
           set -euo pipefail
           runtime=false
           audit=false
+          android=false
 
           while IFS= read -r -d '' path; do
+            case "$path" in
+              android/*|crates/obscura-js/*|crates/obscura-net/*|Cargo.toml|Cargo.lock|*/Cargo.toml|*/Cargo.lock|vendor/*|.github/workflows/ci.yml|.github/workflows/release.yml)
+                android=true
+                ;;
+            esac
             case "$path" in
               Cargo.toml|Cargo.lock|deny.toml|*/Cargo.toml|*/Cargo.lock|.cargo/config|.cargo/config.toml)
                 runtime=true
@@ -111,7 +118,8 @@ jobs:
 
           printf 'runtime=%s\n' "$runtime" >> "$GITHUB_OUTPUT"
           printf 'audit=%s\n' "$audit" >> "$GITHUB_OUTPUT"
-          printf 'Change scope: runtime=%s audit=%s\n' "$runtime" "$audit"
+          printf 'android=%s\n' "$android" >> "$GITHUB_OUTPUT"
+          printf 'Change scope: runtime=%s audit=%s android=%s\n' "$runtime" "$audit" "$android"
 
       - name: Check PR policy
         env:
@@ -252,6 +260,50 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 1
+
+  android:
+    name: PR / Android
+    needs: policy
+    if: >-
+      github.event_name == 'pull_request' &&
+      needs.policy.result == 'success' &&
+      needs.policy.outputs.android == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout merge result
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Set up Android NDK
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
+        id: ndk
+        with:
+          ndk-version: r27c
+
+      - name: Install Android build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev llvm-dev
+
+      - name: Cross-build Android binaries
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: bash android/cross-build.sh
+
+      - name: Upload Android binaries
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: android-${{ github.run_id }}
+          path: |
+            target/android-dist/obscura-android-aarch64.tar.gz
+            target/android-dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
 
   performance:
     name: PR / Performance

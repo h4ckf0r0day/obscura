@@ -54,7 +54,23 @@ impl obscura_render::CanvasSurfaceSource for RuntimeCanvasSurfaceSource<'_> {
     }
 }
 
+#[cfg(obscura_runtime_bootstrap)]
+static SNAPSHOT: &[u8] = &[];
+#[cfg(not(obscura_runtime_bootstrap))]
 static SNAPSHOT: &[u8] = include_bytes!(env!("OBSCURA_SNAPSHOT_PATH"));
+
+// Android cross-builds without a V8 snapshot execute the bootstrap source when
+// each isolate is created. Keep this composition in sync with build.rs.
+fn runtime_bootstrap_source() -> String {
+    #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+    let native_webgl = include_str!("../js/webgl.js");
+    #[cfg(not(all(feature = "native-webgl", target_os = "linux")))]
+    let native_webgl = "";
+    let native_webgl = native_webgl.replace("/* NATIVE_FUNCTION_INTRINSIC */", "");
+    include_str!("../js/bootstrap.js")
+        .replace("/* INDEXED_DB */", include_str!("../js/indexed_db.js"))
+        .replace("/* NATIVE_WEBGL */", &native_webgl)
+}
 
 /// Serialize first initialization (#430), then allow a bounded number of
 /// snapshot restorations at a time. Unbounded construction increases CPU and
@@ -831,7 +847,9 @@ impl ObscuraJsRuntime {
             }
 
             let mut runtime = JsRuntime::new(RuntimeOptions {
-                extensions: if cfg!(obscura_external_bootstrap) {
+                extensions: if cfg!(obscura_runtime_bootstrap) {
+                    vec![build_extension()]
+                } else if cfg!(obscura_external_bootstrap) {
                     vec![deno_core::Extension {
                         name: "obscura_bootstrap",
                         ..Default::default()
@@ -840,7 +858,11 @@ impl ObscuraJsRuntime {
                     vec![build_extension()]
                 },
                 module_loader: Some(module_loader),
-                startup_snapshot: Some(SNAPSHOT),
+                startup_snapshot: if cfg!(obscura_runtime_bootstrap) {
+                    None
+                } else {
+                    Some(SNAPSHOT)
+                },
                 ..Default::default()
             });
 
@@ -851,6 +873,12 @@ impl ObscuraJsRuntime {
                 // Empty until a frame realm exists, which is what keeps the
                 // lookup free for pages that have no frames.
                 op_state.put(Rc::new(RefCell::new(crate::ops::RealmStates::default())));
+            }
+
+            if cfg!(obscura_runtime_bootstrap) {
+                runtime
+                    .execute_script("<obscura:bootstrap>", runtime_bootstrap_source())
+                    .expect("bootstrap should not fail");
             }
 
             let isolate_handle = runtime.v8_isolate().thread_safe_handle();

@@ -22,6 +22,13 @@ helper and runtime libraries and needs `bubblewrap` and unprivileged user
 namespaces. See [WebGL preview](WebGL-preview.md) for the startup command and
 current limits. The standard archives do not include WebGL.
 
+## Android ARM64 (Termux)
+
+Experimental native aarch64 builds are produced by the Android job in the CI
+and release workflows. They run against Android Bionic and do not need PRoot or
+Chromium. See [Android and Termux](Android-Termux.md) for the build, install,
+and test steps.
+
 ## macOS Apple Silicon
 
 ```bash

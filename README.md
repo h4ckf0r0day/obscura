@@ -148,6 +148,14 @@ curl -LO https://github.com/h4ckf0r0day/obscura/releases/latest/download/obscura
 tar xzf obscura-x86_64-macos.tar.gz
 ```
 
+### Android and Termux
+
+Experimental native aarch64 builds for Termux are built by the Android job in
+the CI and release workflows. They run against Android Bionic without PRoot or
+Chromium, with rendering and stealth. See
+[Android and Termux](docs/Android-Termux.md) for the build, installation,
+limitations, and optional snapshot flow.
+
 ### Windows
 
 x86_64 Windows only (no 32-bit build).
