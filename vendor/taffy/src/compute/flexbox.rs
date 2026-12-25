@@ -453,10 +453,10 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
             .iter()
             .find(|item| constants.is_column || item.align_self == AlignSelf::BASELINE)
             .or_else(|| flex_lines[0].items.iter().next())
-            .map(|child| {
-                let offset_vertical = if constants.is_row { child.offset_cross } else { child.offset_main };
-                offset_vertical + child.baseline
-            })
+            // `child.baseline` is already measured from the container's border-box top: the final
+            // layout pass stores the item's cross (or main) offset in it. Adding the offset again
+            // would overstate the container's baseline for any item sitting below the line start.
+            .map(|child| child.baseline)
     };
 
     LayoutOutput::from_sizes_and_baselines(

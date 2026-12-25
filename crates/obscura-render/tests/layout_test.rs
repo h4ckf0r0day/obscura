@@ -2540,20 +2540,16 @@ fn inline_block_flex_items_keep_block_inner_flow() {
             && (three.y - 40.0).abs() < 0.01,
         "links: {links:?}, items: {one:?} {two:?} {three:?}"
     );
-    // The chips row's line box now reserves the strut descent below the li
-    // baselines (CSS 2.2 section 10.8.1: the li's are baseline-aligned atomic
-    // inlines, so the line keeps the 16px strut's descent below their bottom
-    // edges), which grows the row from 20 to one line plus that descent.
-    // The cell's middle-alignment pass then centers the taller line box
-    // against the row's line-height-sized contribution, shifting the chips
-    // up by that leading difference; the li's stay side by side at the
-    // chips' top, which is what this assert protects (one line, not three
-    // stacked rows).
+    // The chips are baseline-aligned atomic inlines, so their line keeps the
+    // 16px strut's descent below their bottom edges (23.5px, reported as
+    // 23). The cell's middle alignment has nothing to absorb, so the chips
+    // start at the table's top edge (the header's 120px plus the 20px margin),
+    // as in Chromium.
     assert!(
         (chips.x - 0.0).abs() < 0.01
-            && (chips.y - 137.0).abs() < 0.01
+            && (chips.y - 140.0).abs() < 0.01
             && (chips.width - 90.0).abs() < 0.01
-            && (chips.height - 24.0).abs() < 0.01
+            && (chips.height - 23.0).abs() < 0.01
             && (alpha.x - 0.0).abs() < 0.01
             && (alpha.y - chips.y).abs() < 0.01
             && (beta.x - 30.0).abs() < 0.01

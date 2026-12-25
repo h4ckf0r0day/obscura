@@ -10540,12 +10540,22 @@ fn blockify_generated_pseudos(styles: &mut HashMap<NodeId, crate::LayoutStyle>) 
 /// ascent and descent. It also keeps taffy's baseline machinery active on
 /// lines that hold a single real baseline participant (it skips baseline
 /// collection for such lines, which would top-align that participant).
+///
+/// `native_control_line` marks a row that holds a native control. A control's
+/// baseline is its text baseline, inside the box, so the control already
+/// extends at least a font descent below the baseline and the strut's own
+/// descent never grows the line. The control leaf keeps its bottom edge as its
+/// reported baseline, so the strut gives up the descent it would add there.
 fn new_strut_leaf(
     taffy_tree: &mut TaffyTree<usize>,
     engine: &crate::inline::TextEngine,
     style: &crate::LayoutStyle,
+    native_control_line: bool,
 ) -> Option<taffy::NodeId> {
-    let strut = engine.line_strut(style);
+    let mut strut = engine.line_strut(style);
+    if native_control_line {
+        strut.descent = 0.0;
+    }
     let strut_style = taffy::Style {
         size: taffy::Size {
             width: taffy::Dimension::length(0.0),
@@ -10563,6 +10573,16 @@ fn new_strut_leaf(
         ..Default::default()
     };
     taffy_tree.new_leaf(strut_style).ok()
+}
+
+/// Whether `id` is a form control that the layout builds as a native-control
+/// leaf (`input`, `select`, `textarea`).
+fn is_native_control_element(tree: &DomTree, id: NodeId) -> bool {
+    tree.borrow_node(id).is_some_and(|node| {
+        node.as_element().is_some_and(|element| {
+            matches!(element.local.as_ref(), "input" | "select" | "textarea")
+        })
+    })
 }
 
 /// The inline formatting context a participant at `id` lands in: the nearest
@@ -10700,6 +10720,9 @@ fn inline_line_participation(
     .unwrap_or(0.0);
     let shift = own_shift + inherited_shift;
 
+    // A native control's strut descent is dropped from its row instead (see
+    // `new_strut_leaf`), so its leaf must not reserve it either.
+    let is_native_control = is_native_control_element(tree, id);
     let apply_baseline = |taffy_tree: &mut TaffyTree<usize>, node: taffy::NodeId| {
         if let Ok(current) = taffy_tree.style(node) {
             let mut adjusted = current.clone();
@@ -10714,7 +10737,7 @@ fn inline_line_participation(
                 .children(node)
                 .map(|children| children.is_empty())
                 .unwrap_or(true);
-            if is_leaf && !current.margin.bottom.is_auto() {
+            if is_leaf && !is_native_control && !current.margin.bottom.is_auto() {
                 adjusted.margin.bottom = taffy::style::LengthPercentageAuto::length(
                     taffy_margin_length(current.margin.bottom).max(strut_descent),
                 );
@@ -14496,6 +14519,9 @@ fn build(
         taffy_style.display = taffy::style::Display::Block;
     }
 
+    let native_control_children = dom_children
+        .iter()
+        .any(|&cid| is_native_control_element(tree, cid));
     let mut child_ids: Vec<taffy::NodeId> = if native_float_band {
         build_children_with_native_float_band(
             tree,
@@ -14630,7 +14656,7 @@ fn build(
     if (seeds_inline_strut || inline_row_standin)
         && multicol_count.filter(|_| atomic_multicol_children).is_none()
     {
-        if let Some(strut) = new_strut_leaf(taffy_tree, engine, style) {
+        if let Some(strut) = new_strut_leaf(taffy_tree, engine, style, native_control_children) {
             child_ids.insert(0, strut);
         }
     }
@@ -15021,7 +15047,9 @@ fn build_mixed_block(
                 // `new_strut_leaf`): it keeps every line at least
                 // line-height tall and anchors the baseline alignment.
                 let mut line_atoms = Vec::with_capacity(atoms.len() + 1);
-                if let Some(strut) = new_strut_leaf(taffy_tree, engine, style) {
+                let native_control_line =
+                    run.iter().any(|&cid| is_native_control_element(tree, cid));
+                if let Some(strut) = new_strut_leaf(taffy_tree, engine, style, native_control_line) {
                     line_atoms.push(strut);
                 }
                 line_atoms.extend(atoms);
@@ -15035,7 +15063,7 @@ fn build_mixed_block(
     // Pseudo content that found no adjacent run to join.
     if before_pending {
         let mut line_atoms = Vec::with_capacity(before_leaves.len() + 1);
-        if let Some(strut) = new_strut_leaf(taffy_tree, engine, style) {
+        if let Some(strut) = new_strut_leaf(taffy_tree, engine, style, false) {
             line_atoms.push(strut);
         }
         line_atoms.extend(before_leaves.iter().copied());
@@ -15046,7 +15074,7 @@ fn build_mixed_block(
     }
     if after_pending {
         let mut line_atoms = Vec::with_capacity(after_leaves.len() + 1);
-        if let Some(strut) = new_strut_leaf(taffy_tree, engine, style) {
+        if let Some(strut) = new_strut_leaf(taffy_tree, engine, style, false) {
             line_atoms.push(strut);
         }
         line_atoms.extend(after_leaves.iter().copied());
