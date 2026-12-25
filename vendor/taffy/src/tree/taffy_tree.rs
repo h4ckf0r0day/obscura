@@ -1037,6 +1037,33 @@ impl<NodeContext> TaffyTree<NodeContext> {
         Ok(())
     }
 
+    /// Measure a box's natural block size at its used border-box width,
+    /// without stretching it or writing final layout positions.
+    pub fn measure_content_height<MeasureFunction: LeafMeasure<NodeContext>>(
+        &mut self,
+        node_id: NodeId,
+        width: f32,
+        parent_width: f32,
+        measure_function: MeasureFunction,
+    ) -> f32 {
+        let inputs = LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            sizing_mode: crate::tree::SizingMode::ContentSize,
+            axis: crate::tree::RequestedAxis::Vertical,
+            known_dimensions: Size { width: Some(width), height: None },
+            parent_size: Size { width: Some(parent_width), height: None },
+            available_space: Size { width: AvailableSpace::Definite(width), height: AvailableSpace::MaxContent },
+            vertical_margins_are_collapsible: crate::geometry::Line::FALSE,
+        };
+        // The layout cache does not distinguish content and inherent sizing.
+        // Keep this standalone probe away from the node's normal cache.
+        let saved = core::mem::take(&mut self.nodes[node_id.into()].cache);
+        let mut view = TaffyView { taffy: self, measure_function };
+        let height = LayoutPartialTree::compute_child_layout(&mut view, node_id, inputs).size.height;
+        self.nodes[node_id.into()].cache = saved;
+        height
+    }
+
     /// Updates the stored layout of the provided `node` and its children
     pub fn compute_layout(&mut self, node: NodeId, available_space: Size<AvailableSpace>) -> Result<(), TaffyError> {
         self.compute_layout_with_measure(node, available_space, |_, _, _, _, _| Size::ZERO)
