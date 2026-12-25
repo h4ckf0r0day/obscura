@@ -8086,6 +8086,7 @@ fn layout_dom_once(
             );
             inline_fragments = synthesize_ordinary_inline_fragments(&mut rects, &styles, &engine);
             synthesize_row_rects(tree, &styles, &mut rects);
+            synthesize_block_in_inline_rects(tree, &styles, &mut rects, &mut inline_fragments);
         }
     }
     sync_positioned_pseudo_percentage_padding(&rects, &mut styles);
@@ -14674,7 +14675,7 @@ fn flatten_contents_children(
 /// fragment boxes to preserve decorations. A relative inline with no offsets
 /// is safe here provided it does not establish the containing block for an
 /// absolutely positioned descendant.
-fn inline_wraps_only_in_flow_blocks(
+pub(crate) fn inline_wraps_only_in_flow_blocks(
     tree: &DomTree,
     id: NodeId,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
@@ -14730,6 +14731,67 @@ fn inline_wraps_only_in_flow_blocks(
         }
     }
     saw_block
+}
+
+/// Inline wrappers whose only generated flow content is block-level are
+/// spliced out by `flatten_boxless_inline_children` and never get a taffy box.
+/// Synthesize their DOM geometry from the laid-out block descendants so
+/// `getBoundingClientRect()`, `getClientRects()`, and Playwright visibility
+/// checks see the link/wrapper instead of 0x0.
+fn synthesize_block_in_inline_rects(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    rects: &mut HashMap<NodeId, Rect>,
+    inline_fragments: &mut HashMap<NodeId, Vec<Rect>>,
+) {
+    fn collect_child_rects(
+        tree: &DomTree,
+        id: NodeId,
+        styles: &HashMap<NodeId, crate::LayoutStyle>,
+        rects: &HashMap<NodeId, Rect>,
+        out: &mut Vec<Rect>,
+    ) {
+        for cid in rendered_children(tree, id) {
+            let Some(child) = styles.get(&cid) else {
+                continue;
+            };
+            if child.display == crate::Display::None {
+                continue;
+            }
+            if child.display_contents {
+                collect_child_rects(tree, cid, styles, rects, out);
+            } else if let Some(rect) = rects.get(&cid).copied() {
+                out.push(rect);
+            }
+        }
+    }
+
+    let mut synthesized: Vec<(NodeId, Vec<Rect>)> = Vec::new();
+    for (&id, style) in styles {
+        if style.display != crate::Display::Inline
+            || style.is_inline_block
+            || style.display_contents
+            || rects.contains_key(&id)
+        {
+            continue;
+        }
+        if !inline_wraps_only_in_flow_blocks(tree, id, styles) {
+            continue;
+        }
+        let mut child_rects = Vec::new();
+        collect_child_rects(tree, id, styles, rects, &mut child_rects);
+        if !child_rects.is_empty() {
+            synthesized.push((id, child_rects));
+        }
+    }
+    for (id, child_rects) in synthesized {
+        let mut union = child_rects[0];
+        for rect in &child_rects[1..] {
+            union = union.union(rect);
+        }
+        rects.insert(id, union);
+        inline_fragments.insert(id, child_rects);
+    }
 }
 
 /// Recursively splice `display:contents`, decoration-free inline wrappers, and
@@ -23488,5 +23550,37 @@ mod tests {
         let style = &laid.styles[&tree.get_element_by_id("plain").unwrap()];
         assert_eq!(style.display, crate::Display::Inline);
         assert!(style.is_inline_block);
+    }
+
+    #[test]
+    fn block_in_inline_wrapper_exposes_block_child_geometry() {
+        let tree = parse_html(
+            r#"<!DOCTYPE html><html><body style="margin:0;font:16px sans-serif">
+            <ul style="list-style:none;margin:0;padding:0;width:256px">
+              <a id="a1" href="/x"><li id="li1" style="display:flex;height:32px;align-items:center">Item</li></a>
+            </ul>
+            <a id="a2" href="/y"><div id="d2" style="height:32px;width:200px">Block in link</div></a>
+            <a id="a3" href="/z"><span>inline only</span></a>
+            <a id="a4" href="/w"><div id="d4a" style="height:20px;width:100px"></div><div id="d4b" style="height:15px;width:140px"></div></a>
+            </body></html>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+
+        assert_eq!(rect("a1"), rect("li1"));
+        assert!((rect("a1").width - 256.0).abs() < 0.5);
+        assert!((rect("a1").height - 32.0).abs() < 0.5);
+        assert_eq!(laid.inline_fragments[&tree.get_element_by_id("a1").unwrap()].len(), 1);
+
+        assert_eq!(rect("a2"), rect("d2"));
+        assert!((rect("a2").width - 200.0).abs() < 0.5);
+        assert!((rect("a2").height - 32.0).abs() < 0.5);
+        assert_eq!(laid.inline_fragments[&tree.get_element_by_id("a2").unwrap()].len(), 1);
+
+        assert!(rect("a3").width > 0.0 && rect("a3").height > 0.0);
+
+        let a4_expected = rect("d4a").union(&rect("d4b"));
+        assert_eq!(rect("a4"), a4_expected);
+        assert_eq!(laid.inline_fragments[&tree.get_element_by_id("a4").unwrap()].len(), 2);
     }
 }
