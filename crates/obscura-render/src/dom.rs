@@ -1509,6 +1509,16 @@ impl DomLayout {
         viewport: (f32, f32),
         fixed: &HashSet<NodeId>,
     ) -> (f32, f32) {
+        let (right, bottom) = self.scrolling_content_extent_with_fixed(tree, viewport, fixed);
+        (right.ceil(), bottom.ceil())
+    }
+
+    pub(crate) fn scrolling_content_extent_with_fixed(
+        &self,
+        tree: &DomTree,
+        viewport: (f32, f32),
+        fixed: &HashSet<NodeId>,
+    ) -> (f32, f32) {
         let mut right = viewport.0.max(0.0);
         let mut bottom = viewport.1.max(0.0);
 
@@ -1531,7 +1541,7 @@ impl DomLayout {
             );
         }
 
-        (right.ceil(), bottom.ceil())
+        (right, bottom)
     }
 
     /// Capture sticky constraints from the normal-flow result. The historical
