@@ -136,6 +136,30 @@ an unset `--proxy` clears the inherited worker value. Use `--proxy` for `fetch`,
 OBSCURA_PROXY=http://proxy.example.com:8080 obscura serve
 ```
 
+### `SSL_CERT_FILE`
+
+Path to a PEM bundle of trusted certificate authorities (CAs). Set it before
+starting Obscura and restart any running servers after changing the bundle.
+
+On Windows, ask your administrator for a bundle or export the approved CA
+from **Trusted Root Certification Authorities**. Open `certlm.msc` for the
+local computer or `certmgr.msc` for the current user. In the export wizard,
+choose **Base-64 encoded X.509 (.CER)** for PEM format. Never include a
+private key.
+
+The default transport adds these CAs to its built-in roots. The `--stealth`
+transport replaces its bundled roots when either certificate variable is set
+to a nonempty value, so include the public roots needed for direct connections
+as well as the private CA.
+
+### `SSL_CERT_DIR`
+
+Path to a directory of trusted CA certificates. The default transport reads
+PEM bundles or individual DER certificates directly in that directory. With
+`--stealth`, BoringSSL looks up PEM files by subject hash (`<hash>.0`,
+`<hash>.1`, and so on). A PEM bundle in `SSL_CERT_FILE` works with both
+transports.
+
 ## Resource limits
 
 Values below are non-negative integers. Byte limits use bytes, not MiB.

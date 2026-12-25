@@ -186,6 +186,19 @@ WebGL.
 The scoop install pulls the default variant (rendering, no stealth). For
 stealth on Windows, download the `-stealth` archive manually.
 
+Obscura does not automatically use the Windows certificate store. If a proxy
+or antivirus inspects HTTPS and you see `UnknownIssuer` or
+`CERTIFICATE_VERIFY_FAILED`, set
+[`SSL_CERT_FILE`](docs/Environment-variables.md#ssl_cert_file) to a trusted PEM
+bundle that includes the inspection CA and any public roots you need.
+Replace the path below with your bundle's location in the current PowerShell
+session.
+
+```powershell
+$env:SSL_CERT_FILE = 'C:\certs\ca-bundle.pem'
+obscura fetch https://example.com/ --dump text
+```
+
 Linux release builds target Ubuntu 22.04 so the downloaded binary remains
 usable on common LTS servers with glibc 2.35+.
 

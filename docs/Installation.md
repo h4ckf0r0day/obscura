@@ -42,6 +42,10 @@ tar xzf obscura-x86_64-macos.tar.gz
 
 Download the `.zip` from [Releases](https://github.com/h4ckf0r0day/obscura/releases), extract, run `obscura.exe --version`.
 
+If HTTPS fails with `UnknownIssuer` or `CERTIFICATE_VERIFY_FAILED` behind a
+proxy or antivirus that inspects HTTPS, see
+[Windows certificate configuration](Environment-variables.md#ssl_cert_file).
+
 ## Arch Linux (AUR)
 
 ```bash
