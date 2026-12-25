@@ -295,6 +295,28 @@ pub async fn run_with_slim(
     run_with_platform(host, port, proxy, user_agent, stealth, StealthPlatform::default(), slim).await
 }
 
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 pub async fn run_with_platform(
     host: String,
     port: u16,
@@ -319,14 +341,30 @@ pub async fn run_with_platform(
 
     let mut state = BrowserState::with_platform(proxy, user_agent, stealth, platform);
     state.slim_tools = slim;
+    serve_until(listener, &mut state, auth_token, shutdown_signal()).await
+}
+
+async fn serve_until(
+    listener: TcpListener,
+    state: &mut BrowserState,
+    auth_token: Option<String>,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<()> {
     let allowed_origins = Arc::new(allowed_origins_env());
     let auth_token = Arc::new(auth_token);
     let connection_slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let (request_tx, mut request_rx) = mpsc::channel::<PendingRequest>(MAX_PENDING_REQUESTS);
     let mut runtime_pump_armed = false;
+    tokio::pin!(shutdown);
 
     loop {
         tokio::select! {
+            biased;
+            _ = &mut shutdown => {
+                tracing::info!("MCP HTTP server shutting down, flushing storage");
+                state.context.save_storage();
+                return Ok(());
+            }
             accepted = listener.accept() => {
                 let (stream, peer) = accepted?;
                 let Ok(permit) = connection_slots.clone().try_acquire_owned() else {
@@ -351,7 +389,7 @@ pub async fn run_with_platform(
                 });
             }
             Some(request) = request_rx.recv() => {
-                let response = process_body(&request.body, &mut state).await;
+                let response = process_body(&request.body, state).await;
                 let _ = request.reply.send(response);
                 runtime_pump_armed = state.has_active_page_runtime();
             }
@@ -687,5 +725,48 @@ mod mcp_hardening_tests {
             Ok(_) => panic!("stalled request body should time out"),
         };
         assert!(err.to_string().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn serve_until_flushes_local_storage_on_shutdown() {
+        use super::{serve_until, Arc, BrowserState, TcpListener, oneshot};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "obscura-mcp-http-shutdown-{}-{nanos}",
+            std::process::id()
+        ));
+        let origin = "https://mcp-http.test";
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut state = BrowserState::new(None, None, false);
+        let context = obscura_browser::BrowserContext::with_storage(
+            "mcp-http-test".to_string(),
+            Some(dir.clone()),
+        );
+        assert!(context.local_storage.set(origin, "token".into(), "persisted".into()));
+        state.context = Arc::new(context);
+
+        let (tx, rx) = oneshot::channel::<()>();
+        tx.send(()).unwrap();
+        serve_until(listener, &mut state, None, async {
+            let _ = rx.await;
+        })
+        .await
+        .unwrap();
+
+        let reloaded = obscura_browser::BrowserContext::with_storage(
+            "mcp-http-reloaded".to_string(),
+            Some(dir.clone()),
+        );
+        assert_eq!(
+            reloaded.local_storage.get(origin, "token").as_deref(),
+            Some("persisted")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
