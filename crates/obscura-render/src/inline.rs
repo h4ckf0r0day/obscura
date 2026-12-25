@@ -2812,12 +2812,17 @@ impl Collector {
             padding: style.padding.right,
         };
         let start_event = self.boundary_events.len();
-        self.boundary_events.push(InlineBoundaryEvent {
-            owner,
-            position: self.text_len,
-            is_start: true,
-            edge: start_edge,
-        });
+        // Zero-advance inline edges contribute nothing to line breaks or
+        // sibling offsets. Skipping them avoids cloning source_buffer for
+        // ordinary unpadded wrappers such as <a>, <span>, and <b>.
+        if start_edge.advance() != 0.0 {
+            self.boundary_events.push(InlineBoundaryEvent {
+                owner,
+                position: self.text_len,
+                is_start: true,
+                edge: start_edge,
+            });
+        }
         self.owners.push(ActiveInlineOwner {
             owner,
             start: self.text_len,
@@ -2831,12 +2836,14 @@ impl Collector {
         let active = self.owners.pop().expect("balanced inline owner stack");
         debug_assert_eq!(active.owner, owner);
         let end_event = self.boundary_events.len();
-        self.boundary_events.push(InlineBoundaryEvent {
-            owner,
-            position: self.text_len,
-            is_start: false,
-            edge: active.end_edge,
-        });
+        if active.end_edge.advance() != 0.0 {
+            self.boundary_events.push(InlineBoundaryEvent {
+                owner,
+                position: self.text_len,
+                is_start: false,
+                edge: active.end_edge,
+            });
+        }
         self.owner_boxes.push(InlineOwnerBox {
             owner,
             start: active.start,
@@ -6076,5 +6083,77 @@ gamma</div>"#,
             colors.len() > 20,
             "the bundled CBDT face must rasterize as color, not a monochrome mask"
         );
+    }
+
+    #[test]
+    fn zero_advance_inline_wrappers_skip_boundary_events_and_source_buffer() {
+        let mut engine = TextEngine::new();
+        let tree = obscura_dom::parse_html(
+            "<p id='plain'><a id='a'>link text</a></p>\
+             <p id='padded'><span id='s'>padded</span></p>\
+             <p id='mixed'><a id='m1'>first</a> <span id='m2'>mid</span> <b id='m3'>last</b></p>",
+        );
+        let plain = tree.get_element_by_id("plain").unwrap();
+        let a = tree.get_element_by_id("a").unwrap();
+        let padded = tree.get_element_by_id("padded").unwrap();
+        let s = tree.get_element_by_id("s").unwrap();
+        let mixed = tree.get_element_by_id("mixed").unwrap();
+        let m1 = tree.get_element_by_id("m1").unwrap();
+        let m2 = tree.get_element_by_id("m2").unwrap();
+        let m3 = tree.get_element_by_id("m3").unwrap();
+        let block = LayoutStyle {
+            display: Display::Block,
+            font_size: Some(16.0),
+            ..Default::default()
+        };
+        let inline_plain = LayoutStyle {
+            display: Display::Inline,
+            ..Default::default()
+        };
+        let inline_padded = LayoutStyle {
+            display: Display::Inline,
+            padding: crate::Edges {
+                left: 10.0,
+                right: 6.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let styles = HashMap::from([
+            (plain, block.clone()),
+            (a, inline_plain.clone()),
+            (padded, block.clone()),
+            (s, inline_padded.clone()),
+            (mixed, block),
+            (m1, inline_plain.clone()),
+            (m2, inline_padded),
+            (m3, inline_plain),
+        ]);
+
+        let plain_idx = engine.try_build(&tree, plain, &styles).unwrap();
+        let plain_item = &engine.items[plain_idx];
+        assert!(plain_item.boundary_events.is_empty());
+        assert!(plain_item.source_buffer.is_none());
+        assert_eq!(plain_item.owner_boxes.len(), 1);
+
+        let padded_idx = engine.try_build(&tree, padded, &styles).unwrap();
+        let padded_item = &engine.items[padded_idx];
+        assert_eq!(padded_item.boundary_events.len(), 2);
+        assert!(padded_item.source_buffer.is_some());
+
+        let mixed_idx = engine.try_build(&tree, mixed, &styles).unwrap();
+        let mixed_item = &engine.items[mixed_idx];
+        assert_eq!(mixed_item.boundary_events.len(), 2);
+        assert!(mixed_item.source_buffer.is_some());
+        let owner_box = |id| {
+            mixed_item
+                .owner_boxes
+                .iter()
+                .find(|b| b.owner == id)
+                .unwrap()
+        };
+        assert_eq!((owner_box(m1).start_event, owner_box(m1).end_event), (0, 0));
+        assert_eq!((owner_box(m2).start_event, owner_box(m2).end_event), (0, 1));
+        assert_eq!((owner_box(m3).start_event, owner_box(m3).end_event), (2, 2));
     }
 }
