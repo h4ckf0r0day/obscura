@@ -7662,18 +7662,32 @@ fn layout_dom_once(
                                     .layout(*cell)
                                     .map(|l| l.size.width)
                                     .unwrap_or(0.0);
-                                let _ = taffy_tree.compute_layout_with_measure_context(
-                                    *cell,
-                                    taffy::Size {
-                                        width: taffy::AvailableSpace::MaxContent,
-                                        height: taffy::AvailableSpace::MaxContent,
-                                    },
-                                    &mut measure,
-                                );
-                                let cmax = taffy_tree
-                                    .layout(*cell)
-                                    .map(|l| l.size.width)
-                                    .unwrap_or(0.0);
+                                let is_caption = id_map.get(cell).is_some_and(|dom| {
+                                    tree.with_node(*dom, |node| {
+                                        node.as_element()
+                                            .is_some_and(|elem| elem.local.as_ref() == "caption")
+                                    })
+                                    .unwrap_or(false)
+                                });
+                                let cmax = if is_caption {
+                                    // Per CSS 2.1 table layout, a caption raises the table's
+                                    // min-content floor but does not widen auto columns to its
+                                    // unwrapped single-line max-content width.
+                                    cmin
+                                } else {
+                                    let _ = taffy_tree.compute_layout_with_measure_context(
+                                        *cell,
+                                        taffy::Size {
+                                            width: taffy::AvailableSpace::MaxContent,
+                                            height: taffy::AvailableSpace::MaxContent,
+                                        },
+                                        &mut measure,
+                                    );
+                                    taffy_tree
+                                        .layout(*cell)
+                                        .map(|l| l.size.width)
+                                        .unwrap_or(0.0)
+                                };
                                 measured.push((*col, *span, cmin, cmax.max(cmin)));
                             }
                             let mut col_min = vec![0.0f32; ncols];
@@ -7758,6 +7772,30 @@ fn layout_dom_once(
                                 used_outer = used_outer
                                     .max(percentage_outer)
                                     .min(available_outer.max(min_c));
+                                used_declaration =
+                                    if table_style.box_sizing == crate::BoxSizing::ContentBox {
+                                        (used_outer - inline_outer_edges).max(0.0)
+                                    } else {
+                                        used_outer
+                                    };
+                            }
+                            let has_caption = cells.iter().any(|(cell, _, _)| {
+                                id_map.get(cell).is_some_and(|dom| {
+                                    tree.with_node(*dom, |node| {
+                                        node.as_element()
+                                            .is_some_and(|elem| elem.local.as_ref() == "caption")
+                                    })
+                                    .unwrap_or(false)
+                                })
+                            });
+                            if has_caption && matches!(width_style, crate::Dimension::Auto) {
+                                // The caption contributed its unwrapped width during the
+                                // whole-table MaxContent probe; clamp auto tables back to
+                                // the column max-content sum (which already includes the
+                                // caption's min-content floor).
+                                let content_max_outer =
+                                    col_max.iter().sum::<f32>() + inline_outer_edges + interior_spacing;
+                                used_outer = used_outer.min(content_max_outer.max(min_c));
                                 used_declaration =
                                     if table_style.box_sizing == crate::BoxSizing::ContentBox {
                                         (used_outer - inline_outer_edges).max(0.0)
@@ -12495,6 +12533,66 @@ fn build_table(
         }
     }
 
+    // Direct <caption> elements participate as full-width rows above the table
+    // grid so they receive real DOM geometry and contribute to table sizing.
+    let mut caption_nodes: Vec<taffy::NodeId> = Vec::new();
+    if native_html_table {
+        for cid in rendered_children(tree, id) {
+            let is_caption = tree.with_node(cid, |node| {
+                node.as_element()
+                    .is_some_and(|elem| elem.local.as_ref() == "caption")
+            }).unwrap_or(false);
+            if !is_caption {
+                continue;
+            }
+            if styles
+                .get(&cid)
+                .is_some_and(|s| s.display == crate::Display::None)
+            {
+                continue;
+            }
+            let Some(cap_node) = build(
+                tree, cid, taffy_tree, id_map, words, engine, ifc_items, styles,
+            ) else {
+                continue;
+            };
+            caption_nodes.push(cap_node);
+        }
+    }
+    let caption_row_offset = caption_nodes.len();
+    if caption_row_offset > 0 {
+        for &cell_node in &children {
+            if let Ok(cur) = taffy_tree.style(cell_node) {
+                let mut cstyle = cur.clone();
+                if let taffy::GridPlacement::Line(row_line) = cstyle.grid_row.start {
+                    cstyle.grid_row.start = line(row_line.as_i16() + caption_row_offset as i16);
+                }
+                let _ = taffy_tree.set_style(cell_node, cstyle);
+            }
+        }
+        let mut new_children = Vec::with_capacity(caption_row_offset + children.len());
+        for (idx, cap_node) in caption_nodes.into_iter().enumerate() {
+            if let Ok(cur) = taffy_tree.style(cap_node) {
+                let mut cap_style = cur.clone();
+                cap_style.grid_row = taffy::Line {
+                    start: line((idx as i16) + 1),
+                    end: span(1),
+                };
+                cap_style.grid_column = taffy::Line {
+                    start: line(1),
+                    end: span(ncols as u16),
+                };
+                cap_style.size.width = Dimension::auto();
+                let _ = taffy_tree.set_style(cap_node, cap_style);
+            }
+            new_children.push(cap_node);
+        }
+        new_children.extend(children);
+        children = new_children;
+        row_min.splice(0..0, std::iter::repeat_n(None, caption_row_offset));
+    }
+    let total_rows = nrows + caption_row_offset;
+
     let col = |i: usize| {
         if fixed_layout {
             return taffy::GridTemplateComponent::Single(taffy::MinMax {
@@ -12543,7 +12641,7 @@ fn build_table(
         tstyle.size.width = Dimension::auto();
     }
     tstyle.grid_template_columns = (0..ncols).map(col).collect();
-    tstyle.grid_template_rows = (0..nrows).map(row_track).collect();
+    tstyle.grid_template_rows = (0..total_rows).map(row_track).collect();
     tstyle.gap = taffy::Size {
         width: length(horizontal_spacing),
         height: length(vertical_spacing),
@@ -23488,5 +23586,28 @@ mod tests {
         let style = &laid.styles[&tree.get_element_by_id("plain").unwrap()];
         assert_eq!(style.display, crate::Display::Inline);
         assert!(style.is_inline_block);
+    }
+
+    #[test]
+    fn table_caption_participates_in_table_geometry() {
+        let tree = parse_html(
+            r#"<!DOCTYPE html><html><body style="margin:0;font:16px sans-serif">
+            <table id="t"><caption id="cap">Changed on 13-08-2021</caption><tr><td id="td">cell</td></tr></table>
+            </body></html>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        let cap = rect("cap");
+        let table = rect("t");
+        let td = rect("td");
+        assert!(cap.width > 50.0, "caption should raise table min width above cell-only ~31px: cap={cap:?} td={td:?}");
+        assert!((cap.width - td.width).abs() < 0.5, "caption and single column share table width: cap={cap:?} td={td:?}");
+        assert!(cap.height > 30.0, "caption should wrap into multiple lines: cap={cap:?}");
+        assert!(cap.width < 120.0, "caption must not inflate table to single-line max-content: cap={cap:?}");
+        assert!(
+            table.height >= cap.height + td.height,
+            "table height must include caption: table={table:?} cap={cap:?} td={td:?}"
+        );
+        assert!(td.y >= cap.y + cap.height, "cell row must sit below caption: td={td:?} cap={cap:?}");
     }
 }
