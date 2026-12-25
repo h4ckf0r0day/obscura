@@ -204,6 +204,17 @@ pub async fn handle(
             page.set_locale_override((!locale.is_empty()).then(|| locale.to_string()));
             Ok(json!({}))
         }
+        "setTimezoneOverride" => {
+            let timezone = params
+                .get("timezoneId")
+                .and_then(Value::as_str)
+                .ok_or("Emulation.setTimezoneOverride requires timezoneId")?;
+            let page = ctx
+                .get_session_page_mut(session_id)
+                .ok_or("No page for session")?;
+            page.set_timezone_override((!timezone.is_empty()).then(|| timezone.to_string()))?;
+            Ok(json!({}))
+        }
         "setTouchEmulationEnabled" => {
             let enabled = params["enabled"].as_bool().ok_or("Expected boolean enabled")?;
             let points = match params.get("maxTouchPoints") {
@@ -704,5 +715,77 @@ mod tests {
                 "must reject {params}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn set_timezone_override_is_per_target_dst_aware_and_clearable() {
+        let mut ctx = CdpContext::new();
+        let p1 = ctx.create_page();
+        let s1 = Some(format!("{p1}-session"));
+        ctx.sessions.insert(s1.clone().unwrap(), p1);
+
+        let p2 = ctx.create_page();
+        let s2 = Some(format!("{p2}-session"));
+        ctx.sessions.insert(s2.clone().unwrap(), p2);
+
+        let probe = "(() => ({
+            tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+            winterOff: new Date('2026-01-15T12:00:00Z').getTimezoneOffset(),
+            summerOff: new Date('2026-07-15T12:00:00Z').getTimezoneOffset(),
+            winterHour: new Date('2026-01-15T12:00:00Z').getHours(),
+            summerHour: new Date('2026-07-15T12:00:00Z').getHours(),
+            constructedIso: new Date(2026, 0, 15, 7, 0, 0).toISOString(),
+            str: new Date('2026-01-15T12:00:00Z').toString(),
+            invalidStr: new Date(NaN).toString(),
+            invalidOff: Number.isNaN(new Date(NaN).getTimezoneOffset()),
+        }))()";
+
+        let default_zone = ctx.get_session_page_mut(&s2).unwrap().evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone");
+
+        handle("setTimezoneOverride", &json!({"timezoneId": "America/New_York"}), &mut ctx, &s1)
+            .await
+            .unwrap();
+        let v1 = ctx.get_session_page_mut(&s1).unwrap().evaluate(probe);
+        assert_eq!(v1["tz"], json!("America/New_York"));
+        assert_eq!(v1["winterOff"], json!(300));
+        assert_eq!(v1["summerOff"], json!(240));
+        assert_eq!(v1["winterHour"], json!(7));
+        assert_eq!(v1["summerHour"], json!(8));
+        assert_eq!(v1["constructedIso"], json!("2026-01-15T12:00:00.000Z"));
+        assert!(v1["str"].as_str().unwrap().contains("GMT-0500"), "{v1}");
+        assert_eq!(v1["invalidStr"], json!("Invalid Date"));
+        assert_eq!(v1["invalidOff"], json!(true));
+
+        // Second target must remain unaffected (per-target override).
+        let v2 = ctx.get_session_page_mut(&s2).unwrap().evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone");
+        assert_eq!(v2, default_zone);
+
+        // Invalid timezone returns an error and preserves the existing override.
+        assert!(handle("setTimezoneOverride", &json!({"timezoneId": "Not/A_Real_Zone"}), &mut ctx, &s1).await.is_err());
+        assert_eq!(
+            ctx.get_session_page_mut(&s1).unwrap().evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone"),
+            json!("America/New_York")
+        );
+
+        // Missing timezoneId returns an error.
+        assert!(handle("setTimezoneOverride", &json!({}), &mut ctx, &s1).await.is_err());
+
+        // Switching to Asia/Tokyo updates both Intl and Date.
+        handle("setTimezoneOverride", &json!({"timezoneId": "Asia/Tokyo"}), &mut ctx, &s1)
+            .await
+            .unwrap();
+        let tokyo = ctx.get_session_page_mut(&s1).unwrap().evaluate(probe);
+        assert_eq!(tokyo["tz"], json!("Asia/Tokyo"));
+        assert_eq!(tokyo["winterOff"], json!(-540));
+        assert_eq!(tokyo["winterHour"], json!(21));
+
+        // Empty string clears the override back to the default zone.
+        handle("setTimezoneOverride", &json!({"timezoneId": ""}), &mut ctx, &s1)
+            .await
+            .unwrap();
+        assert_eq!(
+            ctx.get_session_page_mut(&s1).unwrap().evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone"),
+            default_zone
+        );
     }
 }
