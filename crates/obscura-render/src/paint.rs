@@ -5512,8 +5512,15 @@ fn paint_laid_dom_scrolled(
                 while let Some(candidate) = ancestor {
                     let candidate_style = laid.styles.get(&candidate);
                     let establishes = candidate_style.is_some_and(|candidate_style| {
-                        candidate_style.position.is_some()
-                            || candidate_style.establishes_positioning_containing_block()
+                        (candidate_style.position.is_some()
+                            || candidate_style.establishes_positioning_containing_block())
+                            && !(candidate_style.display == crate::Display::Inline
+                                && !candidate_style.is_inline_block
+                                && crate::dom::inline_wraps_only_in_flow_blocks(
+                                    tree,
+                                    candidate,
+                                    &laid.styles,
+                                ))
                     });
                     if establishes {
                         if let Some(candidate_rect) = laid.rects.get(&candidate).copied() {
