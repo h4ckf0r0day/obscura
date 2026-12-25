@@ -901,6 +901,109 @@ impl Drop for ObscuraJsRuntime {
     }
 }
 
+const TIMEZONE_SETTER_KEY: &str = "__obscuraSetTimezoneOverride";
+const TIMEZONE_VALUE_KEY: &str = "__obscura_timezone";
+
+/// Move the bootstrap timezone override hook into a V8 Private slot on `global`
+/// and delete the public property so page JavaScript cannot observe or invoke it.
+fn stash_timezone_setter_in_current(
+    scope: &mut deno_core::v8::PinScope<'_, '_>,
+    global: deno_core::v8::Local<deno_core::v8::Object>,
+) {
+    use deno_core::v8;
+
+    let Some(key) = v8::String::new(scope, TIMEZONE_SETTER_KEY) else {
+        return;
+    };
+    if let Some(value) = global.get(scope, key.into()) {
+        if value.is_function() {
+            let private_key = v8::Private::for_api(scope, Some(key));
+            let _ = global.set_private(scope, private_key, value);
+        }
+    }
+    let _ = global.delete(scope, key.into());
+}
+
+/// Apply or clear the timezone override inside the currently entered context
+/// using the private hook saved by `stash_timezone_setter_in_current`.
+fn apply_timezone_override_in_current(
+    scope: &mut deno_core::v8::PinScope<'_, '_>,
+    global: deno_core::v8::Local<deno_core::v8::Object>,
+    timezone: Option<&str>,
+) -> Result<Option<String>, String> {
+    use deno_core::v8;
+
+    let setter_name = v8::String::new(scope, TIMEZONE_SETTER_KEY)
+        .ok_or_else(|| "Failed to allocate timezone setter key".to_string())?;
+    let setter_priv = v8::Private::for_api(scope, Some(setter_name));
+    let setter_val = global
+        .get_private(scope, setter_priv)
+        .ok_or_else(|| "Timezone override hook missing".to_string())?;
+    let setter = v8::Local::<v8::Function>::try_from(setter_val)
+        .map_err(|_| "Timezone override hook is not a function".to_string())?;
+
+    let arg: v8::Local<v8::Value> = match timezone {
+        Some(tz) => v8::String::new(scope, tz)
+            .ok_or_else(|| "Failed to allocate timezone string".to_string())?
+            .into(),
+        None => v8::null(scope).into(),
+    };
+
+    v8::tc_scope!(let tc, scope);
+    let result = setter.call(tc, global.into(), &[arg]);
+    let Some(value) = result else {
+        let msg = tc
+            .exception()
+            .map(|exc| deno_core::error::JsError::from_v8_exception(tc, exc).to_string())
+            .unwrap_or_else(|| "Timezone override failed".to_string());
+        if msg.contains("RangeError") || msg.contains("time zone") {
+            return Err(format!("Invalid timezone: {}", timezone.unwrap_or_default()));
+        }
+        return Err(msg);
+    };
+
+    let canonical = if value.is_string() {
+        Some(value.to_rust_string_lossy(tc))
+    } else {
+        None
+    };
+    if let Some(value_name) = v8::String::new(tc, TIMEZONE_VALUE_KEY) {
+        let value_priv = v8::Private::for_api(tc, Some(value_name));
+        let stored: v8::Local<v8::Value> = match canonical.as_deref() {
+            Some(tz) => v8::String::new(tc, tz)
+                .map(Into::into)
+                .unwrap_or_else(|| v8::null(tc).into()),
+            None => v8::null(tc).into(),
+        };
+        let _ = global.set_private(tc, value_priv, stored);
+    }
+    Ok(canonical)
+}
+
+/// Stash the child realm's timezone hook and propagate the parent's active
+/// timezone override (if any) before any child script runs.
+pub(crate) fn stash_and_propagate_timezone_override(
+    scope: &mut deno_core::v8::PinScope<'_, '_>,
+    parent_global: deno_core::v8::Local<deno_core::v8::Object>,
+    child_context: deno_core::v8::Local<deno_core::v8::Context>,
+) {
+    use deno_core::v8;
+
+    let parent_tz = v8::String::new(scope, TIMEZONE_VALUE_KEY).and_then(|value_name| {
+        let value_priv = v8::Private::for_api(scope, Some(value_name));
+        parent_global
+            .get_private(scope, value_priv)
+            .and_then(|value| v8::Local::<v8::String>::try_from(value).ok())
+            .map(|tz| tz.to_rust_string_lossy(scope))
+    });
+    let mut child_scope = v8::ContextScope::new(scope, child_context);
+    let child_global = child_context.global(&mut child_scope);
+    stash_timezone_setter_in_current(&mut child_scope, child_global);
+    if let Some(tz) = parent_tz {
+        let _ = apply_timezone_override_in_current(&mut child_scope, child_global, Some(&tz));
+    }
+}
+
 impl ObscuraJsRuntime {
     /// The V8 runtime, with its isolate entered for as long as the returned
     /// guard lives. Every path that touches V8 goes through here; see
@@ -1185,6 +1288,7 @@ impl ObscuraJsRuntime {
         global.delete(scope, handoff_key.into());
         global.delete(scope, deno_key.into());
         global.delete(scope, bootstrap_key.into());
+        stash_timezone_setter_in_current(scope, global);
         Some(ops)
     }
 
@@ -1389,6 +1493,7 @@ impl ObscuraJsRuntime {
 
         let main_context = v8::Local::new(scope, main);
         let mut carried = Vec::new();
+        let mut carried_tz: Option<v8::Global<v8::String>> = None;
         {
             let scope = &mut v8::ContextScope::new(scope, main_context);
             let global = main_context.global(scope);
@@ -1403,6 +1508,14 @@ impl ObscuraJsRuntime {
                     _ => {}
                 }
             }
+            if let Some(tz_name) = v8::String::new(scope, TIMEZONE_VALUE_KEY) {
+                let tz_priv = v8::Private::for_api(scope, Some(tz_name));
+                if let Some(tz_val) = global.get_private(scope, tz_priv) {
+                    if let Ok(tz_str) = v8::Local::<v8::String>::try_from(tz_val) {
+                        carried_tz = Some(v8::Global::new(scope, tz_str));
+                    }
+                }
+            }
         }
 
         let realm_context = v8::Local::new(scope, realm);
@@ -1414,6 +1527,12 @@ impl ObscuraJsRuntime {
             };
             let value = v8::Local::new(scope, value);
             global.set(scope, key.into(), value);
+        }
+        stash_timezone_setter_in_current(scope, global);
+        if let Some(tz_global) = carried_tz {
+            let tz_local = v8::Local::new(scope, tz_global);
+            let tz_str = tz_local.to_rust_string_lossy(scope);
+            let _ = apply_timezone_override_in_current(scope, global, Some(&tz_str));
         }
     }
 
@@ -2084,6 +2203,45 @@ impl ObscuraJsRuntime {
                 js_string_literal(locale)
             ),
         );
+    }
+
+    pub fn set_timezone_override(&mut self, timezone: Option<&str>) -> Result<(), String> {
+        use deno_core::v8;
+
+        let main = self.runtime().main_context();
+        let child_contexts: Vec<v8::Global<v8::Context>> = self
+            .realm_states()
+            .borrow()
+            .media_realms()
+            .into_iter()
+            .map(|(ctx, _)| ctx)
+            .filter(|ctx| *ctx != main)
+            .collect();
+
+        let canonical = {
+            let mut entered = self.runtime();
+            let isolate = entered.v8_isolate();
+            v8::scope!(let scope, isolate);
+            let main_ctx = v8::Local::new(scope, &main);
+            let applied = {
+                let scope = &mut v8::ContextScope::new(scope, main_ctx);
+                let global = main_ctx.global(scope);
+                apply_timezone_override_in_current(scope, global, timezone)?
+            };
+            for child in &child_contexts {
+                let child_ctx = v8::Local::new(scope, child);
+                let scope = &mut v8::ContextScope::new(scope, child_ctx);
+                let global = child_ctx.global(scope);
+                if let Err(err) =
+                    apply_timezone_override_in_current(scope, global, applied.as_deref())
+                {
+                    tracing::warn!("failed to propagate timezone override to frame realm: {err}");
+                }
+            }
+            applied
+        };
+        let _ = canonical;
+        Ok(())
     }
 
     pub fn set_platform(&mut self, platform: &str, ua_platform: &str, ua_platform_version: &str) {

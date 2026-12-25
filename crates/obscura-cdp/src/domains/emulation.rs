@@ -209,6 +209,17 @@ pub async fn handle(
             page.set_locale_override((!locale.is_empty()).then(|| locale.to_string()));
             Ok(json!({}))
         }
+        "setTimezoneOverride" => {
+            let timezone = params
+                .get("timezoneId")
+                .and_then(Value::as_str)
+                .ok_or("Emulation.setTimezoneOverride requires timezoneId")?;
+            let page = ctx
+                .get_session_page_mut(session_id)
+                .ok_or("No page for session")?;
+            page.set_timezone_override((!timezone.is_empty()).then(|| timezone.to_string()))?;
+            Ok(json!({}))
+        }
         "setTouchEmulationEnabled" => {
             let enabled = params["enabled"].as_bool().ok_or("Expected boolean enabled")?;
             let points = match params.get("maxTouchPoints") {
@@ -725,5 +736,249 @@ mod tests {
                 "must reject {params}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn set_timezone_override_is_per_target_dst_aware_and_clearable() {
+        let mut ctx = CdpContext::new();
+        let p1 = ctx.create_page();
+        let s1 = Some(format!("{p1}-session"));
+        ctx.sessions.insert(s1.clone().unwrap(), p1);
+
+        let p2 = ctx.create_page();
+        let s2 = Some(format!("{p2}-session"));
+        ctx.sessions.insert(s2.clone().unwrap(), p2);
+
+        let probe = "(() => ({
+            tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+            winterOff: new Date('2026-01-15T12:00:00Z').getTimezoneOffset(),
+            summerOff: new Date('2026-07-15T12:00:00Z').getTimezoneOffset(),
+            winterHour: new Date('2026-01-15T12:00:00Z').getHours(),
+            summerHour: new Date('2026-07-15T12:00:00Z').getHours(),
+            constructedIso: new Date(2026, 0, 15, 7, 0, 0).toISOString(),
+            str: new Date('2026-01-15T12:00:00Z').toString(),
+            invalidStr: new Date(NaN).toString(),
+            invalidOff: Number.isNaN(new Date(NaN).getTimezoneOffset()),
+        }))()";
+
+        let default_zone = ctx.get_session_page_mut(&s2).unwrap().evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone");
+
+        handle("setTimezoneOverride", &json!({"timezoneId": "America/New_York"}), &mut ctx, &s1)
+            .await
+            .unwrap();
+        let v1 = ctx.get_session_page_mut(&s1).unwrap().evaluate(probe);
+        assert_eq!(v1["tz"], json!("America/New_York"));
+        assert_eq!(v1["winterOff"], json!(300));
+        assert_eq!(v1["summerOff"], json!(240));
+        assert_eq!(v1["winterHour"], json!(7));
+        assert_eq!(v1["summerHour"], json!(8));
+        assert_eq!(v1["constructedIso"], json!("2026-01-15T12:00:00.000Z"));
+        assert!(v1["str"].as_str().unwrap().contains("GMT-0500"), "{v1}");
+        assert_eq!(v1["invalidStr"], json!("Invalid Date"));
+        assert_eq!(v1["invalidOff"], json!(true));
+
+        // Second target must remain unaffected (per-target override).
+        let v2 = ctx.get_session_page_mut(&s2).unwrap().evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone");
+        assert_eq!(v2, default_zone);
+
+        // Invalid timezone returns an error and preserves the existing override.
+        assert!(handle("setTimezoneOverride", &json!({"timezoneId": "Not/A_Real_Zone"}), &mut ctx, &s1).await.is_err());
+        assert_eq!(
+            ctx.get_session_page_mut(&s1).unwrap().evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone"),
+            json!("America/New_York")
+        );
+
+        // Missing timezoneId returns an error.
+        assert!(handle("setTimezoneOverride", &json!({}), &mut ctx, &s1).await.is_err());
+
+        // Switching to Asia/Tokyo updates both Intl and Date.
+        handle("setTimezoneOverride", &json!({"timezoneId": "Asia/Tokyo"}), &mut ctx, &s1)
+            .await
+            .unwrap();
+        let tokyo = ctx.get_session_page_mut(&s1).unwrap().evaluate(probe);
+        assert_eq!(tokyo["tz"], json!("Asia/Tokyo"));
+        assert_eq!(tokyo["winterOff"], json!(-540));
+        assert_eq!(tokyo["winterHour"], json!(21));
+
+        // Empty string clears the override back to the default zone.
+        handle("setTimezoneOverride", &json!({"timezoneId": ""}), &mut ctx, &s1)
+            .await
+            .unwrap();
+        assert_eq!(
+            ctx.get_session_page_mut(&s1).unwrap().evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone"),
+            default_zone
+        );
+        let restored = ctx.get_session_page_mut(&s1).unwrap().evaluate("(() => ({
+            dateCtor: new Date().constructor === Date,
+            dtfCtor: Intl.DateTimeFormat.prototype.constructor === Intl.DateTimeFormat,
+        }))()");
+        assert_eq!(restored["dateCtor"], json!(true));
+        assert_eq!(restored["dtfCtor"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn set_timezone_override_strings_subclasses_native_meta_frames_and_navigation() {
+        let mut ctx = CdpContext::new();
+        let p1 = ctx.create_page();
+        let s1 = Some(format!("{p1}-session"));
+        ctx.sessions.insert(s1.clone().unwrap(), p1);
+
+        // Pre-existing iframe should also receive updates when override changes later.
+        let _ = ctx.get_session_page_mut(&s1).unwrap().evaluate(
+            "(() => { const f = document.createElement('iframe'); f.id = 'pre'; document.body.appendChild(f); return !!f.contentWindow; })()"
+        );
+
+        handle("setTimezoneOverride", &json!({"timezoneId": "America/New_York"}), &mut ctx, &s1)
+            .await
+            .unwrap();
+
+        let checks = ctx.get_session_page_mut(&s1).unwrap().evaluate("(() => {
+            class MyDate extends Date { hello() { return 'ok'; } }
+            const md = new MyDate('2026-01-15T07:00:00');
+            const rc = Reflect.construct(Date, [2026, 0, 15, 7, 0, 0], MyDate);
+            const y50 = new Date('0050-01-15T07:00:00');
+            const bce = new Date('-000044-03-15T12:00:00Z');
+            const cacheCheck = new Date('2026-01-15T12:00:00Z');
+            const beforeHours = cacheCheck.getHours();
+            cacheCheck.setHours(9);
+            const afterHours = cacheCheck.getHours();
+            const post = document.createElement('iframe');
+            post.id = 'post';
+            document.body.appendChild(post);
+            const preWin = document.getElementById('pre').contentWindow;
+            const postWin = post.contentWindow;
+            const dtfCtorTz = new (Intl.DateTimeFormat.prototype.constructor)().resolvedOptions().timeZone;
+            const dateCtorIso = new (new Date().constructor)(2026, 0, 15, 7, 0, 0).toISOString();
+            const dObj = { toString() { return '2026-01-15T07:00:00'; } };
+            return {
+                isoLocal: new Date('2026-01-15T07:00:00').toISOString(),
+                legacyLocal: new Date('Jan 15, 2026 07:00:00').toISOString(),
+                dateParseLocal: new Date(Date.parse('2026-01-15T07:00:00')).toISOString(),
+                berlinGapLocal: new Date('2026-03-29T02:30:00').toISOString(),
+                isoDateOnly: new Date('2026-01-15').toISOString(),
+                isoZoned: new Date('2026-01-15T07:00:00Z').toISOString(),
+                isoOffset: new Date('2026-01-15T07:00:00+02:00').toISOString(),
+                objLocal: new Date(dObj).toISOString(),
+                subclassInstance: md instanceof MyDate && md instanceof Date,
+                subclassMethod: md.hello(),
+                subclassIso: md.toISOString(),
+                reflectInstance: rc instanceof MyDate,
+                reflectIso: rc.toISOString(),
+                dateCtorEq: new Date().constructor === Date,
+                dateCtorIso,
+                dtfCtorEq: Intl.DateTimeFormat.prototype.constructor === Intl.DateTimeFormat,
+                dtfCtorTz,
+                dateName: Date.name,
+                dateLen: Date.length,
+                dateToStr: Function.prototype.toString.call(Date),
+                getHoursToStr: Function.prototype.toString.call(Date.prototype.getHours),
+                setHoursLen: Date.prototype.setHours.length,
+                setFullYearLen: Date.prototype.setFullYear.length,
+                toLocaleLen: Date.prototype.toLocaleString.length,
+                parseName: Date.parse.name,
+                parseLen: Date.parse.length,
+                parseToStr: Function.prototype.toString.call(Date.parse),
+                dtfName: Intl.DateTimeFormat.name,
+                dtfLen: Intl.DateTimeFormat.length,
+                dtfToStr: Function.prototype.toString.call(Intl.DateTimeFormat),
+                suppName: Intl.DateTimeFormat.supportedLocalesOf.name,
+                suppLen: Intl.DateTimeFormat.supportedLocalesOf.length,
+                hookType: typeof globalThis.__obscuraSetTimezoneOverride,
+                hookInGlobal: '__obscuraSetTimezoneOverride' in globalThis,
+                y50Year: y50.getUTCFullYear(),
+                y50LocalYear: y50.getFullYear(),
+                y50LocalHour: y50.getHours(),
+                bceYear: bce.getFullYear(),
+                bceMonth: bce.getMonth(),
+                bceDay: bce.getDate(),
+                bceHour: bce.getHours(),
+                cacheCheck: [beforeHours, afterHours],
+                preFrameTz: preWin.Intl.DateTimeFormat().resolvedOptions().timeZone,
+                preFrameHour: new preWin.Date('2026-01-15T12:00:00Z').getHours(),
+                postFrameTz: postWin.Intl.DateTimeFormat().resolvedOptions().timeZone,
+                postFrameIso: new postWin.Date('2026-01-15T07:00:00').toISOString(),
+            };
+        })()");
+
+        assert_eq!(checks["isoLocal"], json!("2026-01-15T12:00:00.000Z"));
+        assert_eq!(checks["legacyLocal"], json!("2026-01-15T12:00:00.000Z"));
+        assert_eq!(checks["dateParseLocal"], json!("2026-01-15T12:00:00.000Z"));
+        assert_eq!(checks["berlinGapLocal"], json!("2026-03-29T06:30:00.000Z"));
+        assert_eq!(checks["isoDateOnly"], json!("2026-01-15T00:00:00.000Z"));
+        assert_eq!(checks["isoZoned"], json!("2026-01-15T07:00:00.000Z"));
+        assert_eq!(checks["isoOffset"], json!("2026-01-15T05:00:00.000Z"));
+        assert_eq!(checks["objLocal"], json!("2026-01-15T12:00:00.000Z"));
+        assert_eq!(checks["subclassInstance"], json!(true));
+        assert_eq!(checks["subclassMethod"], json!("ok"));
+        assert_eq!(checks["subclassIso"], json!("2026-01-15T12:00:00.000Z"));
+        assert_eq!(checks["reflectInstance"], json!(true));
+        assert_eq!(checks["reflectIso"], json!("2026-01-15T12:00:00.000Z"));
+        assert_eq!(checks["dateCtorEq"], json!(true));
+        assert_eq!(checks["dateCtorIso"], json!("2026-01-15T12:00:00.000Z"));
+        assert_eq!(checks["dtfCtorEq"], json!(true));
+        assert_eq!(checks["dtfCtorTz"], json!("America/New_York"));
+        assert_eq!(checks["dateName"], json!("Date"));
+        assert_eq!(checks["dateLen"], json!(7));
+        assert_eq!(checks["dateToStr"], json!("function Date() { [native code] }"));
+        assert_eq!(checks["getHoursToStr"], json!("function getHours() { [native code] }"));
+        assert_eq!(checks["setHoursLen"], json!(4));
+        assert_eq!(checks["setFullYearLen"], json!(3));
+        assert_eq!(checks["toLocaleLen"], json!(0));
+        assert_eq!(checks["parseName"], json!("parse"));
+        assert_eq!(checks["parseLen"], json!(1));
+        assert_eq!(checks["parseToStr"], json!("function parse() { [native code] }"));
+        assert_eq!(checks["dtfName"], json!("DateTimeFormat"));
+        assert_eq!(checks["dtfLen"], json!(0));
+        assert_eq!(checks["dtfToStr"], json!("function DateTimeFormat() { [native code] }"));
+        assert_eq!(checks["suppName"], json!("supportedLocalesOf"));
+        assert_eq!(checks["suppLen"], json!(1));
+        assert_eq!(checks["hookType"], json!("undefined"));
+        assert_eq!(checks["hookInGlobal"], json!(false));
+        assert_eq!(checks["y50Year"], json!(50));
+        assert_eq!(checks["y50LocalYear"], json!(50));
+        assert_eq!(checks["y50LocalHour"], json!(7));
+        assert_eq!(checks["bceYear"], json!(-44));
+        assert_eq!(checks["bceMonth"], json!(2));
+        assert_eq!(checks["bceDay"], json!(15));
+        assert_eq!(checks["bceHour"], json!(7));
+        assert_eq!(checks["cacheCheck"], json!([7, 9]));
+        assert_eq!(checks["preFrameTz"], json!("America/New_York"));
+        assert_eq!(checks["preFrameHour"], json!(7));
+        assert_eq!(checks["postFrameTz"], json!("America/New_York"));
+        assert_eq!(checks["postFrameIso"], json!("2026-01-15T12:00:00.000Z"));
+
+        // Override must persist across navigation.
+        ctx.get_session_page_mut(&s1)
+            .unwrap()
+            .navigate("data:text/html,<!doctype html><body>navigated</body>")
+            .await
+            .unwrap();
+        let after_nav = ctx.get_session_page_mut(&s1).unwrap().evaluate("(() => ({
+            tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+            isoLocal: new Date('2026-01-15T07:00:00').toISOString(),
+            dateCtorEq: new Date().constructor === Date,
+            hookType: typeof globalThis.__obscuraSetTimezoneOverride,
+        }))()");
+        assert_eq!(after_nav["tz"], json!("America/New_York"));
+        assert_eq!(after_nav["isoLocal"], json!("2026-01-15T12:00:00.000Z"));
+        assert_eq!(after_nav["dateCtorEq"], json!(true));
+        assert_eq!(after_nav["hookType"], json!("undefined"));
+    }
+
+    #[tokio::test]
+    async fn set_timezone_override_rejects_without_js_runtime() {
+        let context = std::sync::Arc::new(obscura_browser::BrowserContext::with_storage_and_network(
+            "tz-no-js".into(),
+            None,
+            false,
+            None,
+            None,
+            true,
+        ));
+        let mut page = obscura_browser::Page::new("tz-no-js".into(), context);
+        assert!(page.set_timezone_override(Some("Not/A_Real_Zone".into())).is_err());
+        assert!(page.set_timezone_override(Some("America/New_York".into())).is_err());
+        assert!(page.set_timezone_override(Some("".into())).is_ok());
+        assert!(page.set_timezone_override(None).is_ok());
     }
 }

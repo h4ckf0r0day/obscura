@@ -290,6 +290,7 @@ pub struct Page {
     screen_size_override: Option<(f32, f32)>,
     screen_metrics_emulated: bool,
     locale_override: Option<String>,
+    timezone_override: Option<String>,
     /// Metrics captured when CDP device emulation is first enabled. Chromium
     /// keeps this baseline across subsequent override calls and restores it
     /// only when the override is cleared.
@@ -1497,6 +1498,7 @@ impl Page {
             screen_size_override: phone.then_some((412.0, 915.0)),
             screen_metrics_emulated: phone,
             locale_override: None,
+            timezone_override: None,
             device_metrics_baseline: None,
             device: obscura_js::ops::DevicePreferences {
                 points: u8::from(phone), ..Default::default()
@@ -2120,6 +2122,19 @@ impl Page {
         }
     }
 
+    pub fn set_timezone_override(&mut self, timezone: Option<String>) -> Result<(), String> {
+        let next = timezone.filter(|tz| !tz.is_empty());
+        if let Some(js) = &mut self.js {
+            js.set_timezone_override(next.as_deref())?;
+        } else if next.is_some() {
+            return Err(
+                "Cannot apply timezone override: page has no active JavaScript runtime".to_string(),
+            );
+        }
+        self.timezone_override = next;
+        Ok(())
+    }
+
     /// Apply CDP device metrics relative to the metrics that were active when
     /// emulation was first enabled. A zero protocol dimension/scale is passed
     /// as `None` and therefore restores that axis from the retained baseline.
@@ -2490,6 +2505,12 @@ impl Page {
         }
         #[cfg(not(feature = "stealth"))]
         set_default_navigator(&mut rt);
+        if let Some(timezone) = self.timezone_override.as_deref() {
+            if let Err(err) = rt.set_timezone_override(Some(timezone)) {
+                tracing::warn!("Failed to apply timezone override '{}': {}", timezone, err);
+                self.timezone_override = None;
+            }
+        }
         let layout = self.layout_viewport();
         rt.set_initial_display_metrics(
             (layout.0 as f64, layout.1 as f64),

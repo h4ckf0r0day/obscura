@@ -22039,6 +22039,429 @@ _markNative(RTCPeerConnection); _markNative(RTCSessionDescription); _markNative(
 // so native Intl.DateTimeFormat and Date report the same zone. No JS override:
 // forcing a fixed zone here only on Intl left Date on UTC, which is the exact
 // cross-surface mismatch a fingerprinting script looks for.
+// CDP Emulation.setTimezoneOverride installs a per-realm override via this
+// hook so concurrent targets can use distinct zones without mutating global TZ.
+{
+  const OrigDate = globalThis.Date;
+  const OrigDTF = globalThis.Intl && globalThis.Intl.DateTimeFormat;
+  const OrigDateProto = OrigDate.prototype;
+  const origGetTime = OrigDateProto.getTime;
+  const origSetTime = OrigDateProto.setTime;
+  const origGetTimezoneOffset = OrigDateProto.getTimezoneOffset;
+  const origToString = OrigDateProto.toString;
+  const origToDateString = OrigDateProto.toDateString;
+  const origToTimeString = OrigDateProto.toTimeString;
+  const origToLocaleString = OrigDateProto.toLocaleString;
+  const origToLocaleDateString = OrigDateProto.toLocaleDateString;
+  const origToLocaleTimeString = OrigDateProto.toLocaleTimeString;
+  const origParse = OrigDate.parse;
+  const origDateCtorDesc = Object.getOwnPropertyDescriptor(OrigDateProto, 'constructor');
+  const origDtfCtorDesc = OrigDTF && Object.getOwnPropertyDescriptor(OrigDTF.prototype, 'constructor');
+  const origLocalGetters = {
+    getFullYear: OrigDateProto.getFullYear,
+    getMonth: OrigDateProto.getMonth,
+    getDate: OrigDateProto.getDate,
+    getDay: OrigDateProto.getDay,
+    getHours: OrigDateProto.getHours,
+    getMinutes: OrigDateProto.getMinutes,
+    getSeconds: OrigDateProto.getSeconds,
+    getMilliseconds: OrigDateProto.getMilliseconds,
+  };
+  const origLocalSetters = {
+    setFullYear: OrigDateProto.setFullYear,
+    setMonth: OrigDateProto.setMonth,
+    setDate: OrigDateProto.setDate,
+    setHours: OrigDateProto.setHours,
+    setMinutes: OrigDateProto.setMinutes,
+    setSeconds: OrigDateProto.setSeconds,
+    setMilliseconds: OrigDateProto.setMilliseconds,
+  };
+  const pad2 = (n) => (n < 10 ? '0' : '') + n;
+  const pad4 = (n) => (n < 0 ? '-' : '') + String(Math.abs(n)).padStart(4, '0');
+  const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const ISO_DATE_ONLY = /^\s*[+-]?(?:\d{4}|\d{6})(?:-\d{2}(?:-\d{2})?)?\s*$/;
+  const ISO_LOCAL_DT = /^\s*([+-]?(?:\d{4}|\d{6}))-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?\s*$/;
+  const HAS_EXPLICIT_ZONE = /(?:[Zz]|\b(?:GMT|UTC|UT)(?:[+-]\d{1,2}(?::?\d{2})?)?|\b(?:EST|EDT|CST|CDT|MST|MDT|PST|PDT)\b|(?:\d:\d{2}(?::\d{2}(?:\.\d+)?)?\s*|\s)[+-]\d{1,2}(?::?\d{2})?)\s*(?:\([^)]*\)\s*)?$/;
+  let activeTz = null;
+  let partsFmt = null;
+  let nameFmt = null;
+  let cachedMs = NaN;
+  let cachedInfo = null;
+
+  const fullUtc = (y, m, d, H, M, S, millis) => {
+    if (y >= 0 && y <= 99) {
+      const dt = new OrigDate(OrigDate.UTC(y + 400, m, d, H, M, S, millis));
+      dt.setUTCFullYear(dt.getUTCFullYear() - 400);
+      return origGetTime.call(dt);
+    }
+    return OrigDate.UTC(y, m, d, H, M, S, millis);
+  };
+
+  const localPartsAndOffset = (ms) => {
+    if (ms === cachedMs && cachedInfo !== null) return cachedInfo;
+    const parts = partsFmt.formatToParts(ms);
+    let y = 0, m = 1, d = 1, H = 0, M = 0, S = 0, isBc = false;
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (p.type === 'year') y = +p.value;
+      else if (p.type === 'era') isBc = p.value === 'BC' || p.value === 'B' || p.value === 'BCE';
+      else if (p.type === 'month') m = +p.value;
+      else if (p.type === 'day') d = +p.value;
+      else if (p.type === 'hour') H = (+p.value) % 24;
+      else if (p.type === 'minute') M = +p.value;
+      else if (p.type === 'second') S = +p.value;
+    }
+    if (isBc) y = 1 - y;
+    const wholeMs = Math.floor(ms / 1000) * 1000;
+    const millis = ms - wholeMs;
+    const asUtc = fullUtc(y, m - 1, d, H, M, S, millis);
+    const offsetMs = ms - asUtc;
+    const offset = Math.round(offsetMs / 60000);
+    const info = { y, m: m - 1, d, H, M, S, millis, offset, offsetMs, asUtc };
+    cachedMs = ms;
+    cachedInfo = info;
+    return info;
+  };
+
+  const wallToUtc = (y, m, d, H, M, S, millis) => {
+    const guess = fullUtc(y, m, d, H, M, S, millis);
+    let offMs = localPartsAndOffset(guess).offsetMs;
+    let adjusted = guess + offMs;
+    const offMs2 = localPartsAndOffset(adjusted).offsetMs;
+    if (offMs2 !== offMs) adjusted = guess + offMs2;
+    return adjusted;
+  };
+
+  const parseDateString = (str) => {
+    const ms = origParse(str);
+    if (!Number.isFinite(ms)) return NaN;
+    if (ISO_DATE_ONLY.test(str) || HAS_EXPLICIT_ZONE.test(str)) return ms;
+    const iso = ISO_LOCAL_DT.exec(str);
+    if (iso) {
+      const y = +iso[1];
+      const m = +iso[2] - 1;
+      const d = +iso[3];
+      const H = +iso[4];
+      const M = +iso[5];
+      const S = iso[6] ? +iso[6] : 0;
+      const millis = iso[7] ? +(iso[7] + '000').slice(0, 3) : 0;
+      return wallToUtc(y, m, d, H, M, S, millis);
+    }
+    const native = new OrigDate(ms);
+    return wallToUtc(
+      origLocalGetters.getFullYear.call(native),
+      origLocalGetters.getMonth.call(native),
+      origLocalGetters.getDate.call(native),
+      origLocalGetters.getHours.call(native),
+      origLocalGetters.getMinutes.call(native),
+      origLocalGetters.getSeconds.call(native),
+      origLocalGetters.getMilliseconds.call(native),
+    );
+  };
+
+  const toPrimitiveDefault = (obj) => {
+    const exotic = obj[Symbol.toPrimitive];
+    if (exotic !== undefined && exotic !== null) {
+      if (typeof exotic !== 'function') throw new TypeError('Symbol.toPrimitive is not a function');
+      const res = exotic.call(obj, 'default');
+      if (res !== null && (typeof res === 'object' || typeof res === 'function')) {
+        throw new TypeError('Cannot convert object to primitive value');
+      }
+      return res;
+    }
+    for (const key of ['valueOf', 'toString']) {
+      const fn = obj[key];
+      if (typeof fn === 'function') {
+        const res = fn.call(obj);
+        if (res === null || (typeof res !== 'object' && typeof res !== 'function')) return res;
+      }
+    }
+    throw new TypeError('Cannot convert object to primitive value');
+  };
+
+  const tzLongName = (ms) => {
+    const parts = nameFmt.formatToParts(ms);
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i].type === 'timeZoneName') return parts[i].value;
+    }
+    return activeTz;
+  };
+
+  const formatGmtOffset = (offset) => {
+    const sign = offset <= 0 ? '+' : '-';
+    const abs = Math.abs(offset);
+    return 'GMT' + sign + pad2(Math.floor(abs / 60)) + pad2(abs % 60);
+  };
+
+  const formatDatePart = (info) => {
+    const dow = new OrigDate(info.asUtc).getUTCDay();
+    return SHORT_DAYS[dow] + ' ' + SHORT_MONTHS[info.m] + ' ' + pad2(info.d) + ' ' + pad4(info.y);
+  };
+
+  const formatTimePart = (info, ms) =>
+    pad2(info.H) + ':' + pad2(info.M) + ':' + pad2(info.S) + ' ' + formatGmtOffset(info.offset) + ' (' + tzLongName(ms) + ')';
+
+  const withDefaultTz = (options) => {
+    if (options === undefined || options === null) return { timeZone: activeTz };
+    if (options.timeZone !== undefined) return options;
+    const copy = Object.assign({}, options);
+    copy.timeZone = activeTz;
+    return copy;
+  };
+
+  const restore = () => {
+    activeTz = null;
+    partsFmt = null;
+    nameFmt = null;
+    cachedMs = NaN;
+    cachedInfo = null;
+    if (OrigDTF) {
+      globalThis.Intl.DateTimeFormat = OrigDTF;
+      if (origDtfCtorDesc) Object.defineProperty(OrigDTF.prototype, 'constructor', origDtfCtorDesc);
+    }
+    globalThis.Date = OrigDate;
+    if (origDateCtorDesc) Object.defineProperty(OrigDateProto, 'constructor', origDateCtorDesc);
+    OrigDateProto.getTimezoneOffset = origGetTimezoneOffset;
+    OrigDateProto.toString = origToString;
+    OrigDateProto.toDateString = origToDateString;
+    OrigDateProto.toTimeString = origToTimeString;
+    OrigDateProto.toLocaleString = origToLocaleString;
+    OrigDateProto.toLocaleDateString = origToLocaleDateString;
+    OrigDateProto.toLocaleTimeString = origToLocaleTimeString;
+    for (const k in origLocalGetters) OrigDateProto[k] = origLocalGetters[k];
+    for (const k in origLocalSetters) OrigDateProto[k] = origLocalSetters[k];
+  };
+
+  globalThis.__obscuraSetTimezoneOverride = function (tz) {
+    if (!OrigDTF) return null;
+    if (tz === null || tz === undefined || tz === '') {
+      restore();
+      return null;
+    }
+    const check = new OrigDTF('en-US', {
+      timeZone: String(tz),
+      era: 'short',
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    const canonical = check.resolvedOptions().timeZone;
+    activeTz = canonical;
+    partsFmt = check;
+    nameFmt = new OrigDTF('en-US', { timeZone: canonical, timeZoneName: 'long' });
+    cachedMs = NaN;
+    cachedInfo = null;
+
+    const WrappedDateTimeFormat = _markNative(function DateTimeFormat() {
+      const opts = withDefaultTz(arguments[1]);
+      return new.target
+        ? Reflect.construct(OrigDTF, [arguments[0], opts], new.target)
+        : OrigDTF(arguments[0], opts);
+    });
+    Object.defineProperty(WrappedDateTimeFormat, 'prototype', {
+      value: OrigDTF.prototype,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+    const wrappedSupportedLocalesOf = _markNative(function supportedLocalesOf(locales) {
+      return OrigDTF.supportedLocalesOf(locales, arguments[1]);
+    });
+    Object.defineProperty(WrappedDateTimeFormat, 'supportedLocalesOf', {
+      value: wrappedSupportedLocalesOf,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    Object.defineProperty(OrigDTF.prototype, 'constructor', {
+      value: WrappedDateTimeFormat,
+      writable: origDtfCtorDesc ? origDtfCtorDesc.writable : true,
+      enumerable: origDtfCtorDesc ? origDtfCtorDesc.enumerable : false,
+      configurable: origDtfCtorDesc ? origDtfCtorDesc.configurable : true,
+    });
+    globalThis.Intl.DateTimeFormat = WrappedDateTimeFormat;
+
+    OrigDateProto.getTimezoneOffset = _markNative(function getTimezoneOffset() {
+      const ms = origGetTime.call(this);
+      return Number.isFinite(ms) ? localPartsAndOffset(ms).offset : NaN;
+    });
+    OrigDateProto.getFullYear = _markNative(function getFullYear() {
+      const ms = origGetTime.call(this);
+      return Number.isFinite(ms) ? localPartsAndOffset(ms).y : NaN;
+    });
+    OrigDateProto.getMonth = _markNative(function getMonth() {
+      const ms = origGetTime.call(this);
+      return Number.isFinite(ms) ? localPartsAndOffset(ms).m : NaN;
+    });
+    OrigDateProto.getDate = _markNative(function getDate() {
+      const ms = origGetTime.call(this);
+      return Number.isFinite(ms) ? localPartsAndOffset(ms).d : NaN;
+    });
+    OrigDateProto.getDay = _markNative(function getDay() {
+      const ms = origGetTime.call(this);
+      return Number.isFinite(ms) ? new OrigDate(localPartsAndOffset(ms).asUtc).getUTCDay() : NaN;
+    });
+    OrigDateProto.getHours = _markNative(function getHours() {
+      const ms = origGetTime.call(this);
+      return Number.isFinite(ms) ? localPartsAndOffset(ms).H : NaN;
+    });
+    OrigDateProto.getMinutes = _markNative(function getMinutes() {
+      const ms = origGetTime.call(this);
+      return Number.isFinite(ms) ? localPartsAndOffset(ms).M : NaN;
+    });
+    OrigDateProto.getSeconds = _markNative(function getSeconds() {
+      const ms = origGetTime.call(this);
+      return Number.isFinite(ms) ? localPartsAndOffset(ms).S : NaN;
+    });
+    OrigDateProto.getMilliseconds = _markNative(function getMilliseconds() {
+      const ms = origGetTime.call(this);
+      return Number.isFinite(ms) ? localPartsAndOffset(ms).millis : NaN;
+    });
+
+    const setWith = (self, args, field) => {
+      const ms = origGetTime.call(self);
+      if (!Number.isFinite(ms) && field !== 'fullYear') return origSetTime.call(self, NaN);
+      const base = Number.isFinite(ms)
+        ? localPartsAndOffset(ms)
+        : { y: 1970, m: 0, d: 1, H: 0, M: 0, S: 0, millis: 0 };
+      const p = { y: base.y, m: base.m, d: base.d, H: base.H, M: base.M, S: base.S, millis: base.millis };
+      const nums = Array.from(args, Number);
+      if (nums.some(Number.isNaN)) return origSetTime.call(self, NaN);
+      if (field === 'fullYear') {
+        p.y = nums[0];
+        if (nums.length > 1) p.m = nums[1];
+        if (nums.length > 2) p.d = nums[2];
+      } else if (field === 'month') {
+        p.m = nums[0];
+        if (nums.length > 1) p.d = nums[1];
+      } else if (field === 'date') {
+        p.d = nums[0];
+      } else if (field === 'hours') {
+        p.H = nums[0];
+        if (nums.length > 1) p.M = nums[1];
+        if (nums.length > 2) p.S = nums[2];
+        if (nums.length > 3) p.millis = nums[3];
+      } else if (field === 'minutes') {
+        p.M = nums[0];
+        if (nums.length > 1) p.S = nums[1];
+        if (nums.length > 2) p.millis = nums[2];
+      } else if (field === 'seconds') {
+        p.S = nums[0];
+        if (nums.length > 1) p.millis = nums[1];
+      } else if (field === 'ms') {
+        p.millis = nums[0];
+      }
+      return origSetTime.call(self, wallToUtc(p.y, p.m, p.d, p.H, p.M, p.S, p.millis));
+    };
+    OrigDateProto.setFullYear = _markNative(function setFullYear(year, month, date) { return setWith(this, arguments, 'fullYear'); });
+    OrigDateProto.setMonth = _markNative(function setMonth(month, date) { return setWith(this, arguments, 'month'); });
+    OrigDateProto.setDate = _markNative(function setDate(date) { return setWith(this, arguments, 'date'); });
+    OrigDateProto.setHours = _markNative(function setHours(hour, min, sec, ms) { return setWith(this, arguments, 'hours'); });
+    OrigDateProto.setMinutes = _markNative(function setMinutes(min, sec, ms) { return setWith(this, arguments, 'minutes'); });
+    OrigDateProto.setSeconds = _markNative(function setSeconds(sec, ms) { return setWith(this, arguments, 'seconds'); });
+    OrigDateProto.setMilliseconds = _markNative(function setMilliseconds(ms) { return setWith(this, arguments, 'ms'); });
+
+    OrigDateProto.toString = _markNative(function toString() {
+      const ms = origGetTime.call(this);
+      if (!Number.isFinite(ms)) return 'Invalid Date';
+      const info = localPartsAndOffset(ms);
+      return formatDatePart(info) + ' ' + formatTimePart(info, ms);
+    });
+    OrigDateProto.toDateString = _markNative(function toDateString() {
+      const ms = origGetTime.call(this);
+      return Number.isFinite(ms) ? formatDatePart(localPartsAndOffset(ms)) : 'Invalid Date';
+    });
+    OrigDateProto.toTimeString = _markNative(function toTimeString() {
+      const ms = origGetTime.call(this);
+      if (!Number.isFinite(ms)) return 'Invalid Date';
+      return formatTimePart(localPartsAndOffset(ms), ms);
+    });
+    OrigDateProto.toLocaleString = _markNative(function toLocaleString() {
+      return origToLocaleString.call(this, arguments[0], withDefaultTz(arguments[1]));
+    });
+    OrigDateProto.toLocaleDateString = _markNative(function toLocaleDateString() {
+      return origToLocaleDateString.call(this, arguments[0], withDefaultTz(arguments[1]));
+    });
+    OrigDateProto.toLocaleTimeString = _markNative(function toLocaleTimeString() {
+      return origToLocaleTimeString.call(this, arguments[0], withDefaultTz(arguments[1]));
+    });
+
+    const WrappedDate = _markNative(function Date(year, month, date, hours, minutes, seconds, ms) {
+      if (!new.target) return new WrappedDate().toString();
+      const len = arguments.length;
+      if (len === 0) return Reflect.construct(OrigDate, [], new.target);
+      if (len === 1) {
+        const arg = arguments[0];
+        if (typeof arg === 'string') {
+          return Reflect.construct(OrigDate, [parseDateString(arg)], new.target);
+        }
+        if (arg !== null && typeof arg === 'object') {
+          let isDateObj = false;
+          try { origGetTime.call(arg); isDateObj = true; } catch (_) {}
+          if (isDateObj) {
+            return Reflect.construct(OrigDate, [origGetTime.call(arg)], new.target);
+          }
+          const prim = toPrimitiveDefault(arg);
+          return Reflect.construct(OrigDate, [typeof prim === 'string' ? parseDateString(prim) : prim], new.target);
+        }
+        return Reflect.construct(OrigDate, [arg], new.target);
+      }
+      let y = Number(arguments[0]);
+      const m = Number(arguments[1]);
+      const d = len > 2 ? Number(arguments[2]) : 1;
+      const H = len > 3 ? Number(arguments[3]) : 0;
+      const M = len > 4 ? Number(arguments[4]) : 0;
+      const S = len > 5 ? Number(arguments[5]) : 0;
+      const millis = len > 6 ? Number(arguments[6]) : 0;
+      if (y >= 0 && y <= 99) y = 1900 + Math.trunc(y);
+      if ([y, m, d, H, M, S, millis].some(Number.isNaN)) {
+        return Reflect.construct(OrigDate, [NaN], new.target);
+      }
+      return Reflect.construct(OrigDate, [wallToUtc(y, m, d, H, M, S, millis)], new.target);
+    });
+    Object.defineProperty(WrappedDate, 'prototype', {
+      value: OrigDateProto,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+    Object.defineProperty(WrappedDate, 'now', {
+      value: OrigDate.now,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    Object.defineProperty(WrappedDate, 'UTC', {
+      value: OrigDate.UTC,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    const wrappedParse = _markNative(function parse(str) {
+      return parseDateString(String(str));
+    });
+    Object.defineProperty(WrappedDate, 'parse', {
+      value: wrappedParse,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    Object.setPrototypeOf(WrappedDate, OrigDate);
+    Object.defineProperty(OrigDateProto, 'constructor', {
+      value: WrappedDate,
+      writable: origDateCtorDesc ? origDateCtorDesc.writable : true,
+      enumerable: origDateCtorDesc ? origDateCtorDesc.enumerable : false,
+      configurable: origDateCtorDesc ? origDateCtorDesc.configurable : true,
+    });
+    globalThis.Date = WrappedDate;
+    return canonical;
+  };
+}
 
 if (typeof PointerEvent === 'undefined') {
   globalThis.PointerEvent = class PointerEvent extends MouseEvent {
@@ -25302,6 +25725,7 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
 // filter and to fingerprinting scripts). getOwnPropertyNames captures them.
 globalThis.__obscura_hide_list = Object.getOwnPropertyNames(globalThis).filter(k =>
   k !== '__obscura_snapshot_compile' &&
+  k !== '__obscuraSetTimezoneOverride' &&
   (k.startsWith('_') || k.includes('obscura') || k.includes('Obscura'))
 );
 

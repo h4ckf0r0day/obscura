@@ -116,6 +116,7 @@ impl Page {
         let screen_size_override = self.screen_size_override;
         let screen_metrics_emulated = self.screen_metrics_emulated;
         let locale_override = self.locale_override.take();
+        let timezone_override = self.timezone_override.take();
         let device_metrics_baseline = self.device_metrics_baseline;
         let device = self.device;
         let mobile_layout = self.mobile_layout;
@@ -165,6 +166,7 @@ impl Page {
             screen_size_override,
             screen_metrics_emulated,
             locale_override,
+            timezone_override,
             device_metrics_baseline,
             device,
             mobile_layout,
