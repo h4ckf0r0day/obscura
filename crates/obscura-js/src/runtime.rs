@@ -72,6 +72,76 @@ fn runtime_bootstrap_source() -> String {
         .replace("/* NATIVE_WEBGL */", &native_webgl)
 }
 
+// Keep this compiler prelude in sync with build.rs. The snapshot command uses
+// it to produce a snapshot with the same feedback-vector warmup as the build
+// script.
+const SNAPSHOT_COMPILER_PRELUDE: &str = r#""use strict";
+Object.defineProperty(globalThis, '__obscura_snapshot_compile', {
+  configurable: true,
+  value(helpers) {
+    const functions = new Set(helpers);
+    const targets = [
+      [Node, ['nodeType', 'textContent', 'parentNode', 'isConnected', 'getRootNode', 'appendChild', 'insertBefore']],
+      [Element, ['tagName', 'innerHTML', 'getAttribute', 'setAttribute', 'querySelector', 'querySelectorAll', 'id']],
+      [Document, ['documentElement', 'getElementById', 'querySelector', 'querySelectorAll', 'createElement', 'createTextNode']],
+      [HTMLImageElement, ['src']],
+      [Response, ['text', 'json']],
+      [Headers, ['get', 'set']],
+      [URL, ['href', 'toString']],
+    ];
+    for (const [constructor, names] of targets) {
+      functions.add(constructor);
+      for (const name of names) {
+        const descriptor = Object.getOwnPropertyDescriptor(constructor.prototype, name);
+        if (!descriptor) throw Error('Missing snapshot member: ' + constructor.name + '.' + name);
+        for (const fn of [descriptor.value, descriptor.get, descriptor.set]) {
+          if (typeof fn === 'function') functions.add(fn);
+        }
+      }
+    }
+    for (const fn of functions) %EnsureFeedbackVectorForFunction(fn);
+  },
+});
+"#;
+
+/// Build the startup snapshot from the current bootstrap source. Used by
+/// `obscura snapshot` to generate an Android snapshot on a device.
+pub fn create_bootstrap_snapshot() -> anyhow::Result<Vec<u8>> {
+    let source = format!("{SNAPSHOT_COMPILER_PRELUDE}{}", runtime_bootstrap_source());
+    assert!(
+        source.is_ascii(),
+        "bootstrap source must be ASCII; use Unicode escapes in literals"
+    );
+    let output = deno_core::snapshot::create_snapshot(
+        deno_core::snapshot::CreateSnapshotOptions {
+            cargo_manifest_dir: env!("CARGO_MANIFEST_DIR"),
+            startup_snapshot: None,
+            skip_op_registration: true,
+            extensions: vec![deno_core::Extension {
+                name: "obscura_bootstrap",
+                js_files: vec![deno_core::ExtensionFileSource::new_computed(
+                    "<obscura:bootstrap>",
+                    source.into(),
+                )]
+                .into(),
+                ..Default::default()
+            }],
+            extension_transpiler: None,
+            with_runtime_cb: Some(Box::new(|runtime| {
+                runtime
+                    .execute_script(
+                        "<obscura:snapshot-check>",
+                        "if ('__obscura_snapshot_compile' in globalThis) throw Error('Snapshot compiler hook was retained');",
+                    )
+                    .expect("snapshot compiler hook must not reach page realms");
+            })),
+        },
+        None,
+    )
+    .map_err(|error| anyhow::anyhow!("failed to create V8 snapshot: {error}"))?;
+    Ok(output.output.into_vec())
+}
+
 /// Serialize first initialization (#430), then allow a bounded number of
 /// snapshot restorations at a time. Unbounded construction increases CPU and
 /// peak memory contention; a bound that ignores the host leaves most of a

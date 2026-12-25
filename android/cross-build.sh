@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Cross-build for aarch64 Android from a Linux host with the Android NDK.
-# Without OBSCURA_ANDROID_SNAPSHOT the binary runs the bootstrap source at
-# runtime. With it, the build embeds the supplied native snapshot instead.
+# Without OBSCURA_ANDROID_SNAPSHOT the build uses the bundled snapshot when
+# present, or falls back to runtime bootstrap.
 : "${ANDROID_NDK_HOME:?Android NDK is required}"
 export ANDROID_NDK_HOME
 FEATURES="${OBSCURA_ANDROID_FEATURES-render,stealth}"
@@ -18,8 +18,17 @@ if [ -n "${OBSCURA_ANDROID_SNAPSHOT:-}" ]; then
   export OBSCURA_ANDROID_SNAPSHOT
   echo "Using supplied Android snapshot: $OBSCURA_ANDROID_SNAPSHOT"
 else
-  unset OBSCURA_ANDROID_SNAPSHOT
-  echo "No Android snapshot supplied; building with runtime bootstrap"
+  SNAPSHOT_ARCHIVE="$ROOT/android/snapshots/obscura-android-aarch64.bin.gz"
+  if [ -f "$SNAPSHOT_ARCHIVE" ]; then
+    mkdir -p "$ROOT/target/android-v8"
+    OBSCURA_ANDROID_SNAPSHOT="$ROOT/target/android-v8/obscura-android-snapshot.bin"
+    gzip -dc "$SNAPSHOT_ARCHIVE" > "$OBSCURA_ANDROID_SNAPSHOT"
+    export OBSCURA_ANDROID_SNAPSHOT
+    echo "Using bundled Android snapshot: $SNAPSHOT_ARCHIVE"
+  else
+    unset OBSCURA_ANDROID_SNAPSHOT
+    echo "No Android snapshot supplied; building with runtime bootstrap"
+  fi
 fi
 
 NDK="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
@@ -93,10 +102,10 @@ if [ -n "$FEATURES" ]; then
   FEATURE_ARGS=(--features "$FEATURES")
 fi
 
-cargo build --release --target aarch64-linux-android -p obscura-cli --bins "${FEATURE_ARGS[@]}" \
+cargo build --profile release-dist --target aarch64-linux-android -p obscura-cli --bins "${FEATURE_ARGS[@]}" \
   --config "patch.crates-io.deno_core.path=\"$VENDORED\""
 
-BIN_DIR="target/aarch64-linux-android/release"
+BIN_DIR="target/aarch64-linux-android/release-dist"
 "$NDK/bin/llvm-readelf" -lW "$BIN_DIR/obscura" > "$V8_DIR/elf.txt"
 grep -q '/system/bin/linker64' "$V8_DIR/elf.txt"
 grep -Eq 'TLS +.*0x40$' "$V8_DIR/elf.txt"

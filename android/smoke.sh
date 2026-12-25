@@ -1,7 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/bash
 set -euo pipefail
 
-bin="${1:-target/release/obscura}"
+bin="${1:-target/release-dist/obscura}"
 "$bin" --version
 
 result="$("$bin" fetch 'data:text/html,<title>Termux test</title>' --eval '1+1')"

@@ -72,5 +72,5 @@ if [ -n "$FEATURES" ]; then
   FEATURE_ARGS=(--features "$FEATURES")
 fi
 
-cargo build --release -p obscura-cli --bins "${FEATURE_ARGS[@]}" \
+cargo build --profile release-dist -p obscura-cli --bins "${FEATURE_ARGS[@]}" \
   --config "patch.crates-io.deno_core.path=\"$VENDORED\""

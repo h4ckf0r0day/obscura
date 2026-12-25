@@ -26,13 +26,13 @@ releases.
 - An ELF TLS alignment object raises PT_TLS alignment to 0x40, which Bionic
   requires on ARM64. Android compiler-rt builtins are linked for V8's
   instruction-cache flush routine.
-- Cross-builds without a V8 snapshot embed the bootstrap JavaScript and execute
-  it when an isolate is created. A native Termux build generates the snapshot
-  on the device, and `OBSCURA_ANDROID_SNAPSHOT` embeds a supplied native
-  snapshot in a cross-build.
-- The GitHub Actions build enables `render,stealth`. It compiles BoringSSL
-  through the NDK toolchain, links `libc++_shared.so`, and bundles that runtime
-  in the release archive.
+- Cross-builds use `android/snapshots/obscura-android-aarch64.bin.gz` when
+  present and fall back to runtime bootstrap otherwise. A native Termux build
+  generates the snapshot on the device, and `OBSCURA_ANDROID_SNAPSHOT` overrides
+  the bundled file.
+- The GitHub Actions build enables `render,stealth` with the `release-dist`
+  profile. It compiles BoringSSL through the NDK toolchain, links
+  `libc++_shared.so`, and bundles that runtime in the release archive.
 
 ## Build with GitHub Actions
 
@@ -100,18 +100,26 @@ uses `chromium.connectOverCDP('http://127.0.0.1:9222')`. A local client such as
 A loopback or LAN target needs `--allow-private-network`, the same as on
 desktop.
 
-## Optional snapshot
+## Snapshot
 
-A native Termux build writes the startup snapshot to
-`target/release/build/obscura-js-*/out/OBSCURA_SNAPSHOT.bin`. To use it in a
-cross-build, upload it or place it in the repository and run:
+The cross-build uses `android/snapshots/obscura-android-aarch64.bin.gz` when
+present. A snapshot removes the runtime bootstrap from isolate creation and
+improves page startup.
+
+Generate a snapshot on an Android device with a runtime-bootstrap build:
 
 ```sh
-OBSCURA_ANDROID_SNAPSHOT=/path/to/OBSCURA_SNAPSHOT.bin bash android/cross-build.sh
+obscura snapshot --output OBSCURA_SNAPSHOT.bin
+gzip -c OBSCURA_SNAPSHOT.bin > android/snapshots/obscura-android-aarch64.bin.gz
 ```
 
-The snapshot must come from the same source revision and V8 version. Without
-it, the cross-build uses runtime bootstrap.
+`OBSCURA_ANDROID_SNAPSHOT=/path/to/OBSCURA_SNAPSHOT.bin` overrides the bundled
+file. A native Termux build also writes a snapshot under
+`target/release-dist/build/obscura-js-*/out/OBSCURA_SNAPSHOT.bin`.
+
+The snapshot must come from the same source revision and V8 version. Regenerate
+it after changing `crates/obscura-js/js/bootstrap.js` or the V8 version. Without
+a snapshot, the cross-build falls back to runtime bootstrap.
 
 ## Build locally on Termux
 
@@ -121,7 +129,7 @@ Actions workflow is the recommended path.
 ```sh
 pkg install rust clang lld make cmake python curl tar
 bash android/build-termux.sh
-bash android/smoke.sh target/release/obscura
+bash android/smoke.sh target/release-dist/obscura
 ```
 
 ## Limitations
