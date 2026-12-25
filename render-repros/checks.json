@@ -479,5 +479,11 @@
     {"name": "functional percentage row retains its fixed math basis", "color": "#c2255c", "x": 20, "y": 100, "width": 300, "height": 20},
     {"name": "fixed percentage table keeps its first declared column", "color": "#e8590c", "x": 20, "y": 180, "width": 80, "height": 20},
     {"name": "fixed percentage table keeps its second declared column", "color": "#0b7285", "x": 100, "y": 180, "width": 120, "height": 20}
+  ],
+  "button-out-of-flow-pseudo": [
+    {"name": "absolute pseudo with a px width adds nothing", "color": "#087f5b", "x": 20, "y": 20, "width": 60, "height": 20},
+    {"name": "absolute pseudo with a percentage width adds nothing", "color": "#1971c2", "x": 20, "y": 60, "width": 60, "height": 20},
+    {"name": "fixed pseudo adds nothing", "color": "#e8590c", "x": 20, "y": 100, "width": 60, "height": 20},
+    {"name": "plain button keeps its content width", "color": "#c2255c", "x": 20, "y": 140, "width": 60, "height": 20}
   ]
 }
