@@ -331,6 +331,9 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
         if tag == "th" {
             style.font_weight = Some("bold".to_string());
         }
+    } else if tag == "caption" {
+        style.display = Display::Block;
+        style.text_align = Some(taffy::AlignItems::CENTER);
     } else if tag == "img" {
         // Images are inline-level replaced elements by default. Replacement
         // already makes the box atomic; `is_inline_block` is reserved for an
