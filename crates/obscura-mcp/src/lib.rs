@@ -11,6 +11,7 @@ use std::sync::Arc;
 use anyhow::Result;
 #[cfg(feature = "render")]
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use futures_util::StreamExt;
 use obscura_browser::{BrowserContext, Page};
 use obscura_browser::page::PendingNavigationOutcome;
 use obscura_dom::NodeId;
@@ -24,6 +25,16 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 /// keeps a single tool call from burning a window's worth of tokens.
 /// Override via tool args.
 const DEFAULT_TEXT_LIMIT: usize = 4000;
+
+/// Bounds for `browser_extract` with `urls`. Every page in flight owns a V8
+/// realm, so the width is what limits memory.
+const EXTRACT_MAX_URLS: usize = 50;
+const EXTRACT_MAX_CONCURRENCY: usize = 10;
+const EXTRACT_DEFAULT_CONCURRENCY: usize = 5;
+const EXTRACT_MAX_TIMEOUT_SECS: f64 = 120.0;
+/// The call blocks the session and cannot be cancelled, so it is bounded as a
+/// whole too. Pages still pending at the limit are reported as errors.
+const EXTRACT_CALL_LIMIT: tokio::time::Duration = tokio::time::Duration::from_secs(120);
 
 #[derive(Deserialize)]
 struct RpcMessage {
@@ -698,14 +709,18 @@ fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
             },
             {
                 "name": "browser_extract",
-                "description": "Extract a structured object from the page given a map of {field_name: css_selector}. Returns one JSON object with each field set to the matching element's text content (or attribute via 'selector@attr' syntax, e.g. 'a@href'). For list extraction, append '[]' to the field name (e.g. 'rows[]') and the value will be an array.",
+                "description": "Extract a structured object from the page given a map of {field_name: css_selector}. Returns one JSON object with each field set to the matching element's text content (or attribute via 'selector@attr' syntax, e.g. 'a@href'). For list extraction, append '[]' to the field name (e.g. 'rows[]') and the value will be an array. Pass 'urls' to run the same schema on several pages in one call instead of the current page: they load in parallel with this session's cookies, the active tab is left alone, and the result is one JSON object per line, in input order, with 'url', the HTTP 'status' when known, and either 'data' or 'error'. The whole call stops after 120 seconds and reports unfinished pages as errors, so send slow pages in small batches.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "schema": {
                             "type": "object",
                             "description": "Map of field_name to CSS selector. Suffix selector with '@attr' for attribute, suffix field name with '[]' for array."
-                        }
+                        },
+                        "urls": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": EXTRACT_MAX_URLS, "description": "Pages to extract from instead of the current page" },
+                        "waitFor": { "type": "string", "description": "With urls: CSS selector that must appear on each page before extracting" },
+                        "concurrency": { "type": "integer", "minimum": 1, "maximum": EXTRACT_MAX_CONCURRENCY, "description": "With urls: pages loaded at once (default 5)" },
+                        "timeout": { "type": "number", "exclusiveMinimum": 0, "maximum": EXTRACT_MAX_TIMEOUT_SECS, "description": "With urls: seconds allowed per page, including loading (default 30)" }
                     },
                     "required": ["schema"]
                 }
@@ -899,6 +914,9 @@ async fn handle_tool_call(id: Value, params: &Value, state: &mut BrowserState) -
         "browser_scroll" => tool_scroll(args, state),
         "browser_get_attribute" => tool_get_attribute(args, state),
         "browser_count" => tool_count(args, state),
+        "browser_extract" if args.get("urls").is_some_and(|urls| !urls.is_null()) => {
+            tool_extract_urls(args, state).await
+        }
         "browser_extract" => tool_extract(args, state),
         "browser_tab_new" => tool_tab_new(args, state).await,
         "browser_tab_list" => tool_tab_list(state),
@@ -1057,6 +1075,15 @@ fn truncate(text: &str, max_chars: usize) -> String {
     format!("{head}\n...(truncated, {remaining} more chars)")
 }
 
+fn navigation_error(message: String, operator_hints: bool) -> String {
+    if operator_hints {
+        if let Some(hint) = obscura_net::private_network_error_hint(&message) {
+            return format!("{}\n{}", message, hint);
+        }
+    }
+    message
+}
+
 async fn tool_navigate(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let url = args.get("url").and_then(Value::as_str)
         .ok_or("Missing url parameter")?;
@@ -1075,15 +1102,7 @@ async fn tool_navigate(args: &Value, state: &mut BrowserState) -> Result<String,
     let page = state.page_mut();
 
     page.navigate_with_wait(url, condition).await
-        .map_err(|e| {
-            let message = e.to_string();
-            if operator_hints {
-                if let Some(hint) = obscura_net::private_network_error_hint(&message) {
-                    return format!("{}\n{}", message, hint);
-                }
-            }
-            message
-        })?;
+        .map_err(|e| navigation_error(e.to_string(), operator_hints))?;
 
     let summary = format!("Navigated to {} — \"{}\"", page.url_string(), page.title);
     Ok(summary)
@@ -1955,11 +1974,16 @@ fn tool_count(args: &Value, state: &mut BrowserState) -> Result<String, String> 
 /// of text. Suffix field name with `[]` to return an array (queries all
 /// matching elements rather than the first).
 fn tool_extract(args: &Value, state: &mut BrowserState) -> Result<String, String> {
+    let js = extract_script(args)?;
+    let res = evaluate_tool_script(state.page_mut(), &js)?;
+    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+}
+
+fn extract_script(args: &Value) -> Result<String, String> {
     let schema = args.get("schema").and_then(Value::as_object)
-        .ok_or("Missing schema object")?
-        .clone();
-    let schema_json = serde_json::to_string(&schema).unwrap();
-    let js = format!(r#"(function(){{
+        .ok_or("Missing schema object")?;
+    let schema_json = serde_json::to_string(schema).unwrap();
+    Ok(format!(r#"(function(){{
         var schema = {schema};
         var out = {{}};
         for (var key in schema) {{
@@ -1990,9 +2014,138 @@ fn tool_extract(args: &Value, state: &mut BrowserState) -> Result<String, String
             }}
         }}
         return out;
-    }})()"#, schema = schema_json);
-    let res = evaluate_tool_script(state.page_mut(), &js)?;
-    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+    }})()"#, schema = schema_json))
+}
+
+/// `browser_extract` with `urls`: run one schema on each of those pages
+/// instead of the active tab.
+async fn tool_extract_urls(args: &Value, state: &mut BrowserState) -> Result<String, String> {
+    extract_urls_within(args, state, EXTRACT_CALL_LIMIT).await
+}
+
+async fn extract_urls_within(
+    args: &Value, state: &mut BrowserState, call_limit: tokio::time::Duration,
+) -> Result<String, String> {
+    let script = extract_script(args)?;
+    let script = script.as_str();
+    let urls = args.get("urls").and_then(Value::as_array)
+        .and_then(|urls| urls.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+        .ok_or("'urls' must be an array of strings")?;
+    if urls.is_empty() || urls.len() > EXTRACT_MAX_URLS {
+        return Err(format!("'urls' must contain 1 to {EXTRACT_MAX_URLS} entries"));
+    }
+    let concurrency = match args.get("concurrency") {
+        None | Some(Value::Null) => EXTRACT_DEFAULT_CONCURRENCY,
+        // Clients may serialize integers as `5.0`, which `as_u64` rejects.
+        Some(value) => value.as_f64()
+            .filter(|n| n.fract() == 0.0 && (1.0..=EXTRACT_MAX_CONCURRENCY as f64).contains(n))
+            .map(|n| n as usize)
+            .ok_or_else(|| format!("'concurrency' must be an integer from 1 to {EXTRACT_MAX_CONCURRENCY}"))?,
+    };
+    let timeout = match args.get("timeout") {
+        None | Some(Value::Null) => 30.0,
+        Some(value) => value.as_f64()
+            .filter(|n| *n > 0.0 && *n <= EXTRACT_MAX_TIMEOUT_SECS)
+            .ok_or_else(|| format!("'timeout' must be a number of seconds up to {EXTRACT_MAX_TIMEOUT_SECS}"))?,
+    };
+    let timeout = tokio::time::Duration::from_secs_f64(timeout);
+    let wait_for = match args.get("waitFor") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.as_str().ok_or("'waitFor' must be a string")?),
+    };
+    let operator_hints = state.operator_network_hints;
+
+    let call_deadline = tokio::time::Instant::now() + call_limit;
+
+    // `buffered` yields in input order while keeping `concurrency` pages in
+    // flight. The pages never enter `state.tabs`, so the active tab and its
+    // element refs are untouched.
+    let lines: Vec<String> = futures_util::stream::iter(urls.into_iter().enumerate().map(|(index, url)| {
+        let context = state.context.clone();
+        async move {
+            let started = tokio::time::Instant::now();
+            let deadline = (started + timeout).min(call_deadline);
+            let timed_out = || if deadline == call_deadline {
+                format!("Stopped at the {}s limit for one call", call_limit.as_secs_f64())
+            } else {
+                format!("Timed out after {}s", timeout.as_secs_f64())
+            };
+            if started >= call_deadline {
+                return json!({ "url": url, "error": timed_out() }).to_string();
+            }
+            let mut page = Page::new(format!("mcp-extract-{index}"), context);
+            // Replaces the page's own 30s default, and bounds synchronous
+            // scripts, which the timer below cannot interrupt.
+            page.set_navigation_timeout(deadline - started);
+            let result = match tokio::time::timeout_at(
+                deadline, extract_page(&mut page, url, wait_for, script),
+            ).await {
+                Ok(Err(_)) if tokio::time::Instant::now() >= deadline => Err(timed_out()),
+                Ok(result) => result,
+                Err(_) => Err(timed_out()),
+            };
+            let mut line = match result {
+                Ok(data) => json!({ "url": url, "data": data }),
+                Err(error) => json!({ "url": url, "error": navigation_error(error, operator_hints) }),
+            };
+            if let Some(status) = document_status(&page) {
+                line["status"] = json!(status);
+            }
+            // Same teardown order as `close_tab`, also after a timeout.
+            page.suspend_js();
+            line.to_string()
+        }
+    }))
+    .buffered(concurrency)
+    .collect()
+    .await;
+    Ok(lines.join("\n"))
+}
+
+/// Final HTTP status of the current document. Blocked requests record 0.
+fn document_status(page: &Page) -> Option<u16> {
+    page.network_events.iter()
+        .find(|event| event.resource_type == "Document")
+        .map(|event| event.status)
+        .filter(|status| *status != 0)
+}
+
+/// An error page parses fine and would otherwise read as "no matches".
+fn reject_error_document(page: &Page) -> Result<(), String> {
+    match document_status(page) {
+        Some(status) if status >= 400 => Err(format!("HTTP {status}")),
+        _ => Ok(()),
+    }
+}
+
+async fn extract_page(page: &mut Page, url: &str, wait_for: Option<&str>, script: &str) -> Result<Value, String> {
+    page.navigate_with_wait(url, obscura_browser::lifecycle::WaitUntil::Load)
+        .await
+        .map_err(|e| e.to_string())?;
+    reject_error_document(page)?;
+    if let Some(selector) = wait_for {
+        let mut tick_ms: u64 = 5;
+        loop {
+            let found = page.with_dom(|dom| dom.query_selector(selector).map(|node| node.is_some()))
+                .unwrap_or(Ok(false))
+                .map_err(|_| format!("Invalid waitFor selector '{selector}'"))?;
+            if found { break; }
+            let tick = tokio::time::Instant::now() + tokio::time::Duration::from_millis(tick_ms);
+            if let Ok(turn) = tokio::time::timeout_at(tick, page.run_autonomous_event_loop_turn()).await {
+                let idle = turn?;
+                let navigation = page.process_pending_navigation_outcome().await
+                    .map_err(|error| error.to_string())?;
+                if navigation == PendingNavigationOutcome::Document {
+                    reject_error_document(page)?;
+                }
+                if idle && navigation == PendingNavigationOutcome::None {
+                    tokio::time::sleep_until(tick).await;
+                }
+            }
+            tick_ms = (tick_ms * 2).min(200);
+        }
+    }
+    evaluate_tool_script(page, script)
 }
 
 async fn tool_tab_new(args: &Value, state: &mut BrowserState) -> Result<String, String> {
@@ -3312,6 +3465,201 @@ mod tests {
         let metadata_error = tool_navigate(&json!({"url":"http://169.254.169.254/latest/meta-data/"}), &mut state).await.unwrap_err();
         assert!(metadata_error.contains("is not allowed"));
         assert!(!metadata_error.contains("--allow-private-network"));
+    }
+
+    /// Slow shop: `/page/N` renders item N, `/late/N` renders it from a timer,
+    /// `/moved/N` sends itself to a missing page, `/spin/N` never yields, and
+    /// anything else is a 404. Reports the most requests it saw at once.
+    fn spawn_extract_server() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let seen = peak.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let (active, seen) = (active.clone(), seen.clone());
+                std::thread::spawn(move || {
+                    use std::io::{Read, Write};
+                    let mut buf = [0u8; 8192];
+                    let read = stream.read(&mut buf).unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..read]).to_string();
+                    if raw.is_empty() { return; }
+                    seen.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    let path = raw.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let id = path.rsplit('/').next().unwrap_or("").to_string();
+                    let cookie = raw.lines()
+                        .find(|line| line.to_ascii_lowercase().starts_with("cookie:"))
+                        .unwrap_or("").to_string();
+                    let item = format!("<b class=name>Item {id}</b><i class=cookie>{cookie}</i>");
+                    let (status, body) = if path.starts_with("/page/") {
+                        ("200 OK", item)
+                    } else if path.starts_with("/late/") {
+                        ("200 OK", format!("<main></main><script>setTimeout(() => {{ document.querySelector('main').innerHTML = '{item}'; }}, 300)</script>"))
+                    } else if path.starts_with("/moved/") {
+                        ("200 OK", "<script>setTimeout(() => { location.href = '/missing'; }, 100)</script>".to_string())
+                    } else if path.starts_with("/spin/") {
+                        ("200 OK", "<script>for (;;) {}</script>".to_string())
+                    } else {
+                        ("404 Not Found", "<b class=name>Oops</b>".to_string())
+                    };
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    let _ = stream.write_all(format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ).as_bytes());
+                });
+            }
+        });
+        (base, peak)
+    }
+
+    fn extract_lines(output: &str) -> Vec<Value> {
+        output.lines().map(|line| serde_json::from_str(line).expect("one JSON object per line")).collect()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn extract_urls_keeps_order_reports_failures_and_leaves_the_active_tab() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let (base, peak) = spawn_extract_server();
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate("data:text/html,<b class=name>Current</b><a href=/>go</a>").await.unwrap();
+        tool_snapshot(&json!({}), &mut state).unwrap();
+        let refs = state.interactive_refs.len();
+        assert!(refs > 0);
+
+        let mut urls: Vec<String> = (0..7).map(|n| format!("{base}/page/{n}")).collect();
+        urls.insert(2, format!("{base}/missing"));
+        let output = tool_extract_urls(
+            &json!({"schema": {"name": ".name"}, "urls": urls, "concurrency": 3}), &mut state,
+        ).await.unwrap();
+        let lines = extract_lines(&output);
+        assert_eq!(lines.len(), 8);
+        for (line, url) in lines.iter().zip(&urls) {
+            assert_eq!(line["url"], json!(url));
+            if url.ends_with("/missing") {
+                assert_eq!(line["error"], "HTTP 404");
+                assert_eq!(line["status"], 404);
+                assert!(line.get("data").is_none());
+            } else {
+                assert_eq!(line["status"], 200);
+                assert_eq!(line["data"]["name"], format!("Item {}", url.rsplit('/').next().unwrap()));
+            }
+        }
+        assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 3, "pages must overlap, up to the limit");
+
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.interactive_refs.len(), refs);
+        let current = tool_extract(&json!({"schema": {"name": ".name"}}), &mut state).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&current).unwrap(), json!({"name": "Current"}));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn extract_urls_waits_for_late_content_and_shares_session_cookies() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let (base, _) = spawn_extract_server();
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate(&format!("{base}/page/0")).await.unwrap();
+        evaluate_tool_script(state.page_mut(), "document.cookie = 'session=abc; path=/'").unwrap();
+
+        let urls = json!([format!("{base}/late/1"), format!("{base}/late/2")]);
+        let output = tool_extract_urls(&json!({
+            "schema": {"name": ".name", "cookie": ".cookie"}, "urls": urls, "waitFor": ".name"
+        }), &mut state).await.unwrap();
+        for (index, line) in extract_lines(&output).iter().enumerate() {
+            assert_eq!(line["data"]["name"], format!("Item {}", index + 1), "{line}");
+            assert!(line["data"]["cookie"].as_str().unwrap().contains("session=abc"), "{line}");
+        }
+
+        let output = tool_extract_urls(&json!({
+            "schema": {"name": ".name"}, "urls": urls, "waitFor": ".never", "timeout": 1
+        }), &mut state).await.unwrap();
+        for line in extract_lines(&output) {
+            assert_eq!(line["error"], "Timed out after 1s");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn extract_urls_timeout_replaces_the_navigation_default_and_bounds_scripts() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        // Shorter than the server's delay, so the page default alone would fail.
+        std::env::set_var("OBSCURA_NAV_TIMEOUT_MS", "50");
+        let (base, _) = spawn_extract_server();
+        let mut state = BrowserState::new(None, None, false);
+        let output = tool_extract_urls(&json!({
+            "schema": {"name": ".name"}, "urls": [format!("{base}/page/1")], "timeout": 10
+        }), &mut state).await.unwrap();
+        assert_eq!(extract_lines(&output)[0]["data"]["name"], "Item 1", "{output}");
+
+        std::env::remove_var("OBSCURA_NAV_TIMEOUT_MS");
+        let started = std::time::Instant::now();
+        tool_extract_urls(&json!({
+            "schema": {"name": ".name"}, "urls": [format!("{base}/spin/1")], "timeout": 1
+        }), &mut state).await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(8), "took {:?}", started.elapsed());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn extract_urls_call_limit_keeps_finished_pages() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let (base, _) = spawn_extract_server();
+        let mut state = BrowserState::new(None, None, false);
+        let urls = json!([format!("{base}/page/1"), format!("{base}/late/2"), format!("{base}/page/3")]);
+        let output = extract_urls_within(&json!({
+            "schema": {"name": ".name"}, "urls": urls, "waitFor": ".name", "concurrency": 1
+        }), &mut state, tokio::time::Duration::from_millis(450)).await.unwrap();
+        let lines = extract_lines(&output);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["data"]["name"], "Item 1", "{output}");
+        for line in &lines[1..] {
+            assert_eq!(line["error"], "Stopped at the 0.45s limit for one call", "{output}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn extract_urls_checks_the_status_after_a_script_navigation() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let (base, _) = spawn_extract_server();
+        let mut state = BrowserState::new(None, None, false);
+        let output = tool_extract_urls(&json!({
+            "schema": {"name": ".name"}, "urls": [format!("{base}/moved/1")], "waitFor": ".name"
+        }), &mut state).await.unwrap();
+        let line = &extract_lines(&output)[0];
+        assert_eq!(line["error"], "HTTP 404", "{output}");
+        assert_eq!(line["status"], 404, "{output}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn extract_urls_rejects_bad_options_and_blocked_addresses() {
+        std::env::remove_var("OBSCURA_ALLOW_PRIVATE_NETWORK");
+        let mut state = BrowserState::new(None, None, false);
+        let page = "data:text/html,<b>ok</b>";
+        for bad in [
+            json!({"urls": []}),
+            json!({"urls": page}),
+            json!({"urls": [page, 1]}),
+            json!({"urls": vec![page; EXTRACT_MAX_URLS + 1]}),
+            json!({"urls": [page], "concurrency": 0}),
+            json!({"urls": [page], "concurrency": 11}),
+            json!({"urls": [page], "concurrency": 2.5}),
+            json!({"urls": [page], "timeout": 0}),
+            json!({"urls": [page], "waitFor": 1}),
+        ] {
+            let mut args = bad.clone();
+            args["schema"] = json!({"text": "b"});
+            assert!(tool_extract_urls(&args, &mut state).await.is_err(), "{bad}");
+        }
+        let output = tool_extract_urls(&json!({
+            "schema": {"text": "b"}, "urls": ["file:///etc/passwd", "http://127.0.0.1:9/", page], "concurrency": 2.0
+        }), &mut state).await.unwrap();
+        let lines = extract_lines(&output);
+        assert!(lines[0]["error"].as_str().unwrap().contains("file://"), "{output}");
+        assert!(lines[1]["error"].as_str().unwrap().contains("is not allowed"), "{output}");
+        assert_eq!(lines[2]["data"]["text"], "ok");
+        assert!(state.tabs.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
