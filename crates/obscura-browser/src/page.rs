@@ -4666,7 +4666,11 @@ impl Page {
             &response.headers,
             response.body.len(),
         );
-        if method == "POST" { self.request_bodies.insert(&request_id, body); }
+        // The response does not say whether a redirect kept the method, and most
+        // form redirects are a 302 or 303, which send no body.
+        if method == "POST" && response.redirected_from.is_empty() {
+            self.request_bodies.insert(&request_id, body);
+        }
         self.store_response_body_with(request_id, response.body.len(), || {
             CachedNetworkResponseBody::raw(&response.body, response.content_type())
         });

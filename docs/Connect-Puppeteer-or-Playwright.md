@@ -199,8 +199,11 @@ For Rust callers, `Page::get_response_body` keeps raw bytes;
 
 `Network.getRequestPostData` returns the body of a `fetch`, XHR, or form POST by
 request ID: UTF-8 text as is, anything else as Base64. The body of a `fetch` or
-XHR can be read while the request is still pending or paused. Request bodies are
-kept under the same limits as response bodies.
+XHR can be read while the request is still pending or paused; during
+`Page.navigate` the command is answered after the navigation. A redirected form
+POST has no body to read. If `Fetch.continueRequest` replaces the body, the one
+the page sent is returned. Request bodies are kept under the same limits as
+response bodies.
 
 ## Current limits
 

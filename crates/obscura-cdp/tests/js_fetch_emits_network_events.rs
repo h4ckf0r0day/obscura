@@ -305,21 +305,24 @@ async fn get_request_post_data_resolves_a_form_navigation_by_its_loader_id() {
     let session_id = "session-1";
     ctx.sessions.insert(session_id.to_string(), page_id.clone());
     cdp(&mut ctx, 1, "Page.navigate", json!({"url": base, "waitUntil": "networkidle0"}), session_id).await;
-    ctx.pending_events.clear();
 
-    cdp(&mut ctx, 2, "Runtime.evaluate", json!({"expression": r#"(() => {
-        document.body.innerHTML = '<form method="post" action="/login"><input name="user" value="a b"></form>';
-        document.forms[0].submit();
-    })()"#}), session_id).await;
-    let request = ctx.pending_events.iter()
-        .find(|e| e.method == "Network.requestWillBeSent" && e.params["type"] == "Document")
-        .expect("form navigation request").params.clone();
-    assert_eq!(request["requestId"], request["loaderId"]);
-    assert_eq!(request["request"]["method"], "POST");
-    assert_eq!(
-        cdp(&mut ctx, 3, "Network.getRequestPostData", json!({"requestId": request["requestId"]}), session_id).await,
-        json!({"postData": "user=a+b", "base64Encoded": false}),
-    );
+    // A 303 turns the POST into a GET.
+    let sent = json!({"postData": "user=a+b", "base64Encoded": false});
+    for (action, expected) in [("/login", Some(sent)), ("/api/see-other", None)] {
+        ctx.pending_events.clear();
+        cdp(&mut ctx, 2, "Runtime.evaluate", json!({"expression": format!(r#"(() => {{
+            document.body.innerHTML = '<form method="post" action="{action}"><input name="user" value="a b"></form>';
+            document.forms[0].submit();
+        }})()"#)}), session_id).await;
+        let request = ctx.pending_events.iter()
+            .find(|e| e.method == "Network.requestWillBeSent" && e.params["type"] == "Document")
+            .expect("form navigation request").params.clone();
+        assert_eq!(request["requestId"], request["loaderId"]);
+        assert_eq!(request["request"]["method"], "POST");
+        let response = dispatch(&CdpRequest { id: 3, method: "Network.getRequestPostData".into(),
+            params: json!({"requestId": request["requestId"]}), session_id: Some(session_id.into()) }, &mut ctx).await;
+        assert_eq!(response.result, expected, "{action}: {:?}", response.error);
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
