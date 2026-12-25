@@ -6959,6 +6959,11 @@ fn layout_dom_once(
                     .unwrap_or(0.0);
                 let pseudo_width = |pseudo: Option<&crate::LayoutStyle>| {
                     let Some(pseudo) = pseudo else { return 0.0 };
+                    // An absolutely or fixed positioned pseudo is out of flow
+                    // and adds nothing to the button's content width.
+                    if matches!(pseudo.position, Some(taffy::Position::Absolute)) {
+                        return 0.0;
+                    }
                     let content = match pseudo.width {
                         crate::Dimension::Px(px) => px.max(0.0),
                         crate::Dimension::Em(value) | crate::Dimension::Rem(value) => {
@@ -17058,6 +17063,35 @@ mod tests {
             "the in-flow 16px SVG and horizontal padding must contribute: {:?}",
             rect("icon")
         );
+    }
+
+    #[test]
+    fn native_button_intrinsic_width_ignores_out_of_flow_pseudos() {
+        let tree = parse_html(
+            r#"<style>
+                html,body{margin:0}
+                button{font-size:16px;padding:0 8px;border:0}
+                .touch{position:relative}
+                #fixed-px::after{content:"";position:absolute;width:44px;height:44px;top:0;left:0}
+                #percent::after{content:"";position:absolute;width:max(100%,44px);height:max(100%,44px);top:50%;left:50%;translate:-50% -50%}
+                #viewport::before{content:"";position:fixed;width:100px;height:10px}
+              </style>
+              <button id="plain">Save</button>
+              <button id="fixed-px" class="touch">Save</button>
+              <button id="percent" class="touch">Save</button>
+              <button id="viewport">Save</button>"#,
+        );
+        let laid = layout_dom(&tree, (1280.0, 720.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+
+        for id in ["fixed-px", "percent", "viewport"] {
+            assert!(
+                (rect(id).width - rect("plain").width).abs() < 0.1,
+                "an out-of-flow pseudo enlarged the button, {id}: {:?} vs plain {:?}",
+                rect(id),
+                rect("plain")
+            );
+        }
     }
 
     #[test]
