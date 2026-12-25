@@ -83,6 +83,12 @@ Read the page:
   metadata. Descriptions preview at most 80 characters per name or value and
   do not include password control values.
 - `browser_markdown`, `browser_links`, `browser_extract`: page as markdown, link list, or structured content.
+  Pass `urls` (up to 50) to `browser_extract` to run one schema on several pages
+  in a single call. Pages load in parallel (`concurrency`, default 5, max 10) with
+  the session's cookies, and the active tab does not change. `waitFor` names a
+  selector that must appear first, and `timeout` is in seconds per page (default
+  30). The reply has one JSON object per line, in input order, with `url` and
+  either `data` or `error`.
 - `browser_interactive_elements`, `browser_detect_forms`: actionable elements and form fields.
 
 Snapshots and interactive-element listings exclude HTML/ARIA-hidden content;
