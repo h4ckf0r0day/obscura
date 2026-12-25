@@ -51,7 +51,7 @@ async fn main() -> anyhow::Result<()> {
 
 ## API surface
 
-`Browser::builder()` configures the engine: `.stealth(bool)`, `.stealth_platform(platform)`, `.proxy(url)`, `.user_agent(ua)`, `.storage_dir(dir)`, then `.build()`. `Browser::new()` uses defaults.
+`Browser::builder()` configures the engine: `.stealth(bool)`, `.stealth_platform(platform)`, `.proxy(url)`, `.user_agent(ua)`, `.storage_dir(dir)`, then `.build()`. `Browser::new()` uses defaults. When `.storage_dir(dir)` is set, `Browser` restores `cookies.json` and `localStorage` on startup and flushes them on `browser.save_storage()` and on drop.
 
 With the `stealth` feature and `.stealth(true)`, use
 `.stealth_platform(StealthPlatform::Android)` for an Android phone profile.
