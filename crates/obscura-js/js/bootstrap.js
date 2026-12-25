@@ -6654,92 +6654,419 @@ class HTMLLIElement extends Element {
   reflectLong("value", "value", 0);
 })();
 
-function _parseXPathPredicate(part) {
-  part = String(part || "").trim();
-  let m = part.match(/^@([A-Za-z_][\w:.-]*)(?:\s*=\s*(["'])(.*?)\2)?$/);
-  if (m) return { kind: "attr", name: m[1], value: m[3] };
-  m = part.match(/^contains\(\s*@([A-Za-z_][\w:.-]*)\s*,\s*(["'])(.*?)\2\s*\)$/);
-  if (m) return { kind: "contains", name: m[1], value: m[3] };
-  m = part.match(/^starts-with\(\s*@([A-Za-z_][\w:.-]*)\s*,\s*(["'])(.*?)\2\s*\)$/);
-  if (m) return { kind: "startsWith", name: m[1], value: m[3] };
-  return null;
-}
+// XPath 1.0 string() and number() of a node-set (array) or primitive.
+const _xpathNodeText = (n) => (n.nodeType === 9 ? n.documentElement?.textContent : n.textContent) ?? "";
+const _xpathString = (v) => Array.isArray(v) ? (v.length ? _xpathNodeText(v[0]) : "") : String(v);
+const _xpathNumber = (v) => {
+  if (typeof v === "number" || typeof v === "boolean") return +v;
+  const m = /^[ \t\r\n]*(-?(?:\d+(?:\.\d*)?|\.\d+))[ \t\r\n]*$/.exec(_xpathString(v));
+  return m ? +m[1] : NaN;
+};
 
-function _xpathPredicateParts(body) {
-  const out = [];
-  let quote = null, start = 0;
-  for (let i = 0; i < body.length; i++) {
-    const ch = body[i];
-    if (quote) {
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (body.slice(i, i + 5).toLowerCase() === " and " || body.slice(i, i + 4).toLowerCase() === "and ") {
-      const before = body.slice(start, i).trim();
-      if (before) out.push(before);
-      i += body[i] === " " ? 4 : 3;
-      start = i + 1;
-    }
-  }
-  const last = body.slice(start).trim();
-  if (last) out.push(last);
-  return out.length ? out : [body];
-}
+// XPath 1.0 (https://www.w3.org/TR/1999/REC-xpath-19991116/). An expression
+// compiles to a closure over its context { node, pos, size }. A node-set is an
+// array in document order; the other types are the matching JS primitives.
+// Name matching and errors follow Chromium.
+const _xpathCompile = (() => {
+  const XHTML = "http://www.w3.org/1999/xhtml", XMLNS = "http://www.w3.org/2000/xmlns/";
+  const NAME = "[\\p{L}_][\\p{L}\\p{M}\\p{N}_.\\-\\u00B7]*";
+  const TOKEN = new RegExp("[ \\t\\r\\n]*(?:(\\d+(?:\\.\\d*)?|\\.\\d+)|\"([^\"]*)\"|'([^']*)'"
+    + `|(${NAME}(?::(?!:)(?:${NAME}|\\*))?)|(\\.\\.|::|//|!=|<=|>=|[()[\\].@,/|+=<>*$-]))`, "uy");
 
-function _xpathFindNodes(expression, contextNode) {
-  expression = String(expression || "").trim();
-  contextNode = contextNode || document;
-  const m = expression.match(/^(?:\.?\/\/)([A-Za-z*][\w:.-]*|\*)?((?:\[[^\]]+\])*)$/);
-  if (!m) return [];
-  const tag = !m[1] || m[1] === "*" ? "*" : m[1];
-  const predicates = [];
-  const predText = m[2] || "";
-  for (const match of predText.matchAll(/\[([^\]]+)\]/g)) {
-    for (const part of _xpathPredicateParts(match[1])) {
-      const pred = _parseXPathPredicate(part);
-      if (pred) predicates.push(pred);
+  const isSet = Array.isArray, str = _xpathString, num = _xpathNumber;
+  const bool = (v) => isSet(v) ? v.length > 0 : !!v;
+
+  const compare = (test, relational) => (a, b) => (c) => {
+    let x = a(c), y = b(c);
+    if (typeof x === "boolean" && isSet(y)) y = bool(y);
+    if (typeof y === "boolean" && isSet(x)) x = bool(x);
+    const is = (t, u, v) => typeof u === t || typeof v === t;
+    const pair = (u, v) => relational || (is("number", u, v) && !is("boolean", u, v)) ? test(num(u), num(v))
+      : is("boolean", u, v) ? test(bool(u), bool(v)) : test(u, v);
+    const right = isSet(y) ? y.map(_xpathNodeText) : [y];
+    return (isSet(x) ? x.map(_xpathNodeText) : [x]).some((u) => right.some((v) => pair(u, v)));
+  };
+  const arithmetic = (f) => (a, b) => (c) => f(num(a(c)), num(b(c)));
+  // Binary operators, loosest first.
+  const OPERATORS = [
+    { or: (a, b) => (c) => bool(a(c)) || bool(b(c)) },
+    { and: (a, b) => (c) => bool(a(c)) && bool(b(c)) },
+    { "=": compare((x, y) => x === y), "!=": compare((x, y) => x !== y) },
+    { "<": compare((x, y) => x < y, true), "<=": compare((x, y) => x <= y, true),
+      ">": compare((x, y) => x > y, true), ">=": compare((x, y) => x >= y, true) },
+    { "+": arithmetic((x, y) => x + y), "-": arithmetic((x, y) => x - y) },
+    { "*": arithmetic((x, y) => x * y), div: arithmetic((x, y) => x / y), mod: arithmetic((x, y) => x % y) },
+  ];
+
+  const children = (n) => {
+    const out = [];
+    for (let k = n.firstChild; k; k = k.nextSibling) out.push(k);
+    return out;
+  };
+  // `test.css` lets the native selector engine list the candidates.
+  const descendants = (n, test) => {
+    if (test.css && n.querySelectorAll) return Array.from(n.querySelectorAll(test.css));
+    const out = [], parents = [];
+    for (let k = n.firstChild; k;) {
+      out.push(k);
+      const first = k.firstChild;
+      if (first) { parents.push(k); k = first; continue; }
+      k = k.nextSibling;
+      while (!k && parents.length) k = parents.pop().nextSibling;
     }
-  }
-  const source = typeof contextNode.querySelectorAll === "function"
-    ? contextNode.querySelectorAll(tag)
-    : [];
-  return Array.prototype.filter.call(source, (node) => {
-    for (const pred of predicates) {
-      const value = node.getAttribute?.(pred.name);
-      if (pred.kind === "attr") {
-        if (value === null) return false;
-        if (pred.value !== undefined && value !== pred.value) return false;
-      } else if (pred.kind === "contains") {
-        if (value === null || !String(value).includes(pred.value)) return false;
-      } else if (pred.kind === "startsWith") {
-        if (value === null || !String(value).startsWith(pred.value)) return false;
+    return out;
+  };
+  const chain = (n, next) => {
+    const out = [];
+    for (n = next(n); n; n = next(n)) out.push(n);
+    return out;
+  };
+  const parent = (n) => n.nodeType === 2 ? n.ownerElement : n.parentNode;
+  const outside = (n, test, sibling) => {
+    const out = [];
+    for (; n; n = parent(n)) {
+      for (const s of chain(n, sibling)) out.push([s, ...descendants(s, test)]);
+    }
+    return out;
+  };
+  const next = (n) => n.nextSibling, previous = (n) => n.previousSibling;
+  // Candidate nodes in axis order.
+  const AXES = {
+    __proto__: null,
+    self: (n) => [n],
+    child: children,
+    descendant: descendants,
+    "descendant-or-self": (n, test) => [n, ...descendants(n, test)],
+    parent: (n) => parent(n) ? [parent(n)] : [],
+    ancestor: (n) => chain(n, parent),
+    "ancestor-or-self": (n) => [n, ...chain(n, parent)],
+    "following-sibling": (n) => chain(n, next),
+    "preceding-sibling": (n) => chain(n, previous),
+    following: (n, test) => [
+      ...(n.nodeType === 2 ? descendants(n.ownerElement, test) : []), ...outside(n, test, next).flat(),
+    ],
+    preceding: (n, test) => outside(n, test, previous).flatMap((tree) => tree.reverse()),
+    attribute: (n, test) => {
+      if (n.nodeType !== 1) return [];
+      if (!test.attr) return Array.from(n.attributes).filter((a) => a.namespaceURI !== XMLNS);
+      if (plainAttribute(n, test.attr) === null) return [];
+      const found = n.getAttributeNode(test.attr);
+      return [found.namespaceURI ? Array.from(n.attributes).find((a) => !a.namespaceURI && a.name === found.name) : found];
+    },
+    namespace: () => [],
+  };
+  // An unprefixed attribute name finds only attributes without a namespace.
+  const plainAttribute = (n, name) => n.getAttributeNS(null, _htmlAttrName(n, name));
+  const REVERSE = /^(?:parent|ancestor|preceding)/;
+
+  // Sort into document order and drop duplicates. The attribute map hands out a
+  // new Attr per read, so equal attributes are compared by position.
+  const ordered = (nodes) => Array.from(new Set(nodes))
+    .sort((a, b) => a === b ? 0 : (a.compareDocumentPosition(b) & 4 ? -1 : 1))
+    .filter((n, i, all) => !(i && n.nodeType === 2 && all[i - 1].nodeType === 2
+      && all[i - 1].compareDocumentPosition(n) === 0));
+
+  const select = (nodes, predicates) => {
+    for (const predicate of predicates) {
+      const size = nodes.length;
+      nodes = nodes.filter((node, i) => {
+        const v = predicate({ node, pos: i + 1, size });
+        return typeof v === "number" ? v === i + 1 : bool(v);
+      });
+    }
+    return nodes;
+  };
+  const selectPerParent = (nodes, predicates) => {
+    const families = new Map();
+    for (const n of nodes) {
+      const p = n.parentNode;
+      if (families.has(p)) families.get(p).push(n); else families.set(p, [n]);
+    }
+    const kept = new Set();
+    for (const family of families.values()) for (const n of select(family, predicates)) kept.add(n);
+    return nodes.filter((n) => kept.has(n));
+  };
+
+  const applyStep = ({ axis, test, predicates, deepChild }, contexts) => {
+    if (!contexts.length) return contexts;
+    if (deepChild) {
+      // The subtree of a context covers every context inside it.
+      let last = null;
+      contexts = contexts.filter((n) => !(last && last.contains(n)) && (last = n));
+    }
+    const out = [];
+    for (const context of contexts) {
+      let found = AXES[axis](context, test).filter(test.matches);
+      if (predicates.length) found = (deepChild ? selectPerParent : select)(found, predicates);
+      if (REVERSE.test(axis)) found.reverse();
+      for (const n of found) out.push(n);
+    }
+    if (contexts.length === 1 || deepChild || axis === "self" || axis === "attribute") return out;
+    const disjoint = (axis === "child" || axis.startsWith("descendant"))
+      && !contexts.some((n, i) => i && contexts[i - 1].contains(n));
+    return disjoint ? out : ordered(out);
+  };
+
+  const NODE_TYPES = { __proto__: null, node: [], text: [3, 4], comment: [8], "processing-instruction": [7] };
+  const ANY_NODE = { matches: () => true };
+  const ANY_ELEMENT = { css: "*", matches: (n) => n.nodeType === 1 };
+
+  const root = ({ node }) => [node.nodeType === 9 ? node : node.isConnected ? node.ownerDocument : node.getRootNode()];
+  const nodeName = (n, qualified) => {
+    if (n.nodeType === 7) return n.nodeName;
+    if (n.nodeType !== 1 && n.nodeType !== 2) return "";
+    return qualified && n.prefix ? n.prefix + ":" + n.localName : n.localName;
+  };
+  const byId = (c, v) => {
+    const doc = c.node.ownerDocument || c.node;
+    const ids = (isSet(v) ? v.map(_xpathNodeText).join(" ") : str(v)).split(/[ \t\r\n]+/);
+    return ordered(ids.map((id) => id && doc.getElementById(id)).filter(Boolean));
+  };
+  const inLanguage = (c, v) => {
+    const wanted = str(v).toLowerCase();
+    for (let n = c.node; n; n = parent(n)) {
+      const lang = n.nodeType === 1 ? n.getAttributeNS("http://www.w3.org/XML/1998/namespace", "lang") : null;
+      if (lang !== null) return (lang.toLowerCase() + "-").startsWith(wanted + "-");
+    }
+    return false;
+  };
+  const substring = (s, from, length) => {
+    const start = Math.round(num(from));
+    const end = length === undefined ? Infinity : start + Math.round(num(length));
+    return start < end ? str(s).slice(Math.max(start - 1, 0), Math.max(end - 1, 0)) : "";
+  };
+  const translate = (s, from, to) => {
+    const map = new Map();
+    for (let i = 0; i < from.length; i++) if (!map.has(from[i])) map.set(from[i], to[i] ?? "");
+    return s.split("").map((ch) => map.get(ch) ?? ch).join("");
+  };
+  // name: [fewest arguments, most, body]. `self` marks a function whose missing
+  // argument is the context node.
+  const self = (body) => [0, 1, (c, v) => body(v === undefined ? [c.node] : v)];
+  const firstNode = (body) => self((v) => isSet(v) && v.length ? body(v[0]) : "");
+  const FUNCTIONS = {
+    __proto__: null,
+    last: [0, 0, (c) => c.size],
+    position: [0, 0, (c) => c.pos],
+    count: [1, 1, (c, v) => v.length],
+    id: [1, 1, byId],
+    "local-name": firstNode((n) => nodeName(n, false)),
+    "namespace-uri": firstNode((n) => n.nodeType === 1 || n.nodeType === 2 ? n.namespaceURI ?? "" : ""),
+    name: firstNode((n) => nodeName(n, true)),
+    string: self(str),
+    concat: [2, Infinity, (c, ...v) => v.map(str).join("")],
+    "starts-with": [2, 2, (c, s, t) => str(s).startsWith(str(t))],
+    contains: [2, 2, (c, s, t) => str(s).includes(str(t))],
+    "substring-before": [2, 2, (c, s, t) => { s = str(s); return s.slice(0, Math.max(s.indexOf(str(t)), 0)); }],
+    "substring-after": [2, 2, (c, s, t) => {
+      s = str(s); t = str(t);
+      const at = s.indexOf(t);
+      return at < 0 ? "" : s.slice(at + t.length);
+    }],
+    substring: [2, 3, (c, s, from, length) => substring(s, from, length)],
+    "string-length": self((v) => str(v).length),
+    "normalize-space": self((v) => str(v).split(/[ \t\r\n]+/).filter(Boolean).join(" ")),
+    translate: [3, 3, (c, s, from, to) => translate(str(s), str(from), str(to))],
+    boolean: [1, 1, (c, v) => bool(v)],
+    not: [1, 1, (c, v) => !bool(v)],
+    true: [0, 0, () => true],
+    false: [0, 0, () => false],
+    lang: [1, 1, inLanguage],
+    number: self(num),
+    sum: [1, 1, (c, v) => isSet(v) ? v.reduce((total, n) => total + num(_xpathNodeText(n)), 0) : 0],
+    floor: [1, 1, (c, v) => Math.floor(num(v))],
+    ceiling: [1, 1, (c, v) => Math.ceil(num(v))],
+    round: [1, 1, (c, v) => Math.round(num(v))],
+  };
+
+  return (source, resolver) => {
+    const fail = (reason = "is not a valid XPath expression", name = "SyntaxError") => {
+      throw new DOMException(`Failed to execute 'evaluate' on 'Document': The string '${source}' ${reason}.`, name);
+    };
+    const tokens = [], end = source.search(/[^ \t\r\n][ \t\r\n]*$/) + 1;
+    for (TOKEN.lastIndex = 0; TOKEN.lastIndex < end;) {
+      const m = TOKEN.exec(source);
+      if (!m) fail();
+      if (m[1] !== undefined) tokens.push({ value: +m[1] });
+      else if (m[4] === undefined && m[5] === undefined) tokens.push({ value: m[2] ?? m[3] });
+      else tokens.push({ name: m[4], text: m[4] ?? m[5] });
+    }
+    let at = 0;
+    const peek = (text, offset = 0) => tokens[at + offset]?.text === text;
+    const take = (text) => peek(text) && ++at > 0;
+    const need = (text) => { if (!take(text)) fail(); };
+    // Building an Attr is slow and most expressions only read its value.
+    const valueOf = (e) => e.attr === undefined ? e : (c) => {
+      const value = c.node.nodeType === 1 ? plainAttribute(c.node, e.attr) : null;
+      return value === null ? [] : [{ nodeType: 2, textContent: value }];
+    };
+    const nodeSet = (e) => (c) => { const v = e(c); return isSet(v) ? v : fail(); };
+
+    const nameTest = (axis, name) => {
+      const colon = name.indexOf(":"), local = name.slice(colon + 1);
+      let ns = null;
+      if (colon > 0) {
+        const lookup = typeof resolver === "function" ? resolver : resolver?.lookupNamespaceURI;
+        ns = (lookup && lookup.call(resolver, name.slice(0, colon))) || fail("contains unresolvable namespaces", "NamespaceError");
       }
-    }
-    return true;
-  });
+      if (axis === "attribute") {
+        return { attr: ns ? null : local, matches: (n) => ns === null
+          || (n.namespaceURI === ns && (local === "*" || n.localName === local)) };
+      }
+      const lower = local.toLowerCase();
+      return {
+        css: ns === null && /^[A-Za-z_][\w-]*$/.test(local) ? local : "*",
+        matches: (n) => {
+          if (n.nodeType !== 1) return false;
+          const uri = n.namespaceURI;
+          // An unprefixed name finds HTML elements but not, say, SVG ones. That
+          // holds for XML documents too, as those are parsed as HTML here.
+          if (uri === XHTML && (ns === null || ns === XHTML)) return local === "*" || n.localName.toLowerCase() === lower;
+          return (local === "*" || n.localName === local) && uri === ns;
+        },
+      };
+    };
+    const nodeTest = (axis) => {
+      if (take("*")) return axis === "attribute" ? ANY_NODE : ANY_ELEMENT;
+      const name = tokens[at]?.name;
+      if (!name) fail();
+      at++;
+      if (!peek("(")) return nameTest(axis, name);
+      const types = NODE_TYPES[name] || fail();
+      need("(");
+      const target = name === "processing-instruction" && typeof tokens[at]?.value === "string" ? tokens[at++].value : null;
+      need(")");
+      return types.length ? { matches: (n) => types.includes(n.nodeType) && (target === null || n.nodeName === target) } : ANY_NODE;
+    };
+    const predicateList = () => {
+      const out = [];
+      while (take("[")) { out.push(valueOf(expression())); need("]"); }
+      return out;
+    };
+    const pushStep = (steps, deep) => {
+      let axis = "child", test = ANY_NODE, predicates = [];
+      if (take(".")) axis = "self";
+      else if (take("..")) axis = "parent";
+      else {
+        if (take("@")) axis = "attribute";
+        else if (peek("::", 1)) { axis = tokens[at].name; at += 2; }
+        if (!AXES[axis]) fail();
+        test = nodeTest(axis);
+        predicates = predicateList();
+      }
+      // `//x` is descendant-or-self::node()/child::x. Listing the descendants
+      // directly is the same set as long as positions count per parent.
+      const deepChild = deep && axis === "child";
+      if (deep && !deepChild) {
+        steps.push({ axis: "descendant-or-self", test: axis === "attribute" ? ANY_ELEMENT : ANY_NODE, predicates: [] });
+      }
+      steps.push({ axis: deepChild ? "descendant" : axis, test, predicates, deepChild });
+    };
+    const primary = () => {
+      const token = tokens[at++];
+      if (token.value !== undefined) return () => token.value;
+      if (token.text === "(") { const e = expression(); need(")"); return e; }
+      // evaluate() cannot bind variables; Chromium reads them as "".
+      if (token.text === "$") { if (!tokens[at++]?.name) fail(); return () => ""; }
+      const [fewest, most, body] = FUNCTIONS[token.name] || fail();
+      const args = [];
+      need("(");
+      if (!take(")")) {
+        do args.push(expression()); while (take(","));
+        need(")");
+      }
+      if (args.length < fewest || args.length > most) fail();
+      if (token.name === "count") args[0] = nodeSet(args[0]);
+      const read = /name|uri/.test(token.name) ? args : args.map(valueOf);
+      return (c) => body(c, ...read.map((arg) => arg(c)));
+    };
+    const path = () => {
+      const token = tokens[at] || fail(), steps = [];
+      let start = (c) => [c.node], relative = false;
+      if (token.value !== undefined || token.text === "(" || token.text === "$"
+          || (token.name && peek("(", 1) && !NODE_TYPES[token.name])) {
+        start = primary();
+        const predicates = predicateList();
+        if (predicates.length) {
+          const all = nodeSet(start);
+          start = (c) => select(all(c), predicates);
+        }
+      } else if (take("//")) {
+        start = root;
+        pushStep(steps, true);
+      } else if (take("/")) {
+        start = root;
+        const following = tokens[at];
+        if (following && (following.name || [".", "..", "@", "*"].includes(following.text))) pushStep(steps, false);
+      } else {
+        relative = true;
+        pushStep(steps, false);
+      }
+      while (peek("/") || peek("//")) pushStep(steps, tokens[at++].text === "//");
+      if (!steps.length) return start;
+      const from = nodeSet(start), [{ axis, test, predicates }] = steps;
+      const e = (c) => steps.reduce((nodes, step) => applyStep(step, nodes), from(c));
+      if (relative && steps.length === 1 && axis === "attribute" && test.attr && !predicates.length) e.attr = test.attr;
+      return e;
+    };
+    const union = () => {
+      const first = path();
+      if (!peek("|")) return first;
+      const sets = [nodeSet(first)];
+      while (take("|")) sets.push(nodeSet(path()));
+      return (c) => ordered(sets.flatMap((set) => set(c)));
+    };
+    const unary = () => {
+      let signs = 0;
+      while (take("-")) signs++;
+      const e = union();
+      return signs ? (c) => (signs % 2 ? -num(e(c)) : num(e(c))) : e;
+    };
+    const binary = (level) => {
+      if (level === OPERATORS.length) return unary();
+      let left = binary(level + 1);
+      for (;;) {
+        const operator = tokens[at]?.text;
+        if (!operator || !Object.hasOwn(OPERATORS[level], operator)) return left;
+        at++;
+        left = OPERATORS[level][operator](valueOf(left), valueOf(binary(level + 1)));
+      }
+    };
+    const expression = () => binary(0);
+
+    const compiled = expression();
+    if (at < tokens.length) fail();
+    return compiled;
+  };
+})();
+
+// The value of `expression`: an array of nodes, a number, a string or a boolean.
+function _xpathFindNodes(expression, contextNode, resolver) {
+  return _xpathCompile(String(expression), resolver)({ node: contextNode || document, pos: 1, size: 1 });
 }
 
-function _makeXPathResult(type, nodes) {
-  nodes = Array.from(nodes || []);
+function _makeXPathResult(type, value) {
+  const isNodes = Array.isArray(value);
   const requested = type || XPathResult.ANY_TYPE;
-  const resultType = requested === XPathResult.ANY_TYPE
-    ? XPathResult.UNORDERED_NODE_ITERATOR_TYPE
-    : requested;
+  if (!isNodes && requested > XPathResult.BOOLEAN_TYPE) {
+    throw new TypeError("Failed to execute 'evaluate' on 'Document': The result is not a node set, and therefore cannot be converted to the desired type.");
+  }
+  const natural = isNodes ? XPathResult.UNORDERED_NODE_ITERATOR_TYPE
+    : typeof value === "number" ? XPathResult.NUMBER_TYPE
+      : typeof value === "string" ? XPathResult.STRING_TYPE : XPathResult.BOOLEAN_TYPE;
+  const nodes = isNodes ? value : [];
+  const stringValue = isNodes ? _xpathString(value) : String(value);
   let iter = 0;
   return {
-    resultType,
+    resultType: requested === XPathResult.ANY_TYPE ? natural : requested,
     singleNodeValue: nodes[0] || null,
     snapshotLength: nodes.length,
     snapshotItem(i) { return nodes[i] || null; },
     iterateNext() { return nodes[iter++] || null; },
     invalidIteratorState: false,
-    numberValue: nodes.length,
-    stringValue: nodes[0]?.textContent || "",
-    booleanValue: nodes.length > 0,
+    numberValue: _xpathNumber(isNodes ? stringValue : value),
+    stringValue,
+    booleanValue: isNodes ? nodes.length > 0 : !!value,
   };
 }
 
@@ -7032,7 +7359,7 @@ class Document extends Node {
   getElementsByClassName(c) { return _getElementsByClassName(this, c); }
   getElementsByName(name) { return this.querySelectorAll('[name="' + String(name).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"]'); }
   evaluate(expression, contextNode, namespaceResolver, type, result) {
-    return _makeXPathResult(type, _xpathFindNodes(expression, contextNode || this));
+    return _makeXPathResult(type, _xpathFindNodes(expression, contextNode || this, namespaceResolver));
   }
   createElement(t) {
     const localName = String(t).toLowerCase();
