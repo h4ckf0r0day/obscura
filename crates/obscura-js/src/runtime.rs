@@ -1817,6 +1817,23 @@ impl ObscuraJsRuntime {
         );
     }
 
+    pub fn set_timezone_override(&mut self, timezone: Option<&str>) -> Result<(), String> {
+        let arg = timezone.map(js_string_literal).unwrap_or_else(|| "null".to_string());
+        self.execute_runtime_script(
+            "<set-timezone-override>",
+            format!("globalThis.__obscuraSetTimezoneOverride({arg});"),
+        )
+        .map(|_| ())
+        .map_err(|err| {
+            let msg = err.to_string();
+            if msg.contains("RangeError") || msg.contains("time zone") {
+                format!("Invalid timezone: {}", timezone.unwrap_or_default())
+            } else {
+                msg
+            }
+        })
+    }
+
     pub fn set_platform(&mut self, platform: &str, ua_platform: &str, ua_platform_version: &str) {
         let _ = self.execute_runtime_script(
             "<set-platform>",
