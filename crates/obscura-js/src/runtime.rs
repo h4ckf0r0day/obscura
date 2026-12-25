@@ -1736,6 +1736,15 @@ impl ObscuraJsRuntime {
         self.state.borrow().network_response_bodies.get(request_id)?.raw_bytes()
     }
 
+    pub fn get_network_request_body(&self, request_id: &str) -> Option<Vec<u8>> {
+        self.state.borrow().network_request_bodies.get(request_id).map(<[u8]>::to_vec)
+    }
+
+    /// Move retained request bodies out before the runtime is suspended.
+    pub fn take_network_request_bodies(&self) -> crate::ops::RequestBodyStore {
+        std::mem::take(&mut self.state.borrow_mut().network_request_bodies)
+    }
+
     /// Move retained bodies in completion order before the runtime is suspended.
     pub fn take_network_response_bodies(&self) -> Vec<(String, StoredNetworkResponseBody)> {
         self.take_cached_network_response_bodies().into_iter()
@@ -1759,8 +1768,10 @@ impl ObscuraJsRuntime {
         body.into_bytes()
     }
 
+    /// Drop the retained response bodies and the request bodies kept with them.
     pub fn clear_network_response_bodies(&self) {
         let mut state = self.state.borrow_mut();
+        state.network_request_bodies.clear();
         state.network_response_bodies.clear();
         state.network_response_body_order.clear();
     }

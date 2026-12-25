@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde_json::{json, Value};
 
 use obscura_net::CookieJar;
@@ -140,6 +141,27 @@ pub async fn handle(
                     "base64Encoded": body.base64_encoded,
                 })),
                 None => Err(format!("No response body found for requestId {}", request_id)),
+            }
+        }
+        "getRequestPostData" => {
+            let request_id = params
+                .get("requestId")
+                .and_then(|v| v.as_str())
+                .ok_or("Network.getRequestPostData requires requestId")?;
+
+            let body = if let Some(page) = ctx.get_session_page(session_id) {
+                page.get_request_body(request_id)
+            } else {
+                ctx.pages.iter().find_map(|page| page.get_request_body(request_id))
+            };
+
+            match body.map(String::from_utf8) {
+                Some(Ok(text)) => Ok(json!({ "postData": text, "base64Encoded": false })),
+                Some(Err(binary)) => Ok(json!({
+                    "postData": BASE64.encode(binary.as_bytes()),
+                    "base64Encoded": true,
+                })),
+                None => Err(format!("No post data available for requestId {}", request_id)),
             }
         }
         _ => Err(format!("Unknown Network method: {}", method)),
