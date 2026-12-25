@@ -266,6 +266,12 @@ enum Command {
         #[arg(long)]
         user_agent: Option<String>,
     },
+    /// Write a V8 startup snapshot for the current build.
+    #[command(hide = true)]
+    Snapshot {
+        #[arg(long, short = 'o', value_name = "FILE")]
+        output: std::path::PathBuf,
+    },
     /// Manage named identities: a proxy, browser profile, timezone,
     /// geolocation, User-Agent, and cookie storage used together via
     /// `--identity <NAME>`.
@@ -686,7 +692,11 @@ async fn run_cli() -> anyhow::Result<()> {
         tracing::info!("Identity: {}", name);
     }
 
-    let v8_flags = effective_v8_flags(args.v8_flags.as_deref());
+    let snapshot_command = matches!(args.command.as_ref(), Some(Command::Snapshot { .. }));
+    let mut v8_flags = effective_v8_flags(args.v8_flags.as_deref());
+    if snapshot_command {
+        v8_flags.push_str(" --allow-natives-syntax");
+    }
     tracing::debug!("V8 flags: {}", v8_flags);
     obscura_js::set_v8_flags(&v8_flags);
 
@@ -963,6 +973,15 @@ async fn run_cli() -> anyhow::Result<()> {
             } else {
                 obscura_mcp::run_with_platform(mcp_proxy, user_agent, stealth, stealth_platform, slim).await?;
             }
+        }
+        Some(Command::Snapshot { output }) => {
+            let snapshot = std::thread::Builder::new()
+                .name("obscura-snapshot".to_string())
+                .spawn(obscura_js::create_bootstrap_snapshot)
+                .map_err(|error| anyhow::anyhow!("failed to start snapshot thread: {error}"))?
+                .join()
+                .map_err(|_| anyhow::anyhow!("snapshot thread panicked"))??;
+            std::fs::write(&output, snapshot)?;
         }
         Some(Command::Identity { .. }) => unreachable!("handled before setup"),
         None => {

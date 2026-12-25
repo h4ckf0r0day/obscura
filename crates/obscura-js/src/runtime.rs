@@ -54,7 +54,93 @@ impl obscura_render::CanvasSurfaceSource for RuntimeCanvasSurfaceSource<'_> {
     }
 }
 
+#[cfg(obscura_runtime_bootstrap)]
+static SNAPSHOT: &[u8] = &[];
+#[cfg(not(obscura_runtime_bootstrap))]
 static SNAPSHOT: &[u8] = include_bytes!(env!("OBSCURA_SNAPSHOT_PATH"));
+
+// Android cross-builds without a V8 snapshot execute the bootstrap source when
+// each isolate is created. Keep this composition in sync with build.rs.
+fn runtime_bootstrap_source() -> String {
+    #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+    let native_webgl = include_str!("../js/webgl.js");
+    #[cfg(not(all(feature = "native-webgl", target_os = "linux")))]
+    let native_webgl = "";
+    let native_webgl = native_webgl.replace("/* NATIVE_FUNCTION_INTRINSIC */", "");
+    include_str!("../js/bootstrap.js")
+        .replace("/* INDEXED_DB */", include_str!("../js/indexed_db.js"))
+        .replace("/* NATIVE_WEBGL */", &native_webgl)
+}
+
+// Keep this compiler prelude in sync with build.rs. The snapshot command uses
+// it to produce a snapshot with the same feedback-vector warmup as the build
+// script.
+const SNAPSHOT_COMPILER_PRELUDE: &str = r#""use strict";
+Object.defineProperty(globalThis, '__obscura_snapshot_compile', {
+  configurable: true,
+  value(helpers) {
+    const functions = new Set(helpers);
+    const targets = [
+      [Node, ['nodeType', 'textContent', 'parentNode', 'isConnected', 'getRootNode', 'appendChild', 'insertBefore']],
+      [Element, ['tagName', 'innerHTML', 'getAttribute', 'setAttribute', 'querySelector', 'querySelectorAll', 'id']],
+      [Document, ['documentElement', 'getElementById', 'querySelector', 'querySelectorAll', 'createElement', 'createTextNode']],
+      [HTMLImageElement, ['src']],
+      [Response, ['text', 'json']],
+      [Headers, ['get', 'set']],
+      [URL, ['href', 'toString']],
+    ];
+    for (const [constructor, names] of targets) {
+      functions.add(constructor);
+      for (const name of names) {
+        const descriptor = Object.getOwnPropertyDescriptor(constructor.prototype, name);
+        if (!descriptor) throw Error('Missing snapshot member: ' + constructor.name + '.' + name);
+        for (const fn of [descriptor.value, descriptor.get, descriptor.set]) {
+          if (typeof fn === 'function') functions.add(fn);
+        }
+      }
+    }
+    for (const fn of functions) %EnsureFeedbackVectorForFunction(fn);
+  },
+});
+"#;
+
+/// Build the startup snapshot from the current bootstrap source. Used by
+/// `obscura snapshot` to generate an Android snapshot on a device.
+pub fn create_bootstrap_snapshot() -> anyhow::Result<Vec<u8>> {
+    let source = format!("{SNAPSHOT_COMPILER_PRELUDE}{}", runtime_bootstrap_source());
+    assert!(
+        source.is_ascii(),
+        "bootstrap source must be ASCII; use Unicode escapes in literals"
+    );
+    let output = deno_core::snapshot::create_snapshot(
+        deno_core::snapshot::CreateSnapshotOptions {
+            cargo_manifest_dir: env!("CARGO_MANIFEST_DIR"),
+            startup_snapshot: None,
+            skip_op_registration: true,
+            extensions: vec![deno_core::Extension {
+                name: "obscura_bootstrap",
+                js_files: vec![deno_core::ExtensionFileSource::new_computed(
+                    "<obscura:bootstrap>",
+                    source.into(),
+                )]
+                .into(),
+                ..Default::default()
+            }],
+            extension_transpiler: None,
+            with_runtime_cb: Some(Box::new(|runtime| {
+                runtime
+                    .execute_script(
+                        "<obscura:snapshot-check>",
+                        "if ('__obscura_snapshot_compile' in globalThis) throw Error('Snapshot compiler hook was retained');",
+                    )
+                    .expect("snapshot compiler hook must not reach page realms");
+            })),
+        },
+        None,
+    )
+    .map_err(|error| anyhow::anyhow!("failed to create V8 snapshot: {error}"))?;
+    Ok(output.output.into_vec())
+}
 
 /// Serialize first initialization (#430), then allow a bounded number of
 /// snapshot restorations at a time. Unbounded construction increases CPU and
@@ -831,7 +917,9 @@ impl ObscuraJsRuntime {
             }
 
             let mut runtime = JsRuntime::new(RuntimeOptions {
-                extensions: if cfg!(obscura_external_bootstrap) {
+                extensions: if cfg!(obscura_runtime_bootstrap) {
+                    vec![build_extension()]
+                } else if cfg!(obscura_external_bootstrap) {
                     vec![deno_core::Extension {
                         name: "obscura_bootstrap",
                         ..Default::default()
@@ -840,7 +928,11 @@ impl ObscuraJsRuntime {
                     vec![build_extension()]
                 },
                 module_loader: Some(module_loader),
-                startup_snapshot: Some(SNAPSHOT),
+                startup_snapshot: if cfg!(obscura_runtime_bootstrap) {
+                    None
+                } else {
+                    Some(SNAPSHOT)
+                },
                 ..Default::default()
             });
 
@@ -851,6 +943,12 @@ impl ObscuraJsRuntime {
                 // Empty until a frame realm exists, which is what keeps the
                 // lookup free for pages that have no frames.
                 op_state.put(Rc::new(RefCell::new(crate::ops::RealmStates::default())));
+            }
+
+            if cfg!(obscura_runtime_bootstrap) {
+                runtime
+                    .execute_script("<obscura:bootstrap>", runtime_bootstrap_source())
+                    .expect("bootstrap should not fail");
             }
 
             let isolate_handle = runtime.v8_isolate().thread_safe_handle();

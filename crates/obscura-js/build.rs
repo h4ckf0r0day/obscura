@@ -3,6 +3,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(obscura_external_bootstrap)");
+    println!("cargo:rustc-check-cfg=cfg(obscura_runtime_bootstrap)");
     println!("cargo:rerun-if-changed=js/bootstrap.js");
     println!("cargo:rerun-if-changed=js/indexed_db.js");
     println!("cargo:rerun-if-changed=build.rs");
@@ -14,6 +15,29 @@ fn main() {
     let target = std::env::var("TARGET").unwrap_or_default();
     let host = std::env::var("HOST").unwrap_or_default();
     let is_cross = target != host;
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+
+    // A V8 startup snapshot is architecture-specific. A native Android build
+    // runs the target V8 in the build script, but a cross-build cannot. Use a
+    // snapshot produced by a native Android build with the same source and V8.
+    if target_os == "android" {
+        if let Ok(source) = std::env::var("OBSCURA_ANDROID_SNAPSHOT") {
+            let source = PathBuf::from(source);
+            let metadata = std::fs::metadata(&source).unwrap_or_else(|error| {
+                panic!("OBSCURA_ANDROID_SNAPSHOT {}: {error}", source.display())
+            });
+            assert!(
+                metadata.is_file() && metadata.len() > 8,
+                "OBSCURA_ANDROID_SNAPSHOT must point to a deno_core snapshot file"
+            );
+            std::fs::copy(&source, &snapshot_path).expect("Failed to copy Android snapshot");
+            println!("cargo:rerun-if-env-changed=OBSCURA_ANDROID_SNAPSHOT");
+            println!("cargo:rerun-if-changed={}", source.display());
+            println!("cargo:rustc-cfg=obscura_external_bootstrap");
+            println!("cargo:rustc-env=OBSCURA_SNAPSHOT_PATH={}", snapshot_path.display());
+            return;
+        }
+    }
 
     let native_webgl = if std::env::var_os("CARGO_FEATURE_NATIVE_WEBGL").is_some()
         && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
@@ -28,6 +52,15 @@ fn main() {
         .replace("/* INDEXED_DB */", include_str!("js/indexed_db.js"))
         .replace("/* NATIVE_WEBGL */", &native_webgl);
     let bootstrap_js = bootstrap_source.as_str();
+
+    if target_os == "android" && is_cross {
+        // Cross-compiling to Android without a prebuilt snapshot cannot run the
+        // target V8 in the build script. Embed the bootstrap source and execute
+        // it when each isolate is created instead.
+        eprintln!("[obscura-js build.rs] Android cross-build without snapshot; using runtime bootstrap");
+        println!("cargo:rustc-cfg=obscura_runtime_bootstrap");
+        return;
+    }
 
     if is_cross {
         // Cross-compilation: the host V8 (linked into this build script) produces
@@ -65,6 +98,14 @@ fn main() {
                 p
             }
             None => {
+                if target_os == "android" {
+                    panic!(
+                        "Cross-compiling obscura-js for {target} needs an Android V8 snapshot. \
+                         Build natively in Termux, or set OBSCURA_ANDROID_SNAPSHOT to the \
+                         OBSCURA_SNAPSHOT.bin produced by a native Android build with the same \
+                         source and V8 version."
+                    );
+                }
                 // Fallback: use host V8 (will produce wrong-arch snapshot).
                 eprintln!("[obscura-js build.rs] WARNING: cross-mksnapshot not found, falling back to host V8 snapshot");
                 eprintln!("[obscura-js build.rs] The snapshot may crash on the target device!");

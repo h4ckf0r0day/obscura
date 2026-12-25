@@ -22,6 +22,7 @@ the wreq/BoringSSL transport and browser-identity protections.
 ## Guides
 
 - [Build from source](Build-from-source.md)
+- [Android and Termux](Android-Termux.md)
 - [WebGL 1 preview (Linux x86-64)](WebGL-preview.md)
 - [Configure stealth and proxies](Configure-stealth-and-proxies.md)
 - [Markdown extraction](Markdown-extraction.md)

@@ -34,6 +34,10 @@ CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo build --release -p obscura-cli --bi
   installed. The rendering build uses rustls and needs neither CMake nor OpenSSL.
 - If the vendored OpenSSL build hits an AVX-512 assembler error on your host,
   build with `OPENSSL_NO_VENDOR=1`.
+- **Android:** native Termux and NDK cross-build scripts live in `android/`.
+  CI runs the Android job in `ci.yml` and `release.yml` with `render,stealth`.
+  See [docs/Android-Termux.md](docs/Android-Termux.md). Cross-builds without
+  `OBSCURA_ANDROID_SNAPSHOT` use runtime bootstrap.
 
 ## Test
 
