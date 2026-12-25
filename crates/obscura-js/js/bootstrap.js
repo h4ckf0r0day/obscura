@@ -1260,14 +1260,34 @@ function _scheduleRenderingOpportunity() {
   _scheduleAfter(_RAF_FRAME_DELAY_MS, _runRenderingOpportunity);
 }
 
+// V8 termination (watchdog or Runtime.terminateExecution) skips `finally`.
+// Clear the running flags from a new task so later opportunities can start.
+// The interrupted callback is not retried. Callbacks behind it in the batch
+// stay ahead of those requested for the next frame.
+function _recoverRenderingOpportunity() {
+  _renderOpportunityRunning = false;
+  if (_rafCurrentBatch) {
+    for (const [id, callback] of _rafPending) _rafCurrentBatch.set(id, callback);
+    _rafPending = _rafCurrentBatch;
+    _rafCurrentBatch = null;
+  }
+  _rafRunningFrame = false;
+  _resizeRenderCheckpointRunning = false;
+  _resizeRenderCheckpointRerun = false;
+  _scheduleAnimationFrame();
+  _scheduleRenderingOpportunity();
+}
+
 function _runRenderingOpportunity() {
   _renderOpportunityScheduled = false;
   _renderOpportunityRunning = true;
+  const recovery = _scheduleAfter(0, _recoverRenderingOpportunity);
   try {
     if (_rafFrameScheduled) _runAnimationFrameBatch();
     if (_resizeRenderCheckpointPending) _runResizeRenderCheckpoint();
     if (_intersectionRenderCheckpointPending) _runIntersectionRenderCheckpoint();
   } finally {
+    _cancelScheduled(recovery);
     _renderOpportunityRunning = false;
     _scheduleRenderingOpportunity();
   }
