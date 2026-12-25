@@ -2234,6 +2234,10 @@ fn text_alignment_does_not_shrink_flex_items() {
     );
 }
 
+// Baseline line-box geometry depends on the shaped-text strut, which only
+// exists in paint builds; the layout-only stub keeps the old top-aligned
+// approximation (see the stub `TextEngine` in lib.rs).
+#[cfg(feature = "paint")]
 #[test]
 fn text_alignment_does_not_shrink_block_children_or_wrap_inline_block_rows() {
     let tree = parse_html(
@@ -2254,8 +2258,29 @@ fn text_alignment_does_not_shrink_block_children_or_wrap_inline_block_rows() {
         (row.width - 900.0).abs() < 0.01,
         "text-align must not shrink-wrap an auto-width block child: {row:?}"
     );
+    // CSS 2.2 section 10.8.1: an inline-block's baseline is the baseline of
+    // its last in-flow line box when it has one, and its bottom margin edge
+    // when it has none. The three empty anchors therefore put their bottom
+    // margin edges (40px down) on the line baseline, while the text-bearing
+    // one puts its first line's baseline there. The empty anchors start at
+    // the line top (y 0) and the text-bearing one sits lower by the
+    // difference: 40 - 14.547 (the default 16px face's strut ascent) =
+    // 25.453, pixel-rounded to 25. All four still share one line: their
+    // boxes run left to right inside the row without wrapping.
     assert!(
-        items.windows(2).all(|pair| (pair[0].y - pair[1].y).abs() < 0.01),
+        (items[0].y - 25.0).abs() < 0.01,
+        "the text-bearing inline-block aligns its line baseline: {items:?}"
+    );
+    assert!(
+        items[1..4]
+            .windows(2)
+            .all(|pair| (pair[0].y - pair[1].y).abs() < 0.01)
+            && (items[1].y - 0.0).abs() < 0.01,
+        "identical empty inline-blocks bottom-align identically: {items:?}"
+    );
+    assert!(
+        items.windows(2).all(|pair| pair[0].x < pair[1].x)
+            && items[3].x + items[3].width <= row.x + row.width + 0.01,
         "inline-block items should share one line when the block has room: {items:?}"
     );
     assert!(
@@ -2509,6 +2534,10 @@ fn grid_item_intrinsic_height_keeps_negative_collapsed_margin() {
     );
 }
 
+// Baseline line-box geometry depends on the shaped-text strut, which only
+// exists in paint builds; the layout-only stub keeps the old top-aligned
+// approximation (see the stub `TextEngine` in lib.rs).
+#[cfg(feature = "paint")]
 #[test]
 fn inline_block_flex_items_keep_block_inner_flow() {
     let tree = parse_html(include_str!("../../../render-repros/inline-block-flex-items.html"));
@@ -2539,14 +2568,22 @@ fn inline_block_flex_items_keep_block_inner_flow() {
             && (three.y - 40.0).abs() < 0.01,
         "links: {links:?}, items: {one:?} {two:?} {three:?}"
     );
+    // The chips are baseline-aligned atomic inlines, so their line keeps the
+    // 16px strut's descent below their bottom edges (23.5px, reported as
+    // 23). The cell's middle alignment has nothing to absorb, so the chips
+    // start at the table's top edge (the header's 120px plus the 20px margin),
+    // as in Chromium.
     assert!(
         (chips.x - 0.0).abs() < 0.01
             && (chips.y - 140.0).abs() < 0.01
             && (chips.width - 90.0).abs() < 0.01
-            && (chips.height - 20.0).abs() < 0.01
+            && (chips.height - 23.0).abs() < 0.01
             && (alpha.x - 0.0).abs() < 0.01
+            && (alpha.y - chips.y).abs() < 0.01
             && (beta.x - 30.0).abs() < 0.01
-            && (gamma.x - 60.0).abs() < 0.01,
+            && (beta.y - chips.y).abs() < 0.01
+            && (gamma.x - 60.0).abs() < 0.01
+            && (gamma.y - chips.y).abs() < 0.01,
         "chips: {chips:?}, items: {alpha:?} {beta:?} {gamma:?}"
     );
 }

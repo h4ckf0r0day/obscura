@@ -2330,16 +2330,30 @@ impl PreparedRender {
         let style = self.layout.styles.get(&id)?;
         let rect = self.layout.rects.get(&id);
         let mut out = non_geometric_computed_style(style);
-        out.insert(
-            "vertical-align",
-            match style.vertical_align {
-                Some(crate::VerticalAlign::Top) => "top",
-                Some(crate::VerticalAlign::Middle) => "middle",
-                Some(crate::VerticalAlign::Bottom) => "bottom",
-                None => "baseline",
+        let vertical_align = match style.vertical_align {
+            Some(crate::VerticalAlign::Baseline) | None => "baseline".to_string(),
+            Some(crate::VerticalAlign::Sub) => "sub".to_string(),
+            Some(crate::VerticalAlign::Super) => "super".to_string(),
+            Some(crate::VerticalAlign::TextTop) => "text-top".to_string(),
+            Some(crate::VerticalAlign::TextBottom) => "text-bottom".to_string(),
+            Some(crate::VerticalAlign::Middle) => "middle".to_string(),
+            Some(crate::VerticalAlign::Top) => "top".to_string(),
+            Some(crate::VerticalAlign::Bottom) => "bottom".to_string(),
+            Some(crate::VerticalAlign::Length(crate::Dimension::Px(value))) => {
+                format!("{value}px")
             }
-            .to_string(),
-        );
+            Some(crate::VerticalAlign::Length(crate::Dimension::Percent(value))) => {
+                format!("{}%", value * 100.0)
+            }
+            Some(crate::VerticalAlign::Length(crate::Dimension::Em(value))) => {
+                format!("{value}em")
+            }
+            Some(crate::VerticalAlign::Length(crate::Dimension::Ex(value))) => {
+                format!("{value}ex")
+            }
+            Some(crate::VerticalAlign::Length(_)) => "baseline".to_string(),
+        };
+        out.insert("vertical-align", vertical_align);
         out.insert(
             "text-transform",
             match style.text_transform {

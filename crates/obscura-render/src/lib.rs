@@ -277,6 +277,87 @@ pub mod inline {
         pub(crate) fn measure_word(&mut self, _idx: usize) -> (f32, f32) {
             (0.0, 0.0)
         }
+
+        /// Stub of the paint build's strut (see the real module for the CSS
+        /// 2.2 section 10.8.1 contract). No face is loaded here, so the strut
+        /// splits the used line-height around the fixed 4:1 font box below;
+        /// `try_build` never produces items, so this only keeps the
+        /// word-split fallback's baseline participation deterministic.
+        pub(crate) fn line_strut(&self, style: &crate::LayoutStyle) -> LineStrut {
+            let font_size = style.font_size.unwrap_or(16.0).max(0.0);
+            let line_height = self.selected_line_height(style).max(0.0);
+            let half_leading =
+                (line_height - font_size * (STUB_ASCENT_EM + STUB_DESCENT_EM)) / 2.0;
+            let ascent = (half_leading + font_size * STUB_ASCENT_EM).max(0.0);
+            LineStrut {
+                ascent,
+                descent: (line_height - ascent).max(0.0),
+            }
+        }
+
+        /// Never reached (`push_generated_text` yields no items); provided so
+        /// the shared leaf builder in `dom` compiles against this stub.
+        pub(crate) fn word_baseline_offset(
+            &self,
+            _idx: usize,
+            style: &crate::LayoutStyle,
+        ) -> f32 {
+            self.line_strut(style).ascent
+        }
+    }
+
+    /// Stub of the paint build's strut type; see [`TextEngine::line_strut`].
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct LineStrut {
+        /// Distance from the line-box top to the baseline.
+        pub ascent: f32,
+        /// Distance from the baseline to the line-box bottom.
+        pub descent: f32,
+    }
+
+    const STUB_ASCENT_EM: f32 = 0.8;
+    const STUB_DESCENT_EM: f32 = 0.2;
+    /// The bundled faces' x-height fraction of the em; keeps `ex` lengths
+    /// and `middle` on the same fraction the paint build uses.
+    const STUB_X_HEIGHT_EM: f32 = 0.528_320_3;
+    const SUB_OFFSET_EM: f32 = 0.25;
+    const SUPER_OFFSET_EM: f32 = 0.375;
+
+    /// Stub of the paint build's `vertical_align_shift`: same CSS semantics,
+    /// with the fixed-ratio font box standing in for face metrics.
+    pub(crate) fn vertical_align_shift(
+        align: crate::VerticalAlign,
+        parent: &crate::LayoutStyle,
+        own: &crate::LayoutStyle,
+        box_height: f32,
+    ) -> Option<f32> {
+        let parent_font_size = parent.font_size.unwrap_or(16.0);
+        match align {
+            crate::VerticalAlign::Baseline
+            | crate::VerticalAlign::Top
+            | crate::VerticalAlign::Bottom => None,
+            crate::VerticalAlign::Sub => Some(-SUB_OFFSET_EM * parent_font_size),
+            crate::VerticalAlign::Super => Some(SUPER_OFFSET_EM * parent_font_size),
+            crate::VerticalAlign::Middle => {
+                Some((parent_font_size * STUB_X_HEIGHT_EM - box_height) / 2.0)
+            }
+            crate::VerticalAlign::TextTop => {
+                Some(parent_font_size * STUB_ASCENT_EM - box_height)
+            }
+            crate::VerticalAlign::TextBottom => Some(-parent_font_size * STUB_DESCENT_EM),
+            crate::VerticalAlign::Length(dimension) => {
+                let font_size = own.font_size.unwrap_or(16.0);
+                match dimension {
+                    crate::Dimension::Px(px) => Some(px),
+                    crate::Dimension::Percent(percent) => Some(percent * used_line_height(own)),
+                    crate::Dimension::Em(value) => Some(value * font_size),
+                    crate::Dimension::Ex(value) => {
+                        Some(value * font_size * STUB_X_HEIGHT_EM)
+                    }
+                    _ => None,
+                }
+            }
+        }
     }
 
     pub(crate) fn used_line_height(style: &crate::LayoutStyle) -> f32 {
@@ -1494,10 +1575,13 @@ pub struct LayoutStyle {
     pub(crate) animation_effect_impact: AnimationEffectImpact,
     /// Local time used for this element's sampled animation instance.
     pub animation_local_time_ms: f32,
-    /// `vertical-align` for a table cell's content. Cells effectively default
-    /// to `middle` in browsers (the HTML UA sheet sets it on row groups and
-    /// cells inherit it); obscura applies it as main-axis alignment of the
-    /// cell's flex-column stand-in. `None` on non-cell elements.
+    /// `vertical-align`. Inline-level boxes resolve the full inline model
+    /// (baseline, sub/super, text-top/text-bottom, middle, top/bottom, and
+    /// lengths/percentages) against their line box. Table cells keep the
+    /// `Top`/`Middle`/`Bottom` keyword trio: cells effectively default to
+    /// `middle` in browsers (the HTML UA sheet sets it on row groups and cells
+    /// inherit it) and obscura applies it as main-axis alignment of the cell's
+    /// flex-column stand-in. `None` is the initial value (`baseline`).
     pub vertical_align: Option<VerticalAlign>,
     /// `z-index` on a positioned element. `None` is `auto` (tree order). A
     /// non-zero value lifts the element's whole subtree into a separate paint
@@ -1912,15 +1996,45 @@ impl Default for ObjectPosition {
     }
 }
 
-/// `vertical-align` positions for table-cell content. `baseline` (and the
-/// text-level values like sub/super, which do not apply to cells) map to
-/// `Top` as an approximation: real per-row baseline alignment needs shared
-/// ascent metrics across the row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `vertical-align`. Table cells keep using the `Top`/`Middle`/`Bottom`
+/// keyword trio for content alignment inside the cell, while inline-level
+/// boxes resolve the full CSS 2.2 section 10.8.1 model in the flex-row
+/// inline-formatting-context stand-in: `Baseline` (the initial value) and
+/// `Top`/`Bottom` become taffy cross-axis alignment, and the remaining
+/// values become a baseline-relative shift computed by
+/// [`crate::inline::vertical_align_shift`].
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum VerticalAlign {
-    Top,
+    Baseline,
+    Sub,
+    Super,
+    TextTop,
+    TextBottom,
     Middle,
+    Top,
     Bottom,
+    /// A `<length-percentage>`. Percentages resolve against the element's own
+    /// used `line-height`; font-relative units resolve against its font-size.
+    Length(Dimension),
+}
+
+impl VerticalAlign {
+    /// Whether the value places the box through a baseline-relative shift
+    /// rather than one of the three alignments the flex row can express
+    /// directly. Such a box must not fold into a shaped buffer or flatten
+    /// into the surrounding run: the shift is applied to its own line
+    /// participation.
+    pub(crate) fn requires_shift(self) -> bool {
+        matches!(
+            self,
+            VerticalAlign::Sub
+                | VerticalAlign::Super
+                | VerticalAlign::TextTop
+                | VerticalAlign::TextBottom
+                | VerticalAlign::Middle
+                | VerticalAlign::Length(_)
+        )
+    }
 }
 
 /// `clear`: which floated side(s) an element moves below. Ends the float

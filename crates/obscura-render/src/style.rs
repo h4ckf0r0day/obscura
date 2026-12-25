@@ -1733,11 +1733,11 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         }
         "vertical-align" => {
             style.vertical_align = match value.trim().to_ascii_lowercase().as_str() {
-                "top" | "baseline" | "text-top" => Some(crate::VerticalAlign::Top),
-                "middle" => Some(crate::VerticalAlign::Middle),
-                "bottom" | "text-bottom" => Some(crate::VerticalAlign::Bottom),
-                // sub/super/lengths are text-level; leave the cell default.
-                _ => style.vertical_align,
+                // CSS-wide keywords reset to the initial `baseline`; the
+                // property is not inherited, so `inherit` matches the
+                // engine's other non-inherited declarations here.
+                "initial" | "inherit" | "unset" | "revert" | "revert-layer" => None,
+                _ => parse_vertical_align_value(value).or(style.vertical_align),
             };
         }
         "list-style-type" => {
@@ -3116,10 +3116,19 @@ fn supports_conservative_known_value(name: &str, value: &str) -> bool {
             lower.as_str(),
             "none" | "left" | "right" | "both" | "inline-start" | "inline-end"
         ),
-        "vertical-align" => matches!(
-            lower.as_str(),
-            "top" | "baseline" | "text-top" | "middle" | "bottom" | "text-bottom"
-        ),
+        "vertical-align" => {
+            matches!(
+                lower.as_str(),
+                "baseline"
+                    | "sub"
+                    | "super"
+                    | "text-top"
+                    | "middle"
+                    | "top"
+                    | "bottom"
+                    | "text-bottom"
+            ) || parse_vertical_align_value(value).is_some()
+        }
         "border-collapse" => matches!(lower.as_str(), "collapse" | "separate"),
         "border-spacing" => dimensions(value, false, 2),
         "column-count" | "-webkit-column-count" => {
@@ -7243,6 +7252,56 @@ fn parse_word_spacing_length(value: &str) -> Option<crate::Dimension> {
         crate::Dimension::Px(pixels) if pixels.is_finite() => Some(length),
         _ => None,
     }
+}
+
+/// Parse one `vertical-align` value: the CSS 2.2 section 10.8.1 keywords, or
+/// a single `<length-percentage>` (percentages resolve against the element's
+/// own used `line-height` at layout time, font-relative units against its
+/// font-size). Returns `None` for anything else so an invalid declaration
+/// keeps the earlier cascade winner.
+fn parse_vertical_align_value(value: &str) -> Option<crate::VerticalAlign> {
+    use crate::VerticalAlign;
+    let lower = value.trim().to_ascii_lowercase();
+    Some(match lower.as_str() {
+        "baseline" => VerticalAlign::Baseline,
+        "sub" => VerticalAlign::Sub,
+        "super" => VerticalAlign::Super,
+        "text-top" => VerticalAlign::TextTop,
+        "text-bottom" => VerticalAlign::TextBottom,
+        "middle" => VerticalAlign::Middle,
+        "top" => VerticalAlign::Top,
+        "bottom" => VerticalAlign::Bottom,
+        _ => {
+            let mut input = cssparser::ParserInput::new(value.trim());
+            let mut parser = cssparser::Parser::new(&mut input);
+            let dimension = match parser.next().ok()? {
+                cssparser::Token::Number { value, .. } if *value == 0.0 => {
+                    crate::Dimension::Px(0.0)
+                }
+                cssparser::Token::Percentage { unit_value, .. } if unit_value.is_finite() => {
+                    crate::Dimension::Percent(*unit_value)
+                }
+                cssparser::Token::Dimension { value, unit, .. } if value.is_finite() => {
+                    dimension_value(&format!("{value}{unit}"))
+                }
+                _ => return None,
+            };
+            if !parser.is_exhausted() {
+                return None;
+            }
+            // Viewport- and root-relative units have no stable meaning for an
+            // inline box's baseline shift in this engine (the viewport and
+            // root font are not part of the line box), so accept only px,
+            // percentages, and element font-relative lengths.
+            match dimension {
+                crate::Dimension::Px(_)
+                | crate::Dimension::Percent(_)
+                | crate::Dimension::Em(_)
+                | crate::Dimension::Ex(_) => VerticalAlign::Length(dimension),
+                _ => return None,
+            }
+        }
+    })
 }
 
 fn apply_letter_spacing(style: &mut LayoutStyle, value: &str) {
