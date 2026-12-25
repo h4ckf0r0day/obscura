@@ -4,6 +4,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(obscura_external_bootstrap)");
     println!("cargo:rerun-if-changed=js/bootstrap.js");
+    println!("cargo:rerun-if-changed=js/dom_matrix.js");
     println!("cargo:rerun-if-changed=js/indexed_db.js");
     println!("cargo:rerun-if-changed=build.rs");
 
@@ -25,6 +26,7 @@ fn main() {
     };
     let native_webgl = native_webgl.replace("/* NATIVE_FUNCTION_INTRINSIC */", "");
     let bootstrap_source = include_str!("js/bootstrap.js")
+        .replace("/* DOM_MATRIX */", include_str!("js/dom_matrix.js"))
         .replace("/* INDEXED_DB */", include_str!("js/indexed_db.js"))
         .replace("/* NATIVE_WEBGL */", &native_webgl);
     let bootstrap_js = bootstrap_source.as_str();

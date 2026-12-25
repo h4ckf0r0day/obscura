@@ -1,4 +1,5 @@
 pub mod cdp_watchdog;
+mod dom_matrix_css;
 pub mod frame;
 mod import_map;
 pub mod indexed_db;
