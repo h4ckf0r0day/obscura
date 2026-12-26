@@ -22,14 +22,19 @@ struct FrontendNodeIds {
 }
 
 impl FrontendNodeIds {
-    fn encode(&mut self, id: &mut Value) -> Result<(), String> {
-        let Some(raw) = id.as_u64() else { return Ok(()); };
-        let encoded = raw + self.offset;
+    fn reserve(&mut self, encoded: u64) -> Result<(), String> {
         if encoded > i32::MAX as u64 {
             return Err("CDP frontend node ID space exhausted".into());
         }
         self.last = self.last.max(encoded);
-        if self.offset != 0 { *id = json!(encoded); }
+        Ok(())
+    }
+
+    fn encode(&mut self, id: &mut Value) -> Result<(), String> {
+        let Some(raw) = id.as_u64() else { return Ok(()); };
+        let encoded = raw + self.offset;
+        self.reserve(encoded)?;
+        if self.offset != 0 { *id = Value::from(encoded); }
         Ok(())
     }
 
@@ -84,7 +89,7 @@ fn search(dom: &DomTree, query: &str) -> Vec<NodeId> {
             text.to_lowercase().contains(&needle)
         }
     };
-    dom.descendants(dom.document()).into_iter().filter(|&id| {
+    dom.descendants_iter(dom.document()).filter(|&id| {
         dom.borrow_node(id).is_some_and(|node| match &node.data {
             NodeData::Text { contents } | NodeData::Comment { contents } => contains(contents),
             NodeData::Element { name, attrs, .. } => contains(name.local.as_ref())
@@ -97,21 +102,11 @@ fn search(dom: &DomTree, query: &str) -> Vec<NodeId> {
 pub(crate) struct DomDocument {
     pub page_id: String,
     children_sent: HashMap<NodeId, bool>,
-}
-
-impl DomDocument {
-    fn remember(&mut self, root: &Value) {
-        let mut pending = vec![root];
-        while let Some(node) = pending.pop() {
-            if let Some(id) = node["nodeId"].as_u64().and_then(|id| u32::try_from(id).ok()) {
-                self.children_sent.insert(NodeId::new(id),
-                    node["children"].is_array() || node["childNodeCount"] == 0);
-            }
-            if let Some(children) = node["children"].as_array() {
-                pending.extend(children);
-            }
-        }
-    }
+    // The offset is constant for a published document. Track only the largest
+    // frontend ID in this response and its setChildNodes events. All bookkeeping
+    // inside the agent uses the original, unshifted NodeId.
+    offset: u64,
+    highest_published: u64,
 }
 
 fn node_id_param(params: &Value) -> Result<NodeId, String> {
@@ -171,15 +166,14 @@ fn push_children(page: &Page, dom: &DomTree, state: &mut DomDocument, node: Node
     while let Some((parent, depth)) = pending.pop() {
         let Some(sent) = state.children_sent.get(&parent).copied() else { continue };
         if !sent {
-            let mut nodes: Vec<_> = dom.children(parent).iter()
-                .map(|child| serialize_node(dom, *child, depth - 1, 0)).collect();
-            for node in &mut nodes { annotate_frame_owners(page, 0, node); }
-            for node in &nodes { state.remember(node); }
+            let nodes = dom.children(parent).into_iter()
+                .map(|child| serialize_tree(dom, child, depth - 1, 0, Some((page, &mut *state))))
+                .collect();
             state.children_sent.insert(parent, true);
             events.push(CdpEvent {
                 method: "DOM.setChildNodes".into(),
                 params: Value::Object(serde_json::Map::from_iter([
-                    ("parentId".into(), json!(parent.index())),
+                    ("parentId".into(), Value::from(state.offset + u64::from(parent.raw()))),
                     ("nodes".into(), Value::Array(nodes)),
                 ])),
                 session_id: session_id.clone(),
@@ -202,6 +196,13 @@ fn push_nodes(ctx: &mut CdpContext, session_id: &Option<String>, nodes: &[NodeId
     let Some(mut state) = ctx.dom_documents.remove(session_id) else { return Ok(0) };
     let mut events = Vec::new();
     let result = ctx.get_session_page(session_id).and_then(|page| page.with_dom(|dom| {
+        // An implicit search publication may carry several levels in one
+        // setChildNodes. Only fold a layer when every sibling would have its
+        // own child list published by this same result range.
+        let parents = (nodes.len() > 1).then(|| {
+            nodes.iter().filter_map(|&id| dom.borrow_node(id)?.parent)
+                .collect::<std::collections::HashSet<_>>()
+        });
         for &node in nodes {
             if dom.borrow_node(node).is_none() { return Err("No node with given id found".into()); }
             if state.children_sent.contains_key(&node) { continue; }
@@ -212,7 +213,13 @@ fn push_nodes(ctx: &mut CdpContext, session_id: &Option<String>, nodes: &[NodeId
             }
             for parent in path.into_iter().rev() {
                 if state.children_sent.get(&parent) == Some(&false) {
-                    push_children(page, dom, &mut state, parent, 1, session_id, &mut events);
+                    let fold = parents.as_ref().is_some_and(|targets| {
+                        let children = dom.children(parent);
+                        children.len() > 1 && children.len() <= targets.len()
+                            && children.iter().all(|child| targets.contains(child))
+                    });
+                    let depth = if fold { 2 } else { 1 };
+                    push_children(page, dom, &mut state, parent, depth, session_id, &mut events);
                 }
             }
             if !state.children_sent.contains_key(&node) {
@@ -388,9 +395,9 @@ pub async fn handle(
         params
     };
 
-    let event_start = ctx.pending_events.len();
     let result = handle_native(method, params, ctx, session_id).await;
-    let has_document = ctx.dom_documents.contains_key(session_id);
+    let document = ctx.dom_documents.get_mut(session_id);
+    let has_document = document.is_some();
     let Some(session) = ctx.dom_sessions.get_mut(session_id) else { return result };
     // Search and query results can precede the first getDocument. Reserve
     // their IDs as soon as they become visible, even without a published root.
@@ -402,20 +409,15 @@ pub async fn handle(
     }
     let ids = session.frontend_ids.get_or_insert(FrontendNodeIds { offset: 0, last: 0 });
 
-    for event in ctx.pending_events.iter_mut().skip(event_start) {
-        if event.method == "DOM.setChildNodes" && &event.session_id == session_id {
-            ids.encode(&mut event.params["parentId"])?;
-            if let Some(nodes) = event.params["nodes"].as_array_mut() {
-                for node in nodes {
-                    ids.encode_tree(node)?;
-                }
-            }
-        }
+    // Main-document serialization emits frontend IDs directly, including
+    // setChildNodes. describeNode also handles child-local backends, so its
+    // separate frame translation and unpublished-zero handling stay intact.
+    if let Some(document) = document {
+        ids.reserve(std::mem::take(&mut document.highest_published))?;
     }
 
     let mut result = result?;
     match method {
-        "getDocument" => ids.encode_tree(&mut result["root"])?,
         "describeNode" => ids.encode_tree(&mut result["node"])?,
         "getSearchResults" | "querySelectorAll" => {
             if let Some(nodes) = result["nodeIds"].as_array_mut() {
@@ -458,11 +460,16 @@ async fn handle_native(
         "getDocument" => {
             let page = ctx.get_session_page(session_id).ok_or("No page")?;
             let depth = params.get("depth").and_then(|v| v.as_i64()).unwrap_or(2);
-            let mut root = page.with_dom(|dom| serialize_node(dom, dom.document(), depth as u32, 0))
-                .ok_or("No DOM loaded")?;
-            annotate_frame_owners(page, 0, &mut root);
-            let mut state = DomDocument { page_id: page.id.clone(), children_sent: HashMap::new() };
-            state.remember(&root);
+            let mut state = DomDocument {
+                page_id: page.id.clone(),
+                children_sent: HashMap::new(),
+                offset: ctx.dom_sessions.get(session_id)
+                    .and_then(|session| session.frontend_ids.as_ref()).map_or(0, |ids| ids.offset),
+                highest_published: 0,
+            };
+            let root = page.with_dom(|dom| {
+                serialize_tree(dom, dom.document(), depth as u32, 0, Some((page, &mut state)))
+            }).ok_or("No DOM loaded")?;
             enable(ctx, session_id)?;
             ctx.dom_documents.insert(session_id.clone(), state);
             Ok(Value::Object(serde_json::Map::from_iter([("root".into(), root)])))
@@ -497,7 +504,8 @@ async fn handle_native(
                 // Publish paths before returning IDs so clients can read node attributes.
                 push_nodes(ctx, session_id, &nodes, false)?;
             }
-            Ok(json!({"nodeIds":nodes.iter().map(|id| id.index()).collect::<Vec<_>>()}))
+            let values = nodes.into_iter().map(|id| Value::from(id.raw())).collect();
+            Ok(Value::Object(serde_json::Map::from_iter([("nodeIds".into(), Value::Array(values))])))
         }
         "discardSearchResults" => {
             let id = params["searchId"].as_str().ok_or("searchId required")?;
@@ -529,11 +537,13 @@ async fn handle_native(
             let node_id = node_id_param(params)?;
             let page = ctx.get_session_page(session_id).ok_or("No page")?;
             let attributes = page.with_dom(|dom| {
-                let node = dom.get_node(node_id).ok_or("No node with given id found")?;
+                let node = dom.borrow_node(node_id).ok_or("No node with given id found")?;
                 let attrs = node.attrs().ok_or("Node is not an Element")?;
-                Ok::<_, &str>(attrs.iter().flat_map(|attr| [attr.qualified_name(), attr.value.clone()]).collect::<Vec<_>>())
+                Ok::<_, &str>(attrs.iter().flat_map(|attr| [
+                    Value::String(attr.qualified_name()), Value::String(attr.value.clone()),
+                ]).collect())
             }).ok_or("No DOM loaded")?.map_err(str::to_string)?;
-            Ok(json!({"attributes":attributes}))
+            Ok(Value::Object(serde_json::Map::from_iter([("attributes".into(), Value::Array(attributes))])))
         }
         "requestChildNodes" => {
             let node = node_id_param(params)?;
@@ -654,7 +664,7 @@ async fn handle_native(
                 annotate_frame_owners(page, parent, &mut node);
                 node["backendNodeId"] = json!(id);
                 node["nodeId"] = json!(0);
-                return Ok(json!({"node":node}));
+                return Ok(Value::Object(serde_json::Map::from_iter([("node".into(), node)])));
             }
             if params["nodeId"].as_u64().is_none() && params["backendNodeId"].as_u64().is_none() {
                 if let Some(object_id) = params["objectId"].as_str() {
@@ -684,7 +694,7 @@ async fn handle_native(
                             (node, frame_id)
                         })?;
                     annotate_frame_owners(page, owner_frame_id, &mut node);
-                    return Ok(json!({"node":node}));
+                    return Ok(Value::Object(serde_json::Map::from_iter([("node".into(), node)])));
                 }
             }
 
@@ -972,11 +982,18 @@ const MAX_SERIALIZE_DEPTH: u32 = 256;
 
 /// Build the CDP Node object for a single node (without its `children` array),
 /// returning it together with that node's child ids. `None` for a missing node.
-fn node_value(dom: &DomTree, node_id: NodeId) -> Option<(Value, Vec<NodeId>)> {
+fn node_value(dom: &DomTree, node_id: NodeId, expand: bool,
+    publication: &mut Option<(&Page, &mut DomDocument)>) -> Option<(Value, Vec<NodeId>)> {
     let node = dom.borrow_node(node_id)?;
-    let children_ids = dom.children(node_id);
+    let children_ids = if node.first_child.is_some() { dom.children(node_id) } else { Vec::new() };
     let child_count = children_ids.len();
-    let mut result = json!({ "nodeId": node_id.index(), "backendNodeId": node_id.index(), "childNodeCount": child_count });
+    let mut frontend = u64::from(node_id.raw());
+    if let Some((_, document)) = publication.as_mut() {
+        document.children_sent.insert(node_id, expand || child_count == 0);
+        frontend += document.offset;
+        document.highest_published = document.highest_published.max(frontend);
+    }
+    let mut result = json!({ "nodeId": frontend, "backendNodeId": node_id.raw(), "childNodeCount": child_count });
 
     match &node.data {
         NodeData::Document => {
@@ -991,7 +1008,14 @@ fn node_value(dom: &DomTree, node_id: NodeId) -> Option<(Value, Vec<NodeId>)> {
         }
         NodeData::Element { name, attrs, .. } => {
             result["nodeType"] = json!(1);
-            result["nodeName"] = json!(name.local.as_ref().to_ascii_uppercase());
+            if matches!(name.local.as_ref(), "iframe" | "frame") {
+                if let Some((page, _)) = publication.as_ref() {
+                    if let Some(frame) = page.js.as_ref().and_then(|js| js.child_frame_for_node(0, node_id)) {
+                        result["frameId"] = Value::String(super::page::child_frame_id(&page.frame_id, frame));
+                    }
+                }
+            }
+            result["nodeName"] = Value::String(name.local.as_ref().to_ascii_uppercase());
             result["localName"] = json!(name.local.as_ref());
             result["nodeValue"] = json!("");
             result["attributes"] = Value::Array(attrs.iter()
@@ -1021,6 +1045,13 @@ fn node_value(dom: &DomTree, node_id: NodeId) -> Option<(Value, Vec<NodeId>)> {
 /// that overflows the stack when serde_json later serializes or drops it. An
 /// explicit heap worklist keeps the builder itself off the call stack.
 fn serialize_node(dom: &DomTree, node_id: NodeId, max_depth: u32, current_depth: u32) -> Value {
+    serialize_tree(dom, node_id, max_depth, current_depth, None)
+}
+
+// Publish as the nodes are built. A wide result must not require separate
+// walks over serialized JSON for frame owners, child state, and frontend IDs.
+fn serialize_tree(dom: &DomTree, node_id: NodeId, max_depth: u32, current_depth: u32,
+    mut publication: Option<(&Page, &mut DomDocument)>) -> Value {
     let max_depth = max_depth.min(current_depth.saturating_add(MAX_SERIALIZE_DEPTH));
 
     struct Frame {
@@ -1032,16 +1063,16 @@ fn serialize_node(dom: &DomTree, node_id: NodeId, max_depth: u32, current_depth:
         expand: bool,
     }
 
-    let (root_value, root_children) = match node_value(dom, node_id) {
+    let (root_value, root_children) = match node_value(dom, node_id, current_depth < max_depth, &mut publication) {
         Some(v) => v,
         None => return json!(null),
     };
     let root_expand = current_depth < max_depth && !root_children.is_empty();
     let mut stack = vec![Frame {
         value: root_value,
+        built: Vec::with_capacity(if root_expand { root_children.len() } else { 0 }),
         children: root_children,
         next: 0,
-        built: Vec::new(),
         depth: current_depth,
         expand: root_expand,
     }];
@@ -1062,14 +1093,14 @@ fn serialize_node(dom: &DomTree, node_id: NodeId, max_depth: u32, current_depth:
         match next_child {
             Some(cid) => {
                 let child_depth = stack.last().unwrap().depth + 1;
-                match node_value(dom, cid) {
+                match node_value(dom, cid, child_depth < max_depth, &mut publication) {
                     Some((cval, cchildren)) => {
                         let cexpand = child_depth < max_depth && !cchildren.is_empty();
                         stack.push(Frame {
                             value: cval,
+                            built: Vec::with_capacity(if cexpand { cchildren.len() } else { 0 }),
                             children: cchildren,
                             next: 0,
-                            built: Vec::new(),
                             depth: child_depth,
                             expand: cexpand,
                         });
@@ -1097,6 +1128,56 @@ fn serialize_node(dom: &DomTree, node_id: NodeId, max_depth: u32, current_depth:
 mod tests {
     use super::*;
     use crate::dispatch::CdpContext;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn published_subtrees_match_full_document_after_navigation() {
+        let mut ctx = CdpContext::new();
+        let page = ctx.create_page();
+        let session = Some(format!("{page}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), page);
+        crate::domains::page::handle("navigate", &json!({"url":"data:text/html,old"}),
+            &mut ctx, &session).await.unwrap();
+        handle("getDocument", &json!({"depth":-1}), &mut ctx, &session).await.unwrap();
+
+        let next = json!({"url":"data:text/html,<main><a href='one'>one</a><a href='two'>two</a></main>"});
+        crate::domains::page::handle("navigate", &next, &mut ctx, &session).await.unwrap();
+        let root = handle("getDocument", &json!({"depth":0}), &mut ctx, &session).await.unwrap();
+        let id = root["root"]["nodeId"].as_u64().unwrap();
+        assert!(id > 0);
+        assert!(root["root"]["children"].is_null());
+        ctx.pending_events.clear();
+        let request = json!({"nodeId":id,"depth":-1});
+        for _ in 0..2 {
+            handle("requestChildNodes", &request, &mut ctx, &session).await.unwrap();
+        }
+        assert_eq!(ctx.pending_events.len(), 1);
+        let event = ctx.pending_events.pop().unwrap();
+        assert_eq!(event.method, "DOM.setChildNodes");
+        assert_eq!(event.params["parentId"], id);
+        let mut pending: Vec<_> = event.params["nodes"].as_array().unwrap().iter().collect();
+        let mut last = id;
+        let mut links = Vec::new();
+        while let Some(node) = pending.pop() {
+            let frontend = node["nodeId"].as_u64().unwrap();
+            assert_eq!(frontend, id + node["backendNodeId"].as_u64().unwrap());
+            last = last.max(frontend);
+            if node["localName"] == "a" { links.push(frontend); }
+            if let Some(children) = node["children"].as_array() { pending.extend(children); }
+        }
+        links.reverse();
+        assert_eq!(links.len(), 2);
+        let search = handle("performSearch", &json!({"query":"a[href]"}), &mut ctx, &session).await.unwrap();
+        let range = json!({"searchId":search["searchId"],"fromIndex":0,"toIndex":2});
+        let results = handle("getSearchResults", &range, &mut ctx, &session).await.unwrap();
+        assert_eq!(results["nodeIds"], json!(links));
+        assert!(ctx.pending_events.is_empty(), "already-published links must not be resent");
+        let doc = handle("getDocument", &json!({"depth":-1}), &mut ctx, &session).await.unwrap();
+        assert_eq!(doc["root"]["children"], event.params["nodes"]);
+        crate::domains::page::handle("navigate", &json!({"url":"data:text/html,third"}),
+            &mut ctx, &session).await.unwrap();
+        let third = handle("getDocument", &json!({}), &mut ctx, &session).await.unwrap();
+        assert!(third["root"]["nodeId"].as_u64().unwrap() > last);
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn chromedp_search_publishes_matching_nodes_after_first_navigation() {
@@ -1144,6 +1225,35 @@ mod tests {
         let mut updates = ctx.pending_events.iter().filter(|e| e.method == "DOM.documentUpdated");
         assert_eq!(updates.next().unwrap().session_id, session);
         assert!(updates.next().is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn search_folds_only_complete_sibling_ranges() {
+        let mut ctx = CdpContext::new();
+        let page = ctx.create_page();
+        let session = Some(format!("{page}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), page);
+        let url = "data:text/html,<ul><li><a href='one'>first</a></li><li><a href='two'>second</a></li></ul>";
+        crate::domains::page::handle("navigate", &json!({"url":url}), &mut ctx, &session).await.unwrap();
+        for count in [1, 2] {
+            handle("getDocument", &json!({"depth":3}), &mut ctx, &session).await.unwrap();
+            ctx.pending_events.clear();
+            let search = handle("performSearch", &json!({"query":"a[href]"}), &mut ctx, &session).await.unwrap();
+            let range = json!({"searchId":search["searchId"],"fromIndex":0,"toIndex":count});
+            let results = handle("getSearchResults", &range, &mut ctx, &session).await.unwrap();
+            let events = &ctx.pending_events;
+            let list = &events[0].params["nodes"];
+            assert_eq!(list.as_array().unwrap().len(), 2);
+            if count == 1 {
+                assert_eq!(events.len(), 2);
+                assert!(list[1]["children"].is_null());
+                assert_eq!(events[1].params["nodes"][0]["nodeId"], results["nodeIds"][0]);
+            } else {
+                assert_eq!(events.len(), 1);
+                assert_eq!(list[0]["children"][0]["nodeId"], results["nodeIds"][0]);
+                assert_eq!(list[1]["children"][0]["nodeId"], results["nodeIds"][1]);
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
