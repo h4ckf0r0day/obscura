@@ -4943,7 +4943,15 @@ fn paint_laid_dom_scrolled(
                     );
                 }
             } else {
-                paint_text_node(tree, nid, laid, &scroll_state, &mut pixmap, raster_scale);
+                paint_text_node(
+                    tree,
+                    nid,
+                    laid,
+                    &scroll_state,
+                    &mut pixmap,
+                    &mut overflow_mask_cache,
+                    raster_scale,
+                );
             }
             for generated in &generated_after_at[paint_index] {
                 paint_in_flow_generated_box(
@@ -6118,6 +6126,9 @@ fn paint_laid_dom_scrolled(
         let clip = overflow_clip
             .as_ref()
             .map(|clip| clip.viewport_rect(scroll_state.surface_extent.unwrap_or(viewport)));
+        if clip.is_some_and(|clip| !rect_intersects_paint_surface(&clip, &pixmap, raster_scale)) {
+            continue;
+        }
         let clip_mask = overflow_clip.as_ref().and_then(|clip| {
             cached_overflow_clip_mask(
                 &mut overflow_mask_cache,
@@ -7989,27 +8000,34 @@ fn paint_text_node(
     laid: &mut crate::DomLayout,
     scroll_state: &ScrollPaintState,
     pixmap: &mut Pixmap,
+    overflow_mask_cache: &mut OverflowClipMaskCache,
     raster_scale: f32,
 ) -> Option<()> {
     let parent = crate::dom::rendered_parent(tree, nid)?;
     if laid.styles.get(&parent)?.effectively_invisible {
         return Some(());
     }
+    // Most text belongs to a shaped inline context and has no words of its own.
+    // Establish that, and that the clip reaches the surface, before rasterizing
+    // a surface-sized mask.
+    let runs = laid.text_runs.get(&nid)?;
     let (ox, oy) = scroll_state.translation_for(laid, nid);
     let overflow_clip = scroll_state.overflow_clip_for(laid, nid);
-    let clip = overflow_clip.as_ref().map(|clip| {
-        clip.viewport_rect(scroll_state.surface_extent.unwrap_or(scroll_state.viewport))
-    });
+    let clip_extent = scroll_state.surface_extent.unwrap_or(scroll_state.viewport);
+    let clip = overflow_clip.as_ref().map(|clip| clip.viewport_rect(clip_extent));
+    if clip.is_some_and(|clip| !rect_intersects_paint_surface(&clip, pixmap, raster_scale)) {
+        return Some(());
+    }
     let clip_mask = overflow_clip.as_ref().and_then(|clip| {
-        overflow_clip_mask(
+        cached_overflow_clip_mask(
+            overflow_mask_cache,
             pixmap.width(),
             pixmap.height(),
             clip,
-            scroll_state.surface_extent.unwrap_or(scroll_state.viewport),
+            clip_extent,
         )
     });
 
-    let runs = laid.text_runs.get(&nid)?;
     let style = laid.styles.get(&parent)?;
     let color =
         clip_text_fill_color(style).unwrap_or_else(|| style.color.unwrap_or([0, 0, 0, 255]));
@@ -8025,7 +8043,7 @@ fn paint_text_node(
             Some(style),
             false,
             clip,
-            clip_mask.as_ref(),
+            clip_mask.as_deref(),
             raster_scale,
         );
     }
@@ -11458,11 +11476,40 @@ fn overflow_clip_mask(
         if let Some(path) =
             rounded_rect_path_radii(rect.x, rect.y, rect.width, rect.height, node.clip.radii)
         {
-            mask.intersect_path(&path, FillRule::Winding, true, Transform::identity());
+            let mut rounded = tiny_skia::Mask::new(pw, ph)?;
+            rounded.fill_path(&path, FillRule::Winding, true, Transform::identity());
+            intersect_mask_within(&mut mask, &rounded, &bounds);
         }
         current = node.parent.as_deref();
     }
     Some(mask)
+}
+
+/// `Mask::intersect_path` for a mask known to be empty outside `bounds`: only
+/// the covered pixels are multiplied, with tiny-skia's own rounding.
+fn intersect_mask_within(
+    mask: &mut tiny_skia::Mask,
+    other: &tiny_skia::Mask,
+    bounds: &crate::Rect,
+) {
+    let (width, height) = (mask.width() as usize, mask.height() as usize);
+    // Float-to-integer casts saturate, so distant or huge clips stay in range.
+    let left = (bounds.x.floor() as usize).min(width);
+    let right = ((bounds.x + bounds.width).ceil() as usize).min(width);
+    let top = (bounds.y.floor() as usize).min(height);
+    let bottom = ((bounds.y + bounds.height).ceil() as usize).min(height);
+    if left >= right {
+        return;
+    }
+    for row in top..bottom {
+        let row = row * width;
+        let covered = row + left..row + right;
+        let other = &other.data()[covered.clone()];
+        for (a, b) in mask.data_mut()[covered].iter_mut().zip(other) {
+            let product = u32::from(*a) * u32::from(*b) + 128;
+            *a = ((product + (product >> 8)) >> 8) as u8;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -14552,6 +14599,33 @@ mod tests {
             self.flush(tree, &[crate::dom::AttributeStyleMutation {
                 node, name: name.into(), old_value, new_value: Some(value.into()),
             }.into()], sample);
+        }
+    }
+
+    #[test]
+    fn bounded_mask_intersection_matches_tiny_skia() {
+        for bounds in [
+            crate::Rect { x: 3.0, y: 4.0, width: 30.0, height: 20.0 },
+            crate::Rect { x: 3.4, y: 4.6, width: 30.3, height: 20.7 },
+            crate::Rect { x: -9.5, y: -3.2, width: 30.0, height: 90.0 },
+            crate::Rect { x: 60.0, y: 4.0, width: 30.0, height: 20.0 },
+            crate::Rect { x: 5.0, y: 4.0, width: 0.0, height: 20.0 },
+        ] {
+            let Some(mut actual) = box_clip_mask(48, 40, &bounds) else { continue };
+            let mut expected = actual.clone();
+            let corner = (7.0, 7.0);
+            let radii = crate::ResolvedBorderRadii {
+                top_left: corner,
+                top_right: corner,
+                bottom_right: corner,
+                bottom_left: corner,
+            };
+            let path = rounded_rect_path_radii(1.5, 2.5, 40.0, 30.0, radii).unwrap();
+            let mut rounded = tiny_skia::Mask::new(48, 40).unwrap();
+            rounded.fill_path(&path, FillRule::Winding, true, Transform::identity());
+            intersect_mask_within(&mut actual, &rounded, &bounds);
+            expected.intersect_path(&path, FillRule::Winding, true, Transform::identity());
+            assert_eq!(actual.data(), expected.data());
         }
     }
 
