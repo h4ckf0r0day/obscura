@@ -219,7 +219,7 @@ function _noteDomMutation(treeChanged) {
 
 function _appendToParent(parent, nid) {
   if (_isNodeIndex(parent._nid) && _isNodeIndex(nid) &&
-      __obscuraCore.ops.op_dom_append_detached(parent._nid, nid, _realmFrameId, 0)) {
+      __obscuraCore.ops.op_dom_append_detached(parent._nid, nid, _realmFrameId, false)) {
     _noteDomMutation(true);
     return true;
   }
@@ -3057,19 +3057,20 @@ function _insertNode(parent, node, child, suppress, method) {
 }
 
 function _preInsertNode(parent, node, child, method) {
-  // A single new element has no removal steps. Pass the expected parent
-  // connectivity to the native guard, which verifies both elements, their
-  // actual links and any required connection work before mutating the tree.
+  // An element can have a parent in a detached subtree. Use the native
+  // connection result for both caches instead of guessing from parentage.
   if (child === null && node._treeDetachedExact && !node._shadowParent &&
       !_foreignDocumentCount && !_hasMutationObservers() && !globalThis.customElements?._registry?.size) {
     const p = parent._nid, n = node._nid;
-    const connected = !parent._treeDetachedExact;
-    if (_isNodeIndex(p) && _isNodeIndex(n) && _nodeCacheGet(p) === parent && _nodeCacheGet(n) === node &&
-        __obscuraCore.ops.op_dom_append_detached(p, n, _realmFrameId, connected ? 2 : 1)) {
-      _noteDomMutation(true);
-      if (connected) _seedUnchangedConnection(parent, true);
-      _seedInsertedTreeState(node, parent, connected);
-      return node;
+    if (_isNodeIndex(p) && _isNodeIndex(n) && _nodeCacheGet(p) === parent && _nodeCacheGet(n) === node) {
+      const result = __obscuraCore.ops.op_dom_append_detached(p, n, _realmFrameId, true);
+      if (result) {
+        _noteDomMutation(true);
+        const connected = result === 2;
+        if (connected || !parent._treeDetachedExact) _seedUnchangedConnection(parent, connected);
+        _seedInsertedTreeState(node, parent, connected);
+        return node;
+      }
     }
   }
   _ensureInsertionValidity(parent, node, child, method, false);

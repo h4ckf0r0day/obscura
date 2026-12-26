@@ -3080,66 +3080,66 @@ fn op_dom_init_text(state: &OpState, parent: u32, #[string] value: String, frame
 
 /// A parentless detached child cannot retire a frame or reset a previous
 /// scroll position. Retained layouts still use the full mutation planner.
-/// Mode 0 runs normal JS insertion steps. Modes 1 and 2 require a plain
-/// element append to a disconnected or connected element, respectively.
+/// Plain appends skip JS insertion steps only after the native checks.
+/// Return 0 on fallback, 1 on detached insertion, 2 on connected insertion.
+/// Being parented does not imply being connected to the document.
 #[op2(fast)]
 fn op_dom_append_detached(
-    state: &OpState, parent: u32, child: u32, frame_id: u32, mode: u32,
-) -> bool {
+    state: &OpState, parent: u32, child: u32, frame_id: u32, plain: bool,
+) -> i32 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let shared = frame_state(state, frame_id);
         let mut state = shared.borrow_mut();
-        let Some(dom) = &state.dom else { return false };
+        let Some(dom) = &state.dom else { return 0 };
         let parent = NodeId::new(parent);
         let child = NodeId::new(child);
         let Some(connected) = dom.with_node(parent, |node| {
-            (mode == 0 || node.is_element()).then_some(node.connected)
-        }).flatten() else { return false };
-        if mode != 0 && connected != (mode == 2) { return false; }
+            (!plain || node.is_element()).then_some(node.connected)
+        }).flatten() else { return 0 };
         #[cfg(feature = "render")]
         if connected && state.prepared_render.is_some() {
-            return false;
+            return 0;
         }
         if dom.with_node(child, |node| {
             if node.connected || node.parent.is_some() { return false; }
-            if mode == 0 { return true; }
+            if !plain { return true; }
             // A detached link can start stylesheet loading. Other resource
             // hooks wait until the subtree is connected.
             node.as_element().is_some_and(|tag| !tag.local.as_ref().eq_ignore_ascii_case("link"))
         }) != Some(true) {
-            return false;
+            return 0;
         }
         // Reuse the preflight IDs for animation epochs on small subtrees.
         // Overflow only costs a second walk, with no heap snapshot.
         #[cfg(feature = "render")]
         let (mut ids, mut count) = ([child; 8], 0usize);
-        if mode == 2 && !plain_connection_subtree(dom, child, |_id| {
+        if plain && connected && !plain_connection_subtree(dom, child, |_id| {
             #[cfg(feature = "render")]
             {
                 if count < ids.len() { ids[count] = _id; }
                 count += 1;
             }
         }) {
-            return false;
+            return 0;
         }
         dom.append_child(parent, child);
         if dom.with_node(child, |node| node.parent) != Some(Some(parent)) {
-            return false;
+            return 0;
         }
         if connected {
             state.activity_generation = state.activity_generation.wrapping_add(1);
             #[cfg(feature = "render")]
             {
-                let visited = if mode == 2 { ids.get(..count) } else { None };
+                let visited = if plain { ids.get(..count) } else { None };
                 record_animation_candidates(&mut state, Some(child), Some(parent), visited);
                 state.pending_style_mutations.clear();
                 state.resolved_scroll = None;
             }
         }
-        true
+        if connected { 2 } else { 1 }
     })).unwrap_or_else(|_| {
         tracing::error!("op_dom_append_detached panicked");
-        false
+        0
     })
 }
 

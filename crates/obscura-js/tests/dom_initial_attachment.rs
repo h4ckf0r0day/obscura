@@ -113,3 +113,31 @@ fn initial_attachment_keeps_template_content_inert_and_styles_live() {
     })()"#).unwrap();
     assert_eq!(result, json!([true,true,false,true,".first",".second"]));
 }
+
+#[test]
+fn nested_detached_appends_follow_connection_across_moves_and_reject_cycles() {
+    let mut runtime = runtime();
+    let result = runtime.evaluate(r#"(() => {
+        const table = document.createElement('table');
+        const body = table.appendChild(document.createElement('tbody'));
+        const list = body.childNodes;
+        const add = () => {
+            const row = document.createElement('tr');
+            const cell = row.appendChild(document.createElement('td'));
+            cell.textContent = 'cell';
+            return body.appendChild(row) === row && row.parentNode === body &&
+                row.isConnected === body.isConnected && cell.isConnected === row.isConnected;
+        };
+        const detached = add() && !list[0].isConnected;
+        let cycle;
+        try { body.appendChild(table); } catch (error) { cycle = error.name; }
+        document.querySelector('main').appendChild(table);
+        const connected = add() && list[0].isConnected && list[1].isConnected;
+        table.remove();
+        const moved = add() && !list[0].isConnected && !list[2].isConnected;
+        document.body.appendChild(table);
+        return [detached, cycle, connected, moved, list.length, body.isConnected,
+            table.firstChild === body, Array.from(list).every(row => row.firstChild.isConnected)];
+    })()"#).unwrap();
+    assert_eq!(result, json!([true,"HierarchyRequestError",true,true,3,true,true,true]));
+}
