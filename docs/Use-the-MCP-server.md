@@ -40,11 +40,17 @@ In an MCP client, use `obscura` as the command and pass `--storage-dir`,
 the absolute directory path, `mcp` and `--slim` as four separate arguments.
 Expand the path first if the client starts the executable without a shell.
 
-The same directory restores cookies and `localStorage`. A separate empty
-directory starts fresh. This is an Obscura profile. It does not import
-passwords or sign-ins from Chrome or Brave. Only give a trusted client a
-profile whose signed-in sites it may access. Keep passwords and verification
-codes out of tool calls. See [Persist cookies and storage](Persist-cookies-and-storage.md#keep-the-profile-private).
+After Obscura exits, reuse the directory to restore cookies and
+`localStorage`. An empty directory starts a fresh profile.
+
+Use a separate directory for each Obscura process that runs at the same
+time. If two processes share a directory, one can overwrite cookies and
+`localStorage` that the other saved.
+
+An Obscura profile does not import passwords or sign-ins from Chrome or
+Brave. Only give a trusted client a profile whose signed-in sites it may
+access. Keep passwords and verification codes out of tool calls.
+See [Persist cookies and storage](Persist-cookies-and-storage.md#keep-the-profile-private).
 
 ### HTTP transport
 
