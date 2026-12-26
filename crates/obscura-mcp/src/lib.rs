@@ -1440,11 +1440,14 @@ fn tool_links(args: &Value, state: &mut BrowserState) -> Result<String, String> 
         .map(|u| u.origin())
         .unwrap_or_else(|| url::Url::parse("about:blank").unwrap().origin());
 
-    let js = r#"(function(){
+    // Rust filters by origin below. An external link must not consume an internal-only slot.
+    let scan_limit = if internal_only && limit > 0 { usize::MAX } else { limit };
+    let js = r#"(function(limit){
         var out = [];
+        if (limit === 0) return out;
         var seen = new Set();
         var as = document.querySelectorAll('a[href]');
-        for (var i = 0; i < as.length; i++) {
+        for (var i = 0; i < as.length && out.length < limit; i++) {
             var a = as[i];
             var href = a.href || '';
             if (!href || href === '#' || href.startsWith('javascript:')) continue;
@@ -1454,10 +1457,9 @@ fn tool_links(args: &Value, state: &mut BrowserState) -> Result<String, String> 
             out.push({text: t, href: href});
         }
         return out;
-    })()"#;
-    let val = evaluate_tool_script(page, js)?;
-    let arr = val.as_array().cloned().unwrap_or_default();
-    let lines: Vec<String> = arr.into_iter()
+    })(LIMIT)"#.replace("LIMIT", &scan_limit.to_string());
+    let val = evaluate_tool_script(page, &js)?;
+    let lines: Vec<String> = val.as_array().into_iter().flatten()
         .filter(|item| {
             if !internal_only { return true; }
             item.get("href").and_then(|v| v.as_str())
@@ -3049,6 +3051,40 @@ mod tests {
             "snippet must contain the match, got {}",
             results[0]["snippet"]
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn links_stop_reading_labels_after_the_requested_unique_links() {
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate(concat!(
+            "data:text/html,<a href='https://example.org/a'>First</a>",
+            "<a href='https://example.org/a'>Duplicate</a>",
+            "<a href='https://example.org/b'>Second</a>",
+            "<a href='https://example.org/c'>Third</a>",
+        )).await.unwrap();
+        state.page_mut().evaluate(r#"(function(){
+            window.reads = 0;
+            for (const a of document.querySelectorAll('a')) {
+                Object.defineProperty(a, 'innerText', {get(){ window.reads++; return this.textContent; }});
+            }
+        })()"#);
+        assert_eq!(tool_links(&json!({"limit":0}), &mut state).unwrap(), "No links found.");
+        assert_eq!(state.page_mut().evaluate("window.reads").as_f64(), Some(0.0));
+        let links = tool_links(&json!({"limit":2}), &mut state).unwrap();
+        let labels: Vec<_> = links.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()["text"].clone()).collect();
+        assert_eq!(labels, vec![json!("First"), json!("Second")]);
+        assert_eq!(state.page_mut().evaluate("window.reads").as_f64(), Some(2.0));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn internal_links_apply_the_limit_after_origin_filtering() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let (base, _requests) = spawn_form_recording_server();
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate(&base).await.unwrap();
+        state.page_mut().evaluate(r#"document.body.innerHTML = '<a href="https://example.org/">External</a><a href="/first">Internal</a><a href="/second">Later</a>'"#);
+        let links = tool_links(&json!({"limit":1, "internal_only":true}), &mut state).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&links).unwrap()["text"], "Internal");
     }
 
     fn listed_tools() -> Vec<Value> {
