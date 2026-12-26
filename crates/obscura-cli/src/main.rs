@@ -598,15 +598,19 @@ fn effective_v8_flags(user: Option<&str>) -> String {
 }
 
 fn command_v8_flags(args: &Args) -> String {
-    // A one-shot process pays for young collections during page construction
-    // and exits before a smaller heap can benefit later navigations. Start at
-    // the requested cap. Keep the old profile for explicit flags, including
-    // callers that choose a smaller heap or depend on the size optimization.
+    // CDP navigations also restore a fresh isolate for each document.
+    // Starting at the existing 4 MiB cap avoids repeated young collections
+    // during construction. Preserve the compact profile for batch commands
+    // and callers supplying their own V8 configuration.
     #[cfg(target_pointer_width = "64")]
     if args.v8_flags.is_none()
-        && matches!(&args.command, Some(Command::Fetch {
-            url: Some(_), file: None, dump, ..
-        }) if !matches!(dump, Some(DumpFormat::Original)))
+        && match &args.command {
+            Some(Command::Serve { .. }) => true,
+            Some(Command::Fetch { url: Some(_), file: None, dump, .. }) => {
+                !matches!(dump, Some(DumpFormat::Original))
+            }
+            _ => false,
+        }
     {
         return effective_v8_flags(Some("--no-optimize-for-size --min-semi-space-size=4"));
     }
@@ -829,6 +833,7 @@ async fn run_cli() -> anyhow::Result<()> {
                     policy,
                     Duration::from_secs(worker_drain_timeout),
                     stealth_platform,
+                    args.v8_flags,
                 )
                 .await?;
             } else {
@@ -1193,6 +1198,7 @@ async fn run_multi_worker_serve(
     policy: pool::RecyclePolicy,
     drain_timeout: Duration,
     platform: StealthPlatform,
+    v8_flags: Option<String>,
 ) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt as _;
     use tokio::net::TcpListener;
@@ -1218,6 +1224,11 @@ async fn run_multi_worker_serve(
     let make_cmd: WorkerCommand = Arc::new(move |worker_port: u16| {
         let mut cmd = TokioCommand::new(&exe);
         cmd.kill_on_drop(true);
+        // Each worker configures V8 independently. Forward explicit overrides
+        // (including the empty string) on both initial launch and recycling.
+        if let Some(flags) = &v8_flags {
+            cmd.arg(format!("--v8-flags={flags}"));
+        }
         cmd.arg("serve").arg("--port").arg(worker_port.to_string());
         // Same limit per worker, not split: connections are not spread evenly,
         // so a split would refuse clients while other workers have room.
@@ -3357,7 +3368,7 @@ mod tests {
     }
 
     #[test]
-    fn command_v8_flags_scope_the_young_heap_to_single_page_fetch() {
+    fn command_v8_flags_scope_the_young_heap_to_serve_and_single_page_fetch() {
         let flags = |argv: &[&str]| {
             let args = Args::try_parse_from(argv.iter().copied()).unwrap();
             super::command_v8_flags(&args)
@@ -3369,10 +3380,16 @@ mod tests {
         } else {
             assert_eq!(fetch, DEFAULT_V8_FLAGS);
         }
-        assert_eq!(flags(&["obscura", "serve"]), DEFAULT_V8_FLAGS);
+        assert_eq!(flags(&["obscura", "serve"]), fetch);
+        assert_eq!(flags(&["obscura", "serve", "--workers", "2"]), fetch);
+        assert_eq!(flags(&["obscura", "--v8-flags=", "serve"]), DEFAULT_V8_FLAGS);
         assert_eq!(flags(&["obscura", "fetch", "--file", "urls.txt"]), DEFAULT_V8_FLAGS);
         assert_eq!(flags(&["obscura", "fetch", "https://example.com", "--dump", "original"]), DEFAULT_V8_FLAGS);
         let custom = "--max-semi-space-size=2";
+        assert_eq!(
+            flags(&["obscura", "--v8-flags", custom, "serve"]),
+            effective_v8_flags(Some(custom))
+        );
         assert_eq!(
             flags(&["obscura", "--v8-flags", custom, "fetch", "https://example.com"]),
             effective_v8_flags(Some(custom))
