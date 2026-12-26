@@ -193,16 +193,17 @@ function _noteDomMutation(treeChanged) {
   _domMutationEpoch++;
   if (_activeFontDemandSet?._hasUnloadedFaces && !_activeFontDemandSet._demandDirty)
     _activeFontDemandSet._scheduleDemand();
-  // Resize observation is tied to rendering-invalidating DOM work. The
-  // hook is installed later in bootstrap, before page script can run.
-  if (typeof globalThis.__obscura_recompute_resizes === "function") {
-    globalThis.__obscura_recompute_resizes();
-  }
-  // Intersection geometry is invalidated synchronously as well. Deferring
-  // this solely through MutationObserver misses the IO phase of the current
-  // rendering opportunity when an rAF callback changes layout.
-  if (typeof globalThis.__obscura_recompute_intersections === "function") {
-    globalThis.__obscura_recompute_intersections();
+  // The first observe() schedules its own rendering checkpoint. Until a
+  // registry is populated, both hooks would return without scheduling work.
+  // Read the registries on every write so disconnect/re-observe stays live.
+  if (globalThis.__resizeObservers?.length || globalThis.__intersectionObservers?.length) {
+    if (typeof globalThis.__obscura_recompute_resizes === "function") {
+      globalThis.__obscura_recompute_resizes();
+    }
+    // Schedule synchronously so rAF mutations reach this frame's IO phase.
+    if (typeof globalThis.__obscura_recompute_intersections === "function") {
+      globalThis.__obscura_recompute_intersections();
+    }
   }
   // Native mutation ops report their verified postcondition. Only a real tree
   // change invalidates ancestry caches; rejected cycles and invalid roots must
