@@ -8711,6 +8711,87 @@ mod tests {
         .unwrap();
     }
 
+    // Issue #2044: challenge scripts replace window.setTimeout with a shim that
+    // round-trips through a Worker, so the engine must not call the shim itself.
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_backed_timer_shim_does_not_reenter_post_message() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script(
+            "worker-timer-shim",
+            r#"
+            globalThis.__shimCalls = 0;
+            globalThis.__timerFired = false;
+            const url = URL.createObjectURL(new Blob(
+                ['onmessage = e => postMessage(e.data)'], { type: 'text/javascript' }));
+            const worker = new Worker(url);
+            const callbacks = new Map();
+            worker.onmessage = event => {
+                const callback = callbacks.get(event.data);
+                callbacks.delete(event.data);
+                if (callback) callback();
+            };
+            window.setTimeout = function (callback) {
+                const id = ++__shimCalls;
+                callbacks.set(id, callback);
+                worker.postMessage(id);
+                return id;
+            };
+            setTimeout(() => { __timerFired = true; }, 0);
+        "#,
+        )
+        .unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(
+            rt.evaluate("[__shimCalls, __timerFired]").unwrap(),
+            serde_json::json!([1, true])
+        );
+        rt.execute_script(
+            "worker-cleanup",
+            "worker.terminate(); URL.revokeObjectURL(url);",
+        )
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_timers_ignore_page_timer_overrides() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script(
+            "worker-timer-overrides",
+            r#"
+            globalThis.__pageTimerCalls = [];
+            globalThis.__workerReplies = [];
+            for (const name of ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval']) {
+                window[name] = () => { __pageTimerCalls.push(name); };
+            }
+            const source = `
+                clearTimeout(setTimeout(() => postMessage('cleared timeout ran'), 0));
+                onmessage = event => {
+                    let ticks = 0;
+                    const id = setInterval(() => {
+                        clearInterval(id);
+                        setTimeout(() => postMessage([event.data, ++ticks]), 0);
+                    }, 0);
+                };
+            `;
+            const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+            const worker = new Worker(url);
+            worker.onmessage = event => __workerReplies.push(event.data);
+            worker.postMessage('tick');
+        "#,
+        )
+        .unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(
+            rt.evaluate("[__pageTimerCalls, __workerReplies]").unwrap(),
+            serde_json::json!([[], [["tick", 1]]])
+        );
+        rt.execute_script(
+            "worker-cleanup",
+            "worker.terminate(); URL.revokeObjectURL(url);",
+        )
+        .unwrap();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn self_requeueing_message_channel_yields_to_timers() {
         let mut rt = setup_runtime("<html><body></body></html>");
