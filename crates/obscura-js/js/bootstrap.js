@@ -3071,7 +3071,12 @@ let _lastAppendChild, _lastAppendParent, _lastAppendConnected;
 function _preInsertNode(parent, node, child, method) {
   // An element can have a parent in a detached subtree. Use the native
   // connection result for both caches instead of guessing from parentage.
-  if (child === null && node._treeDetachedExact && !node._shadowParent &&
+  // A packed wrapper's sign and native id live in the same word. Read
+  // them together and leave pending (zero) slots to normal publication.
+  const slot = child === null ? node[_elementSlot] : undefined;
+  const page = slot === undefined ? null : _elementPages[slot >>> 10];
+  const handle = page ? page[slot & 1023] : 0;
+  if (child === null && (page ? handle >= 0 : node._treeDetachedExact) && !node._shadowParent &&
       !_foreignDocumentCount && !_hasMutationObservers() && !globalThis.customElements?._registry?.size) {
     let result = 0;
     if (_batchSize >= 2 && _pendingElements[_batchSize - 2] === parent &&
@@ -3080,7 +3085,7 @@ function _preInsertNode(parent, node, child, method) {
       _publishElements(true);
       result = 1;
     } else {
-      const p = parent._nid, n = node._nid;
+      const p = parent._nid, n = handle > 0 ? handle - 1 : node._nid;
       if (_isNodeIndex(p) && _isNodeIndex(n) && _nodeCacheGet(p) === parent && _nodeCacheGet(n) === node)
         result = __obscuraCore.ops.op_dom_append_detached(p, n, _realmFrameId, true);
     }
@@ -3090,7 +3095,8 @@ function _preInsertNode(parent, node, child, method) {
       _lastAppendParent = parent;
       _lastAppendConnected = result === 2;
       _lastAppendEpoch = _treeMutationEpoch + 1;
-      node._treeDetachedExact = false;
+      if (page) page[slot & 1023] = -(handle || page[slot & 1023]);
+      else node._treeDetachedExact = false;
       _noteDomMutation(true);
       return node;
     }
