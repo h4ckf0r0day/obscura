@@ -11,7 +11,7 @@ fn synchronous_insertions_share_a_start_and_live_style_advances_next_task() {
     </style><body></body>"#));
     rt.set_viewport(400.0, 200.0);
     rt.run_page_init();
-    let initial = rt.evaluate(r#"
+    let initial = rt.evaluate_script(r#"
         function addFade() {
             const el = document.createElement('div');
             el.className = 'fade';
@@ -28,7 +28,7 @@ fn synchronous_insertions_share_a_start_and_live_style_advances_next_task() {
         assert!(value.as_f64().unwrap() < 0.01, "first frame {initial}");
     }
     std::thread::sleep(std::time::Duration::from_millis(60));
-    let later = rt.evaluate(
+    let later = rt.evaluate_script(
         "[Number(saved.opacity), Number(getComputedStyle(two).opacity)]",
     ).unwrap();
     assert!(later[0].as_f64().unwrap() >= 0.05, "stale style {later}");
