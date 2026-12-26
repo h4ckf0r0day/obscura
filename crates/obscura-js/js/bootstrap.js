@@ -9238,6 +9238,10 @@ function _filterRequestHeaders(headers) {
 const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") {
   init = init || {};
   const request = input instanceof Request ? input : null;
+  const inheritsRequestBody = init.body === undefined && request !== null;
+  if (inheritsRequestBody && (request.bodyUsed || request._bodyStream?.locked)) {
+    throw new TypeError("Failed to execute 'fetch': Request body is already used");
+  }
   let url = typeof input === "string"
     ? input
     : (request
@@ -9254,11 +9258,12 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
   const method = String(init.method || (request ? request.method : "GET")).toUpperCase();
   const headers = init.headers !== undefined ? init.headers : (request ? request.headers : undefined);
   const _h = _filterRequestHeaders(headers);
-  const inheritsRequestBody = init.body === undefined && request !== null;
   const initBody = init.body !== undefined
     ? init.body
-    : (request ? request.body : undefined);
-  const body = _serializeBody(initBody, _h, !(inheritsRequestBody && init.headers !== undefined));
+    : (request ? request._bodyInit : undefined);
+  const body = inheritsRequestBody && request._bodyBytes !== null
+    ? request._bodyBytes
+    : _serializeBody(initBody, _h, !(inheritsRequestBody && init.headers !== undefined));
   const hdrs = JSON.stringify(_h);
   const fetchMode = init.mode || (request ? request.mode : "cors");
   const fetchRedirect = init.redirect || (request ? request.redirect : "follow");
@@ -9286,6 +9291,7 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
       _cancelFetchHandle(cancellation);
     }
   };
+  if (inheritsRequestBody && request._bodyBytes !== null) request._bodyUsed = true;
   let raw;
   try {
     raw = await __obscuraCore.ops.op_fetch_url(url, method, hdrs, body, pageOrigin, fetchMode, fetchCredentials,
@@ -9723,14 +9729,29 @@ if (typeof Request === 'undefined') {
   globalThis.Request = class Request {
     constructor(input, init = {}) {
       const inputRequest = input instanceof Request ? input : null;
+      if (inputRequest && (inputRequest.bodyUsed || inputRequest._bodyStream?.locked)) {
+        throw new TypeError("Failed to construct 'Request': Cannot construct a Request with a Request object that has already been used.");
+      }
       if (typeof input === 'string') { this.url = input; }
       else if (inputRequest) { this.url = inputRequest.url; init = { ...inputRequest, ...init }; }
       else if (typeof URL === 'function' && input instanceof URL) { this.url = input.href; }
       else { this.url = input?.url || input?.href || String(input); }
+      const bodyInit = init.body !== undefined
+        ? init.body
+        : (inputRequest ? inputRequest._bodyInit : undefined);
       this.method = (init.method || 'GET').toUpperCase();
-      this.headers = new Headers(_filterRequestHeaders(init.headers));
+      const headerEntries = _filterRequestHeaders(init.headers);
+      this.headers = new Headers(headerEntries);
       _requestHeaderGuards.add(this.headers);
-      this.body = init.body || null;
+      // #2027: body is a one-chunk ReadableStream, built from bytes serialized
+      // once here so FormData/URLSearchParams still carry their Content-Type.
+      this._bodyInit = bodyInit == null ? null : bodyInit;
+      this._bodyBytes = this._bodyInit === null ? null : _serializeBody(this._bodyInit, headerEntries, true);
+      if (headerEntries['Content-Type'] !== undefined && !this.headers.has('content-type')) {
+        this.headers.set('content-type', headerEntries['Content-Type']);
+      }
+      this._bodyStream = null;
+      this._bodyUsed = false;
       this.mode = init.mode || 'cors';
       this.credentials = init.credentials !== undefined
         ? String(init.credentials)
@@ -9747,11 +9768,31 @@ if (typeof Request === 'undefined') {
       this.signal = _createDependentAbortSignal(signal == null ? [] : [signal]);
       this.cache = init.cache || 'default';
     }
+    get body() {
+      if (this._bodyInit === null) return null;
+      if (!this._bodyStream) {
+        const bytes = this._bodyBytes;
+        this._bodyStream = new ReadableStream({
+          start: (controller) => {
+            if (bytes.length) controller.enqueue(bytes.slice());
+            controller.close();
+          },
+          cancel: () => { this._bodyUsed = true; },
+        });
+      }
+      return this._bodyStream;
+    }
+    get bodyUsed() { return this._bodyUsed || !!this._bodyStream?._disturbed; }
+    _consumeBody() {
+      if (this.bodyUsed || this._bodyStream?.locked) throw new TypeError("Failed to read a Request body that is already used or locked");
+      this._bodyUsed = true;
+    }
     clone() {
+      if (this.bodyUsed || this._bodyStream?.locked) throw new TypeError("Failed to clone a Request whose body is already used or locked");
       return new Request(this.url, {
         method: this.method,
         headers: this.headers,
-        body: this.body,
+        body: this._bodyBytes === null ? null : this._bodyBytes.slice(),
         mode: this.mode,
         credentials: this.credentials,
         redirect: this.redirect,
@@ -9760,12 +9801,13 @@ if (typeof Request === 'undefined') {
         cache: this.cache,
       });
     }
-    async text() { return this.body ? String(this.body) : ''; }
+    async text() { this._consumeBody(); return this._bodyBytes === null ? '' : _decodeBodyWithCharset(this._bodyBytes, this.headers); }
     async json() { return JSON.parse(await this.text()); }
-    async arrayBuffer() { return new TextEncoder().encode(await this.text()).buffer; }
+    async arrayBuffer() { this._consumeBody(); return _arrayBufferFromBytes(this._bodyBytes || new Uint8Array()); }
     async blob() {
+      this._consumeBody();
       const ct = this.headers && this.headers.get ? (this.headers.get('content-type') || '') : '';
-      return new Blob(this.body != null ? [this.body] : [], { type: ct });
+      return new Blob(this._bodyBytes != null ? [this._bodyBytes] : [], { type: ct });
     }
   };
 }
@@ -19494,6 +19536,7 @@ installQueuingStrategy('CountQueuingStrategy', { size() { return 1; } }.size);
 
 if (typeof ReadableStream === 'undefined') {
   globalThis.ReadableStream = class ReadableStream {
+    get [Symbol.toStringTag]() { return "ReadableStream"; }
     constructor(source = {}, strategy = {}) {
       this._source = source;
       this._queue = [];
