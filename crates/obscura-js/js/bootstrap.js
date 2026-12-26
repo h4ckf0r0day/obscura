@@ -15574,6 +15574,25 @@ for (const [name, tags] of Object.entries({
   delete Element.prototype.form;
 }
 
+// `required` belongs to these three interfaces only, so it stays off Element.
+for (const [Interface, tag] of [[HTMLInputElement, 'input'],
+    [HTMLSelectElement, 'select'], [HTMLTextAreaElement, 'textarea']]) {
+  const descriptor = Object.getOwnPropertyDescriptor({
+    get required() {
+      if (_tableElementTag(this) !== tag) throw new TypeError('Illegal invocation');
+      return this.hasAttribute('required');
+    },
+    set required(value) {
+      if (_tableElementTag(this) !== tag) throw new TypeError('Illegal invocation');
+      if (value) this.setAttribute('required', '');
+      else this.removeAttribute('required');
+    },
+  }, 'required');
+  _markNative(descriptor.get);
+  _markNative(descriptor.set);
+  Object.defineProperty(Interface.prototype, 'required', descriptor);
+}
+
 // URL members on ordinary elements make detached roots look like shadow hosts.
 for (const name of ['protocol','username','password','host','hostname',
     'port','pathname','search','hash','origin']) {

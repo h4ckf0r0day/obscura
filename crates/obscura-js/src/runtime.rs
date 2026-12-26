@@ -12620,6 +12620,45 @@ mod tests {
     }
 
     #[test]
+    fn required_reflects_on_form_controls_without_polluting_other_elements() {
+        let mut rt = setup_runtime(
+            r#"<html><body>
+                <input id="input" required><textarea id="textarea" required></textarea>
+                <select id="select" required></select>
+            </body></html>"#,
+        );
+        let result = rt.evaluate(r#"
+            const enumerated = [];
+            const states = ['input', 'textarea', 'select'].map(tag => {
+                const values = [document.getElementById(tag).required];
+                const field = document.createElement(tag);
+                values.push([field.required, field.getAttribute('required')]);
+                field.required = true;
+                values.push([field.required, field.getAttribute('required')]);
+                field.required = false;
+                values.push([field.required, field.getAttribute('required')]);
+                field.setAttribute('required', 'false');
+                values.push([field.required, field.getAttribute('required')]);
+                for (const key in field) if (key === 'required') enumerated.push(field[key]);
+                return values;
+            });
+            const { get, set } = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'required');
+            const rejected = [
+                () => get.call(document.createElement('div')),
+                () => set.call(document.createElement('select'), true),
+                () => HTMLInputElement.prototype.required,
+            ].map(call => { try { call(); return false; } catch (e) { return e instanceof TypeError; } });
+            return [states, ['div', 'button'].map(tag => 'required' in document.createElement(tag)),
+                enumerated, rejected, get.name, set.name, get.toString().includes('[native code]')];
+        "#).unwrap();
+        let states = serde_json::json!([true, [false, null], [true, ""], [false, null], [true, "false"]]);
+        assert_eq!(result, serde_json::json!([
+            [states, states, states], [false, false], [true, true, true], [true, true, true],
+            "get required", "set required", true
+        ]));
+    }
+
+    #[test]
     fn hyperlink_content_attributes_reflect_through_the_idl_surface() {
         let mut rt = setup_runtime(
             r#"<html><body>
