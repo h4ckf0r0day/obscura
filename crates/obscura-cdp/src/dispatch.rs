@@ -491,7 +491,7 @@ impl CdpContext {
         self.dom_documents.retain(|_, document| document.page_id != page_id);
         for (session, state) in &mut self.dom_sessions {
             if state.page_id != page_id { continue; }
-            state.searches.clear();
+            state.document_replaced();
             self.pending_events.push(CdpEvent {
                 method: "DOM.documentUpdated".into(), params: json!({}), session_id: session.clone(),
             });

@@ -13,6 +13,52 @@ use crate::types::CdpEvent;
 pub(crate) struct DomSession {
     pub page_id: String,
     pub searches: HashMap<String, Vec<NodeId>>,
+    frontend_ids: Option<FrontendNodeIds>,
+}
+
+struct FrontendNodeIds {
+    offset: u64,
+    last: u64,
+}
+
+impl FrontendNodeIds {
+    fn encode(&mut self, id: &mut Value) -> Result<(), String> {
+        let Some(raw) = id.as_u64() else { return Ok(()); };
+        let encoded = raw + self.offset;
+        if encoded > i32::MAX as u64 {
+            return Err("CDP frontend node ID space exhausted".into());
+        }
+        self.last = self.last.max(encoded);
+        if self.offset != 0 { *id = json!(encoded); }
+        Ok(())
+    }
+
+    fn encode_tree(&mut self, root: &mut Value) -> Result<(), String> {
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            // A child frame's backend IDs are negative and its frontend
+            // nodeId is zero, the sentinel for an unpublished frontend node.
+            if node["backendNodeId"].as_u64().is_some() {
+                self.encode(&mut node["nodeId"])?;
+            }
+            if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+                pending.extend(children.iter_mut());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DomSession {
+    pub(crate) fn document_replaced(&mut self) {
+        self.searches.clear();
+        if let Some(ids) = self.frontend_ids.as_mut() {
+            // A client may still be applying documentUpdated while its next
+            // query is in flight. Its old node IDs must never match new ones.
+            ids.offset = ids.last + 1;
+            ids.last = ids.offset;
+        }
+    }
 }
 
 fn enable(ctx: &mut CdpContext, session_id: &Option<String>) -> Result<(), String> {
@@ -20,6 +66,7 @@ fn enable(ctx: &mut CdpContext, session_id: &Option<String>) -> Result<(), Strin
     ctx.dom_sessions.entry(session_id.clone()).or_insert_with(|| DomSession {
         page_id: page_id.clone(),
         searches: HashMap::new(),
+        frontend_ids: None,
     });
     Ok(())
 }
@@ -131,7 +178,10 @@ fn push_children(page: &Page, dom: &DomTree, state: &mut DomDocument, node: Node
             state.children_sent.insert(parent, true);
             events.push(CdpEvent {
                 method: "DOM.setChildNodes".into(),
-                params: json!({"parentId":parent.index(), "nodes":nodes}),
+                params: Value::Object(serde_json::Map::from_iter([
+                    ("parentId".into(), json!(parent.index())),
+                    ("nodes".into(), Value::Array(nodes)),
+                ])),
                 session_id: session_id.clone(),
             });
         } else if depth > 1 {
@@ -142,26 +192,35 @@ fn push_children(page: &Page, dom: &DomTree, state: &mut DomDocument, node: Node
 
 fn push_node(ctx: &mut CdpContext, session_id: &Option<String>, node: NodeId,
     allow_unpublished: bool) -> Result<u32, String> {
+    push_nodes(ctx, session_id, &[node], allow_unpublished)
+}
+
+// Resolve a result range against one document and retain a single event buffer.
+// The published child list of a shared ancestor is sent at most once.
+fn push_nodes(ctx: &mut CdpContext, session_id: &Option<String>, nodes: &[NodeId],
+    allow_unpublished: bool) -> Result<u32, String> {
     let Some(mut state) = ctx.dom_documents.remove(session_id) else { return Ok(0) };
     let mut events = Vec::new();
     let result = ctx.get_session_page(session_id).and_then(|page| page.with_dom(|dom| {
-        if dom.get_node(node).is_none() { return Err("No node with given id found".into()); }
-        if !state.children_sent.contains_key(&node) {
+        for &node in nodes {
+            if dom.borrow_node(node).is_none() { return Err("No node with given id found".into()); }
+            if state.children_sent.contains_key(&node) { continue; }
             let path = dom.ancestors(node);
             if path.last().copied() != Some(dom.document()) {
                 if allow_unpublished { return Ok(0); }
                 return Err("Node is outside the requested light-DOM document".into());
             }
             for parent in path.into_iter().rev() {
-                push_children(page, dom, &mut state, parent, 1, session_id, &mut events);
+                if state.children_sent.get(&parent) == Some(&false) {
+                    push_children(page, dom, &mut state, parent, 1, session_id, &mut events);
+                }
             }
             if !state.children_sent.contains_key(&node) {
                 if allow_unpublished { return Ok(0); }
-                // shortcut: refresh inserted children until live DOM mutation events publish them.
                 return Err("Node requires DOM mutation events; request the document again".into());
             }
         }
-        Ok(node.index() as u32)
+        Ok(nodes.first().map_or(0, |id| id.raw()))
     })).unwrap_or_else(|| Err("No DOM loaded".into()));
     ctx.dom_documents.insert(session_id.clone(), state);
     ctx.pending_events.extend(events);
@@ -311,6 +370,81 @@ pub async fn handle(
     ctx: &mut CdpContext,
     session_id: &Option<String>,
 ) -> Result<Value, String> {
+    let offset = ctx.dom_sessions.get(session_id)
+        .and_then(|session| session.frontend_ids.as_ref()).map_or(0, |ids| ids.offset);
+    let decoded;
+    let id = params["nodeId"].as_u64().filter(|&id| {
+        offset != 0 && (id != 0 || !matches!(method, "querySelector" | "querySelectorAll"))
+    });
+    let params = if let Some(id) = id {
+        let raw = id.checked_sub(offset).ok_or("No node with given id found")?;
+        decoded = {
+            let mut params = params.clone();
+            params["nodeId"] = json!(raw);
+            params
+        };
+        &decoded
+    } else {
+        params
+    };
+
+    let event_start = ctx.pending_events.len();
+    let result = handle_native(method, params, ctx, session_id).await;
+    let has_document = ctx.dom_documents.contains_key(session_id);
+    let Some(session) = ctx.dom_sessions.get_mut(session_id) else { return result };
+    // Search and query results can precede the first getDocument. Reserve
+    // their IDs as soon as they become visible, even without a published root.
+    if session.frontend_ids.is_none() && !matches!(method,
+        "getDocument" | "describeNode" | "getSearchResults" | "querySelectorAll" |
+        "getFrameOwner" | "getNodeForLocation" | "querySelector" | "requestNode")
+    {
+        return result;
+    }
+    let ids = session.frontend_ids.get_or_insert(FrontendNodeIds { offset: 0, last: 0 });
+
+    for event in ctx.pending_events.iter_mut().skip(event_start) {
+        if event.method == "DOM.setChildNodes" && &event.session_id == session_id {
+            ids.encode(&mut event.params["parentId"])?;
+            if let Some(nodes) = event.params["nodes"].as_array_mut() {
+                for node in nodes {
+                    ids.encode_tree(node)?;
+                }
+            }
+        }
+    }
+
+    let mut result = result?;
+    match method {
+        "getDocument" => ids.encode_tree(&mut result["root"])?,
+        "describeNode" => ids.encode_tree(&mut result["node"])?,
+        "getSearchResults" | "querySelectorAll" => {
+            if let Some(nodes) = result["nodeIds"].as_array_mut() {
+                for node in nodes {
+                    ids.encode(node)?;
+                }
+            }
+        }
+        "getFrameOwner" | "getNodeForLocation" | "querySelector" | "requestNode" => {
+            if let Some(id) = result.get_mut("nodeId") {
+                // A successful requestNode for the main document has raw ID
+                // zero. Without a published root it is the protocol sentinel.
+                if id.as_u64() != Some(0) || (method == "requestNode" && has_document) {
+                    ids.encode(id)?;
+                }
+            }
+        }
+        _ => {}
+    }
+
+    Ok(result)
+}
+
+async fn handle_native(
+    method: &str,
+    params: &Value,
+    ctx: &mut CdpContext,
+    session_id: &Option<String>,
+) -> Result<Value, String> {
     match method {
         "enable" => {
             enable(ctx, session_id)?;
@@ -331,7 +465,7 @@ pub async fn handle(
             state.remember(&root);
             enable(ctx, session_id)?;
             ctx.dom_documents.insert(session_id.clone(), state);
-            Ok(json!({"root":root}))
+            Ok(Value::Object(serde_json::Map::from_iter([("root".into(), root)])))
         }
         "performSearch" => {
             let query = params["query"].as_str().map(str::trim)
@@ -361,7 +495,7 @@ pub async fn handle(
             let nodes = nodes[from..to].to_vec();
             if ctx.dom_documents.contains_key(session_id) {
                 // Publish paths before returning IDs so clients can read node attributes.
-                for &node in &nodes { push_node(ctx, session_id, node, false)?; }
+                push_nodes(ctx, session_id, &nodes, false)?;
             }
             Ok(json!({"nodeIds":nodes.iter().map(|id| id.index()).collect::<Vec<_>>()}))
         }
@@ -839,7 +973,7 @@ const MAX_SERIALIZE_DEPTH: u32 = 256;
 /// Build the CDP Node object for a single node (without its `children` array),
 /// returning it together with that node's child ids. `None` for a missing node.
 fn node_value(dom: &DomTree, node_id: NodeId) -> Option<(Value, Vec<NodeId>)> {
-    let node = dom.get_node(node_id)?;
+    let node = dom.borrow_node(node_id)?;
     let children_ids = dom.children(node_id);
     let child_count = children_ids.len();
     let mut result = json!({ "nodeId": node_id.index(), "backendNodeId": node_id.index(), "childNodeCount": child_count });
@@ -860,9 +994,9 @@ fn node_value(dom: &DomTree, node_id: NodeId) -> Option<(Value, Vec<NodeId>)> {
             result["nodeName"] = json!(name.local.as_ref().to_ascii_uppercase());
             result["localName"] = json!(name.local.as_ref());
             result["nodeValue"] = json!("");
-            let cdp_attrs: Vec<String> = attrs.iter()
-                .flat_map(|a| [a.qualified_name(), a.value.clone()]).collect();
-            result["attributes"] = json!(cdp_attrs);
+            result["attributes"] = Value::Array(attrs.iter()
+                .flat_map(|a| [Value::String(a.qualified_name()), Value::String(a.value.clone())])
+                .collect());
         }
         NodeData::Text { contents } => {
             result["nodeType"] = json!(3); result["nodeName"] = json!("#text");
@@ -948,7 +1082,7 @@ fn serialize_node(dom: &DomTree, node_id: NodeId, max_depth: u32, current_depth:
                 // This node's children are all built; finalize and fold into parent.
                 let mut frame = stack.pop().unwrap();
                 if !frame.built.is_empty() {
-                    frame.value["children"] = json!(frame.built);
+                    frame.value["children"] = Value::Array(frame.built);
                 }
                 match stack.last_mut() {
                     Some(parent) => parent.built.push(frame.value),
@@ -1010,6 +1144,63 @@ mod tests {
         let mut updates = ctx.pending_events.iter().filter(|e| e.method == "DOM.documentUpdated");
         assert_eq!(updates.next().unwrap().session_id, session);
         assert!(updates.next().is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn search_results_use_fresh_frontend_ids_before_the_next_document_request() {
+        let mut ctx = CdpContext::new();
+        let page = ctx.create_page();
+        let session = Some(format!("{page}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), page);
+        let search = json!({"query":"a[href]"});
+
+        crate::domains::page::handle("navigate", &json!({
+            "url":"data:text/html,<main><a href='old'>first</a></main>"
+        }), &mut ctx, &session).await.unwrap();
+        handle("enable", &json!({}), &mut ctx, &session).await.unwrap();
+
+        // Searches work before the client requests a document.
+        let unpublished = handle("performSearch", &search, &mut ctx, &session).await.unwrap();
+        assert_eq!(unpublished["resultCount"], 1);
+        let unpublished_range = json!({"searchId":unpublished["searchId"], "fromIndex":0, "toIndex":1});
+        let old_node = handle("getSearchResults", &unpublished_range, &mut ctx, &session)
+            .await.unwrap()["nodeIds"][0].clone();
+
+        crate::domains::page::handle("navigate", &json!({
+            "url":"data:text/html,<main><a href='new'>first</a></main>"
+        }), &mut ctx, &session).await.unwrap();
+        ctx.pending_events.clear();
+
+        // chromedp can start the search before it handles documentUpdated and
+        // requests the new root. Its stale node cache must not satisfy it.
+        let current = handle("performSearch", &search, &mut ctx, &session).await.unwrap();
+        assert_eq!(current["resultCount"], 1);
+        let current_range = json!({"searchId":current["searchId"], "fromIndex":0, "toIndex":1});
+        let current_node = handle("getSearchResults", &current_range, &mut ctx, &session)
+            .await.unwrap()["nodeIds"][0].clone();
+        assert_ne!(current_node, old_node);
+        assert!(handle("getAttributes", &json!({"nodeId":old_node}), &mut ctx, &session).await.is_err());
+
+        let document = handle("getDocument", &json!({}), &mut ctx, &session).await.unwrap();
+        let results = handle("getSearchResults", &current_range, &mut ctx, &session).await.unwrap();
+        assert_eq!(results["nodeIds"], json!([current_node]));
+        assert!(ctx.pending_events.iter().any(|event| event.method == "DOM.setChildNodes"
+            && event.params["nodes"].as_array().unwrap().iter().any(|node|
+                node["nodeId"] == current_node && node["attributes"] == json!(["href","new"]))));
+        let query = handle("querySelector", &json!({
+            "nodeId":document["root"]["nodeId"], "selector":"a[href]"
+        }), &mut ctx, &session).await.unwrap();
+        assert_eq!(query["nodeId"], current_node);
+        let description = handle("describeNode", &json!({"nodeId":current_node}), &mut ctx, &session).await.unwrap();
+        assert_eq!(description["node"]["nodeId"], current_node);
+        assert_eq!(description["node"]["backendNodeId"], old_node);
+
+        let root_id = &document["root"]["nodeId"];
+        assert_ne!(root_id, &json!(0));
+        let root = handle("resolveNode", &json!({"nodeId":root_id}), &mut ctx, &session).await.unwrap();
+        let requested = handle("requestNode", &json!({"objectId":root["object"]["objectId"]}),
+            &mut ctx, &session).await.unwrap();
+        assert_eq!(&requested["nodeId"], root_id);
     }
 
     #[tokio::test(flavor = "current_thread")]
