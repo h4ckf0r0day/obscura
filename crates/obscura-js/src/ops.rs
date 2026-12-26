@@ -3075,6 +3075,58 @@ fn record_animation_candidates(
     }
 }
 
+/// Decode up to eight detached HTML elements. The last can carry its first
+/// text and data attribute. Never assume that the arena returned consecutive
+/// IDs (reclaimed slots have distinct allocation generations).
+#[op2(fast)]
+fn op_dom_build_batch(
+    state: &OpState,
+    mut tags: u32,
+    #[string] text: String,
+    #[string] name: &str,
+    #[string] value: String,
+    #[buffer] ids: &mut [u32],
+    join_last: bool,
+    frame_id: u32,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        // Keep in sync with _packedTags in bootstrap.js. No custom elements,
+        // resource hooks, named properties, templates or indexed collections.
+        const NAMES: [&str; 16] = [
+            "", "div", "span", "p", "ul", "table", "thead", "tbody",
+            "tfoot", "tr", "td", "th", "caption", "h1", "h2", "pre",
+        ];
+        let mut names = [""; 8];
+        let mut len = 0;
+        while tags != 0 {
+            let tag = NAMES[(tags & 15) as usize];
+            if tag.is_empty() { return false; }
+            names[len] = tag;
+            len += 1;
+            tags >>= 4;
+        }
+        if len == 0 || ids.len() < len || (join_last && len < 2)
+            || !name.is_empty() && (!name.starts_with("data-") || name.contains('\0'))
+        {
+            return false;
+        }
+        let shared = frame_state(state, frame_id);
+        let state = shared.borrow();
+        let Some(dom) = &state.dom else { return false };
+        let attr = (!name.is_empty()).then_some((name, value));
+        if !dom.new_element_batch(&names[..len], text, attr, ids) {
+            return false;
+        }
+        if join_last {
+            dom.append_child(NodeId::new(ids[len - 2]), NodeId::new(ids[len - 1]));
+        }
+        true
+    })).unwrap_or_else(|_| {
+        tracing::error!("op_dom_build_batch panicked");
+        false
+    })
+}
+
 /// Initialize an empty detached element with its first Text child. Existing
 /// children and connected elements still use ordinary replacement steps.
 #[op2(fast)]
@@ -3083,15 +3135,7 @@ fn op_dom_init_text(state: &OpState, parent: u32, #[string] value: String, frame
         let shared = frame_state(state, frame_id);
         let state = shared.borrow();
         let Some(dom) = &state.dom else { return false };
-        let parent = NodeId::new(parent);
-        if value.is_empty() || dom.with_node(parent, |node| {
-            node.is_element() && !node.connected && node.first_child.is_none()
-        }) != Some(true) {
-            return false;
-        }
-        let text = dom.new_node(NodeData::Text { contents: value });
-        dom.append_child(parent, text);
-        dom.with_node(text, |node| node.parent) == Some(Some(parent))
+        dom.try_init_detached_text(NodeId::new(parent), value)
     })).unwrap_or_else(|_| {
         tracing::error!("op_dom_init_text panicked");
         false
@@ -3113,45 +3157,34 @@ fn op_dom_append_detached(
         let Some(dom) = &state.dom else { return 0 };
         let parent = NodeId::new(parent);
         let child = NodeId::new(child);
-        let Some(connected) = dom.with_node(parent, |node| {
-            (!plain || node.is_element()).then_some(node.connected)
-        }).flatten() else { return 0 };
         #[cfg(feature = "render")]
-        if connected && state.prepared_render.is_some() {
-            return 0;
-        }
-        if dom.with_node(child, |node| {
-            if node.connected || node.parent.is_some() { return false; }
-            if !plain { return true; }
-            // A detached link can start stylesheet loading. Other resource
-            // hooks wait until the subtree is connected.
-            node.as_element().is_some_and(|tag| !tag.local.as_ref().eq_ignore_ascii_case("link"))
-        }) != Some(true) {
-            return 0;
-        }
-        // Reuse the preflight IDs for animation epochs on small subtrees.
-        // Overflow only costs a second walk, with no heap snapshot.
-        #[cfg(feature = "render")]
-        let (mut ids, mut count) = ([child; 8], 0usize);
-        if plain && connected && !plain_connection_subtree(dom, child, |_id| {
-            #[cfg(feature = "render")]
-            {
-                if count < ids.len() { ids[count] = _id; }
-                count += 1;
+        let allow_connected = state.prepared_render.is_none();
+        #[cfg(not(feature = "render"))]
+        let allow_connected = true;
+        let mut ids = [child; 8];
+        let (connected, _visited) = if plain {
+            let Some(count) = dom.try_append_detached_element(
+                parent, child, allow_connected, &mut ids, plain_connection_node,
+            ) else { return 0 };
+            (count != 0, ids.get(..count))
+        } else {
+            let Some(connected) = dom.with_node(parent, |node| node.connected) else { return 0 };
+            if (connected && !allow_connected) || dom.with_node(child, |node| {
+                !node.connected && node.parent.is_none()
+            }) != Some(true) {
+                return 0;
             }
-        }) {
-            return 0;
-        }
-        dom.append_child(parent, child);
-        if dom.with_node(child, |node| node.parent) != Some(Some(parent)) {
-            return 0;
-        }
+            dom.append_child(parent, child);
+            if dom.with_node(child, |node| node.parent) != Some(Some(parent)) {
+                return 0;
+            }
+            (connected, None)
+        };
         if connected {
             state.activity_generation = state.activity_generation.wrapping_add(1);
             #[cfg(feature = "render")]
             {
-                let visited = if plain { ids.get(..count) } else { None };
-                record_animation_candidates(&mut state, Some(child), Some(parent), visited);
+                record_animation_candidates(&mut state, Some(child), Some(parent), _visited);
                 state.pending_style_mutations.clear();
                 state.resolved_scroll = None;
             }
@@ -3202,15 +3235,12 @@ fn op_dom_set_detached_attribute(
     })
 }
 
-fn plain_connection_subtree(dom: &DomTree, root: NodeId, mut visit: impl FnMut(NodeId)) -> bool {
-    dom.all_in_subtree(root, |node| {
-        visit(node.id);
-        let NodeData::Element { name, attrs, .. } = &node.data else { return true };
-        let local = name.local.as_ref();
-        !local.eq_ignore_ascii_case("script") && !local.eq_ignore_ascii_case("iframe")
-            && !local.eq_ignore_ascii_case("img") && !local.eq_ignore_ascii_case("link")
-            && (attrs.is_empty() || window_named_attributes(node) == [None, None])
-    })
+fn plain_connection_node(node: &obscura_dom::tree::Node) -> bool {
+    let NodeData::Element { name, attrs, .. } = &node.data else { return true };
+    let local = name.local.as_ref();
+    !local.eq_ignore_ascii_case("script") && !local.eq_ignore_ascii_case("iframe")
+        && !local.eq_ignore_ascii_case("img") && !local.eq_ignore_ascii_case("link")
+        && (attrs.is_empty() || window_named_attributes(node) == [None, None])
 }
 
 /// For a single insertion without observers or custom elements, rule out
@@ -3223,7 +3253,7 @@ fn op_dom_plain_subtree(state: &OpState, nid: u32, frame_id: u32) -> bool {
         let state = shared.borrow();
         let Some(dom) = &state.dom else { return false };
         let root = NodeId::new(nid);
-        plain_connection_subtree(dom, root, |_| {})
+        dom.all_in_subtree(root, plain_connection_node)
     })).unwrap_or_else(|_| {
         tracing::error!("op_dom_plain_subtree panicked");
         false
@@ -10316,6 +10346,7 @@ pub fn build_extension() -> Extension {
         op_dom_link(),
         op_dom_next_element(),
         op_dom_create_node(),
+        op_dom_build_batch(),
         op_dom_init_text(),
         op_dom_append_detached(),
         op_dom_set_detached_attribute(),

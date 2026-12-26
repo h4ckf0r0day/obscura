@@ -2679,6 +2679,7 @@ function __prepareInsertedSubtree(root) {
 
 function _seedDetachedTreeState(node) {
   node._treeDetachedExact = true;
+  if (!Object.isExtensible(node)) return;
   node._treeParent = null;
   node._treeParentEpoch = _treeMutationEpoch;
   node._treeConnected = false;
@@ -2687,6 +2688,7 @@ function _seedDetachedTreeState(node) {
 
 function _seedInsertedTreeState(node, parent, connected) {
   node._treeDetachedExact = false;
+  if (!Object.isExtensible(node)) return;
   node._treeParent = parent;
   node._treeParentEpoch = _treeMutationEpoch;
   node._treeConnected = !!connected;
@@ -2694,6 +2696,7 @@ function _seedInsertedTreeState(node, parent, connected) {
 }
 
 function _seedUnchangedConnection(node, connected) {
+  if (!Object.isExtensible(node)) return;
   node._treeConnected = !!connected;
   node._treeConnectedEpoch = _treeMutationEpoch;
 }
@@ -3067,19 +3070,26 @@ function _preInsertNode(parent, node, child, method) {
   // connection result for both caches instead of guessing from parentage.
   if (child === null && node._treeDetachedExact && !node._shadowParent &&
       !_foreignDocumentCount && !_hasMutationObservers() && !globalThis.customElements?._registry?.size) {
-    const p = parent._nid, n = node._nid;
-    if (_isNodeIndex(p) && _isNodeIndex(n) && _nodeCacheGet(p) === parent && _nodeCacheGet(n) === node) {
-      const result = __obscuraCore.ops.op_dom_append_detached(p, n, _realmFrameId, true);
-      if (result) {
-        // A nested write from a mutation hook supersedes this append.
-        _lastAppendChild = node;
-        _lastAppendParent = parent;
-        _lastAppendConnected = result === 2;
-        _lastAppendEpoch = _treeMutationEpoch + 1;
-        node._treeDetachedExact = false;
-        _noteDomMutation(true);
-        return node;
-      }
+    let result = 0;
+    if (_batchSize >= 2 && _pendingElements[_batchSize - 2] === parent &&
+        _pendingElements[_batchSize - 1] === node) {
+      // Both are fresh and independent. No cycles, old parent or resources.
+      _publishElements(true);
+      result = 1;
+    } else {
+      const p = parent._nid, n = node._nid;
+      if (_isNodeIndex(p) && _isNodeIndex(n) && _nodeCacheGet(p) === parent && _nodeCacheGet(n) === node)
+        result = __obscuraCore.ops.op_dom_append_detached(p, n, _realmFrameId, true);
+    }
+    if (result) {
+      // A nested write from a mutation hook supersedes this append.
+      _lastAppendChild = node;
+      _lastAppendParent = parent;
+      _lastAppendConnected = result === 2;
+      _lastAppendEpoch = _treeMutationEpoch + 1;
+      node._treeDetachedExact = false;
+      _noteDomMutation(true);
+      return node;
     }
   }
   _ensureInsertionValidity(parent, node, child, method, false);
@@ -3186,6 +3196,9 @@ class Node {
   static DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32;
 
   #childList;
+  // Parsed and eagerly constructed nodes shadow the lazy HTML ID accessor.
+  _nid;
+  _treeDetachedExact;
   constructor(nid) { this._nid = nid; }
   get nodeType() { return +_dom("node_type", this._nid); }
   get nodeName() { return _domParse("node_name", this._nid) || ""; }
@@ -3207,9 +3220,18 @@ class Node {
   set textContent(v) {
     const type = this.nodeType;
     if (type === 9 || type === 10) return;
+    if (typeof v === "symbol") throw new TypeError("Cannot convert a Symbol value to a string");
     const value = typeof v === "string" ? v : v == null ? "" : String(v);
     if (type !== 1 && type !== 11) {
       this.data = value;
+      return;
+    }
+    if (_batchSize && !_batchText && !_foreignDocumentCount && !_hasMutationObservers() &&
+        _pendingElements[_batchSize - 1] === this) {
+      if (value !== "") {
+        _batchText = value;
+        _noteDomMutation(true);
+      }
       return;
     }
     // On an empty element there are no removal steps. With no observers
@@ -3245,8 +3267,10 @@ class Node {
     if (_lastAppendEpoch === _treeMutationEpoch && this === _lastAppendChild) return _lastAppendParent;
     if (this._treeParentEpoch === _treeMutationEpoch) return this._treeParent;
     const parent = _wrap(_domLink(this._nid, 0));
-    this._treeParent = parent;
-    this._treeParentEpoch = _treeMutationEpoch;
+    if (Object.isExtensible(this)) {
+      this._treeParent = parent;
+      this._treeParentEpoch = _treeMutationEpoch;
+    }
     return parent;
   }
   get parentElement() { const p = this.parentNode; return p && p.nodeType === 1 ? p : null; }
@@ -3412,8 +3436,10 @@ class Node {
       return _lastAppendConnected;
     if (this._treeConnectedEpoch === _treeMutationEpoch) return this._treeConnected;
     const connected = _dom("is_connected", this._nid) === "true";
-    this._treeConnected = connected;
-    this._treeConnectedEpoch = _treeMutationEpoch;
+    if (Object.isExtensible(this)) {
+      this._treeConnected = connected;
+      this._treeConnectedEpoch = _treeMutationEpoch;
+    }
     return connected;
   }
   normalize() {
@@ -4546,6 +4572,38 @@ const _attributeMirrorGet = WeakMap.prototype.get.bind(_attributeMirrors);
 const _attributeMirrorSet = WeakMap.prototype.set.bind(_attributeMirrors);
 
 class Element extends Node {
+  // Ordinary Node instances have own fields. Direct HTML wrappers inherit
+  // these accessors even for tags sharing an interface (h1 through h6).
+  get _nid() {
+    const slot = this[_elementSlot];
+    if (slot === undefined) return undefined;
+    const page = _elementPages[slot >>> 10];
+    let id = page[slot & 1023];
+    if (!id) {
+      _publishElements(false);
+      id = page[slot & 1023];
+    }
+    return id < 0 ? ~id : id - 1;
+  }
+  set _nid(id) {
+    // Indexed selects are allocated by the native interceptor.
+    Object.defineProperty(this, "_nid", {value:id, writable:true, configurable:true, enumerable:true});
+  }
+  get _treeDetachedExact() {
+    const slot = this[_elementSlot];
+    return slot !== undefined && _elementPages[slot >>> 10][slot & 1023] >= 0;
+  }
+  set _treeDetachedExact(detached) {
+    const slot = this[_elementSlot];
+    if (slot === undefined) {
+      Object.defineProperty(this, "_treeDetachedExact", {
+        value:detached, writable:true, configurable:true, enumerable:true,
+      });
+      return;
+    }
+    const page = _elementPages[slot >>> 10], index = slot & 1023;
+    if ((page[index] >= 0) !== detached) page[index] = -page[index];
+  }
   get assignedSlot() { return _assignedSlot(this, 'element', 'elementAssignedSlot'); }
   constructor(nid) {
     const depth = _customElementConstructionStack.length;
@@ -4783,7 +4841,19 @@ class Element extends Node {
     return value;
   }
   setAttribute(n, v) {
+    if (typeof n === "symbol") throw new TypeError("Cannot convert a Symbol value to a string");
     n = _htmlAttrName(this, n);
+    // Conversion can install an observer or change the old value itself.
+    if (typeof v === "symbol") throw new TypeError("Cannot convert a Symbol value to a string");
+    const value = typeof v === "string" ? v : String(v);
+    if (_batchSize && !_batchName && !_foreignDocumentCount && !_hasMutationObservers() &&
+        /^data-[a-z0-9_.:-]+$/.test(n) && !/[\uD800-\uDFFF]/.test(value) &&
+        _pendingElements[_batchSize - 1] === this) {
+      _batchName = n;
+      _batchValue = value;
+      _noteDomMutation(false);
+      return;
+    }
     const detailsWasOpen = this.localName === 'details' && n === 'open'
       ? this.hasAttribute('open')
       : null;
@@ -4793,7 +4863,6 @@ class Element extends Node {
       : null;
     const observedOldValue = _attributeOldValuesWanted() ? this.getAttribute(n) : null;
     const customOldValue = _customElementObserves(this, n) ? this.getAttribute(n) : undefined;
-    const value = typeof v === "string" ? v : String(v);
     const written = this._treeDetachedExact && _isNodeIndex(this._nid)
       ? __obscuraCore.ops.op_dom_set_detached_attribute(this._nid, n, value, _realmFrameId)
       : 0;
@@ -7149,6 +7218,10 @@ class Document extends Node {
       localName = String(t).toLowerCase();
       entry = _htmlCreationInfo[localName];
     }
+    if (entry && entry.code && this === _document && !_foreignDocumentCount &&
+        !_hasMutationObservers() && !globalThis.customElements?._registry?.size) {
+      return _queueElement(entry);
+    }
     const nid = __obscuraCore.ops.op_dom_create_node(localName, false, _realmFrameId);
     if (entry) {
       const el = new entry(nid);
@@ -8331,6 +8404,61 @@ globalThis.VTTCue = VTTCue;
 const _htmlInterfaceToken = {};
 const _additionalHtmlElementClasses = Object.create(null);
 const _htmlCreationInfo = Object.create(null);
+
+// The tag word holds eight four-bit HTML opcodes in creation order. Only
+// ordinary, disconnected wrappers can be pending. An access to any pending
+// native ID publishes the entire packet, including the last element's initial
+// text and data attribute. No connected writes are deferred. Keep the codes
+// in sync with op_dom_build_batch.
+const _packedTags = Object.assign(Object.create(null), {
+  div: 1, span: 2, p: 3, ul: 4, table: 5, thead: 6, tbody: 7,
+  tfoot: 8, tr: 9, td: 10, th: 11, caption: 12, h1: 13, h2: 14, pre: 15,
+});
+const _pendingElements = Object.setPrototypeOf(new Array(8), null);
+const _batchIds = new Uint32Array(8);
+// A wrapper has one numeric handle, even across Object.seal/freeze. Store
+// identity and the detached-root bit outside author objects. Zero is pending,
+// id+1 is detached, -(id+1) has had an insertion. The native bridge returns
+// signed, nonnegative node indices. No writes to wrappers during publication.
+const _elementSlot = Symbol("element slot");
+const _pageCtor = Int32Array;
+const _elementPages = Object.setPrototypeOf([], null);
+const _batchSlots = new Uint32Array(8);
+let _nextElementSlot = 0;
+function _allocateElementSlot(nid) {
+  const slot = _nextElementSlot++;
+  const page = _elementPages[slot >>> 10] ??= new _pageCtor(1024);
+  if (nid !== undefined) page[slot & 1023] = nid + 1;
+  return slot;
+}
+let _batchTags = 0, _batchSize = 0;
+let _batchText = "", _batchName = "", _batchValue = "";
+function _publishElements(joinLast) {
+  if (!__obscuraCore.ops.op_dom_build_batch(_batchTags >>> 0, _batchText, _batchName,
+      _batchValue, _batchIds, joinLast, _realmFrameId)) {
+    throw new Error("Unable to allocate detached elements");
+  }
+  for (let i = 0; i < _batchSize; ++i) {
+    const el = _pendingElements[i], id = _batchIds[i];
+    const slot = _batchSlots[i];
+    _elementPages[slot >>> 10][slot & 1023] = id + 1;
+    _cache.set(id, el);
+    _pendingElements[i] = undefined;
+  }
+  _batchSize = _batchTags = 0;
+  _batchText = _batchName = _batchValue = "";
+}
+function _queueElement(entry) {
+  // Complete wrapper construction before inspecting the packet. A property
+  // setter on a modified HTML prototype can itself construct more elements.
+  const el = new entry();
+  if (_batchSize === 8 || _batchText || _batchName) _publishElements(false);
+  _batchSlots[_batchSize] = el[_elementSlot];
+  _batchTags |= entry.code << (_batchSize * 4);
+  _pendingElements[_batchSize++] = el;
+  return el;
+}
+
 const _elementClassFor = (function _elementClassFor(nid) {
   // Canonical HTML names keep the scalar fast path. Other names carry their
   // namespace/local name in the same native read rather than two more ops.
@@ -15736,17 +15864,15 @@ for (const [name, tags] of Object.entries({
       // script-created wrappers directly on the public prototype, keeping
       // the public constructor and upgrade stack for author construction.
       // Like indexed selects these have no Node private field, so childNodes
-      // uses its lazy WeakMap path. Keep the _nid and metadata order stable.
+      // uses its lazy WeakMap path.
       function HTMLWrapper(nid) {
-        this._nid = nid;
+        this[_elementSlot] = _allocateElementSlot(nid);
         this._tagName = tagName;
         this._lname = tag;
         this._ns = "http://www.w3.org/1999/xhtml";
         this._trackAttributes = true;
-        // Detached lookups use this bit. Allocate ancestry caches only if
-        // parentNode or isConnected is read outside the last append.
-        this._treeDetachedExact = true;
       }
+      HTMLWrapper.code = _packedTags[tag] || 0;
       HTMLWrapper.prototype = Interface.prototype;
       _htmlCreationInfo[tag] = HTMLWrapper;
     }
@@ -22647,6 +22773,10 @@ if (typeof globalThis.__obscura_snapshot_compile === 'function') {
     _eventHandlerValue, _nativeResolveInlineHandler, _scheduleResizeRenderCheckpoint,
     _shadowRootForHost, _wrapEl, _domLink, _isNodeIndex, _elementNodeList, _htmlAttrName, _noteDomMutation,
     _preInsertNode, _requireNodeArgument, _isDomNode, _hasMutationObservers,
+    _allocateElementSlot, _queueElement, _publishElements, ...Object.values(_htmlCreationInfo),
+    Object.getOwnPropertyDescriptor(Element.prototype, "_nid").get,
+    Object.getOwnPropertyDescriptor(Element.prototype, "_treeDetachedExact").get,
+    Object.getOwnPropertyDescriptor(Element.prototype, "_treeDetachedExact").set,
     _seedDetachedTreeState, _seedInsertedTreeState, _seedUnchangedConnection,
     _appendToParent, _customElementObserves, _eventHandlerAttributeChanged,
   ]);
