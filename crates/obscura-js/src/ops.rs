@@ -3095,6 +3095,8 @@ fn op_dom_append_detached(
 
 /// Keep indexed IDs, resource invalidation and canvas resizing on the command
 /// path. Ordinary detached attributes need only the DOM's cache-aware write.
+/// Return 0 for fallback, 1 for ASCII success (no JS surrogate check
+/// needed) and 2 for a write that may need the original DOMString.
 #[op2(fast)]
 fn op_dom_set_detached_attribute(
     state: &OpState,
@@ -3102,22 +3104,31 @@ fn op_dom_set_detached_attribute(
     #[string] name: &str,
     #[string] value: String,
     frame_id: u32,
-) -> bool {
+) -> i32 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         if matches!(name, "id" | "src" | "srcset" | "sizes" | "crossorigin" | "width" | "height")
             || name.contains('\0')
         {
-            return false;
+            return 0;
         }
         let shared = frame_state(state, frame_id);
         let state = shared.borrow();
-        let Some(dom) = &state.dom else { return false };
+        let Some(dom) = &state.dom else { return 0 };
         let target = NodeId::new(nid);
-        if dom.is_connected(target) { return false; }
-        dom.with_node_mut(target, |node| node.set_attribute(name, value)).is_some()
+        if dom.is_connected(target) { return 0; }
+        let ascii = name.is_ascii() && value.is_ascii();
+        dom.with_node_mut(target, |node| {
+            // Vec's default first push reserves four attributes. Construction
+            // often ends at one, so avoid retaining three spare slots per node.
+            if let Some(attrs) = node.attrs_mut().filter(|a| a.capacity() == 0) {
+                attrs.reserve_exact(1);
+            }
+            node.set_attribute(name, value);
+            if ascii { 1 } else { 2 }
+        }).unwrap_or(0)
     })).unwrap_or_else(|_| {
         tracing::error!("op_dom_set_detached_attribute panicked");
-        false
+        0
     })
 }
 

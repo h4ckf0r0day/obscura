@@ -3127,6 +3127,34 @@ function _attributePositionKey(node) {
   return _attributePositionOrder.get(node);
 }
 
+function _replaceNodeText(parent, value) {
+  // "String replace all". Removal keeps the old cheap per-child steps; the
+  // record rules are the spec's: one record, and none when nothing changed.
+  const oldChildren = _domParse("child_nodes", parent._nid) || [];
+  const observed = _hasMutationObservers();
+  const removedNodes = observed ? oldChildren.map(_wrap).filter(Boolean) : null;
+  const doc = _foreignDocumentCount ? _nodeDocumentForInsertion(parent) : null;
+  for (const c of oldChildren) {
+    const child = _wrap(c);
+    if (child) _detachStyleSheetsInSubtree(child);
+    _dom("remove_child", c);
+    if (child) {
+      _seedDetachedTreeState(child);
+      _stampNodeDocument(child, doc);
+    }
+  }
+  let addedNodes = [];
+  if (value !== "") {
+    const text = _nodeDocumentForInsertion(parent).createTextNode(value);
+    _dom("append_child", parent._nid, text._nid);
+    _seedInsertedTreeState(text, parent, parent.isConnected);
+    addedNodes = [text];
+  }
+  if (observed && (addedNodes.length || removedNodes.length)) {
+    _queueTreeMutationRecord(parent, addedNodes, removedNodes, null, null);
+  }
+}
+
 class Node {
   static ELEMENT_NODE = 1;
   static ATTRIBUTE_NODE = 2;
@@ -3169,7 +3197,7 @@ class Node {
   set textContent(v) {
     const type = this.nodeType;
     if (type === 9 || type === 10) return;
-    const value = v == null ? "" : String(v);
+    const value = typeof v === "string" ? v : v == null ? "" : String(v);
     if (type !== 1 && type !== 11) {
       this.data = value;
       return;
@@ -3188,31 +3216,7 @@ class Node {
         return;
       }
     }
-    // "String replace all". Removal keeps the old cheap per-child steps; the
-    // record rules are the spec's: one record, and none when nothing changed.
-    const oldChildren = _domParse("child_nodes", this._nid) || [];
-    const observed = _hasMutationObservers();
-    const removedNodes = observed ? oldChildren.map(_wrap).filter(Boolean) : null;
-    const doc = _foreignDocumentCount ? _nodeDocumentForInsertion(this) : null;
-    for (const c of oldChildren) {
-      const child = _wrap(c);
-      if (child) _detachStyleSheetsInSubtree(child);
-      _dom("remove_child", c);
-      if (child) {
-        _seedDetachedTreeState(child);
-        _stampNodeDocument(child, doc);
-      }
-    }
-    let addedNodes = [];
-    if (value !== "") {
-      const text = _nodeDocumentForInsertion(this).createTextNode(value);
-      _dom("append_child", this._nid, text._nid);
-      _seedInsertedTreeState(text, this, this.isConnected);
-      addedNodes = [text];
-    }
-    if (observed && (addedNodes.length || removedNodes.length)) {
-      _queueTreeMutationRecord(this, addedNodes, removedNodes, null, null);
-    }
+    _replaceNodeText(this, value);
   }
   get nodeValue() {
     const t = this.nodeType;
@@ -4532,8 +4536,12 @@ class Element extends Node {
   get assignedSlot() { return _assignedSlot(this, 'element', 'elementAssignedSlot'); }
   constructor(nid) {
     const depth = _customElementConstructionStack.length;
-    const entry = depth ? _customElementConstructionStack[depth - 1] : null;
-    const matchesUpgrade = entry && new.target === entry.constructor;
+    if (!depth) {
+      super(nid);
+      return;
+    }
+    const entry = _customElementConstructionStack[depth - 1];
+    const matchesUpgrade = new.target === entry.constructor;
     const upgrading = matchesUpgrade && !entry.constructed ? entry.element : null;
     super(upgrading ? upgrading._nid : nid);
     if (matchesUpgrade && entry.constructed) {
@@ -4772,9 +4780,11 @@ class Element extends Node {
       : null;
     const observedOldValue = _attributeOldValuesWanted() ? this.getAttribute(n) : null;
     const customOldValue = _customElementObserves(this, n) ? this.getAttribute(n) : undefined;
-    const value = String(v);
-    if (this._treeDetachedExact && _isNodeIndex(this._nid) &&
-        __obscuraCore.ops.op_dom_set_detached_attribute(this._nid, n, value, _realmFrameId)) {
+    const value = typeof v === "string" ? v : String(v);
+    const written = this._treeDetachedExact && _isNodeIndex(this._nid)
+      ? __obscuraCore.ops.op_dom_set_detached_attribute(this._nid, n, value, _realmFrameId)
+      : 0;
+    if (written) {
       _noteDomMutation(false);
     } else {
       _dom("set_attribute", this._nid, n + "\0" + value);
@@ -4787,7 +4797,7 @@ class Element extends Node {
     if (this._trackAttributes) {
       let cache = _attributeMirrorGet(this);
       // Preserve raw DOMStrings that cannot round-trip through Rust UTF-8.
-      if (cache === undefined && (/[\uD800-\uDFFF]/.test(value) || /[\0\uD800-\uDFFF]/.test(n))) {
+      if (cache === undefined && written !== 1 && (/[\uD800-\uDFFF]/.test(value) || /[\0\uD800-\uDFFF]/.test(n))) {
         _attributeMirrorSet(this, cache = new Map());
       }
       if (cache) cache.set(n, value);
@@ -7119,10 +7129,21 @@ class Document extends Node {
     return _makeXPathResult(type, _xpathFindNodes(expression, contextNode || this));
   }
   createElement(t) {
-    const localName = String(t).toLowerCase();
-    const entry = _htmlCreationInfo[localName];
+    // A registered lower-case name already has its canonical spelling.
+    let localName = t;
+    let entry = typeof t === "string" && _htmlCreationInfo[t];
+    if (!entry) {
+      localName = String(t).toLowerCase();
+      entry = _htmlCreationInfo[localName];
+    }
     const nid = __obscuraCore.ops.op_dom_create_node(localName, false, _realmFrameId);
-    const C = entry ? entry.Interface : _elementClassForKnownName(
+    if (entry) {
+      const el = new entry.Interface(nid, _htmlInterfaceToken, entry);
+      _cache.set(nid, el);
+      if (this !== _document) _stampNodeDocument(el, this);
+      return el;
+    }
+    const C = _elementClassForKnownName(
       "http://www.w3.org/1999/xhtml",
       localName,
     );
@@ -7130,14 +7151,13 @@ class Document extends Node {
     // This node was just created from values already known to JS. Seed its
     // immutable metadata instead of rediscovering it through native calls in
     // hydration's tag/local-name checks.
-    el._tagName = entry ? entry.tagName : localName.toUpperCase();
+    el._tagName = localName.toUpperCase();
     el._lname = localName;
     el._ns = "http://www.w3.org/1999/xhtml";
     el._trackAttributes = true;
     _seedDetachedTreeState(el);
     _cache.set(nid, el);
     if (this !== _document) _stampNodeDocument(el, this);
-    if (entry) return el;
     if (el && localName === 'template') {
       el._templateContent = this.createDocumentFragment();
       el._templateContent._fragmentContext = 'template';
@@ -15659,12 +15679,21 @@ for (const [name, tags] of Object.entries({
     };
   } else {
     Interface = class extends Element {
-      constructor(nid, token) {
+      constructor(nid, token, creation) {
         if (token !== _htmlInterfaceToken) {
           const entry = _customElementConstructionStack[_customElementConstructionStack.length - 1];
           if (!entry || new.target !== entry.constructor || entry.constructed) throw new TypeError('Illegal constructor');
         }
         super(nid);
+        // Initialize the known wrapper shape in its constructor so V8 can
+        // reserve in-object fields. Parsed nodes and upgrades have no entry.
+        if (token === _htmlInterfaceToken && creation) {
+          this._tagName = creation.tagName;
+          this._lname = creation.localName;
+          this._ns = "http://www.w3.org/1999/xhtml";
+          this._trackAttributes = true;
+          _seedDetachedTreeState(this);
+        }
       }
     };
   }
@@ -15680,7 +15709,7 @@ for (const [name, tags] of Object.entries({
     // per tag, including distinct names sharing an interface (e.g. h1 and h2).
     // Select changes its allocator lazily, and template creates a fragment.
     if (tag !== 'select' && tag !== 'template') {
-      _htmlCreationInfo[tag] = {Interface, tagName};
+      _htmlCreationInfo[tag] = {Interface, tagName, localName: tag};
     }
   }
 }
