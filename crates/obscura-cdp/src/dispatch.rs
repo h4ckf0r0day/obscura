@@ -78,6 +78,15 @@ impl AutoAttachSubscription {
         }
         false
     }
+
+    /// Obscura models tabs directly as `page` targets with no separate `tab`
+    /// target layer. Clients such as Puppeteer subscribe at browser level with
+    /// `filter: [{type: "page", exclude: true}, {}]` expecting `tab` targets
+    /// to carry pages, so admit a page whenever the filter admits `page` or
+    /// `tab`.
+    pub(crate) fn matches_page(&self) -> bool {
+        self.matches("page") || self.matches("tab")
+    }
 }
 
 pub struct CdpContext {

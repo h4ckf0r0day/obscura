@@ -54,6 +54,8 @@ async fn create_target_without_auto_attach_does_not_attach_or_emit_attached_even
 
     let targets = cdp(&mut ctx, 2, "Target.getTargets", json!({}), None).await;
     assert_eq!(targets["targetInfos"][0]["attached"], false);
+    let info = cdp(&mut ctx, 20, "Target.getTargetInfo", json!({"targetId": target_id}), None).await;
+    assert_eq!(info["targetInfo"]["attached"], false);
 
     ctx.pending_events.clear();
     let attached = cdp(
@@ -70,6 +72,8 @@ async fn create_target_without_auto_attach_does_not_attach_or_emit_attached_even
 
     let targets = cdp(&mut ctx, 4, "Target.getTargets", json!({}), None).await;
     assert_eq!(targets["targetInfos"][0]["attached"], true);
+    let info = cdp(&mut ctx, 21, "Target.getTargetInfo", json!({"targetId": target_id}), None).await;
+    assert_eq!(info["targetInfo"]["attached"], true);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -238,7 +242,7 @@ async fn set_auto_attach_filter_controls_page_attachment() {
             "autoAttach": true,
             "waitForDebuggerOnStart": false,
             "flatten": true,
-            "filter": [{"type": "page", "exclude": true}, {}]
+            "filter": [{"type": "page", "exclude": true}, {"type": "tab", "exclude": true}, {}]
         }),
         None,
     )
@@ -249,11 +253,11 @@ async fn set_auto_attach_filter_controls_page_attachment() {
     let first_id = first["targetId"].as_str().unwrap().to_string();
     assert!(
         !ctx.pending_events.iter().any(|e| e.method == "Target.attachedToTarget"),
-        "page-excluding filter must not auto-attach: {:?}",
+        "filter excluding both page and tab must not auto-attach: {:?}",
         ctx.pending_events
     );
 
-    // Updating the filter to Playwright's standard page-including filter attaches the existing page.
+    // Updating the filter to Playwright's standard page-including filter attaches the existing page once.
     ctx.pending_events.clear();
     cdp(
         &mut ctx,
@@ -268,10 +272,106 @@ async fn set_auto_attach_filter_controls_page_attachment() {
         None,
     )
     .await;
+    let attached_existing: Vec<_> = ctx
+        .pending_events
+        .iter()
+        .filter(|e| e.method == "Target.attachedToTarget"
+            && e.params["targetInfo"]["targetId"] == first_id)
+        .collect();
+    assert_eq!(
+        attached_existing.len(),
+        1,
+        "updated Playwright filter must attach existing page once: {:?}",
+        ctx.pending_events
+    );
+
+    // Subsequent page creation also attaches once under Playwright's filter.
+    ctx.pending_events.clear();
+    let second = cdp(&mut ctx, 4, "Target.createTarget", json!({"url": "about:blank"}), None).await;
+    let second_id = second["targetId"].as_str().unwrap().to_string();
+    let attached_new: Vec<_> = ctx
+        .pending_events
+        .iter()
+        .filter(|e| e.method == "Target.attachedToTarget"
+            && e.params["targetInfo"]["targetId"] == second_id)
+        .collect();
+    assert_eq!(
+        attached_new.len(),
+        1,
+        "Playwright filter must attach newly created page once: {:?}",
+        ctx.pending_events
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn set_auto_attach_puppeteer_tab_filter_attaches_existing_and_new_pages() {
+    let mut ctx = CdpContext::new();
+    let existing = cdp(&mut ctx, 1, "Target.createTarget", json!({"url": "about:blank"}), None).await;
+    let existing_id = existing["targetId"].as_str().unwrap().to_string();
+    ctx.pending_events.clear();
+
+    // Puppeteer subscribes at browser level excluding `page` and admitting `tab` via `{}`.
+    cdp(
+        &mut ctx,
+        2,
+        "Target.setAutoAttach",
+        json!({
+            "autoAttach": true,
+            "waitForDebuggerOnStart": true,
+            "flatten": true,
+            "filter": [{"type": "page", "exclude": true}, {}]
+        }),
+        None,
+    )
+    .await;
+    let attached_existing: Vec<_> = ctx
+        .pending_events
+        .iter()
+        .filter(|e| e.method == "Target.attachedToTarget"
+            && e.params["targetInfo"]["targetId"] == existing_id)
+        .collect();
+    assert_eq!(
+        attached_existing.len(),
+        1,
+        "Puppeteer tab filter must attach existing page once: {:?}",
+        ctx.pending_events
+    );
+
+    // Repeating setAutoAttach with the same filter must not duplicate attachment.
+    ctx.pending_events.clear();
+    cdp(
+        &mut ctx,
+        3,
+        "Target.setAutoAttach",
+        json!({
+            "autoAttach": true,
+            "waitForDebuggerOnStart": true,
+            "flatten": true,
+            "filter": [{"type": "page", "exclude": true}, {}]
+        }),
+        None,
+    )
+    .await;
     assert!(
-        ctx.pending_events.iter().any(|e| e.method == "Target.attachedToTarget"
-            && e.params["targetInfo"]["targetId"] == first_id),
-        "updated filter must attach existing page: {:?}",
+        !ctx.pending_events.iter().any(|e| e.method == "Target.attachedToTarget"),
+        "repeated Puppeteer setAutoAttach must not duplicate attachments: {:?}",
+        ctx.pending_events
+    );
+
+    // Creating a new target (Puppeteer browser.newPage()) must auto-attach once.
+    ctx.pending_events.clear();
+    let created = cdp(&mut ctx, 4, "Target.createTarget", json!({"url": "about:blank"}), None).await;
+    let created_id = created["targetId"].as_str().unwrap().to_string();
+    let attached_created: Vec<_> = ctx
+        .pending_events
+        .iter()
+        .filter(|e| e.method == "Target.attachedToTarget"
+            && e.params["targetInfo"]["targetId"] == created_id)
+        .collect();
+    assert_eq!(
+        attached_created.len(),
+        1,
+        "Puppeteer tab filter must attach newly created page once: {:?}",
         ctx.pending_events
     );
 }

@@ -34,7 +34,7 @@ fn auto_attach_page(ctx: &mut CdpContext, subscriber: &Option<String>, page_id: 
     if ctx
         .auto_attach
         .get(subscriber)
-        .is_none_or(|sub| !sub.matches("page") || sub.attached_pages.contains_key(page_id))
+        .is_none_or(|sub| !sub.matches_page() || sub.attached_pages.contains_key(page_id))
     {
         return;
     }
@@ -65,11 +65,11 @@ fn auto_attach_page(ctx: &mut CdpContext, subscriber: &Option<String>, page_id: 
     }
 }
 
-fn sorted_auto_attach_subscribers(ctx: &CdpContext, target_type: &str) -> Vec<Option<String>> {
+fn sorted_page_auto_attach_subscribers(ctx: &CdpContext) -> Vec<Option<String>> {
     let mut subscribers: Vec<Option<String>> = ctx
         .auto_attach
         .iter()
-        .filter(|(_, sub)| sub.matches(target_type))
+        .filter(|(_, sub)| sub.matches_page())
         .map(|(session, _)| session.clone())
         .collect();
     subscribers.sort();
@@ -99,6 +99,7 @@ pub async fn handle(
                 }),
             ));
             for page in &ctx.pages {
+                let attached = ctx.sessions.values().any(|pid| pid == &page.id);
                 ctx.pending_events.push(CdpEvent::new(
                     "Target.targetCreated",
                     json!({
@@ -107,7 +108,7 @@ pub async fn handle(
                             "type": "page",
                             "title": page.title,
                             "url": page.url_string(),
-                            "attached": false,
+                            "attached": attached,
                             "canAccessOpener": false,
                             "browserContextId": page.context.id,
                         }
@@ -201,7 +202,7 @@ pub async fn handle(
                 ));
             }
 
-            for subscriber in sorted_auto_attach_subscribers(ctx, "page") {
+            for subscriber in sorted_page_auto_attach_subscribers(ctx) {
                 auto_attach_page(ctx, &subscriber, &page_id);
             }
 
@@ -385,13 +386,14 @@ pub async fn handle(
             match target_id {
                 Some(id) => {
                     let page = ctx.get_page(id).ok_or("Target not found")?;
+                    let attached = ctx.sessions.values().any(|pid| pid == id);
                     Ok(json!({
                         "targetInfo": {
                             "targetId": id,
                             "type": "page",
                             "title": page.title,
                             "url": page.url_string(),
-                            "attached": true,
+                            "attached": attached,
                             "canAccessOpener": false,
                             "browserContextId": page.context.id,
                         }
