@@ -2985,12 +2985,17 @@ fn record_animation_candidates(
     state: &mut ObscuraState,
     direct_root: Option<NodeId>,
     scope_root: Option<NodeId>,
+    visited: Option<&[NodeId]>,
 ) {
     let time = (state.animation_timeline_origin.elapsed().as_secs_f64() * 1_000.0)
         .min(f64::from(f32::MAX)) as f32;
     // No JS callbacks run during this walk. Keep birth epochs local to the
     // changed subtree without collecting a temporary vector of descendants.
-    if let (Some(root), Some(dom)) = (direct_root, state.dom.as_ref()) {
+    if let Some(nodes) = visited {
+        for &node in nodes {
+            state.animation_timeline.note_start_candidate(node, time);
+        }
+    } else if let (Some(root), Some(dom)) = (direct_root, state.dom.as_ref()) {
         for node in std::iter::once(root).chain(dom.descendants_iter(root)) {
             state.animation_timeline.note_start_candidate(node, time);
         }
@@ -3054,7 +3059,19 @@ fn op_dom_append_detached(
         }) != Some(true) {
             return false;
         }
-        if mode == 2 && !plain_connection_subtree(dom, child) { return false; }
+        // Reuse the preflight IDs for animation epochs on small subtrees.
+        // Overflow only costs a second walk, with no heap snapshot.
+        #[cfg(feature = "render")]
+        let (mut ids, mut count) = ([child; 8], 0usize);
+        if mode == 2 && !plain_connection_subtree(dom, child, |_id| {
+            #[cfg(feature = "render")]
+            {
+                if count < ids.len() { ids[count] = _id; }
+                count += 1;
+            }
+        }) {
+            return false;
+        }
         dom.append_child(parent, child);
         if dom.with_node(child, |node| node.parent) != Some(Some(parent)) {
             return false;
@@ -3063,7 +3080,8 @@ fn op_dom_append_detached(
             state.activity_generation = state.activity_generation.wrapping_add(1);
             #[cfg(feature = "render")]
             {
-                record_animation_candidates(&mut state, Some(child), Some(parent));
+                let visited = if mode == 2 { ids.get(..count) } else { None };
+                record_animation_candidates(&mut state, Some(child), Some(parent), visited);
                 state.pending_style_mutations.clear();
                 state.resolved_scroll = None;
             }
@@ -3103,17 +3121,15 @@ fn op_dom_set_detached_attribute(
     })
 }
 
-fn plain_connection_subtree(dom: &DomTree, root: NodeId) -> bool {
-    let plain = |id| dom.with_node(id, |node| {
-        let Some(tag) = node.as_element() else { return true };
-        let local = tag.local.as_ref();
+fn plain_connection_subtree(dom: &DomTree, root: NodeId, mut visit: impl FnMut(NodeId)) -> bool {
+    dom.all_in_subtree(root, |node| {
+        visit(node.id);
+        let NodeData::Element { name, attrs, .. } = &node.data else { return true };
+        let local = name.local.as_ref();
         !local.eq_ignore_ascii_case("script") && !local.eq_ignore_ascii_case("iframe")
             && !local.eq_ignore_ascii_case("img") && !local.eq_ignore_ascii_case("link")
-            && window_named_attributes(node) == [None, None]
-    }).unwrap_or(false);
-    if !plain(root) { return false; }
-    let mut descendants = dom.descendants_iter(root);
-    descendants.all(plain)
+            && (attrs.is_empty() || window_named_attributes(node) == [None, None])
+    })
 }
 
 /// For a single insertion without observers or custom elements, rule out
@@ -3126,7 +3142,7 @@ fn op_dom_plain_subtree(state: &OpState, nid: u32, frame_id: u32) -> bool {
         let state = shared.borrow();
         let Some(dom) = &state.dom else { return false };
         let root = NodeId::new(nid);
-        plain_connection_subtree(dom, root)
+        plain_connection_subtree(dom, root, |_| {})
     })).unwrap_or_else(|_| {
         tracing::error!("op_dom_plain_subtree panicked");
         false
@@ -3362,7 +3378,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 }
                 _ => None,
             };
-            record_animation_candidates(&mut state, direct_root, scope_root);
+            record_animation_candidates(&mut state, direct_root, scope_root, None);
             if let Some(mutation) = retained_style_mutation {
                 let retained = state.prepared_render.is_some()
                     && queue_retained_style_mutation(&mut state.pending_style_mutations, mutation);

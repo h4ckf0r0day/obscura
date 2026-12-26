@@ -196,6 +196,7 @@ impl Node {
     }
 
     // Read a namespaced attribute by (namespace, localName).
+    #[inline]
     pub fn get_attribute_ns(&self, ns: &str, local: &str) -> Option<&str> {
         self.attrs()?.iter().find_map(|a| {
             if a.name.ns.as_ref() == ns && a.name.local.as_ref() == local {
@@ -1839,6 +1840,29 @@ impl DomTree {
         Some(self.children(root))
     }
 
+    /// Test a light subtree in preorder, borrowing the arena once for the
+    /// entire walk. The predicate must not mutate the tree.
+    #[inline]
+    pub fn all_in_subtree(&self, root: NodeId, mut test: impl FnMut(&Node) -> bool) -> bool {
+        let inner = self.inner.borrow();
+        let mut current = root;
+        let mut deferred = Vec::new();
+        for _ in 0..inner.nodes.len() {
+            let Some(Some(node)) = inner.nodes.get(current.index()) else { return false };
+            if !test(node) { return false; }
+            let sibling = if current == root { None } else { node.next_sibling };
+            if let Some(child) = node.first_child {
+                if let Some(next) = sibling { deferred.push(next); }
+                current = child;
+            } else if let Some(next) = sibling.or_else(|| deferred.pop()) {
+                current = next;
+            } else {
+                return true;
+            }
+        }
+        false // A broken cycle cannot qualify for a fast path.
+    }
+
     /// Preorder traversal for synchronous reads such as selectors.
     /// Unlike `descendants`, this does not allocate a snapshot of the subtree
     /// before the first result. Only deferred siblings on the current ancestor
@@ -2521,6 +2545,30 @@ impl Default for DomTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subtree_preflight_stays_inside_the_light_tree_and_stops_early() {
+        let tree = crate::parse_html(
+            "<div id=scope><i>left</i><b id=mid><u>right</u></b><br></div><p>outside</p>",
+        );
+        let root = tree.get_element_by_id("scope").unwrap();
+        let mid = tree.get_element_by_id("mid").unwrap();
+        let shadow = tree.attach_shadow_root(root, ShadowRootMode::Closed).unwrap();
+        tree.append_child(shadow, element(&tree, "span"));
+        let mut ids = Vec::new();
+        assert!(tree.all_in_subtree(root, |node| {
+            ids.push(node.id);
+            true
+        }));
+        assert_eq!(ids, std::iter::once(root).chain(tree.descendants_iter(root)).collect::<Vec<_>>());
+        let mut count = 0;
+        assert!(!tree.all_in_subtree(root, |node| {
+            count += 1;
+            node.id != mid
+        }));
+        assert_eq!(ids[count - 1], mid);
+        assert!(!tree.all_in_subtree(NodeId::new(u32::MAX), |_| true));
+    }
 
     #[test]
     fn is_descendant_agrees_with_the_collected_subtree() {

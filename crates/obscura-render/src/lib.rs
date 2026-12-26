@@ -2149,33 +2149,56 @@ pub struct WaapiAnimation {
     pub play_state: WaapiPlayState,
 }
 
-// Initial attachment usually visits consecutive arena slots. Anchor the
-// dense run at the first ID of this style flush, leaving distant or older
-// IDs in a map so a sparse edit never allocates up to the largest node ID.
+// Elements and their text children can be created in separate batches.
+// Keep two short-gap runs, never extending across a large hole in arena IDs.
+#[derive(Debug, Clone, Default)]
+struct AnimationRun {
+    base: usize,
+    slots: Vec<Option<f32>>,
+}
+
+impl AnimationRun {
+    fn offset(&self, id: obscura_dom::tree::NodeId) -> usize {
+        id.index().checked_sub(self.base).unwrap_or(usize::MAX)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct AnimationStarts {
-    base: usize,
-    run: Vec<Option<f32>>,
+    runs: [AnimationRun; 2],
     live: usize,
     sparse: std::collections::HashMap<obscura_dom::tree::NodeId, f32>,
 }
 
 impl AnimationStarts {
+    #[inline]
     fn record(&mut self, id: obscura_dom::tree::NodeId, time: f32, overwrite: bool) {
-        if self.run.is_empty() { self.base = id.index(); }
-        let offset = id.index().checked_sub(self.base).unwrap_or(usize::MAX);
-        // Allow a small number of unrelated allocations between insertions.
-        // A previously sparse ID stays in the map if the run grows over it.
-        if offset > self.run.len() + 4 || (!self.sparse.is_empty() && self.sparse.contains_key(&id)) {
+        // Existing slots take precedence if two runs grow into each other.
+        // A formerly distant ID also stays in the map until removed.
+        let [first, second] = &mut self.runs;
+        let run = if first.slots.is_empty() || first.slots.get(first.offset(id)).is_some_and(Option::is_some) {
+            Some(first)
+        } else if second.offset(id) < second.slots.len() {
+            Some(second)
+        } else if first.offset(id) <= first.slots.len() + 4 {
+            Some(first)
+        } else if second.slots.is_empty() || second.offset(id) <= second.slots.len() + 4 {
+            Some(second)
+        } else {
+            None
+        };
+        let Some(run) = run.filter(|_| self.sparse.is_empty() || !self.sparse.contains_key(&id)) else {
             if overwrite {
                 self.sparse.insert(id, time);
             } else {
                 self.sparse.entry(id).or_insert(time);
             }
             return;
-        }
-        if offset >= self.run.len() { self.run.resize(offset + 1, None); }
-        let slot = &mut self.run[offset];
+        };
+        if run.slots.is_empty() { run.base = id.index(); }
+        let offset = run.offset(id);
+        if offset >= run.slots.len() { run.slots.resize(offset + 1, None); }
+        let slot = &mut run.slots[offset];
         if slot.is_none() {
             self.live += 1;
         } else if !overwrite {
@@ -2185,18 +2208,23 @@ impl AnimationStarts {
     }
 
     fn remove(&mut self, id: &obscura_dom::tree::NodeId) -> Option<f32> {
-        if let Some(time) = self.run.get_mut(id.index().checked_sub(self.base).unwrap_or(usize::MAX)).and_then(Option::take) {
-            self.live -= 1;
-            return Some(time);
+        for run in &mut self.runs {
+            let offset = run.offset(*id);
+            if let Some(time) = run.slots.get_mut(offset).and_then(Option::take) {
+                self.live -= 1;
+                return Some(time);
+            }
         }
         self.sparse.remove(id)
     }
 
     fn retain(&mut self, keep: &mut impl FnMut(obscura_dom::tree::NodeId) -> bool) {
-        for (offset, slot) in self.run.iter_mut().enumerate() {
-            if slot.is_some() && !keep(obscura_dom::tree::NodeId::new((self.base + offset) as u32)) {
-                *slot = None;
-                self.live -= 1;
+        for run in &mut self.runs {
+            for (offset, slot) in run.slots.iter_mut().enumerate() {
+                if slot.is_some() && !keep(obscura_dom::tree::NodeId::new((run.base + offset) as u32)) {
+                    *slot = None;
+                    self.live -= 1;
+                }
             }
         }
         self.sparse.retain(|id, _| keep(*id));
@@ -2205,7 +2233,7 @@ impl AnimationStarts {
     fn is_empty(&self) -> bool { self.live == 0 && self.sparse.is_empty() }
 
     fn clear(&mut self) {
-        self.run.clear();
+        for run in &mut self.runs { run.slots.clear(); }
         self.live = 0;
         self.sparse.clear();
     }
@@ -2218,6 +2246,7 @@ pub struct AnimationTimelineState {
     display_suppressed: std::collections::HashSet<obscura_dom::tree::NodeId>,
     instances: std::collections::HashMap<obscura_dom::tree::NodeId, AnimationInstance>,
     start_candidates: AnimationStarts,
+    last_subtree_start: Option<(obscura_dom::tree::NodeId, f32)>,
     subtree_start_candidates: std::collections::HashMap<obscura_dom::tree::NodeId, f32>,
     waapi: std::collections::BTreeMap<u64, WaapiAnimation>,
 }
@@ -2242,12 +2271,23 @@ impl AnimationTimelineState {
         document_time_ms: f32,
     ) {
         if document_time_ms.is_finite() && document_time_ms >= 0.0 {
-            self.subtree_start_candidates
-                .insert(root, document_time_ms);
+            // Repeated appends to one parent replace only its scope time.
+            // Each inserted descendant keeps its individual birth epoch.
+            if self.last_subtree_start.is_some_and(|(previous, _)| previous != root) {
+                self.flush_subtree_start();
+            }
+            self.last_subtree_start = Some((root, document_time_ms));
+        }
+    }
+
+    fn flush_subtree_start(&mut self) {
+        if let Some((root, time)) = self.last_subtree_start.take() {
+            self.subtree_start_candidates.insert(root, time);
         }
     }
 
     pub fn materialize_start_candidates(&mut self, tree: &obscura_dom::DomTree) {
+        self.flush_subtree_start();
         for (root, start_ms) in std::mem::take(&mut self.subtree_start_candidates) {
             if tree.with_node(root, |_| ()).is_none() {
                 continue;
@@ -2263,6 +2303,7 @@ impl AnimationTimelineState {
         &mut self,
         nodes: impl IntoIterator<Item = &'a obscura_dom::tree::NodeId>,
     ) {
+        self.flush_subtree_start();
         for node in nodes {
             self.instances.remove(node);
             self.display_suppressed.remove(node);
@@ -2296,7 +2337,8 @@ impl AnimationTimelineState {
     /// mutation planning cascades the affected nodes while clean branches keep
     /// their existing instances.
     pub fn has_pending_start_candidates(&self) -> bool {
-        !self.start_candidates.is_empty() || !self.subtree_start_candidates.is_empty()
+        self.last_subtree_start.is_some() || !self.start_candidates.is_empty()
+            || !self.subtree_start_candidates.is_empty()
     }
 
     pub fn cancel_waapi(&mut self, id: u64) -> bool {
@@ -2474,12 +2516,14 @@ impl AnimationTimelineState {
         self.display_suppressed.retain(|node| keep(*node));
         self.instances.retain(|node, _| keep(*node));
         self.start_candidates.retain(&mut keep);
+        self.flush_subtree_start();
         self.subtree_start_candidates.retain(|node, _| keep(*node));
         self.waapi.retain(|_, animation| keep(animation.node));
     }
 
     pub fn clear_start_candidates(&mut self) {
         self.start_candidates.clear();
+        self.last_subtree_start = None;
         self.subtree_start_candidates.clear();
     }
 }
@@ -2922,6 +2966,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn animation_starts_preserve_overlapping_runs_and_sparse_ids() {
+        use obscura_dom::tree::NodeId;
+        let mut starts = AnimationStarts::default();
+        for i in 0..128 {
+            starts.record(NodeId::new(i), 1., true);
+            starts.record(NodeId::new(i + 140), 2., true);
+        }
+        assert!(starts.sparse.is_empty());
+        starts.record(NodeId::new(135), 3., true);
+        for i in (128..280).step_by(4) {
+            starts.record(NodeId::new(i), 4., false);
+        }
+        assert_eq!(starts.remove(&NodeId::new(135)), Some(3.));
+        assert_eq!(starts.remove(&NodeId::new(140)), Some(2.));
+        starts.record(NodeId::new(140), 5., true);
+        assert_eq!(starts.remove(&NodeId::new(140)), Some(5.));
+        assert_eq!(starts.remove(&NodeId::new(140)), None);
+    }
+
+    #[test]
+    fn animation_scope_coalescing_preserves_birth_times_and_cleanup() {
+        let tree = obscura_dom::parse_html("<div id=root><b id=first></b><i id=last></i></div>");
+        let root = tree.get_element_by_id("root").unwrap();
+        let first = tree.get_element_by_id("first").unwrap();
+        let last = tree.get_element_by_id("last").unwrap();
+        let mut state = AnimationTimelineState::default();
+        state.note_subtree_start_candidate(root, 1.);
+        state.note_start_candidate(first, 1.);
+        state.note_subtree_start_candidate(root, 2.);
+        state.note_subtree_start_candidate(root, f32::NAN);
+        state.materialize_start_candidates(&tree);
+        assert_eq!(state.start_candidates.remove(&first), Some(1.));
+        assert_eq!(state.start_candidates.remove(&last), Some(2.));
+        assert_eq!(state.start_candidates.remove(&root), Some(2.));
+        assert!(!state.has_pending_start_candidates());
+        state.note_subtree_start_candidate(first, 3.);
+        state.note_subtree_start_candidate(root, 4.);
+        state.retain_nodes(|id| id == first);
+        state.remove_subtree([&first]);
+        assert!(!state.has_pending_start_candidates());
+        state.note_subtree_start_candidate(root, 5.);
+        assert!(state.has_pending_start_candidates());
+        state.clear_start_candidates();
+        assert!(!state.has_pending_start_candidates());
+    }
+
+    #[test]
     fn animation_starts_keep_direct_epochs_across_sparse_edits_and_reuse() {
         use obscura_dom::tree::NodeId;
         let mut starts = AnimationStarts::default();
@@ -2929,7 +3020,7 @@ mod tests {
         starts.record(NodeId::new(10), 1., true);
         starts.record(distant, 2., true);
         starts.record(NodeId::new(18), 3., true);
-        assert_eq!(starts.run.len(), 1);
+        assert_eq!(starts.runs[0].slots.len(), 1);
         for i in 10..=20 { starts.record(NodeId::new(i), 4., false); }
         assert_eq!(starts.remove(&NodeId::new(10)), Some(1.));
         assert_eq!(starts.remove(&NodeId::new(18)), Some(3.));
@@ -2944,7 +3035,7 @@ mod tests {
         assert!(starts.is_empty());
         starts.record(distant, 7., true);
         starts.record(NodeId::new(0), 8., true);
-        assert_eq!(starts.run.len(), 1);
+        assert_eq!(starts.runs[0].slots.len(), 1);
         assert_eq!(starts.remove(&distant), Some(7.));
         assert_eq!(starts.remove(&NodeId::new(0)), Some(8.));
     }
