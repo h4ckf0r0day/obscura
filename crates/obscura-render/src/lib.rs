@@ -98,7 +98,9 @@ mod paint;
 #[cfg(feature = "paint")]
 mod table_viewport;
 #[cfg(feature = "paint")]
-pub use table_viewport::{try_paint_table_viewport, try_table_document_size};
+pub use table_viewport::{
+    try_paint_table_viewport, try_table_document_size, try_table_geometry, TableGeometry,
+};
 #[cfg(feature = "paint")]
 pub use tiny_skia::Pixmap;
 #[cfg(feature = "paint")]

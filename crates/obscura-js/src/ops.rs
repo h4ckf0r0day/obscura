@@ -519,6 +519,15 @@ impl Default for DevicePreferences {
     }
 }
 
+// The compact layout must never be installed in prepared_render. It only
+// knows the document extent and the uniform row/cell border boxes.
+#[cfg(feature = "render")]
+struct CachedTableGeometry {
+    mutation: u64,
+    viewport: (f32, f32),
+    geometry: obscura_render::TableGeometry,
+}
+
 pub struct ObscuraState {
     pub dom: Option<DomTree>,
     pub(crate) current_script: Option<NodeId>,
@@ -648,6 +657,8 @@ pub struct ObscuraState {
     /// DOM/style/viewport changes clear this value but retain resource bytes.
     #[cfg(feature = "render")]
     pub prepared_render: Option<obscura_render::PreparedRender>,
+    #[cfg(feature = "render")]
+    table_geometry: Option<Box<CachedTableGeometry>>,
     /// CSS media type selected for the next retained layout. Live pages use
     /// screen; PDF export switches to print for one synchronous capture and
     /// restores screen before returning.
@@ -827,7 +838,10 @@ impl Drop for PendingFrameMessage {
 impl ObscuraState {
     pub(crate) fn replace_dom(&mut self, dom: DomTree) {
         #[cfg(feature = "render")]
-        { self.animation_candidate_sample = None; }
+        {
+            self.animation_candidate_sample = None;
+            self.table_geometry = None;
+        }
         self.current_script = None;
         if let Some(cache) = self.form_cache_buffer.as_mut() {
             let generation = dom.form_cache_generation_handle();
@@ -844,6 +858,8 @@ impl ObscuraState {
 
     pub(crate) fn take_dom(&mut self) -> Option<DomTree> {
         let dom = self.dom.take()?;
+        #[cfg(feature = "render")]
+        { self.table_geometry = None; }
         self.current_script = None;
         #[cfg(all(feature = "native-webgl", target_os = "linux"))]
         self.discard_native_canvases();
@@ -951,6 +967,8 @@ impl ObscuraState {
             base_url_cache: RefCell::new(None),
             #[cfg(feature = "render")]
             prepared_render: None,
+            #[cfg(feature = "render")]
+            table_geometry: None,
             #[cfg(feature = "render")]
             render_media: obscura_render::CssMediaType::Screen,
             #[cfg(feature = "render")]
@@ -2803,6 +2821,8 @@ fn op_cssom_stylesheet_has(state: &OpState, owner_nid: u32, frame_id: u32) -> bo
 }
 
 fn invalidate_cssom_render(state: &mut ObscuraState) {
+    #[cfg(feature = "render")]
+    { state.table_geometry = None; }
     state.activity_generation = state.activity_generation.wrapping_add(1);
     #[cfg(feature = "render")]
     {
@@ -10692,6 +10712,7 @@ fn ensure_prepared_render_with_base_url(
         incompatible || prepared.animation_sample() != animation_sample
     }) || !state.pending_style_mutations.is_empty();
     if needs_rebuild {
+        state.table_geometry = None;
         state.animation_candidate_sample = None;
         if let Some(dom) = state.dom.as_ref() {
             state.animation_timeline.materialize_start_candidates(dom);
@@ -11466,6 +11487,51 @@ fn push_json_number(out: &mut String, value: f32) {
     }
 }
 
+#[cfg(feature = "render")]
+impl ObscuraState {
+    // Keep all consumers on the same eligibility rules. Native changes, even
+    // those that bypass JS activity tracking, change the DOM generation.
+    fn cold_table_tree(&self) -> Option<&DomTree> {
+        if self.prepared_render.is_some()
+            || self.scroll_offset != (0.0, 0.0)
+            || !self.element_scroll_offsets.is_empty()
+            || self.render_media != obscura_render::CssMediaType::Screen
+            || !self.dynamic_fonts.is_empty()
+            || !self.animation_timeline.waapi_nodes().is_empty()
+        {
+            return None;
+        }
+        self.dom.as_ref()
+    }
+
+    pub(crate) fn cold_table_geometry(&mut self) -> Option<&obscura_render::TableGeometry> {
+        let tree = self.cold_table_tree()?;
+        let mutation = tree.mutation_generation();
+        let viewport = self.viewport;
+        if !self.table_geometry.as_ref().is_some_and(|cached|
+            cached.mutation == mutation && cached.viewport == viewport)
+        {
+            let geometry = obscura_render::try_table_geometry(tree, viewport)?;
+            self.table_geometry = Some(Box::new(CachedTableGeometry { mutation, viewport, geometry }));
+        }
+        self.animation_candidate_sample = None;
+        Some(&self.table_geometry.as_ref()?.geometry)
+    }
+
+    pub(crate) fn paint_cold_table(&mut self, color: [u8; 4]) -> Option<obscura_render::Pixmap> {
+        let tree = self.cold_table_tree()?;
+        let mutation = tree.mutation_generation();
+        // A standalone screenshot only needs a visible prefix. Do not charge
+        // it for indexing all rows or measuring the entire scroll range.
+        if self.table_geometry.as_ref().is_some_and(|cached|
+            cached.mutation == mutation && cached.viewport == self.viewport)
+        {
+            return self.table_geometry.as_mut()?.geometry.paint(color);
+        }
+        obscura_render::try_paint_table_viewport(tree, self.viewport, color)
+    }
+}
+
 /// Real border-box geometry for an element from the obscura-render layout
 /// cache. The cache is computed lazily on first read and cleared on navigation
 /// (see `set_dom`). Coordinates are viewport-relative after the shared root
@@ -11484,6 +11550,9 @@ fn op_layout_geometry(state: &OpState, #[string] nid_str: String, frame_id: u32)
     let nid = obscura_dom::tree::NodeId::new(nid);
     let mut gs = shared.borrow_mut();
     sample_live_document_animations(&mut gs);
+    if let Some(rect) = gs.cold_table_geometry().and_then(|table| table.rect(nid)) {
+        return geometry_json(rect, rect.width, rect.height, &[rect], false, false);
+    }
     if ensure_resolved_scroll_for_geometry(&mut gs).is_some() {
         let Some((_, scroll)) = gs.resolved_scroll.as_ref() else {
             return String::new();
@@ -11502,11 +11571,35 @@ fn op_layout_geometry(state: &OpState, #[string] nid_str: String, frame_id: u32)
         };
         let viewport_fixed = prepared.viewport_fixed_nodes().contains(&nid);
         let pointer_events_none = prepared.pointer_events_none(nid);
-        // Written directly: this runs once per element for every geometry
-        // read, and a `serde_json::Value` tree per call cost more than the
-        // layout lookup it reports.
-        let mut json = String::with_capacity(160 + 64 * client_rects.len());
-        json.push_str("{\"x\":");
+        return geometry_json(rect, client_width, client_height, &client_rects, viewport_fixed, pointer_events_none);
+    }
+    String::new()
+}
+
+#[cfg(feature = "render")]
+fn geometry_json(
+    rect: obscura_render::Rect, client_width: f32, client_height: f32,
+    client_rects: &[obscura_render::Rect], viewport_fixed: bool, pointer_events_none: bool,
+) -> String {
+    // Written directly: this runs once per element for every geometry
+    // read, and a `serde_json::Value` tree per call cost more than the
+    // layout lookup it reports.
+    let mut json = String::with_capacity(160 + 64 * client_rects.len());
+    json.push_str("{\"x\":");
+    push_json_number(&mut json, rect.x);
+    json.push_str(",\"y\":");
+    push_json_number(&mut json, rect.y);
+    json.push_str(",\"width\":");
+    push_json_number(&mut json, rect.width);
+    json.push_str(",\"height\":");
+    push_json_number(&mut json, rect.height);
+    json.push_str(",\"clientWidth\":");
+    push_json_number(&mut json, client_width);
+    json.push_str(",\"clientHeight\":");
+    push_json_number(&mut json, client_height);
+    json.push_str(",\"clientRects\":[");
+    for (index, rect) in client_rects.iter().enumerate() {
+        json.push_str(if index == 0 { "{\"x\":" } else { ",{\"x\":" });
         push_json_number(&mut json, rect.x);
         json.push_str(",\"y\":");
         push_json_number(&mut json, rect.y);
@@ -11514,27 +11607,11 @@ fn op_layout_geometry(state: &OpState, #[string] nid_str: String, frame_id: u32)
         push_json_number(&mut json, rect.width);
         json.push_str(",\"height\":");
         push_json_number(&mut json, rect.height);
-        json.push_str(",\"clientWidth\":");
-        push_json_number(&mut json, client_width);
-        json.push_str(",\"clientHeight\":");
-        push_json_number(&mut json, client_height);
-        json.push_str(",\"clientRects\":[");
-        for (index, rect) in client_rects.iter().enumerate() {
-            json.push_str(if index == 0 { "{\"x\":" } else { ",{\"x\":" });
-            push_json_number(&mut json, rect.x);
-            json.push_str(",\"y\":");
-            push_json_number(&mut json, rect.y);
-            json.push_str(",\"width\":");
-            push_json_number(&mut json, rect.width);
-            json.push_str(",\"height\":");
-            push_json_number(&mut json, rect.height);
-            json.push('}');
-        }
-        json.push_str(if viewport_fixed { "],\"viewportFixed\":true" } else { "],\"viewportFixed\":false" });
-        json.push_str(if pointer_events_none { ",\"pointerEventsNone\":true}" } else { ",\"pointerEventsNone\":false}" });
-        return json;
+        json.push('}');
     }
-    String::new()
+    json.push_str(if viewport_fixed { "],\"viewportFixed\":true" } else { "],\"viewportFixed\":false" });
+    json.push_str(if pointer_events_none { ",\"pointerEventsNone\":true}" } else { ",\"pointerEventsNone\":false}" });
+    json
 }
 
 /// Untransformed padding- and border-box sizes for CSSOM View. Keeping this
@@ -11548,6 +11625,12 @@ fn op_layout_box_metrics(state: &OpState, #[string] nid_str: String, frame_id: u
     let nid = NodeId::new(nid_str.parse().unwrap_or(0));
     let mut gs = shared.borrow_mut();
     sample_live_document_animations(&mut gs);
+    if let Some(rect) = gs.cold_table_geometry().and_then(|table| table.rect(nid)) {
+        return serde_json::json!({
+            "clientWidth": rect.width, "clientHeight": rect.height,
+            "offsetWidth": rect.width, "offsetHeight": rect.height,
+        }).to_string();
+    }
     let Some(prepared) = ensure_prepared_box_metrics(&mut gs, nid) else {
         return String::new();
     };
@@ -12340,8 +12423,9 @@ fn op_layout_metrics(state: &OpState, frame_id: u32) -> String {
     let mut gs = shared.borrow_mut();
     sample_live_document_animations(&mut gs);
     let viewport = gs.viewport;
-    let content = ensure_prepared_geometry(&mut gs)
-        .map(|prepared| prepared.content_size())
+    let content = gs.cold_table_geometry()
+        .map(|table| table.document_size())
+        .or_else(|| ensure_prepared_geometry(&mut gs).map(|prepared| prepared.content_size()))
         .unwrap_or(viewport);
     format!(
         "{{\"scrollWidth\":{},\"scrollHeight\":{},\"clientWidth\":{},\"clientHeight\":{}}}",

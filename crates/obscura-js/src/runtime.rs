@@ -1949,28 +1949,11 @@ impl ObscuraJsRuntime {
         let _ = self.execute_runtime_script("<device-metrics>", script);
     }
 
-    // Keep partial layouts out of the live geometry cache. A scrolled page,
-    // an existing layout or non-default style inputs require the full path.
-    #[cfg(feature = "render")]
-    fn cold_table_tree(state: &ObscuraState) -> Option<&DomTree> {
-        if state.prepared_render.is_some()
-            || state.scroll_offset != (0.0, 0.0)
-            || !state.element_scroll_offsets.is_empty()
-            || state.render_media != obscura_render::CssMediaType::Screen
-            || !state.dynamic_fonts.is_empty()
-            || !state.animation_timeline.waapi_nodes().is_empty()
-        {
-            return None;
-        }
-        state.dom.as_ref()
-    }
-
     /// Exact document size for an unscrolled, uniform table. This does not
     /// populate retained geometry, so a subsequent viewport paint stays cheap.
     #[cfg(feature = "render")]
     pub fn cold_table_document_size(&self) -> Option<(f32, f32)> {
-        let state = self.state.borrow();
-        obscura_render::try_table_document_size(Self::cold_table_tree(&state)?, state.viewport)
+        Some(self.state.borrow_mut().cold_table_geometry()?.document_size())
     }
 
     /// Current clamped root scroll offset shared by CSSOM geometry and paint.
@@ -2203,9 +2186,7 @@ impl ObscuraJsRuntime {
             return None;
         }
         with_sync_render_loading_disabled(&mut state, |state| {
-            if let Some(pixels) = Self::cold_table_tree(state).and_then(|tree| {
-                obscura_render::try_paint_table_viewport(tree, viewport, surface_color)
-            }) {
+            if let Some(pixels) = state.paint_cold_table(surface_color) {
                 return Some(pixels);
             }
             ensure_resolved_scroll(state)?;
@@ -2296,9 +2277,7 @@ impl ObscuraJsRuntime {
             // Playwright supplies an explicit top-left clip even for a normal
             // viewport screenshot. Keep other document-space captures intact.
             if region.matches_unscaled_viewport(state.viewport) {
-                if let Some(pixels) = Self::cold_table_tree(state).and_then(|tree| {
-                    obscura_render::try_paint_table_viewport(tree, state.viewport, surface_color)
-                }) {
+                if let Some(pixels) = state.paint_cold_table(surface_color) {
                     return Ok(pixels);
                 }
             }

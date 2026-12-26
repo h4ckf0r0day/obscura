@@ -1,4 +1,4 @@
-//! Cold viewport captures and scrollable dimensions for long text tables.
+//! Cold viewport captures and geometry for long text tables.
 //!
 //! Keep the partial layout isolated from live geometry and retained caches.
 //! Validate every row, including omitted rows. A plain single-column capture
@@ -7,7 +7,7 @@
 //! representative cells from the suffix so every track's maximum is seen.
 use crate::{
     paint_prepared_with_scroll_and_surface_color, prepare_dom, Pixmap, PreparedRender,
-    RenderResourceCache,
+    Rect, RenderResourceCache,
 };
 use obscura_dom::{DomTree, NodeData, NodeId};
 use std::collections::HashSet;
@@ -146,12 +146,23 @@ struct Prefix {
     tbody: Option<NodeId>,
     columns: usize,
     measure_columns: bool,
+    // Original DOM IDs, including those from rows omitted from the layout.
+    // Paint never needs the index.
+    positions: Option<Vec<(NodeId, u32)>>,
+    represented_rows: HashSet<Vec<u8>>,
+    row_key: Vec<u8>,
     first_cells: Vec<NodeId>,
     seen: Vec<HashSet<Vec<u8>>>,
     key: Vec<u8>,
 }
 
 impl Prefix {
+    fn record_position(&mut self, id: NodeId) {
+        if let Some(positions) = &mut self.positions {
+            positions.push((id, positions.len() as u32));
+        }
+    }
+
     // Every cell in the supported grammar uses the same regular bundled
     // Liberation Sans face. Its decimal digits have equal advances and no
     // kerning with printable ASCII. Keep every other byte exact, including
@@ -166,6 +177,8 @@ impl Prefix {
         let mut next = tree.borrow_node(row)?.first_child;
         let mut column = 0;
         let mut keep = false;
+        let check_combination = self.positions.is_some() && self.columns > 1;
+        self.row_key.clear();
         while let Some(id) = next {
             let cell = tree.borrow_node(id)?;
             next = cell.next_sibling;
@@ -191,7 +204,21 @@ impl Prefix {
                 keys.insert(self.key.clone());
                 keep = true;
             }
+            if check_combination {
+                // The key alphabet is printable ASCII, so NUL is unambiguous.
+                self.row_key.extend_from_slice(&self.key);
+                self.row_key.push(0);
+            }
             column += 1;
+        }
+        if check_combination {
+            if keep {
+                self.represented_rows.insert(self.row_key.clone());
+            } else if !self.represented_rows.contains(self.row_key.as_slice()) {
+                // The width samples cover each column independently. Do not
+                // infer row boxes for an unmeasured combination of cells.
+                self.positions = None;
+            }
         }
         if keep && self.first_cells.len() >= self.limit + MAX_EXTRA_ROWS {
             return None;
@@ -266,6 +293,7 @@ impl Prefix {
                 ("body", "table") if self.table.is_none() => {}
                 ("tbody", "tr") => {
                     self.rows += 1;
+                    self.record_position(id);
                     if self.rows > self.limit {
                         copy_to = if self.needs_representative(src, id)? {
                             // All groups have identical UA styles. Keep new
@@ -281,6 +309,7 @@ impl Prefix {
                     if cells > MAX_COLUMNS {
                         return None;
                     }
+                    self.record_position(id);
                 }
                 _ => return None,
             }
@@ -349,6 +378,9 @@ fn prepare_table(
         // A background can reveal a late increase in width even if the
         // table has only one column. Check for sheets before visiting rows.
         measure_columns: metrics || tree.may_contain_element_named(&"style".into()),
+        positions: metrics.then(Vec::new),
+        represented_rows: HashSet::new(),
+        row_key: Vec::new(),
         first_cells: Vec::new(),
         seen: Vec::new(),
         key: Vec::new(),
@@ -375,10 +407,77 @@ fn prepare_table(
     Some((prefix, prepared, resources))
 }
 
-/// Return full scrollable document dimensions including viewport minima.
+/// Geometry for one unscrolled document and viewport. Invalidate on any
+/// layout input change. The compressed tree is private to viewport painting.
+pub struct TableGeometry {
+    size: (f32, f32),
+    step: f32,
+    positions: Vec<(NodeId, u32)>,
+    // First row followed by its cells in tree order.
+    boxes: Vec<Rect>,
+    tree: DomTree,
+    prepared: PreparedRender,
+    resources: RenderResourceCache,
+}
+
+impl TableGeometry {
+    pub fn document_size(&self) -> (f32, f32) {
+        self.size
+    }
+
+    /// A single borderless client box for a validated row or cell.
+    /// Other nodes and nonuniform tracks require ordinary layout.
+    pub fn rect(&self, id: NodeId) -> Option<Rect> {
+        let index = self.positions.binary_search_by_key(&id.raw(), |(node, _)| node.raw()).ok()?;
+        let position = self.positions[index].1 as usize;
+        let mut rect = self.boxes[position % self.boxes.len()];
+        rect.y += self.step * (position / self.boxes.len()) as f32;
+        Some(rect)
+    }
+
+    /// Paint the same unscrolled viewport without repeating layout.
+    pub fn paint(&mut self, surface_color: [u8; 4]) -> Option<Pixmap> {
+        paint_viewport(&self.tree, &mut self.prepared, &mut self.resources, surface_color)
+    }
+}
+
+// Every row has the same number of cells. Check the entire compressed grid,
+// including width representatives selected from the suffix, before using
+// the first row as the template for omitted rows.
+fn uniform_boxes(prefix: &Prefix, prepared: &PreparedRender, step: f32) -> Option<Vec<Rect>> {
+    let mut boxes: Vec<Rect> = Vec::with_capacity(prefix.columns + 1);
+    for (index, &first) in prefix.first_cells.iter().enumerate() {
+        let row = prefix.tree.borrow_node(first)?.parent?;
+        let mut next = Some(row);
+        for column in 0..=prefix.columns {
+            let id = next?;
+            next = if column == 0 { Some(first) } else { prefix.tree.borrow_node(id)?.next_sibling };
+            let rect = prepared.document_rect(id)?;
+            if prepared.client_size(id)? != (rect.width, rect.height)
+                || prepared.layout().inline_fragments.contains_key(&id)
+                || prepared.viewport_fixed_nodes().contains(&id)
+                || prepared.pointer_events_none(id)
+            {
+                return None;
+            }
+            if index == 0 {
+                boxes.push(rect);
+            } else {
+                let mut expected = boxes[column];
+                expected.y += index as f32 * step;
+                if rect != expected {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(boxes)
+}
+
+/// Validate all rows and measure the document plus optional row/cell boxes.
 /// Callers must exclude author animation overrides, dynamic fonts and print.
-pub fn try_table_document_size(tree: &DomTree, viewport: (f32, f32)) -> Option<(f32, f32)> {
-    let (prefix, prepared, _) = prepare_table(tree, viewport, true)?;
+pub fn try_table_geometry(tree: &DomTree, viewport: (f32, f32)) -> Option<TableGeometry> {
+    let (mut prefix, prepared, resources) = prepare_table(tree, viewport, true)?;
     let mut cells = prefix.first_cells.iter().copied();
     let first = prepared.document_rect(cells.next()?)?;
     let step = prepared.document_rect(cells.next()?)?.y - first.y;
@@ -396,7 +495,32 @@ pub fn try_table_document_size(tree: &DomTree, viewport: (f32, f32)) -> Option<(
     }
     let (width, height) = prepared.content_size();
     let omitted = prefix.rows.checked_sub(prefix.first_cells.len())?;
-    Some((width, height + omitted as f32 * step))
+    let boxes = prefix.positions.as_ref()
+        .and_then(|_| uniform_boxes(&prefix, &prepared, step))
+        .unwrap_or_default();
+    let positions = if boxes.is_empty() {
+        Vec::new()
+    } else {
+        let mut positions = prefix.positions.take()?;
+        // Ordinals reflect tree order even when rows were moved or IDs reused.
+        positions.sort_unstable_by_key(|(id, _)| id.raw());
+        positions
+    };
+    Some(TableGeometry {
+        size: (width, height + omitted as f32 * step),
+        step,
+        positions,
+        boxes,
+        tree: prefix.tree,
+        prepared,
+        resources,
+    })
+}
+
+/// Return full scrollable document dimensions including viewport minima.
+/// Callers must exclude author animation overrides, dynamic fonts and print.
+pub fn try_table_document_size(tree: &DomTree, viewport: (f32, f32)) -> Option<(f32, f32)> {
+    Some(try_table_geometry(tree, viewport)?.document_size())
 }
 
 /// Try a first-screen capture. The caller must exclude Web Animations,
@@ -407,11 +531,20 @@ pub fn try_paint_table_viewport(
     surface_color: [u8; 4],
 ) -> Option<Pixmap> {
     let (prefix, mut prepared, mut resources) = prepare_table(tree, viewport, false)?;
-    let scroll = prepared.resolve_scroll_state(&prefix.tree, (0.0, 0.0), &Default::default());
+    paint_viewport(&prefix.tree, &mut prepared, &mut resources, surface_color)
+}
+
+fn paint_viewport(
+    tree: &DomTree,
+    prepared: &mut PreparedRender,
+    resources: &mut RenderResourceCache,
+    surface_color: [u8; 4],
+) -> Option<Pixmap> {
+    let scroll = prepared.resolve_scroll_state(tree, (0.0, 0.0), &Default::default());
     paint_prepared_with_scroll_and_surface_color(
-        &prefix.tree,
-        &mut prepared,
-        &mut resources,
+        tree,
+        prepared,
+        resources,
         &scroll,
         surface_color,
     )
@@ -419,7 +552,54 @@ pub fn try_paint_table_viewport(
 
 #[cfg(test)]
 mod tests {
+    use super::{paint_viewport, prepare_dom, try_table_geometry, RenderResourceCache};
     use crate::inline::TextEngine;
+
+    #[test]
+    fn table_geometry_matches_full_layout_after_row_reordering_and_late_width_changes() {
+        let viewport = (800.0, 320.0);
+        for (count, second, css) in [
+            (4097, "", ""),
+            (2100, "<td>value</td>", "table{border-spacing:3px 4px} td{padding:4px 8px}
+                tr:nth-child(even){background:#def}"),
+        ] {
+            let mut html = format!("<!doctype html><style>{css}</style><table><tbody>");
+            for i in 0..count {
+                let value = if i == count - 1 { "Wide final entry" } else { "item" };
+                html.push_str(&format!("<tr><td>{value} {i}</td>{second}</tr>"));
+            }
+            let tree = obscura_dom::parse_html(&html);
+            let rows = tree.query_selector_all("tr").unwrap();
+            tree.insert_before(rows[0], rows[count - 2]);
+            let mut geometry = try_table_geometry(&tree, viewport).expect("uniform text grid");
+            let mut resources = RenderResourceCache::default();
+            let mut full = prepare_dom(&tree, viewport, None, &mut resources).unwrap();
+            assert_eq!(geometry.document_size(), full.content_size());
+            assert!(geometry.rect(tree.query_selector("tbody").unwrap().unwrap()).is_none());
+            for id in tree.query_selector_all("tr, td").unwrap() {
+                let rect = geometry.rect(id).expect("row or cell");
+                assert_eq!(Some(rect), full.document_rect(id), "node {id}");
+                assert_eq!(Some((rect.width, rect.height)), full.client_size(id));
+            }
+            for color in [[255; 4], [5, 20, 30, 255]] {
+                let reference = paint_viewport(&tree, &mut full, &mut resources, color).unwrap();
+                assert!(geometry.paint(color).unwrap().data() == reference.data());
+            }
+        }
+    }
+
+    #[test]
+    fn table_geometry_requires_representative_rows_for_box_queries() {
+        let html = format!(
+            "<!doctype html><table><tbody>{}<tr><td>C</td><td>D</td></tr>
+             <tr><td>A</td><td>D</td></tr></tbody></table>",
+            "<tr><td>A</td><td>B</td></tr>".repeat(100)
+        );
+        let tree = obscura_dom::parse_html(&html);
+        let geometry = try_table_geometry(&tree, (800.0, 320.0)).unwrap();
+        assert_eq!(geometry.document_size(), (800.0, 2262.0));
+        assert!(geometry.rect(tree.query_selector("tr").unwrap().unwrap()).is_none());
+    }
 
     #[test]
     fn table_viewport_digit_keys_preserve_unrounded_ascii_advances() {
