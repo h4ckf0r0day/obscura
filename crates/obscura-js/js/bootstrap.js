@@ -10788,7 +10788,10 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
     const viewportWidth = globalThis.innerWidth, viewportHeight = globalThis.innerHeight;
     const hasRunningAnimation = typeof _animationsForTarget === 'function'
       && _animationsForTarget(el).some(animation => animation.playState === 'running');
+    // CSS keyframes can advance between tasks without a DOM mutation.
+    // Only style results from animated renders need a task check.
     if (snapshot.epoch === _domMutationEpoch && !hasRunningAnimation
+        && (snapshot.task === undefined || snapshot.task === __obscuraCore.ops.op_javascript_task_generation())
         && snapshot.viewportWidth === viewportWidth && snapshot.viewportHeight === viewportHeight
         && (snapshot.complete || (property && snapshot.rendered
             && Object.prototype.hasOwnProperty.call(snapshot.rendered, property)))) return;
@@ -10797,10 +10800,15 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
     snapshot.viewportHeight = viewportHeight;
     snapshot.rendered = null;
     snapshot.complete = true;
+    snapshot.task = undefined;
     if (typeof __obscuraCore.ops.op_computed_style === 'function' && el?._nid != null) {
       try {
         const raw = __obscuraCore.ops.op_computed_style(String(el._nid | 0), pseudo, property, _realmFrameId);
-        if (raw) [snapshot.complete, snapshot.rendered] = JSON.parse(raw);
+        if (raw) {
+          let animated;
+          [snapshot.complete, snapshot.rendered, animated] = JSON.parse(raw);
+          if (animated) snapshot.task = __obscuraCore.ops.op_javascript_task_generation();
+        }
       } catch (e) {}
     }
     snapshot.names = snapshot.rendered ? Object.keys(snapshot.rendered) : [];

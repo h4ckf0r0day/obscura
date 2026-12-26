@@ -255,12 +255,12 @@ function _idbValidatePath(path) {
 }
 
 function _idbActive(state) {
-  return state.state === 'active' && state.task === __obscuraCore.ops.op_indexed_db_task();
+  return state.state === 'active' && state.task === __obscuraCore.ops.op_javascript_task_generation();
 }
 class IDBTransaction {
   constructor(token, db, names, mode, id = null, schema = null) {
     const d = _idbSlot(db);
-    _idbInitialize(this,token,{db, names, mode, error:null, state:'active', task:__obscuraCore.ops.op_indexed_db_task(), started:!!schema, schema,
+    _idbInitialize(this,token,{db, names, mode, error:null, state:'active', task:__obscuraCore.ops.op_javascript_task_generation(), started:!!schema, schema,
       requests:[], stores:new Map(), scheduled:false, autoCommit:false, committing:false,
       id:id ?? _idbOp('begin',{name:d.name,connection:d.connection,stores:names,mode})});
     d.transactions.add(this);
@@ -312,7 +312,7 @@ function _idbRun(tx) {
     }
     const pending = s.requests.shift();
     if (pending) {
-      s.task = __obscuraCore.ops.op_indexed_db_task();
+      s.task = __obscuraCore.ops.op_javascript_task_generation();
       s.state = s.committing ? 'committing' : 'active';
       let result, error = null;
       try { result = pending.operation(); } catch (e) { error = e; }

@@ -8177,7 +8177,7 @@ fn op_indexed_db(scope: &mut v8::PinScope, state: &OpState, #[string] action: &s
 
 #[op2(fast)]
 #[number]
-fn op_indexed_db_task(state: &OpState) -> u64 {
+fn op_javascript_task_generation(state: &OpState) -> u64 {
     state.borrow::<SharedState>().borrow().animation_task_generation
 }
 
@@ -10329,7 +10329,7 @@ pub fn build_extension() -> Extension {
         op_set_cookie(),
         op_storage_access(),
         op_indexed_db(),
-        op_indexed_db_task(),
+        op_javascript_task_generation(),
         op_local_storage(),
         op_session_storage(),
         op_navigate(),
@@ -10860,10 +10860,9 @@ pub(crate) fn sample_live_document_animations(state: &mut ObscuraState) {
         return;
     }
     state.animation_sampled_task_generation = state.animation_task_generation;
-    let sample = obscura_render::AnimationSample::document(
-        (state.animation_timeline_origin.elapsed().as_secs_f64() * 1_000.0).min(f64::from(f32::MAX))
-            as f32,
-    );
+    // The first CSSOM read and the unflushed writes in the same task must
+    // agree on the timeline instant, even after a long synchronous script.
+    let sample = obscura_render::AnimationSample::document(animation_candidate_time(state));
     if state.animation_sample == sample {
         return;
     }
@@ -12214,6 +12213,7 @@ fn op_computed_style(
     let Some(prepared) = ensure_prepared_render_with_base_url(&mut gs, base_url) else {
         return String::new();
     };
+    let animated = prepared.has_active_css_animations();
     if matches!(pseudo.as_str(), ":before" | "::before" | ":after" | "::after") {
         let Some((content, display)) =
             prepared.computed_pseudo_content(nid, pseudo.ends_with("before"))
@@ -12224,11 +12224,11 @@ fn op_computed_style(
             || "none".to_string(),
             |value| serde_json::to_string(value).unwrap_or_else(|_| "none".to_string()),
         );
-        return serde_json::json!([true, { "content": content, "display": display }]).to_string();
+        return serde_json::json!([true, { "content": content, "display": display }, animated]).to_string();
     }
     if pseudo.is_empty() && obscura_render::dom::NonGeometricStyleCache::supports(&property) {
         if let Some(snapshot) = prepared.computed_non_geometric_style(nid) {
-            return serde_json::json!([false, snapshot]).to_string();
+            return serde_json::json!([false, snapshot, animated]).to_string();
         }
     }
     let Some(snapshot) = prepared.computed_style(nid) else {
@@ -12249,7 +12249,7 @@ fn op_computed_style(
             }
         }
     }
-    serde_json::json!([true, object]).to_string()
+    serde_json::json!([true, object, animated]).to_string()
 }
 
 #[op2(fast)]
