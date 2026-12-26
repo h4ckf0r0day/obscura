@@ -648,6 +648,9 @@ pub(crate) struct ScrollContainer {
 /// walk ancestors or hash a node to discover which scrolling area moves it.
 #[derive(Debug, Clone)]
 pub(crate) struct ScrollTree {
+    /// A clip can exist without a scroll container (e.g. overflow:clip).
+    /// The viewport's propagated overflow never clips descendants here.
+    pub has_overflow_clips: bool,
     pub containers: Vec<ScrollContainer>,
     /// Scrolling area established by this node, if any.
     pub node_container: Vec<Option<ScrollId>>,
@@ -1351,9 +1354,15 @@ impl DomLayout {
         // ancestor, while still exposing its complete local overflow through
         // CSSOM. Visible descendants propagate their union upward.
         let mut overflow_bounds = vec![None; node_capacity];
+        let mut has_overflow_clips = false;
         for &id in nodes.iter().rev() {
             let rect = self.rects.get(&id).copied();
             let style = self.styles.get(&id);
+            if rect.is_some() && style.is_some_and(|style| {
+                style.overflow_hidden && !style.overflow_propagated_to_viewport
+            }) {
+                has_overflow_clips = true;
+            }
             if rect.is_none() && !style.is_some_and(|style| {
                 style.display_contents && style.display != crate::Display::None
             }) {
@@ -1488,6 +1497,7 @@ impl DomLayout {
         }
 
         ScrollTree {
+            has_overflow_clips,
             containers,
             node_container,
             node_content_size,

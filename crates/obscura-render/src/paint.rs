@@ -1750,6 +1750,16 @@ impl PreparedRender {
             }
         }
 
+        // No local clip source means no inherited clip at any offset.
+        // inherited_clip_for already treats a missing entry as unclipped.
+        if !self.scroll_tree.has_overflow_clips {
+            return ResolvedScrollState {
+                root_offset: root,
+                container_offsets: offsets,
+                node_movement,
+                inherited_clips: Vec::new(),
+            };
+        }
         let mut inherited_clips = vec![None; node_len];
         fn resolve_clips(
             tree: &DomTree,
@@ -1809,9 +1819,8 @@ impl PreparedRender {
             }
         }
         if let Some(root_node) = tree
-            .descendants(tree.document())
-            .into_iter()
-            .find(|id| tree.get_node(*id).is_some_and(|node| node.is_element()))
+            .descendants_iter(tree.document())
+            .find(|id| tree.borrow_node(*id).is_some_and(|node| node.is_element()))
         {
             resolve_clips(
                 tree,
@@ -19914,6 +19923,29 @@ mod tests {
         assert!(percent_pixel.green() > 240 && percent_pixel.red() < 20);
         assert!(fixed_pixel.green() > 240 && fixed_pixel.red() < 20);
         assert!(calc_pixel.green() > 240 && calc_pixel.red() < 20);
+    }
+
+    #[test]
+    fn scroll_snapshot_omits_empty_clips_and_keeps_non_scrolling_clips() {
+        for overflow in ["visible", "clip", "hidden"] {
+            let tree = parse_html(&format!(
+                r#"<html><body style="margin:0">
+                    <div style="height:30px;overflow:{overflow}">
+                        <div id="child" style="height:80px"></div>
+                    </div>
+                    <div style="height:400px"></div>
+                </body></html>"#
+            ));
+            let child = tree.get_element_by_id("child").unwrap();
+            let mut resources = RenderResourceCache::with_loader(|_url: &str| None);
+            let prepared = prepare_dom(&tree, (220.0, 100.0), None, &mut resources).unwrap();
+            for y in [0.0, 20.0, 150.0] {
+                let scroll = prepared.resolve_scroll_state(&tree, (0.0, y), &HashMap::new());
+                assert_eq!(scroll.inherited_clips.is_empty(), overflow == "visible", "{overflow}");
+                assert_eq!(scroll.inherited_clip_for(child).is_some(), overflow != "visible", "{overflow}");
+                assert_eq!(prepared.viewport_rect_with_scroll(child, &scroll).unwrap().y, -y);
+            }
+        }
     }
 
     #[test]
