@@ -1625,6 +1625,18 @@ impl ObscuraJsRuntime {
         };
     }
 
+    /// Navigation has already installed the predicted session history.
+    /// Preserve that allocation on commit, but account for changes to any
+    /// entry, even a same-length replacement away from the cursor.
+    pub fn sync_session_history(&self, urls: &[String], document_start: usize, current: usize) {
+        let history = &mut self.state.borrow_mut().session_history;
+        if history.urls.as_slice() != urls {
+            urls.clone_into(&mut history.urls);
+        }
+        history.document_start = document_start;
+        history.current = current;
+    }
+
     pub fn has_pending_navigation(&self) -> bool {
         self.state.borrow().pending_navigation.is_some()
     }
@@ -9775,6 +9787,26 @@ mod tests {
         assert_eq!(result["tag"], serde_json::json!("[object History]"));
         assert_eq!(result["path"], serde_json::json!("/prototype"));
         assert_eq!(result["illegal"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn history_sync_retains_predicted_entries_and_detects_same_length_replacement() {
+        let rt = setup_runtime("<!doctype html><body></body>");
+        let mut urls = vec!["http://example.com/a".to_string(), "http://example.com/b".to_string()];
+        rt.set_session_history(urls.clone(), 1, 1);
+        let first_ptr = rt.state.borrow().session_history.urls[0].as_ptr();
+        rt.sync_session_history(&urls, 0, 0);
+        {
+            let state = rt.state.borrow();
+            let history = &state.session_history;
+            assert_eq!(history.urls[0].as_ptr(), first_ptr);
+            assert_eq!((history.document_start, history.current), (0, 0));
+        }
+        urls[0] = "http://example.com/c".into();
+        rt.sync_session_history(&urls, 1, 1);
+        assert_eq!(rt.state.borrow().session_history.urls, urls);
+        rt.sync_session_history(&[], 0, 0);
+        assert!(rt.state.borrow().session_history.urls.is_empty());
     }
 
     #[test]

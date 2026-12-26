@@ -4406,8 +4406,8 @@ impl Page {
     /// `history.length` and cross-document `history.go()` see every entry.
     pub fn sync_js_session_history(&self) {
         if let Some(js) = &self.js {
-            js.set_session_history(
-                self.history.clone(),
+            js.sync_session_history(
+                &self.history,
                 self.document_history_start,
                 self.history_index,
             );
@@ -4426,8 +4426,9 @@ impl Page {
         if self.history.get(self.history_index) == Some(&url) {
             return (self.history.clone(), self.history_index);
         }
-        let mut urls: Vec<String> =
-            self.history.iter().take(self.history_index + 1).cloned().collect();
+        let retained = self.history.len().min(self.history_index.saturating_add(1));
+        let mut urls = Vec::with_capacity(retained + 1);
+        urls.extend_from_slice(&self.history[..retained]);
         urls.push(url);
         let index = urls.len() - 1;
         (urls, index)
