@@ -667,6 +667,10 @@ pub struct ObscuraState {
     pub animation_task_generation: u64,
     #[cfg(feature = "render")]
     pub animation_sampled_task_generation: u64,
+    /// First mutation instant in the current unflushed batch, keyed by host
+    /// task and document timeline origin. Independent of capture overrides.
+    #[cfg(feature = "render")]
+    animation_candidate_sample: Option<(u64, std::time::Instant, f32)>,
     /// Connected mutations awaiting dependency-indexed retained style refresh.
     /// Tree changes carry stable node/parent ids so a later geometry read can
     /// coalesce framework DOM churn into one conservative local cascade.
@@ -822,6 +826,8 @@ impl Drop for PendingFrameMessage {
 
 impl ObscuraState {
     pub(crate) fn replace_dom(&mut self, dom: DomTree) {
+        #[cfg(feature = "render")]
+        { self.animation_candidate_sample = None; }
         self.current_script = None;
         if let Some(cache) = self.form_cache_buffer.as_mut() {
             let generation = dom.form_cache_generation_handle();
@@ -956,6 +962,8 @@ impl ObscuraState {
             animation_task_generation: 0,
             #[cfg(feature = "render")]
             animation_sampled_task_generation: 0,
+            #[cfg(feature = "render")]
+            animation_candidate_sample: None,
             #[cfg(feature = "render")]
             pending_style_mutations: Vec::new(),
             #[cfg(feature = "render")]
@@ -3004,6 +3012,25 @@ fn op_dom_create_node(
     })
 }
 
+// A synchronous batch of writes shares one document-timeline instant until
+// a style flush or a new host task. Frame states without host task delivery
+// keep sampling each mutation, so a stale timestamp cannot cross callbacks.
+#[cfg(feature = "render")]
+fn animation_candidate_time(state: &mut ObscuraState) -> f32 {
+    let task = state.animation_task_generation;
+    let origin = state.animation_timeline_origin;
+    if let Some((previous, previous_origin, time)) = state.animation_candidate_sample {
+        if previous == task && previous_origin == origin {
+            return time;
+        }
+    }
+    let time = (origin.elapsed().as_secs_f64() * 1_000.0).min(f64::from(f32::MAX)) as f32;
+    if task != 0 {
+        state.animation_candidate_sample = Some((task, origin, time));
+    }
+    time
+}
+
 #[cfg(feature = "render")]
 fn record_animation_candidates(
     state: &mut ObscuraState,
@@ -3011,8 +3038,7 @@ fn record_animation_candidates(
     scope_root: Option<NodeId>,
     visited: Option<&[NodeId]>,
 ) {
-    let time = (state.animation_timeline_origin.elapsed().as_secs_f64() * 1_000.0)
-        .min(f64::from(f32::MAX)) as f32;
+    let time = animation_candidate_time(state);
     // No JS callbacks run during this walk. Keep birth epochs local to the
     // changed subtree without collecting a temporary vector of descendants.
     if let Some(nodes) = visited {
@@ -7981,6 +8007,34 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[test]
+    fn animation_candidate_time_respects_tasks_origin_and_flushes() {
+        use super::{animation_candidate_time, begin_animation_task};
+        let mut state = ObscuraState::new();
+        state.dom = Some(parse_html("<body><div></div></body>"));
+        // Unmanaged frame states have no reliable task boundary.
+        animation_candidate_time(&mut state);
+        assert!(state.animation_candidate_sample.is_none());
+
+        begin_animation_task(&mut state);
+        let first = animation_candidate_time(&mut state);
+        state.animation_sample = obscura_render::AnimationSample::local_override(0.0);
+        assert_eq!(animation_candidate_time(&mut state), first);
+        let task = state.animation_task_generation;
+        let origin = state.animation_timeline_origin;
+        // Sentinels avoid relying on wall-clock delays or a minimum clock tick.
+        state.animation_candidate_sample = Some((task, origin, -1.0));
+        assert_eq!(animation_candidate_time(&mut state), -1.0);
+        begin_animation_task(&mut state);
+        assert!(animation_candidate_time(&mut state) >= 0.0);
+
+        state.animation_timeline_origin = origin - std::time::Duration::from_secs(1);
+        assert!(animation_candidate_time(&mut state) >= 1_000.0);
+        ensure_prepared_render(&mut state).expect("style flush");
+        assert!(state.animation_candidate_sample.is_none());
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
     fn geometry_consumer_materializes_geometry_animation_sample() {
         let dom = parse_html(
             r#"<style>
@@ -10638,6 +10692,7 @@ fn ensure_prepared_render_with_base_url(
         incompatible || prepared.animation_sample() != animation_sample
     }) || !state.pending_style_mutations.is_empty();
     if needs_rebuild {
+        state.animation_candidate_sample = None;
         if let Some(dom) = state.dom.as_ref() {
             state.animation_timeline.materialize_start_candidates(dom);
         }
