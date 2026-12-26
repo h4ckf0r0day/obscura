@@ -10340,7 +10340,10 @@ fn op_frame_name(state: &OpState, context_id: u32, #[string] value: Option<Strin
 }
 
 pub fn build_extension() -> Extension {
-    let mut ops = vec![
+    // deno_core keeps borrowed declaration tables in OpDeclStorage::Static.
+    // Each fresh realm still gets its own op contexts and state.
+    use deno_core::OpDecl;
+    const BASE: &[OpDecl] = &[
         op_dom(),
         op_dom_mutation_generation(),
         op_dom_link(),
@@ -10428,46 +10431,79 @@ pub fn build_extension() -> Extension {
         op_begin_render_task(),
     ];
     #[cfg(all(feature = "native-webgl", target_os = "linux"))]
-    ops.extend(crate::runtime::native_canvas::declarations());
-    // Only registered when the render feature is compiled in. bootstrap.js
-    // probes with typeof before calling, so the op's absence is a clean fallback.
+    const WEBGL: &[OpDecl] = crate::runtime::native_canvas::declarations();
+    #[cfg(not(all(feature = "native-webgl", target_os = "linux")))]
+    const WEBGL: &[OpDecl] = &[];
+    // bootstrap.js probes with typeof before calling optional render ops.
     #[cfg(feature = "render")]
-    {
-        ops.push(op_set_dynamic_fonts());
-        ops.push(op_load_font_face());
-        ops.push(op_selected_font_faces());
-        ops.push(op_canvas_register_surface());
-        ops.push(op_canvas_paint_damage());
-        ops.push(op_image_metadata());
-        ops.push(op_load_image_metadata());
-        ops.push(op_layout_geometry());
-        ops.push(op_layout_box_metrics());
-        ops.push(op_layout_offset());
-        ops.push(op_fixed_offset_reference());
-        ops.push(op_layout_hit_test());
-        ops.push(op_layout_caret());
-        ops.push(op_layout_caret_rect());
-        ops.push(op_resize_observer_measurements());
-        ops.push(op_intersection_observer_measurements());
-        ops.push(op_computed_style());
-        ops.push(op_check_visibility());
-        ops.push(op_inner_text());
-        ops.push(op_set_hovered());
-        ops.push(op_css_supports());
-        ops.push(op_layout_metrics());
-        ops.push(op_element_scroll_metrics());
-        ops.push(op_element_scroll_to());
-        ops.push(op_scroll_offset());
-        ops.push(op_scroll_to());
-        ops.push(op_waapi_create());
-        ops.push(op_waapi_control());
-    }
-    ops.push(op_frame_preload_scripts());
+    const RENDER: &[OpDecl] = &[
+        op_set_dynamic_fonts(),
+        op_load_font_face(),
+        op_selected_font_faces(),
+        op_canvas_register_surface(),
+        op_canvas_paint_damage(),
+        op_image_metadata(),
+        op_load_image_metadata(),
+        op_layout_geometry(),
+        op_layout_box_metrics(),
+        op_layout_offset(),
+        op_fixed_offset_reference(),
+        op_layout_hit_test(),
+        op_layout_caret(),
+        op_layout_caret_rect(),
+        op_resize_observer_measurements(),
+        op_intersection_observer_measurements(),
+        op_computed_style(),
+        op_check_visibility(),
+        op_inner_text(),
+        op_set_hovered(),
+        op_css_supports(),
+        op_layout_metrics(),
+        op_element_scroll_metrics(),
+        op_element_scroll_to(),
+        op_scroll_offset(),
+        op_scroll_to(),
+        op_waapi_create(),
+        op_waapi_control(),
+    ];
+    #[cfg(not(feature = "render"))]
+    const RENDER: &[OpDecl] = &[];
+
+    // Concatenate at compile time, preserving feature-dependent registration
+    // order and keeping op_frame_preload_scripts last for every build.
+    const OPS: &[OpDecl] = &{
+        let mut ops = [op_frame_preload_scripts(); BASE.len() + WEBGL.len() + RENDER.len() + 1];
+        let tables = [BASE, WEBGL, RENDER];
+        let (mut table, mut next) = (0, 0);
+        while table < tables.len() {
+            let mut index = 0;
+            while index < tables[table].len() {
+                ops[next] = tables[table][index];
+                next += 1;
+                index += 1;
+            }
+            table += 1;
+        }
+        ops
+    };
     Extension {
         name: "obscura_dom",
-        ops: std::borrow::Cow::Owned(ops),
+        ops: std::borrow::Cow::Borrowed(OPS),
         ..Default::default()
     }
+}
+
+#[test]
+fn extension_uses_static_declarations_in_registration_order() {
+    let extension = build_extension();
+    let std::borrow::Cow::Borrowed(ops) = extension.ops else {
+        panic!("op declarations should be shared");
+    };
+    assert_eq!(ops.first().unwrap().name, "op_dom");
+    assert_eq!(ops.last().unwrap().name, "op_frame_preload_scripts");
+    assert_eq!(ops.iter().any(|op| op.name == "op_layout_metrics"), cfg!(feature = "render"));
+    assert_eq!(ops.iter().any(|op| op.name == "op_native_webgl_create"),
+        cfg!(all(feature = "native-webgl", target_os = "linux")));
 }
 
 #[cfg(feature = "render")]

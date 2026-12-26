@@ -360,8 +360,8 @@ impl ObscuraState {
 
 const WEBGL_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) fn declarations() -> Vec<deno_core::OpDecl> {
-    vec![
+pub(crate) const fn declarations() -> &'static [deno_core::OpDecl] {
+    &[
         op_native_webgl_create(),
         op_native_webgl_execute(),
         op_native_webgl_present(),
