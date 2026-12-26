@@ -22789,6 +22789,17 @@ if (typeof globalThis.__obscura_snapshot_compile === 'function') {
     Object.getOwnPropertyDescriptor(Element.prototype, "_treeDetachedExact").set,
     _seedDetachedTreeState, _seedInsertedTreeState, _seedUnchangedConnection,
     _appendToParent, _customElementObserves, _eventHandlerAttributeChanged,
+    // Fetch responses, dynamic text, and image metadata are common early
+    // page work. Compile their bodies without executing a request or timer.
+    _replaceNodeText, _treeParentOf, _nodeDocumentOf, _documentBase, _urlParseOp,
+    _filterRequestHeaders, _decodeBodyWithCharset, Response.prototype._consumeBody,
+    globalThis.setTimeout, _runTimerTask, Text,
+    TextEncoder.prototype.encode, TextDecoder, TextDecoder.prototype.decode,
+    HTMLImageElement.prototype.setAttribute, HTMLImageElement.prototype._imageSourceChanged,
+    HTMLImageElement.prototype._adoptImageCandidate, HTMLImageElement.prototype._queueImageRequest,
+    HTMLImageElement.prototype._runImageRequest, HTMLImageElement.prototype._refreshImageFromCache,
+    HTMLImageElement.prototype._applyImageMetadata, HTMLImageElement.prototype._resolveImageDecodes,
+    HTMLImageElement.prototype._rejectImageDecodes,
   ]);
 }
 

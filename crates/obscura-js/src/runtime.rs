@@ -1856,6 +1856,51 @@ impl ObscuraJsRuntime {
         );
     }
 
+    /// Seed a newly created main realm before run_page_init. The snapshot's
+    /// __obscura_init applies these slots to screen, orientation, visualViewport
+    /// and the outer dimensions. There are no live observers or child realms
+    /// yet, so avoid compiling and running the two live resize scripts.
+    pub fn set_initial_display_metrics(
+        &mut self,
+        (width, height): (f64, f64),
+        screen: Option<(f64, f64)>,
+        emulated: bool,
+    ) {
+        if self.state.borrow().dom.is_some()
+            || !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0
+        {
+            self.set_viewport(width, height);
+            self.set_screen_size_override(screen, emulated);
+            return;
+        }
+        #[cfg(feature = "render")]
+        self.state.borrow_mut().set_viewport(width, height);
+        let screen = screen.filter(|&(w, h)| w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0);
+        let mut entered = self.runtime();
+        let main = entered.main_context();
+        let isolate = entered.v8_isolate();
+        v8::scope!(let scope, isolate);
+        let context = v8::Local::new(scope, main);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let global = context.global(scope);
+        for (name, value) in [
+            ("__obscura_viewport_w", Some(width)), ("__obscura_viewport_h", Some(height)),
+            ("innerWidth", Some(width)), ("innerHeight", Some(height)),
+            ("__obscura_screen_w", screen.map(|s| s.0)),
+            ("__obscura_screen_h", screen.map(|s| s.1)),
+        ] {
+            let key = v8::String::new(scope, name).unwrap();
+            let value: v8::Local<v8::Value> = match value {
+                Some(value) => v8::Number::new(scope, value).into(),
+                None => v8::undefined(scope).into(),
+            };
+            let _ = global.set(scope, key.into(), value);
+        }
+        let key = v8::String::new(scope, "__obscura_screen_emulated").unwrap();
+        let value = v8::Boolean::new(scope, emulated);
+        let _ = global.set(scope, key.into(), value.into());
+    }
+
     /// Set the CSS viewport exposed to page JavaScript. This must run before
     /// `run_page_init` for navigation-time responsive code; it may also be
     /// called later by CDP emulation to update the live window surfaces.
@@ -6583,6 +6628,8 @@ mod tests {
             const methods = [Node, Element, Document, Response, Headers,
                 Node.prototype.appendChild, Document.prototype.createElement,
                 Event, NodeList,
+                HTMLImageElement.prototype._applyImageMetadata, Response.prototype._consumeBody,
+                TextDecoder.prototype.decode, TextEncoder.prototype.encode, Text, setTimeout,
                 Object.getOwnPropertyDescriptor(Document.prototype, 'title').get,
                 Object.getOwnPropertyDescriptor(Document.prototype, 'body').get,
                 Object.getOwnPropertyDescriptor(Element.prototype, 'localName').get,
@@ -12260,6 +12307,30 @@ mod tests {
                 true, true, true, true, true, true, true, true, true, true, true, true, true
             ])
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn initial_display_metrics_match_live_setup_and_resize() {
+        for (screen, emulated) in [(Some((1280.0, 810.0)), true), (Some((1200.0, 780.0)), false)] {
+            let read = "[innerWidth, innerHeight, outerWidth, outerHeight, screen.width, screen.height, \
+                         screen.availHeight, visualViewport.width, visualViewport.height, \
+                         matchMedia('(min-width: 800px)').matches, screen.orientation.type]";
+            let probe = |initial| {
+                let mut rt = ObscuraJsRuntime::new();
+                if initial {
+                    rt.set_initial_display_metrics((960.0, 680.0), screen, emulated);
+                } else {
+                    rt.set_viewport(960.0, 680.0);
+                    rt.set_screen_size_override(screen, emulated);
+                }
+                rt.set_dom(parse_html("<!doctype html><body></body>"));
+                rt.run_page_init();
+                let first = rt.evaluate(read).unwrap();
+                rt.set_viewport(390.0, 844.0);
+                (first, rt.evaluate(read).unwrap())
+            };
+            assert_eq!(probe(true), probe(false));
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

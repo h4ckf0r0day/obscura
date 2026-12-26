@@ -1344,6 +1344,7 @@ fn register_linked_stylesheet_script(link_nid: usize, response_url: &str) -> Str
 /// link's node id (not a query-order index) so the materialization script
 /// addresses the same node even if a load handler mutates the link list (#1044).
 fn linked_stylesheet_requests(dom: &DomTree) -> Vec<(usize, String)> {
+    if !dom.may_contain_element_named(&"link".into()) { return Vec::new(); }
     let link_ids = dom
         .query_selector_all("link[rel~=\"stylesheet\"]")
         .unwrap_or_default();
@@ -1365,6 +1366,7 @@ fn linked_stylesheet_requests(dom: &DomTree) -> Vec<(usize, String)> {
 
 /// Discover fetchable `@import` rules in inline author sheets.
 fn inline_stylesheet_import_requests(dom: &DomTree) -> Vec<(usize, StylesheetImport)> {
+    if !dom.may_contain_element_named(&"style".into()) { return Vec::new(); }
     let style_ids = dom.query_selector_all("style").unwrap_or_default();
     let mut imports = Vec::new();
     let mut author_index = 0usize;
@@ -2475,8 +2477,8 @@ impl Page {
             rt.set_geolocation(lat, lon);
         }
         let layout = self.layout_viewport();
-        rt.set_viewport(layout.0 as f64, layout.1 as f64);
-        rt.set_screen_size_override(
+        rt.set_initial_display_metrics(
+            (layout.0 as f64, layout.1 as f64),
             self.screen_size_override
                 .map(|(width, height)| (width as f64, height as f64)),
             self.screen_metrics_emulated,
@@ -2571,6 +2573,9 @@ impl Page {
             inline_imports.len()
         );
 
+        if all_links.is_empty() && inline_imports.is_empty() {
+            return None;
+        }
         let document_url = self.url.clone()?;
         let document_base = self
             .resolve_base_url()
@@ -3514,7 +3519,11 @@ impl Page {
         // idle-waits ~10s) cannot block navigation completion. A page whose
         // body is still an empty shell IS the SPA (issue #205), so give it the
         // full script budget and the app module still mounts.
-        let module_budget_ms: u64 = {
+        // Budgeting is only consumed by a parser module. Classic-only pages
+        // need no body query, and only the first 51 descendants can affect it.
+        let module_budget_ms: u64 = if !all_scripts.iter().any(|s| matches!(s.kind, ScriptKind::Module)) {
+            script_deadline_ms
+        } else {
             let body_nodes = self
                 .js
                 .as_ref()
@@ -3523,7 +3532,7 @@ impl Page {
                         dom.query_selector("body")
                             .ok()
                             .flatten()
-                            .map(|b| dom.descendants(b).len())
+                            .map(|b| dom.descendants_iter(b).take(51).count())
                             .unwrap_or(0)
                     })
                 })
@@ -4828,9 +4837,13 @@ impl Page {
         if let Some(js) = &self.js {
             js.reset_animation_timeline();
         }
-        if let Some(js) = &mut self.js {
-            let _ = js.execute_script("<iframe-load>",
-                "(function() { var iframes = document.querySelectorAll('iframe[src]'); for (var i = 0; i < iframes.length; i++) { var src = iframes[i].getAttribute('src'); if (src && src !== 'about:blank') iframes[i]._loadIframeSrc(src); } })()");
+        // A negative allocation-index lookup proves the parser cannot have
+        // produced an iframe. Keep the normal loader for every possible hit.
+        if self.with_dom(|dom| dom.may_contain_element_named(&"iframe".into())).unwrap_or(true) {
+            if let Some(js) = &mut self.js {
+                let _ = js.execute_script("<iframe-load>",
+                    "(function() { var iframes = document.querySelectorAll('iframe[src]'); for (var i = 0; i < iframes.length; i++) { var src = iframes[i].getAttribute('src'); if (src && src !== 'about:blank') iframes[i]._loadIframeSrc(src); } })()");
+            }
         }
 
         // Scripts can synchronously flush style/layout through
@@ -10749,6 +10762,21 @@ mod tests {
         page.dom = Some(parse_html(html));
         page.init_js();
         page
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn initial_stylesheet_plan_skips_empty_and_detects_both_owners() {
+        let page = import_map_test_page("no-sheets", "https://example.test", "<body></body>");
+        assert!(page.plan_initial_stylesheets().is_none());
+        let page = import_map_test_page(
+            "initial-stylesheet-plan", "https://example.test",
+            r#"<head><base href="/assets/"><link rel="stylesheet" href="a.css">
+               <style>@import "b.css";</style></head><body></body>"#,
+        );
+        let plan = page.plan_initial_stylesheets().expect("both sheets present");
+        let mut urls = plan.pending.iter().map(|(_, url, _)| url.as_str()).collect::<Vec<_>>();
+        urls.sort_unstable();
+        assert_eq!(urls, ["https://example.test/assets/a.css", "https://example.test/assets/b.css"]);
     }
 
     #[tokio::test(flavor = "current_thread")]
