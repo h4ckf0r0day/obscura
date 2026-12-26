@@ -4884,7 +4884,7 @@ class Element extends Node {
   querySelector(s) { return _wrapEl(+_dom("query_selector_scoped", this._nid, s)); }
   querySelectorAll(s) {
     const ids = _domParse("query_selector_all_scoped", this._nid, s) || [];
-    return _relevantNodeList(this, _nodeList(ids.map(_wrapEl).filter(Boolean)));
+    return _relevantNodeList(this, _elementNodeList(ids));
   }
   getElementsByTagName(t) { return HTMLCollection._from(this.querySelectorAll(t)); }
   getElementsByClassName(c) { return _getElementsByClassName(this, c); }
@@ -7087,7 +7087,7 @@ class Document extends Node {
     const ids = (this._detached
       ? _domParse("query_selector_all_scoped", this._nid, s)
       : _domParse("query_selector_all", s)) || [];
-    return _nodeList(ids.map(_wrapEl).filter(Boolean));
+    return _elementNodeList(ids);
   }
   getElementsByTagName(t) { return HTMLCollection._from(this.querySelectorAll(t)); }
   getElementsByClassName(c) { return _getElementsByClassName(this, c); }
@@ -7646,7 +7646,7 @@ class DocumentFragment extends Node {
   querySelector(s) { return _wrapEl(+_dom("query_selector_scoped", this._nid, s)); }
   querySelectorAll(s) {
     const ids = _domParse("query_selector_all_scoped", this._nid, s) || [];
-    return _relevantNodeList(this, _nodeList(ids.map(_wrapEl).filter(Boolean)));
+    return _relevantNodeList(this, _elementNodeList(ids));
   }
   get children() {
     const ids = _domParse("element_children", this._nid) || [];
@@ -16658,6 +16658,19 @@ Object.freeze(_tableRealmMembers);
 function _isHTMLEl(el) {
   return !!el && (el.namespaceURI === undefined || el.namespaceURI === "http://www.w3.org/1999/xhtml");
 }
+// Selector ops already return element IDs in document order. Build a
+// static result in one pass without the two temporary wrapper arrays.
+function _elementNodeList(ids) {
+  const list = new NodeList();
+  let count = 0;
+  for (let i = 0; i < ids.length; i++) {
+    const element = _wrapEl(ids[i]);
+    if (element) list[count++] = element;
+  }
+  list.length = count;
+  return list;
+}
+
 // Build a NodeList (no named access, per spec) for querySelectorAll and
 // childNodes. Kept light on purpose: querySelectorAll is the hottest query API.
 function _nodeList(els) {
@@ -22506,6 +22519,15 @@ if (typeof globalThis.__obscura_snapshot_compile === 'function') {
     globalThis.__obscura_recompute_media_queries, globalThis.__obscura_update_media_preferences,
     globalThis.__obscura_set_screen_override, _documentPart, _updateOrientation,
     _domEventInvoke, _domEventInvokeHandlers,
+    // Startup and the first DOM writes otherwise compile these in every
+    // new isolate. Keep the selectors and event handlers uninvoked.
+    globalThis.__markParserScripts, globalThis.Event, globalThis.NodeList,
+    _fp, _documentRealmMember, _windowReflectingBodyElement, _nativeEventHandler,
+    _eventHandlerValue, _nativeResolveInlineHandler, _scheduleResizeRenderCheckpoint,
+    _domLink, _isNodeIndex, _elementNodeList, _htmlAttrName, _noteDomMutation,
+    _preInsertNode, _requireNodeArgument, _isDomNode, _hasMutationObservers,
+    _seedDetachedTreeState, _seedInsertedTreeState, _seedUnchangedConnection,
+    _appendToParent, _customElementObserves, _eventHandlerAttributeChanged,
   ]);
 }
 

@@ -147,3 +147,27 @@ fn table_viewport_capture_preserves_all_rows_scroll_and_geometry() {
     runtime.evaluate("document.querySelector('td').textContent = 'changed'").unwrap();
     assert!(first != capture(&runtime));
 }
+
+#[test]
+fn selector_lists_keep_document_order_identity_and_static_membership() {
+    let mut runtime = runtime();
+    let result = runtime.evaluate(r#"(() => {
+        const parent = document.createElement("section");
+        const fragment = document.createDocumentFragment();
+        const children = Array.from({ length: 300 }, () => document.createElement("strong"));
+        for (const el of children) fragment.appendChild(el);
+        const detached = fragment.querySelectorAll("strong");
+        parent.appendChild(fragment);
+        document.body.appendChild(parent);
+        const scoped = parent.querySelectorAll("strong");
+        const all = document.querySelectorAll("section strong");
+        children[0].remove();
+        parent.prepend(children[42]);
+        return [detached, scoped, all].every(list =>
+            list instanceof NodeList && list.length === children.length &&
+            list.item(300) === null && children.every((el, i) => list[i] === el)
+        ) && fragment.querySelectorAll("strong").length === 0 &&
+            document.querySelectorAll("section strong")[0] === children[42];
+    })()"#).unwrap();
+    assert_eq!(result, json!(true));
+}

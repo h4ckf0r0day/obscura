@@ -179,8 +179,8 @@ Object.defineProperty(globalThis, '__obscura_snapshot_compile', {
     const functions = new Set(helpers);
     const targets = [
       [Node, ['nodeType', 'textContent', 'parentNode', 'isConnected', 'getRootNode', 'appendChild', 'insertBefore']],
-      [Element, ['tagName', 'innerHTML', 'getAttribute', 'setAttribute', 'querySelector', 'querySelectorAll', 'id']],
-      [Document, ['documentElement', 'getElementById', 'querySelector', 'querySelectorAll', 'createElement', 'createTextNode']],
+      [Element, ['nodeType', 'localName', 'tagName', 'innerHTML', 'getAttribute', 'setAttribute', 'querySelector', 'querySelectorAll', 'id']],
+      [Document, ['title', 'body', 'documentElement', 'getElementById', 'querySelector', 'querySelectorAll', 'createElement', 'createTextNode']],
       [HTMLImageElement, ['src']],
       [Response, ['text', 'json']],
       [Headers, ['get', 'set']],

@@ -6571,6 +6571,10 @@ mod tests {
         assert_eq!(rt.evaluate(r#"(() => {
             const methods = [Node, Element, Document, Response, Headers,
                 Node.prototype.appendChild, Document.prototype.createElement,
+                Event, NodeList,
+                Object.getOwnPropertyDescriptor(Document.prototype, 'title').get,
+                Object.getOwnPropertyDescriptor(Document.prototype, 'body').get,
+                Object.getOwnPropertyDescriptor(Element.prototype, 'localName').get,
                 Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').get,
                 Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').set];
             // V8's kInterpreted bit identifies shared bytecode, including
