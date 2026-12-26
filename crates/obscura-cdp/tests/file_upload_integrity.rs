@@ -45,7 +45,9 @@ async fn remote_documents_have_their_actual_frame_identity_and_dom() {
             }
         };
         let created = call(&mut ws, 1, "Target.createTarget", json!({"url":"about:blank"}), None).await;
-        let session = format!("{}-session", created["result"]["targetId"].as_str().unwrap());
+        let target = created["result"]["targetId"].as_str().unwrap();
+        let attached = call(&mut ws, 100, "Target.attachToTarget", json!({"targetId": target, "flatten": true}), None).await;
+        let session = attached["result"]["sessionId"].as_str().unwrap().to_string();
         let sid = Some(session.as_str());
         let html = "<div id=root>root-only</div>\
             <iframe id=first srcdoc=\"<p id=one>first-only</p>\"></iframe>\
@@ -123,7 +125,8 @@ async fn file_uploads_validate_before_reading_and_preserve_frame_identity() {
         };
         let created = call(&mut ws, 1, "Target.createTarget", json!({"url":"about:blank"}), None).await;
         let target = created["result"]["targetId"].as_str().expect("target id");
-        let session = format!("{target}-session");
+        let attached = call(&mut ws, 100, "Target.attachToTarget", json!({"targetId": target, "flatten": true}), None).await;
+        let session = attached["result"]["sessionId"].as_str().expect("session id").to_string();
         let sid = Some(session.as_str());
         let html = "<input id=f type=file multiple><input id=s type=file>\
             <input id=t type=text><div id=d></div>\

@@ -118,6 +118,15 @@ async fn one_client(ws_port: u16, page_url: String, id_base: u64) -> Result<(), 
     let url = format!("ws://127.0.0.1:{}/devtools/browser", ws_port);
     let (mut ws, _) = connect_async(&url).await.map_err(|e| e.to_string())?;
 
+    let auto_attach = json!({
+        "id": id_base + 50,
+        "method": "Target.setAutoAttach",
+        "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true},
+    });
+    ws.send(Message::Text(auto_attach.to_string().into()))
+        .await
+        .map_err(|e| e.to_string())?;
+
     let create = json!({
         "id": id_base,
         "method": "Target.createTarget",

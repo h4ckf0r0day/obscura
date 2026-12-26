@@ -2770,8 +2770,7 @@ fn fast_path_response(
         "Performance.enable" | "Log.enable" | "Security.enable" |
         "CSS.enable" | "Accessibility.enable" | "ServiceWorker.enable" |
         "Inspector.enable" | "Debugger.enable" | "Profiler.enable" |
-        "HeapProfiler.enable" | "Overlay.enable" | "Storage.enable" |
-        "Target.setAutoAttach" => {
+        "HeapProfiler.enable" | "Overlay.enable" | "Storage.enable" => {
             Some(json!({}))
         }
         "Browser.getVersion" => {
@@ -3669,6 +3668,7 @@ mod tests {
         });
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/devtools/browser")).await.unwrap();
         accept.await.unwrap();
+        ws.send(Message::Text(json!({"id":100,"method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}}).to_string().into())).await.unwrap();
         ws.send(Message::Text(json!({"id":1,"method":"Target.createTarget","params":{"url":"about:blank"}}).to_string().into())).await.unwrap();
         let mut session = None;
         loop {
@@ -3738,7 +3738,17 @@ mod tests {
                 }
             }
         };
-        let session = format!("{target_id}-session");
+        ws.send(Message::Text(json!({"id":100,"method":"Target.attachToTarget",
+            "params":{"targetId":target_id,"flatten":true}}).to_string().into())).await.unwrap();
+        let session = loop {
+            let message = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+            if let Message::Text(text) = message {
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                if value["id"] == 100 {
+                    break value["result"]["sessionId"].as_str().unwrap().to_string();
+                }
+            }
+        };
         let scripted = "(function(){document.body.textContent='';let parent=document.body;for(let i=0;i<1500;i++){const child=document.createElement('div');parent.appendChild(child);parent=child}parent.textContent='content';const r=document.body.getBoundingClientRect();return {height:r.height,nodes:document.querySelectorAll('div').length}})()";
         for (index, (count, with_mutations)) in [(400, false), (10000, false), (1500, true)].into_iter().enumerate() {
             let expression = if with_mutations {
@@ -3804,8 +3814,19 @@ mod tests {
                     }
                 }
             };
+            ws.send(Message::Text(json!({"id":100,"method":"Target.attachToTarget",
+                "params":{"targetId":target_id,"flatten":true}}).to_string().into())).await.unwrap();
+            let session = loop {
+                let message = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+                if let Message::Text(text) = message {
+                    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if value["id"] == 100 {
+                        break value["result"]["sessionId"].as_str().unwrap().to_string();
+                    }
+                }
+            };
             ws.send(Message::Text(json!({"id":2,"method":"Runtime.evaluate",
-                "sessionId":format!("{target_id}-session"),
+                "sessionId":session,
                 "params":{"expression":"requestAnimationFrame(function busy(){requestAnimationFrame(busy)});const channel=new MessageChannel();channel.port1.onmessage=()=>channel.port2.postMessage(null);channel.port2.postMessage(null);'armed'","returnByValue":true}})
                 .to_string().into())).await.unwrap();
             loop {
@@ -3868,6 +3889,7 @@ mod tests {
         });
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/devtools/browser")).await.unwrap();
         accept.await.unwrap();
+        ws.send(Message::Text(json!({"id":100,"method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}}).to_string().into())).await.unwrap();
         ws.send(Message::Text(json!({"id":1,"method":"Target.createTarget","params":{"url":"about:blank"}}).to_string().into())).await.unwrap();
         let mut session = None;
         loop {
@@ -3991,6 +4013,11 @@ mod tests {
                         }))
                         .unwrap();
                 };
+                send(json!({
+                    "id": 100,
+                    "method": "Target.setAutoAttach",
+                    "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true},
+                }));
                 send(json!({
                     "id": 1,
                     "method": "Target.createTarget",
@@ -4128,6 +4155,11 @@ mod tests {
                         }))
                         .unwrap();
                 };
+                send(json!({
+                    "id": 100,
+                    "method": "Target.setAutoAttach",
+                    "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true},
+                }));
                 send(json!({
                     "id": 1,
                     "method": "Target.createTarget",
@@ -4342,6 +4374,7 @@ mod tests {
                     text: value.to_string(), reply_tx: reply_tx.clone(),
                 })).unwrap();
             };
+            send(json!({"id": 100, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}}));
             send(json!({"id": 1, "method": "Target.createTarget", "params": {"url": "about:blank"}}));
             let mut session = None;
             loop {
@@ -4437,6 +4470,7 @@ mod tests {
                     text: value.to_string(), reply_tx: reply_tx.clone(),
                 })).unwrap();
             };
+            send(json!({"id": 100, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}}));
             send(json!({"id": 1, "method": "Target.createTarget", "params": {"url": "about:blank"}}));
             let mut session = None;
             loop {
@@ -4529,13 +4563,16 @@ mod tests {
                     text: value.to_string(), reply_tx: reply_tx.clone(),
                 })).unwrap();
             };
+            send(json!({"id": 100, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}}));
             send(json!({"id": 1, "method": "Target.createTarget", "params": {"url": "about:blank"}}));
             let mut session = None;
-            loop {
+            let target_id = loop {
                 let value: Value = serde_json::from_str(&reply_rx.recv().await.unwrap()).unwrap();
                 if let Some(id) = value["params"]["sessionId"].as_str() { session = Some(id.to_string()); }
-                if value["id"] == 1 { break; }
-            }
+                if value["id"] == 1 {
+                    break value["result"]["targetId"].as_str().expect("target id").to_string();
+                }
+            };
             let session = session.expect("attached session");
             send(json!({"id": 2, "method": "Fetch.enable", "sessionId": session,
                 "params": {"patterns": [{"urlPattern": "http://127.0.0.1:9/*"}]}}));
@@ -4543,7 +4580,6 @@ mod tests {
                 let value: Value = serde_json::from_str(&reply_rx.recv().await.unwrap()).unwrap();
                 if value["id"] == 2 { break; }
             }
-            let target_id = session.strip_suffix("-session").unwrap();
             send(json!({"id": 50, "method": "Target.attachToTarget",
                 "params": {"targetId": target_id, "flatten": true}}));
             let observer = loop {
@@ -4621,6 +4657,7 @@ mod tests {
                     text: value.to_string(), reply_tx: reply_tx.clone(),
                 })).unwrap();
             };
+            send(json!({"id": 100, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}}));
             let mut sessions = Vec::new();
             for index in 0..2 {
                 send(json!({"id": 1, "method": "Target.createTarget", "params": {"url": "about:blank"}}));
