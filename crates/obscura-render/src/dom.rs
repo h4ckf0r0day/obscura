@@ -12,6 +12,7 @@ use std::sync::Arc;
 use obscura_dom::tree::{DomTree, Node, NodeId};
 use taffy::prelude::*;
 
+use crate::custom_properties::CustomProperties;
 use crate::{Rect, to_taffy_style};
 
 pub(crate) fn initial_containing_block(viewport: (f32, f32), root_gutters: u8) -> Rect {
@@ -348,7 +349,7 @@ pub struct DomLayout {
     /// without an override: an entire subtree can share one cascade map while
     /// CSSOM still exposes every inherited `--token` through
     /// `getComputedStyle()`.
-    pub custom_properties: HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
+    pub custom_properties: HashMap<NodeId, CustomProperties>,
     /// The per-axis clip inherited from ancestor non-visible overflow, keyed
     /// per node, in SCREEN space (the clip owner's box shifted by the owner's
     /// accumulated translate; see `resolve_clip_rects`). `None` means
@@ -616,7 +617,7 @@ impl From<TreeStyleMutation> for RetainedStyleMutation {
 /// payloads when a final layout or query-disabled seed is replaced.
 pub(crate) struct RetainedStyleMaps {
     pub styles: HashMap<NodeId, crate::LayoutStyle>,
-    pub custom_properties: HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
+    pub custom_properties: HashMap<NodeId, CustomProperties>,
 }
 
 /// Dense identifier for one scrolling area in a prepared render. Index zero
@@ -2676,8 +2677,8 @@ fn cascade_node_style(
     shadow_sheets: &HashMap<NodeId, std::sync::Arc<crate::css::Stylesheet>>,
     matcher: &mut obscura_dom::selector::Matcher,
     styles: &mut HashMap<NodeId, crate::LayoutStyle>,
-    custom_properties: &mut HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
-    parent_props: &std::rc::Rc<HashMap<String, String>>,
+    custom_properties: &mut HashMap<NodeId, CustomProperties>,
+    parent_props: &CustomProperties,
     container_evaluator: &mut Option<&mut crate::css::ContainerQueryEvaluator<'_>>,
     quirks_mode: bool,
     viewport: (f32, f32),
@@ -2688,7 +2689,7 @@ fn cascade_node_style(
     fresh_styles: Option<&HashSet<NodeId>>,
     ancestor_display_none: bool,
 ) -> Option<(
-    std::rc::Rc<HashMap<String, String>>,
+    CustomProperties,
     Option<f32>,
     bool,
     bool,
@@ -2891,7 +2892,7 @@ fn cascade_node_style(
             ancestor_display_none,
         );
         if let Some(m) = effective_props {
-            this_props = std::rc::Rc::new(m);
+            this_props = m;
         }
         custom_properties.insert(id, this_props.clone());
         style.is_replaced_box |= style.content_image.is_some();
@@ -2955,8 +2956,8 @@ fn cascade_walk(
     shadow_sheets: &HashMap<NodeId, std::sync::Arc<crate::css::Stylesheet>>,
     matcher: &mut obscura_dom::selector::Matcher,
     styles: &mut HashMap<NodeId, crate::LayoutStyle>,
-    custom_properties: &mut HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
-    parent_props: &std::rc::Rc<HashMap<String, String>>,
+    custom_properties: &mut HashMap<NodeId, CustomProperties>,
+    parent_props: &CustomProperties,
     container_evaluator: &mut Option<&mut crate::css::ContainerQueryEvaluator<'_>>,
     quirks_mode: bool,
     viewport: (f32, f32),
@@ -2982,7 +2983,7 @@ fn cascade_walk(
     struct Visit<'a> {
         id: NodeId,
         sheet: &'a crate::css::Stylesheet,
-        props: std::rc::Rc<HashMap<String, String>>,
+        props: CustomProperties,
         cell_padding: Option<f32>,
         color_scheme_dark: bool,
         display_none: bool,
@@ -4659,7 +4660,7 @@ pub struct NonGeometricStyleCache {
     quirks: bool,
     has_container_queries: bool,
     styles: HashMap<NodeId, crate::LayoutStyle>,
-    custom_properties: HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
+    custom_properties: HashMap<NodeId, CustomProperties>,
     ancestors: HashMap<NodeId, (Option<f32>, bool, bool, bool)>,
     path: Vec<NodeId>,
 }
@@ -4756,7 +4757,7 @@ impl NonGeometricStyleCache {
         }
         self.path.extend_from_slice(&path[common..]);
         let mut matcher = tree.matcher();
-        let mut props = std::rc::Rc::new(HashMap::new());
+        let mut props = CustomProperties::new();
         let mut cell_padding = None;
         let mut dark = false;
         let mut color = None;
@@ -5577,7 +5578,7 @@ fn layout_dom_once(
         Some((retained, fresh)) => (retained.styles, retained.custom_properties, Some(fresh)),
         None => (HashMap::new(), HashMap::new(), None),
     };
-    let root_props = std::rc::Rc::new(HashMap::new());
+    let root_props = CustomProperties::new();
     let empty_snapshot = crate::css::ContainerSnapshot::default();
     let style_queries = sheet.has_style_container_queries();
     let mut evaluator = (snapshot.is_some() || style_queries).then(|| {

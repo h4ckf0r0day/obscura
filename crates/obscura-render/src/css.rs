@@ -13,6 +13,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::custom_properties::CustomProperties;
 use crate::LayoutStyle;
 
 fn selector_bucket_key(value: &str, quirks: bool) -> Cow<'_, str> {
@@ -2235,12 +2236,12 @@ struct StyleQueryContainer {
     id: NodeId,
     container_type: crate::ContainerType,
     names: Vec<String>,
-    props: std::rc::Rc<HashMap<String, String>>,
+    props: CustomProperties,
 }
 
 struct StyleQueryValues<'a> {
-    props: &'a HashMap<String, String>,
-    parent_props: Option<&'a HashMap<String, String>>,
+    props: &'a CustomProperties,
+    parent_props: Option<&'a CustomProperties>,
     registrations: &'a HashMap<String, RegisteredCustomProperty>,
 }
 
@@ -2271,7 +2272,7 @@ impl<'a> ContainerQueryEvaluator<'a> {
 
     pub(crate) fn push_style_container(
         &mut self, id: NodeId, style: &LayoutStyle,
-        props: &std::rc::Rc<HashMap<String, String>>,
+        props: &CustomProperties,
     ) {
         if let Some(containers) = self.style_containers.as_mut() {
             containers.push(StyleQueryContainer {
@@ -2398,7 +2399,7 @@ impl<'a> ContainerQueryEvaluator<'a> {
                     }
                     let values = StyleQueryValues {
                         props: &current.props,
-                        parent_props: index.checked_sub(1).map(|parent| &*containers[parent].props),
+                        parent_props: index.checked_sub(1).map(|parent| &containers[parent].props),
                         registrations: &sheet.registered_custom_properties,
                     };
                     return (evaluate_container_query_expr(
@@ -3304,7 +3305,7 @@ impl Stylesheet {
         tree: &DomTree,
         matcher: &mut Matcher,
         nid: NodeId,
-        props: &HashMap<String, String>,
+        props: &CustomProperties,
         host_style: &LayoutStyle,
     ) -> (Option<LayoutStyle>, Option<LayoutStyle>) {
         let (before, after, _) =
@@ -3317,7 +3318,7 @@ impl Stylesheet {
         tree: &DomTree,
         matcher: &mut Matcher,
         nid: NodeId,
-        props: &HashMap<String, String>,
+        props: &CustomProperties,
         host_style: &LayoutStyle,
         evaluator: Option<&mut ContainerQueryEvaluator<'_>>,
     ) -> (
@@ -3333,7 +3334,7 @@ impl Stylesheet {
         tree: &DomTree,
         matcher: &mut Matcher,
         nid: NodeId,
-        props: &HashMap<String, String>,
+        props: &CustomProperties,
         host_style: &LayoutStyle,
         mut evaluator: Option<&mut ContainerQueryEvaluator<'_>>,
     ) -> (
@@ -3721,9 +3722,9 @@ impl Stylesheet {
         classes: &[String],
         local: &str,
         style: &mut LayoutStyle,
-        parent_props: &HashMap<String, String>,
+        parent_props: &CustomProperties,
         inline_css: Option<&str>,
-    ) -> Option<HashMap<String, String>> {
+    ) -> Option<CustomProperties> {
         let mut animation_timeline = crate::AnimationTimelineState::default();
         self.apply_at_animation_time(
             tree,
@@ -3752,11 +3753,11 @@ impl Stylesheet {
         classes: &[String],
         local: &str,
         style: &mut LayoutStyle,
-        parent_props: &HashMap<String, String>,
+        parent_props: &CustomProperties,
         inline_css: Option<&str>,
         animation_sample: crate::AnimationSample,
         animation_timeline: &mut crate::AnimationTimelineState,
-    ) -> Option<HashMap<String, String>> {
+    ) -> Option<CustomProperties> {
         self.apply_internal(
             tree,
             matcher,
@@ -3786,10 +3787,10 @@ impl Stylesheet {
         classes: &[String],
         local: &str,
         style: &mut LayoutStyle,
-        parent_props: &HashMap<String, String>,
+        parent_props: &CustomProperties,
         inline_css: Option<&str>,
         evaluator: &mut ContainerQueryEvaluator<'_>,
-    ) -> Option<HashMap<String, String>> {
+    ) -> Option<CustomProperties> {
         let mut animation_timeline = crate::AnimationTimelineState::default();
         self.apply_with_container_queries_at_animation_time(
             tree,
@@ -3819,12 +3820,12 @@ impl Stylesheet {
         classes: &[String],
         local: &str,
         style: &mut LayoutStyle,
-        parent_props: &HashMap<String, String>,
+        parent_props: &CustomProperties,
         inline_css: Option<&str>,
         evaluator: &mut ContainerQueryEvaluator<'_>,
         animation_sample: crate::AnimationSample,
         animation_timeline: &mut crate::AnimationTimelineState,
-    ) -> Option<HashMap<String, String>> {
+    ) -> Option<CustomProperties> {
         self.apply_internal(
             tree,
             matcher,
@@ -3860,13 +3861,13 @@ impl Stylesheet {
         classes: &[String],
         local: &str,
         style: &mut LayoutStyle,
-        parent_props: &HashMap<String, String>,
+        parent_props: &CustomProperties,
         inline_css: Option<&str>,
         evaluator: Option<&mut ContainerQueryEvaluator<'_>>,
         animation_sample: crate::AnimationSample,
         animation_timeline: &mut crate::AnimationTimelineState,
         ancestor_display_none: bool,
-    ) -> Option<HashMap<String, String>> {
+    ) -> Option<CustomProperties> {
         self.apply_internal(
             tree,
             matcher,
@@ -3895,7 +3896,7 @@ impl Stylesheet {
         classes: &[String],
         local: &str,
         style: &mut LayoutStyle,
-        parent_props: &HashMap<String, String>,
+        parent_props: &CustomProperties,
         inline_css: Option<&str>,
         shadow_host_sheet: Option<&Stylesheet>,
         slotted_scopes: &[ShadowSlottedScope<'_>],
@@ -3903,7 +3904,7 @@ impl Stylesheet {
         animation_sample: crate::AnimationSample,
         animation_timeline: &mut crate::AnimationTimelineState,
         ancestor_display_none: bool,
-    ) -> Option<HashMap<String, String>> {
+    ) -> Option<CustomProperties> {
         let shadow_host_declarations = shadow_host_sheet
             .map(|sheet| {
                 sheet.shadow_host_declarations(tree, matcher, nid, evaluator.as_deref_mut())
@@ -4160,7 +4161,7 @@ impl Stylesheet {
             for (k, v) in own {
                 own_names.insert(k.clone());
                 let registration = self.registered_custom_properties.get(&k);
-                let set_initial = |props: &mut HashMap<String, String>| {
+                let set_initial = |props: &mut CustomProperties| {
                     if let Some(initial) =
                         registration.and_then(|entry| entry.initial_value.as_ref())
                     {
@@ -4169,7 +4170,7 @@ impl Stylesheet {
                         props.remove(&k);
                     }
                 };
-                let inherit = |props: &mut HashMap<String, String>| {
+                let inherit = |props: &mut CustomProperties| {
                     if let Some(inherited) = parent_props.get(&k) {
                         props.insert(k.clone(), inherited.clone());
                     } else if let Some(initial) =
@@ -4211,6 +4212,7 @@ impl Stylesheet {
             if own_names.iter().any(|name| {
                 resolved_props.get(name).is_some_and(|value| value.contains("var("))
             }) {
+                // A cheap snapshot: the substitutions below go to a new layer.
                 let resolution_environment = resolved_props.clone();
                 for name in own_names {
                     let Some(value) = resolution_environment.get(&name) else {
@@ -4883,7 +4885,7 @@ fn sample_animation_properties(
     style: &mut LayoutStyle,
     timing: &crate::AnimationTiming,
     sample_time: crate::AnimationSampleTime,
-    props: &HashMap<String, String>,
+    props: &CustomProperties,
 ) {
     let Some(progress) = animation_directed_progress(timing, sample_time) else {
         return;
@@ -4904,7 +4906,7 @@ fn sample_property_track(
     track: &[PropertyTrackStop],
     underlying: &LayoutStyle,
     progress: f32,
-    props: &HashMap<String, String>,
+    props: &CustomProperties,
 ) -> Option<AnimationValue> {
     let underlying_value = animation_value_from_style(property, underlying)?;
     let mut resolved = Vec::<(f32, AnimationValue)>::with_capacity(track.len() + 2);
@@ -5724,7 +5726,7 @@ fn normalized_keyframe_offsets(stops: &[KeyframeStop]) -> Vec<(f32, &KeyframeSto
 /// declarations in the same rule.
 fn substitute_declarations<'a>(
     css: &'a str,
-    props: &HashMap<String, String>,
+    props: &CustomProperties,
     has_var: bool,
 ) -> Cow<'a, str> {
     // Partitioned rule streams are already normalized declaration blocks. If
@@ -5755,7 +5757,7 @@ fn substitute_declarations<'a>(
 /// fallback (`--toggle:var(--missing) dark; color:var(--toggle,light)`).
 pub(crate) fn substitute_var_value(
     input: &str,
-    props: &HashMap<String, String>,
+    props: &CustomProperties,
     depth: u8,
 ) -> Option<String> {
     if depth > 16 {
@@ -8187,7 +8189,7 @@ mod tests {
     fn cascade_layer_target(
         sources: &[&str],
         inline_css: Option<&str>,
-    ) -> (LayoutStyle, HashMap<String, String>, Option<LayoutStyle>) {
+    ) -> (LayoutStyle, CustomProperties, Option<LayoutStyle>) {
         let tree = obscura_dom::parse_html(r#"<div id="target" class="target"></div>"#);
         let target = tree.get_element_by_id("target").unwrap();
         let source_strings = sources
@@ -8206,7 +8208,7 @@ mod tests {
                 &["target".to_string()],
                 "div",
                 &mut style,
-                &HashMap::new(),
+                &CustomProperties::new(),
                 inline_css,
             )
             .unwrap_or_default();
@@ -8244,7 +8246,7 @@ mod tests {
         let classes = vec!["target".to_string()];
         let parent_props = (0..32)
             .map(|index| (format!("--inherited-{index}"), format!("{}px", index + 1)))
-            .collect::<HashMap<_, _>>();
+            .collect::<CustomProperties>();
 
         let started = Instant::now();
         for _ in 0..ITERATIONS {
@@ -8275,7 +8277,7 @@ mod tests {
         let plain_flags = declaration_stream_flags(plain);
         assert_eq!(plain_flags, DeclarationStreamFlags::default());
         assert!(matches!(
-            substitute_declarations(plain, &HashMap::new(), plain_flags.has_var),
+            substitute_declarations(plain, &CustomProperties::new(), plain_flags.has_var),
             Cow::Borrowed(value) if value == plain
         ));
 
@@ -8285,7 +8287,7 @@ mod tests {
         assert!(flags.has_var);
         assert!(flags.has_color_scheme);
         assert!(flags.has_animation);
-        let props = HashMap::from([("--tone".to_string(), "rebeccapurple".to_string())]);
+        let props = CustomProperties::from([("--tone".to_string(), "rebeccapurple".to_string())]);
         let expanded = substitute_declarations(dynamic, &props, flags.has_var);
         assert!(matches!(&expanded, Cow::Owned(_)));
         assert!(expanded.contains("color:rebeccapurple;"));
@@ -8331,7 +8333,7 @@ mod tests {
             &[],
             "html",
             &mut root_style,
-            &HashMap::new(),
+            &CustomProperties::new(),
             None,
         );
         assert_eq!(root_style.width, crate::Dimension::Px(321.0));
@@ -8346,7 +8348,7 @@ mod tests {
             &[],
             "body",
             &mut body_style,
-            &HashMap::new(),
+            &CustomProperties::new(),
             None,
         );
         assert_ne!(body_style.height, crate::Dimension::Px(123.0));
@@ -8360,7 +8362,7 @@ mod tests {
             &["card".to_string()],
             "div",
             &mut card_style,
-            &HashMap::new(),
+            &CustomProperties::new(),
             None,
         );
         assert_eq!(card_style.height, crate::Dimension::Px(123.0));
@@ -8397,7 +8399,7 @@ mod tests {
                     &tree,
                     &mut tree.matcher(),
                     target,
-                    &HashMap::new(),
+                    &CustomProperties::new(),
                     &LayoutStyle::default(),
                 )
                 .0
@@ -8423,7 +8425,7 @@ mod tests {
                 &tree,
                 &mut tree.matcher(),
                 target,
-                &HashMap::new(),
+                &CustomProperties::new(),
                 &LayoutStyle::default(),
             )
             .0
@@ -8446,7 +8448,7 @@ mod tests {
             "#.to_string()],
         );
         let (before, after) = sheet.pseudo_styles(
-            &tree, &mut tree.matcher(), target, &HashMap::new(), &LayoutStyle::default(),
+            &tree, &mut tree.matcher(), target, &CustomProperties::new(), &LayoutStyle::default(),
         );
         assert_eq!(before.unwrap().before_content.as_deref(), Some("class"));
         assert_eq!(after.unwrap().before_content.as_deref(), Some("id"));
@@ -8494,7 +8496,7 @@ mod tests {
             &["alpha".to_string()],
             "div",
             &mut style,
-            &HashMap::new(),
+            &CustomProperties::new(),
             None,
         );
         assert_eq!(style.width, crate::Dimension::Px(47.0));
@@ -8582,7 +8584,7 @@ mod tests {
             "#
             .to_string()],
         );
-        let parent_props = HashMap::from([("--inherited-size".to_string(), "37px".to_string())]);
+        let parent_props = CustomProperties::from([("--inherited-size".to_string(), "37px".to_string())]);
         let mut matcher = tree.matcher();
         let mut style = LayoutStyle::default();
         let effective = sheet.apply(
@@ -8787,7 +8789,7 @@ mod tests {
             &[],
             element.local.as_ref(),
             &mut style,
-            &HashMap::new(),
+            &CustomProperties::new(),
             None,
         );
         style
@@ -9040,7 +9042,7 @@ mod tests {
             &[],
             element.local.as_ref(),
             &mut style,
-            &HashMap::new(),
+            &CustomProperties::new(),
             node.get_attribute("style"),
             crate::AnimationSample::document(50.0),
             &mut timeline,
@@ -9071,7 +9073,7 @@ mod tests {
         let mut style = LayoutStyle::default();
         sheet.apply_at_animation_time(
             &important_tree, &mut matcher, target, node.get_attribute("id"), &[], "div",
-            &mut style, &HashMap::new(), node.get_attribute("style"),
+            &mut style, &CustomProperties::new(), node.get_attribute("style"),
             crate::AnimationSample::document(100.0), &mut timeline,
         );
         assert_opacity(style.opacity.unwrap(), 0.2);
@@ -9119,7 +9121,7 @@ mod tests {
                 &[],
                 "div",
                 &mut style,
-                &HashMap::new(),
+                &CustomProperties::new(),
                 node.get_attribute("style"),
                 crate::AnimationSample::document(time),
                 timeline,
@@ -9179,7 +9181,7 @@ mod tests {
             &[],
             "div",
             &mut important_style,
-            &HashMap::new(),
+            &CustomProperties::new(),
             node.get_attribute("style"),
             crate::AnimationSample::document(0.0),
             &mut important_timeline,
@@ -9481,7 +9483,7 @@ mod tests {
                 &classes,
                 element.local.as_ref(),
                 &mut style,
-                &HashMap::new(),
+                &CustomProperties::new(),
                 None,
             );
             assert_opacity(style.opacity.unwrap(), if frame == 0 { 1.0 } else { 0.0 });
@@ -9663,8 +9665,8 @@ mod tests {
         sheet: &Stylesheet,
         tree: &DomTree,
         target: NodeId,
-        parent_props: &HashMap<String, String>,
-    ) -> (LayoutStyle, HashMap<String, String>) {
+        parent_props: &CustomProperties,
+    ) -> (LayoutStyle, CustomProperties) {
         let node = tree.get_node(target).unwrap();
         let element = node.as_element().unwrap();
         let classes = node
@@ -9701,7 +9703,7 @@ mod tests {
             #constant { --local:8px; width:var(--local) }
             #reference { --local:var(--root); width:var(--local) }
         "#.to_string()]);
-        let parent = HashMap::from([("--root".to_string(), "5px".to_string())]);
+        let parent = CustomProperties::from([("--root".to_string(), "5px".to_string())]);
         let constant = tree.get_element_by_id("constant").unwrap();
         let reference = tree.get_element_by_id("reference").unwrap();
         let (style, props) = apply_registered_property_test_style(&sheet, &tree, constant, &parent);
@@ -9739,14 +9741,14 @@ mod tests {
         let child = tree.get_element_by_id("child").unwrap();
         let initial = tree.get_element_by_id("initial").unwrap();
         let (_, parent_props) =
-            apply_registered_property_test_style(&sheet, &tree, parent, &HashMap::new());
+            apply_registered_property_test_style(&sheet, &tree, parent, &CustomProperties::new());
         let (child_style, _) =
             apply_registered_property_test_style(&sheet, &tree, child, &parent_props);
         assert_eq!(child_style.width, crate::Dimension::Percent(0.75));
         assert_eq!(child_style.height, crate::Dimension::Percent(0.30));
 
         let (initial_style, _) =
-            apply_registered_property_test_style(&sheet, &tree, initial, &HashMap::new());
+            apply_registered_property_test_style(&sheet, &tree, initial, &CustomProperties::new());
         assert_eq!(initial_style.width, crate::Dimension::Percent(0.75));
         assert_eq!(initial_style.height, crate::Dimension::Percent(0.25));
     }
@@ -9769,7 +9771,7 @@ mod tests {
         "#;
         let sheet = Stylesheet::parse(&tree, &[css.to_string()]);
         let target = tree.get_element_by_id("target").unwrap();
-        let parent_props = HashMap::from([
+        let parent_props = CustomProperties::from([
             ("--private".to_string(), "75%".to_string()),
             ("--shared".to_string(), "30%".to_string()),
         ]);
@@ -9790,7 +9792,7 @@ mod tests {
         assert_eq!(style.width, crate::Dimension::Percent(0.75));
         assert_eq!(style.height, crate::Dimension::Percent(0.30));
 
-        let overridden_parent = HashMap::from([
+        let overridden_parent = CustomProperties::from([
             ("--private".to_string(), "60%".to_string()),
             ("--shared".to_string(), "30%".to_string()),
         ]);
@@ -9845,15 +9847,15 @@ mod tests {
         let reset_id = tree.get_element_by_id("reset").unwrap();
         let invalid_id = tree.get_element_by_id("invalid").unwrap();
         let (overridden, _) =
-            apply_registered_property_test_style(&sheet, &tree, override_id, &HashMap::new());
+            apply_registered_property_test_style(&sheet, &tree, override_id, &CustomProperties::new());
         assert_eq!(overridden.width, crate::Dimension::Percent(0.60));
         assert_eq!(overridden.height, crate::Dimension::Percent(0.12));
         let (reset, _) =
-            apply_registered_property_test_style(&sheet, &tree, reset_id, &HashMap::new());
+            apply_registered_property_test_style(&sheet, &tree, reset_id, &CustomProperties::new());
         assert_eq!(reset.width, crate::Dimension::Percent(0.75));
         assert_eq!(reset.height, crate::Dimension::Percent(0.12));
         let (invalid, invalid_props) =
-            apply_registered_property_test_style(&sheet, &tree, invalid_id, &HashMap::new());
+            apply_registered_property_test_style(&sheet, &tree, invalid_id, &CustomProperties::new());
         assert_eq!(invalid.width, crate::Dimension::Percent(0.75));
         assert_eq!(
             invalid_props.get("--registered").map(String::as_str),
@@ -9864,7 +9866,7 @@ mod tests {
 
     #[test]
     fn var_substitution_preserves_neighboring_token_boundaries() {
-        let props = HashMap::from([
+        let props = CustomProperties::from([
             ("--stroke".to_string(), "2px".to_string()),
             ("--amount".to_string(), "10".to_string()),
         ]);
@@ -9905,7 +9907,7 @@ mod tests {
         let sheet = Stylesheet::parse(&tree, &[css.to_string()]);
         let target = tree.get_element_by_id("target").unwrap();
         let (style, _) =
-            apply_registered_property_test_style(&sheet, &tree, target, &HashMap::new());
+            apply_registered_property_test_style(&sheet, &tree, target, &CustomProperties::new());
         assert_eq!(
             style.border,
             crate::Edges {
@@ -9962,13 +9964,13 @@ mod tests {
         let wild_fallback = tree.get_element_by_id("wild-fallback").unwrap();
         let typed = tree.get_element_by_id("typed").unwrap();
         let (wild_style, _) =
-            apply_registered_property_test_style(&sheet, &tree, wild, &HashMap::new());
+            apply_registered_property_test_style(&sheet, &tree, wild, &CustomProperties::new());
         assert_eq!(wild_style.width, crate::Dimension::Px(20.0));
         let (fallback_style, _) =
-            apply_registered_property_test_style(&sheet, &tree, wild_fallback, &HashMap::new());
+            apply_registered_property_test_style(&sheet, &tree, wild_fallback, &CustomProperties::new());
         assert_eq!(fallback_style.width, crate::Dimension::Px(7.0));
         let (typed_style, typed_props) =
-            apply_registered_property_test_style(&sheet, &tree, typed, &HashMap::new());
+            apply_registered_property_test_style(&sheet, &tree, typed, &CustomProperties::new());
         assert_eq!(typed_style.opacity, Some(2.0));
         assert_eq!(typed_style.height, crate::Dimension::Px(11.0));
         assert_eq!(
@@ -10004,7 +10006,7 @@ mod tests {
         let sheet = Stylesheet::parse(&tree, &[css.to_string()]);
         let pulse = tree.get_element_by_id("pulse").unwrap();
         let (style, props) =
-            apply_registered_property_test_style(&sheet, &tree, pulse, &HashMap::new());
+            apply_registered_property_test_style(&sheet, &tree, pulse, &CustomProperties::new());
         assert_eq!(props.get("--pulse-outer").map(String::as_str), Some("75%"));
         let (_, stops) = style
             .background_radial_gradient
@@ -10151,7 +10153,7 @@ mod tests {
             &classes,
             element.local.as_ref(),
             &mut style,
-            &HashMap::new(),
+            &CustomProperties::new(),
             None,
             &mut evaluator,
         );
@@ -10235,7 +10237,7 @@ mod tests {
             let mut style = LayoutStyle::default();
             sheet.apply_with_container_queries(
                 &tree, &mut tree.matcher(), target, Some(id), &["item".to_string()],
-                "div", &mut style, &HashMap::new(), None, &mut evaluator,
+                "div", &mut style, &CustomProperties::new(), None, &mut evaluator,
             );
             assert_eq!(style.width, crate::Dimension::Px(11.0));
             assert_eq!(style.height, crate::Dimension::Px(22.0));
@@ -10618,13 +10620,13 @@ mod tests {
             &[],
             "div",
             &mut style,
-            &HashMap::new(),
+            &CustomProperties::new(),
             None,
         );
         assert_eq!(style.width, crate::Dimension::Px(10.0));
         assert_eq!(style.height, crate::Dimension::Px(20.0));
         let (before, after) =
-            sheet.pseudo_styles(&tree, &mut matcher, target, &HashMap::new(), &style);
+            sheet.pseudo_styles(&tree, &mut matcher, target, &CustomProperties::new(), &style);
         assert!(before.is_none() && after.is_none());
     }
 

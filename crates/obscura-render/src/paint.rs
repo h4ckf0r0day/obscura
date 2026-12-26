@@ -2702,7 +2702,7 @@ impl PreparedRender {
         id: obscura_dom::tree::NodeId,
     ) -> Option<HashMap<String, String>> {
         let properties = self.layout.custom_properties.get(&id)?;
-        Some(properties.as_ref().clone())
+        Some(properties.iter().map(|(name, value)| (name.clone(), value.clone())).collect())
     }
 
     /// Border box in the current root viewport. This is the read-only geometry
@@ -11861,7 +11861,7 @@ fn serialize_svg_styled(
     styles: &std::collections::HashMap<obscura_dom::tree::NodeId, crate::LayoutStyle>,
     custom_properties: &std::collections::HashMap<
         obscura_dom::tree::NodeId,
-        std::rc::Rc<std::collections::HashMap<String, String>>,
+        crate::custom_properties::CustomProperties,
     >,
     suppress_opacity_for: Option<obscura_dom::tree::NodeId>,
 ) -> String {
@@ -11906,7 +11906,7 @@ fn serialize_svg_node(
     custom_properties: Option<
         &std::collections::HashMap<
             obscura_dom::tree::NodeId,
-            std::rc::Rc<std::collections::HashMap<String, String>>,
+            crate::custom_properties::CustomProperties,
         >,
     >,
     suppress_opacity_for: Option<obscura_dom::tree::NodeId>,
@@ -11966,10 +11966,10 @@ fn serialize_svg_node(
                 continue;
             }
             let value = if styles.is_some() && svg_css_presentation_attribute(aname) {
-                let empty = std::collections::HashMap::new();
+                let empty = crate::custom_properties::CustomProperties::new();
                 let properties = custom_properties
                     .and_then(|all| all.get(&nid))
-                    .map_or(&empty, std::rc::Rc::as_ref);
+                    .unwrap_or(&empty);
                 let Some(resolved) =
                     resolve_svg_presentation_value(aname, attr.value.as_ref(), properties)
                 else {
@@ -12009,10 +12009,10 @@ fn serialize_svg_node(
             declarations.push_str("!important;");
         };
         if let Some(computed) = styles.and_then(|all| all.get(&nid)) {
-            let empty = std::collections::HashMap::new();
+            let empty = crate::custom_properties::CustomProperties::new();
             let properties = custom_properties
                 .and_then(|all| all.get(&nid))
-                .map_or(&empty, std::rc::Rc::as_ref);
+                .unwrap_or(&empty);
             if let Some(value) = computed.svg_fill.as_deref() {
                 if let Some(value) = resolve_svg_presentation_value("fill", value, properties) {
                     append(
@@ -12182,7 +12182,7 @@ fn svg_css_presentation_attribute(name: &str) -> bool {
 fn resolve_svg_presentation_value<'a>(
     name: &str,
     value: &'a str,
-    properties: &std::collections::HashMap<String, String>,
+    properties: &crate::custom_properties::CustomProperties,
 ) -> Option<std::borrow::Cow<'a, str>> {
     if !value.contains("var(") {
         return Some(std::borrow::Cow::Borrowed(value));
@@ -12286,7 +12286,7 @@ fn inject_external_sprites(
     custom_properties: Option<
         &std::collections::HashMap<
             obscura_dom::tree::NodeId,
-            std::rc::Rc<std::collections::HashMap<String, String>>,
+            crate::custom_properties::CustomProperties,
         >,
     >,
     base_url: Option<&str>,
@@ -12387,10 +12387,10 @@ fn inject_external_sprites(
             })
             .clone();
         let Some(symbol) = symbol else { continue };
-        let empty = std::collections::HashMap::new();
+        let empty = crate::custom_properties::CustomProperties::new();
         let properties = custom_properties
             .and_then(|all| all.get(&root))
-            .map_or(&empty, std::rc::Rc::as_ref);
+            .unwrap_or(&empty);
         defs.push_str(&resolve_svg_markup_presentation_vars(&symbol, properties));
         rewrites.push((href.clone(), format!("#{frag}")));
     }
@@ -12419,7 +12419,7 @@ fn inject_external_sprites(
 /// XML-only attributes byte-for-byte.
 fn resolve_svg_markup_presentation_vars(
     markup: &str,
-    properties: &std::collections::HashMap<String, String>,
+    properties: &crate::custom_properties::CustomProperties,
 ) -> String {
     if !markup.contains("var(") {
         return markup.to_string();
@@ -12465,7 +12465,7 @@ fn svg_markup_tag_end(markup: &str, start: usize) -> Option<usize> {
 
 fn resolve_svg_tag_presentation_vars(
     tag: &str,
-    properties: &std::collections::HashMap<String, String>,
+    properties: &crate::custom_properties::CustomProperties,
 ) -> String {
     let bytes = tag.as_bytes();
     if bytes.len() < 3 || bytes[0] != b'<' || matches!(bytes[1], b'/' | b'!' | b'?') {
