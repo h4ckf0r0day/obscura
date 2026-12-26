@@ -191,6 +191,13 @@ pub mod inline {
             (1usize << (usize::BITS - 1)) | index
         }
 
+        pub(crate) fn try_build_native_control(
+            &mut self, _tree: &DomTree, _id: NodeId,
+            _styles: &HashMap<NodeId, crate::LayoutStyle>, _width: f32, _height: f32,
+        ) -> Option<usize> {
+            None
+        }
+
         pub fn measure_taffy(
             &mut self, index: usize, known: taffy::Size<Option<f32>>,
             available: taffy::Size<taffy::AvailableSpace>,

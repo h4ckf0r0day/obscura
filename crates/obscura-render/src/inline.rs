@@ -842,6 +842,10 @@ pub struct InlineItem {
     caret_run: Option<(NodeId, NodeId)>,
     /// Exact measurement results retained across repeated Taffy probes.
     measured: Vec<(Option<u32>, Wrap, (f32, f32))>,
+    /// Native control size for a textarea that carries shaped text for paint.
+    /// Layout measures this size instead of the text, and float bands are skipped
+    /// because a form control is its own formatting context.
+    native_control: Option<ReplacedItem>,
 }
 
 pub(crate) struct TextMeasure<'a>(pub &'a mut TextEngine);
@@ -864,7 +868,7 @@ impl taffy::tree::LeafMeasure<usize> for &mut TextMeasure<'_> {
     {
         use taffy::util::ResolveOrZero;
         let Some(idx) = context.map(|idx| *idx) else { return taffy::Size::ZERO; };
-        if idx & REPLACED_CONTEXT_BIT == 0 {
+        if idx & REPLACED_CONTEXT_BIT == 0 && self.0.items[idx].native_control.is_none() {
             let item = &mut self.0.items[idx];
             let mut bands = Vec::new();
             if let Some(block) = block.filter(|block| block.has_active_floats(0.0)) {
@@ -2082,6 +2086,7 @@ impl TextEngine {
             relative_owner_ranges: Vec::new(),
             caret_run: None,
             measured: Vec::new(),
+            native_control: None,
         });
         Some(idx)
     }
@@ -2188,6 +2193,24 @@ impl TextEngine {
         REPLACED_CONTEXT_BIT | index
     }
 
+    /// Shapes a textarea's text child and attaches its native control size so
+    /// layout measures rows/cols while paint draws the wrapped value. Returns
+    /// `None` when empty so the caller falls back to a childless leaf.
+    pub(crate) fn try_build_native_control(
+        &mut self,
+        tree: &DomTree,
+        id: NodeId,
+        styles: &std::collections::HashMap<NodeId, LayoutStyle>,
+        width: f32,
+        height: f32,
+    ) -> Option<usize> {
+        let index = self.try_build(tree, id, styles)?;
+        let mut control = ReplacedItem::from_style(width, height, styles.get(&id)?);
+        control.independent_axes = true;
+        self.items[index].native_control = Some(control);
+        Some(index)
+    }
+
     pub(crate) fn register_replaced_intrinsic(
         &mut self,
         intrinsic: crate::ReplacedIntrinsic,
@@ -2208,8 +2231,12 @@ impl TextEngine {
         known: taffy::Size<Option<f32>>,
         available: taffy::Size<taffy::AvailableSpace>,
     ) -> taffy::Size<f32> {
-        if idx & REPLACED_CONTEXT_BIT != 0 {
-            let replaced = self.replaced[idx & !REPLACED_CONTEXT_BIT];
+        let replaced = if idx & REPLACED_CONTEXT_BIT != 0 {
+            Some(self.replaced[idx & !REPLACED_CONTEXT_BIT])
+        } else {
+            self.items[idx].native_control
+        };
+        if let Some(replaced) = replaced {
             let stretch_width = (replaced.ratio_only
                 && replaced.preferred_width.is_none()
                 && replaced.preferred_height.is_none()

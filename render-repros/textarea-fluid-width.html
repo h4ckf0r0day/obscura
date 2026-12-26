@@ -1,0 +1,33 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Textarea text at fluid widths</title>
+  <style>
+    body { margin: 0; background: white; }
+    .case { position: absolute; width: 200px; }
+    textarea {
+      display: block; box-sizing: border-box; margin: 0; padding: 10px;
+      width: 100%; height: 100px; border: 2px solid #adb5bd; outline: 0;
+      font: 60px/70px Arial, sans-serif; resize: none; overflow: hidden;
+    }
+    .grid { display: grid; }
+    .flex { display: flex; }
+  </style>
+</head>
+<body>
+  <div class="case" style="left:20px;top:20px"><textarea style="width:200px;color:#087f5b">I</textarea></div>
+  <div class="case" style="left:240px;top:20px"><textarea style="color:#1971c2">I</textarea></div>
+  <div class="case" style="left:460px;top:20px"><textarea style="width:calc(100% - 20px);color:#e8590c">I</textarea></div>
+  <div class="case grid" style="left:20px;top:140px"><textarea style="width:auto;color:#7048e8">I</textarea></div>
+  <div class="case flex" style="left:240px;top:140px"><textarea style="color:#c2255c">I</textarea></div>
+  <div class="case" style="left:460px;top:140px"><textarea id="live" style="color:#2b8a3e"></textarea></div>
+  <div class="case" style="left:20px;top:260px"><textarea style="width:200px;overflow:visible;color:#0b7285">I
+I
+I</textarea></div>
+  <div class="case" style="left:240px;top:260px"><textarea style="overflow:visible;color:#a61e4d">I
+I
+I</textarea></div>
+  <script>document.getElementById('live').value = 'I';</script>
+</body>
+</html>

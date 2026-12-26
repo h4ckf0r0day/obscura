@@ -13570,9 +13570,20 @@ fn build(
 
     if matches!(_name.local.as_ref(), "input" | "select" | "textarea") {
         if let Some((width, height)) = style.intrinsic_size {
-            let context = engine.register_native_control(width, height, style);
+            // A textarea's value lives in its DOM text child, which a childless measured
+            // leaf would drop. Keep the shaped text alongside the control size so layout
+            // still uses rows/cols; inputs and selects paint their labels directly and
+            // empty textareas fall back to the plain leaf.
+            let text = (_name.local.as_ref() == "textarea")
+                .then(|| engine.try_build_native_control(tree, id, styles, width, height))
+                .flatten();
+            let context =
+                text.unwrap_or_else(|| engine.register_native_control(width, height, style));
             let leaf = taffy_tree.new_leaf_with_context(taffy_style, context).ok()?;
             id_map.insert(leaf, id);
+            if let Some(item) = text {
+                ifc_items.whole.insert(id, item);
+            }
             return Some(leaf);
         }
     }
@@ -23488,5 +23499,31 @@ mod tests {
         let style = &laid.styles[&tree.get_element_by_id("plain").unwrap()];
         assert_eq!(style.display, crate::Display::Inline);
         assert!(style.is_inline_block);
+    }
+
+    #[test]
+    fn textarea_value_does_not_change_its_intrinsic_contribution() {
+        for (wrapper, sizing) in [
+            ("float:left", "width:100%"),
+            ("float:left", "width:calc(100% - 10px)"),
+            ("display:inline-grid", ""),
+            ("display:inline-flex", "width:100%"),
+            ("display:grid;grid-template-columns:min-content", ""),
+        ] {
+            let boxes = |value: &str| {
+                let tree = parse_html(&format!(
+                    r#"<style>body{{margin:0}}</style><div id="wrap" style="{wrapper}"
+                    ><textarea id="ta" style="{sizing}">{value}</textarea></div>"#
+                ));
+                let laid = layout_dom(&tree, (1280.0, 720.0));
+                ["wrap", "ta"].map(|id| laid.rects[&tree.get_element_by_id(id).unwrap()])
+            };
+            let empty = boxes("");
+            assert!(empty[1].width > 100.0, "textarea width collapsed: {wrapper} {sizing}: {empty:?}");
+            for value in ["x", &"long value ".repeat(60), &"line\n".repeat(40)] {
+                assert_eq!(boxes(value), empty,
+                    "textarea box size changed with value: {wrapper} {sizing}: {value:?}");
+            }
+        }
     }
 }
