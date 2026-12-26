@@ -2914,111 +2914,92 @@ impl Page {
         let document_url = self.url_string();
         let scripts = js
             .with_dom(|dom| {
-                let script_ids = dom.query_selector_all("script").unwrap_or_default();
-                if script_ids.is_empty() {
+                if !dom.may_contain_element_named(&"script".into()) {
                     return Vec::new();
                 }
-                let mut bases_at_script = std::collections::HashMap::new();
+                let mut scripts = Vec::new();
                 let mut active_base = url::Url::parse(&document_url).ok();
                 let mut found_base = false;
-                for nid in dom.descendants(dom.document()) {
-                    // Read in place: `get_node` clones the node, and only
-                    // `base` and `script` elements matter here.
-                    // `Some(href)` is a base element, `None` a script.
-                    let Some(base_href) = dom
-                        .with_node(nid, |node| match node.as_element()?.local.as_ref() {
-                            "base" if !found_base => {
-                                Some(Some(node.get_attribute("href").map(ToString::to_string)))
-                            }
-                            "script" => Some(None),
-                            _ => None,
-                        })
-                        .flatten()
-                    else {
+                for sid in dom.descendants_iter(dom.document()) {
+                    let Some(node) = dom.borrow_node(sid) else {
                         continue;
                     };
-                    if let Some(href) = base_href {
-                        if let Some(href) = href {
-                            found_base = true;
-                            if let Some(resolved) =
-                                active_base.as_ref().and_then(|base| base.join(&href).ok())
-                            {
-                                active_base = Some(resolved);
+                    let Some(name) = node.as_element() else {
+                        continue;
+                    };
+                    match name.local.as_ref() {
+                        "base" if !found_base => {
+                            if let Some(href) = node.get_attribute("href") {
+                                found_base = true;
+                                if let Some(resolved) =
+                                    active_base.as_ref().and_then(|base| base.join(href).ok())
+                                {
+                                    active_base = Some(resolved);
+                                }
                             }
+                            continue;
                         }
-                    } else {
-                        bases_at_script.insert(
-                            nid.raw(),
-                            active_base
-                                .as_ref()
-                                .map(ToString::to_string)
-                                .unwrap_or_else(|| document_url.clone()),
-                        );
+                        "script" => {}
+                        _ => continue,
                     }
-                }
-                let mut scripts = Vec::new();
-
-                for sid in script_ids {
                     if dom.parser_script_already_started(sid) {
                         continue;
                     }
-                    if let Some(node) = dom.get_node(sid) {
-                        let src = node.get_attribute("src").map(|s| s.to_string());
-                        if classic_external_only && src.is_none() {
-                            continue;
+                    let src = node.get_attribute("src");
+                    if classic_external_only && src.is_none() {
+                        continue;
+                    }
+                    let script_type = node
+                        .get_attribute("type")
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let is_defer = node.get_attribute("defer").is_some();
+                    let is_async = node.get_attribute("async").is_some();
+                    let kind = match script_type.as_str() {
+                        "module" => ScriptKind::Module,
+                        "importmap" => ScriptKind::ImportMap,
+                        "" | "text/javascript" | "application/javascript" => {
+                            ScriptKind::Classic
                         }
-                        let script_type = node
-                            .get_attribute("type")
-                            .unwrap_or("")
-                            .trim()
-                            .to_ascii_lowercase();
-                        let is_defer = node.get_attribute("defer").is_some();
-                        let is_async = node.get_attribute("async").is_some();
-                        let kind = match script_type.as_str() {
-                            "module" => ScriptKind::Module,
-                            "importmap" => ScriptKind::ImportMap,
-                            "" | "text/javascript" | "application/javascript" => {
-                                ScriptKind::Classic
-                            }
-                            _ => continue,
-                        };
-                        if classic_external_only && !matches!(kind, ScriptKind::Classic) {
-                            continue;
-                        }
-                        // HTML "prepare the script element": a classic
-                        // script with `nomodule` does not run in a browser
-                        // that supports module scripts. Sites ship a modern
-                        // module build beside a nomodule legacy build;
-                        // running both mixes their webpack runtimes.
-                        if matches!(kind, ScriptKind::Classic)
-                            && node.get_attribute("nomodule").is_some()
-                        {
-                            continue;
-                        }
+                        _ => continue,
+                    };
+                    if classic_external_only && !matches!(kind, ScriptKind::Classic) {
+                        continue;
+                    }
+                    // HTML "prepare the script element": a classic
+                    // script with `nomodule` does not run in a browser
+                    // that supports module scripts. Sites ship a modern
+                    // module build beside a nomodule legacy build;
+                    // running both mixes their webpack runtimes.
+                    if matches!(kind, ScriptKind::Classic)
+                        && node.get_attribute("nomodule").is_some()
+                    {
+                        continue;
+                    }
 
-                        let inline_code = if src.is_none() {
-                            dom.text_content(sid)
-                        } else {
-                            String::new()
-                        };
+                    let inline_code = if src.is_none() {
+                        dom.text_content(sid)
+                    } else {
+                        String::new()
+                    };
 
-                        if matches!(kind, ScriptKind::ImportMap)
-                            || src.is_some()
-                            || !inline_code.trim().is_empty()
-                        {
-                            scripts.push(ScriptInfo {
-                                src,
-                                inline: inline_code,
-                                is_defer,
-                                is_async,
-                                kind,
-                                nid: sid.raw(),
-                                base_url: bases_at_script
-                                    .get(&sid.raw())
-                                    .cloned()
-                                    .unwrap_or_else(|| document_url.clone()),
-                            });
-                        }
+                    if matches!(kind, ScriptKind::ImportMap)
+                        || src.is_some()
+                        || !inline_code.trim().is_empty()
+                    {
+                        scripts.push(ScriptInfo {
+                            src: src.map(str::to_owned),
+                            inline: inline_code,
+                            is_defer,
+                            is_async,
+                            kind,
+                            nid: sid.raw(),
+                            base_url: active_base
+                                .as_ref()
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| document_url.clone()),
+                        });
                     }
                 }
                 scripts
@@ -10767,6 +10748,39 @@ mod tests {
         page.dom = Some(parse_html(html));
         page.init_js();
         page
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn parser_script_discovery_uses_the_base_at_each_script() {
+        let page = import_map_test_page(
+            "parser-script-base-order",
+            "https://example.test",
+            r#"<html><head>
+                <base target="_blank">
+                <script src="before.js"></script>
+                <base href="/assets/">
+                <script type="module" src="module.js"></script>
+                <script src="after.js"></script>
+                <base href="/ignored/">
+                <script src="last.js"></script>
+            </head></html>"#,
+        );
+        for classic_external_only in [false, true] {
+            let scripts = page.discover_parser_scripts(classic_external_only).unwrap();
+            let sources_and_bases = scripts
+                .iter()
+                .map(|script| (script.src.as_deref().unwrap(), script.base_url.as_str()))
+                .collect::<Vec<_>>();
+            let mut expected = vec![
+                ("before.js", "https://example.test/app/index.html"),
+                ("after.js", "https://example.test/assets/"),
+                ("last.js", "https://example.test/assets/"),
+            ];
+            if !classic_external_only {
+                expected.insert(1, ("module.js", "https://example.test/assets/"));
+            }
+            assert_eq!(sources_and_bases, expected);
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
