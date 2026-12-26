@@ -8541,8 +8541,15 @@ const _elementClassForKnownName = (function _elementClassForKnownName(namespace,
 });
 const _wrap = (function _wrap(nid) {
   if (nid < 0 || nid === null || nid === undefined || isNaN(nid)) return null;
-  const cached = _cache.get(nid);
+  let cached = _cache.get(nid);
   if (cached !== undefined) return cached;
+  // The host can request a numeric ID directly, bypassing Element._nid.
+  // Publish queued wrappers before creating an alias for one of their IDs.
+  if (_batchSize) {
+    _publishElements(false);
+    cached = _cache.get(nid);
+    if (cached !== undefined) return cached;
+  }
   const t = +_dom("node_type", nid);
   let n;
   if (t === 1) { const C = _elementClassFor(nid); n = new C(nid, _htmlInterfaceToken); }
