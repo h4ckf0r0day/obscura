@@ -8264,6 +8264,9 @@ fn layout_dom_once(
         }
     }
 
+    #[cfg(feature = "paint")]
+    engine.discard_recycled();
+
     let generated_boxes = ifc_items
         .generated
         .iter()

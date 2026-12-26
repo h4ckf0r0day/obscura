@@ -2693,6 +2693,11 @@ impl PreparedRender {
         ))
     }
 
+    /// Drop everything but the text the next layout can take over.
+    fn into_recycled_text(self) -> crate::inline::RecycledText {
+        self.layout.text_engine.into_recycled()
+    }
+
     /// Cascaded custom properties exposed by CSSOM alongside the compact
     /// fixed-property snapshot above. These maps are shared across unchanged
     /// inherited subtrees by `DomLayout`, so reading one does not require a
@@ -3419,6 +3424,7 @@ pub fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_for_media_with_animat
         stylesheet_cache,
         None,
         None,
+        None,
         media_type,
         animation_sample,
         animation_timeline,
@@ -3682,7 +3688,7 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
         styles: std::mem::take(&mut previous.layout.styles),
         custom_properties: std::mem::take(&mut previous.layout.custom_properties),
     };
-    drop(previous);
+    let recycled_text = previous.into_recycled_text();
     prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         tree,
         viewport,
@@ -3691,6 +3697,7 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
         dynamic_fonts,
         stylesheet_cache,
         Some((retained, mutations)),
+        Some(recycled_text),
         query_seed,
         crate::CssMediaType::Screen,
         animation_sample,
@@ -3736,6 +3743,7 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
     dynamic_fonts: &[DynamicFontFace],
     stylesheet_cache: &mut crate::css::StylesheetCache,
     retained: Option<(RetainedStyleMaps, &[crate::dom::RetainedStyleMutation])>,
+    mut recycled_text: Option<crate::inline::RecycledText>,
     mut query_seed: Option<RetainedStyleMaps>,
     media_type: crate::CssMediaType,
     animation_sample: crate::AnimationSample,
@@ -3783,7 +3791,9 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
                 if fonts.is_none() || sources.over_font_limit() {
                     fonts = Some(load_font_sources(&sources, base_url, resources, Some(styles)));
                 }
-                crate::inline::TextEngine::new_with_web_fonts_and_emoji(fonts.as_deref().unwrap_or(&[]), emoji)
+                crate::inline::TextEngine::new_with_recycled_text(
+                    fonts.as_deref().unwrap_or(&[]), emoji, recycled_text.take(),
+                )
             },
             stylesheet_cache, retained, mutations, media_type, animation_sample, animation_timeline, query_seed,
         )
@@ -14552,6 +14562,51 @@ mod tests {
             self.flush(tree, &[crate::dom::AttributeStyleMutation {
                 node, name: name.into(), old_value, new_value: Some(value.into()),
             }.into()], sample);
+        }
+    }
+
+    #[test]
+    fn recycled_text_matches_a_fresh_layout() {
+        let tree = parse_html(r#"<style>
+            body {margin:0;font-size:12px}
+            #box {width:300px;background:#eee}
+            .c {text-align:center}
+            </style><div id=box>
+            <p id=a>alpha beta gamma delta epsilon</p>
+            <p id=b>alpha beta gamma delta epsilon</p>
+            <p id=c class=c>centered words that can wrap onto lines</p>
+            <p id=d>before <b>bold</b> after</p>
+            <p id=e style="text-indent:9px">indented words that can wrap onto lines</p>
+            <p id=f style="overflow:hidden;white-space:nowrap;text-overflow:ellipsis">clipped words clipped words clipped words</p>
+            <div id=g style="width:20px;height:40px"></div>
+            <p id=h>text that may have to flow around a floated box in several lines</p></div>"#);
+        let id = |name| tree.get_element_by_id(name).unwrap();
+        let mut case = QuerySeedCase::new(Default::default(), Default::default());
+        let hits = |case: &QuerySeedCase| {
+            case.previous.as_ref().unwrap().layout.text_engine.recycled_hits
+        };
+        case.flush(&tree, &[], 0.0);
+        assert_eq!(hits(&case), 0);
+        let mut sample = 0.0;
+        for (node, value) in [
+            ("box", "width:120px"),
+            ("box", "width:60px"),
+            ("a", "color:red"),
+            ("a", "font-size:20px"),
+            ("b", "font-weight:bold;letter-spacing:2px"),
+            ("c", "text-align:right"),
+            ("h", "overflow-wrap:anywhere;width:15px"),
+            ("g", "float:left;width:20px;height:40px"),
+            ("g", "width:20px;height:40px"),
+            ("box", "width:300px;line-height:30px"),
+            ("box", "width:300px"),
+        ] {
+            sample += 1.0;
+            // `flush` compares geometry and pixels with a layout from scratch.
+            case.set_attribute(&tree, id(node), "style", value, sample);
+            if value != "width:300px;line-height:30px" && value != "width:300px" {
+                assert!(hits(&case) >= 2, "{node} {value}");
+            }
         }
     }
 

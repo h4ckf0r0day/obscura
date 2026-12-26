@@ -842,6 +842,9 @@ pub struct InlineItem {
     caret_run: Option<(NodeId, NodeId)>,
     /// Exact measurement results retained across repeated Taffy probes.
     measured: Vec<(Option<u32>, Wrap, (f32, f32))>,
+    /// Attributes of the only span when the shaped text depends on nothing but
+    /// that span, so the next layout of the document may take it over.
+    recyclable: Option<Box<SpanAttrs>>,
 }
 
 pub(crate) struct TextMeasure<'a>(pub &'a mut TextEngine);
@@ -990,8 +993,26 @@ pub struct TextEngine {
     shape_template_count: usize,
     #[cfg(test)]
     shape_template_hits: usize,
+    #[cfg(test)]
+    pub(crate) recycled_hits: usize,
     items: Vec<InlineItem>,
     replaced: Vec<ReplacedItem>,
+    /// Font inputs of `font_system`, compared before recycling it.
+    fonts: Vec<WebFont>,
+    load_emoji: bool,
+    /// Shaped text of the previous layout not claimed by this one yet.
+    recycled: HashMap<String, Vec<InlineItem>>,
+}
+
+/// What a replaced layout leaves to its successor: the font system with its
+/// caches, and the text it already shaped and measured. Most relayouts change
+/// a few boxes and none of the text. Everything is moved, never copied.
+pub(crate) struct RecycledText {
+    font_system: FontSystem,
+    loaded_families: HashMap<String, LoadedFamily>,
+    fonts: Vec<WebFont>,
+    load_emoji: bool,
+    items: Vec<InlineItem>,
 }
 
 // Repeated labels, table cells, and list/card rows are common, and building
@@ -1412,6 +1433,75 @@ impl TextEngine {
         Self::new_with_web_fonts_and_emoji(fonts, false)
     }
 
+    /// Give up this engine's reusable parts. Glyph images are left out because
+    /// their caches have no bound of their own.
+    pub(crate) fn into_recycled(self) -> RecycledText {
+        RecycledText {
+            font_system: self.font_system,
+            loaded_families: self.loaded_families,
+            fonts: self.fonts,
+            load_emoji: self.load_emoji,
+            items: self.items,
+        }
+    }
+
+    /// Like [`Self::new_with_web_fonts_and_emoji`], starting from the text of
+    /// the layout being replaced when both use exactly the same fonts.
+    pub(crate) fn new_with_recycled_text(
+        fonts: &[WebFont],
+        load_emoji: bool,
+        recycled: Option<RecycledText>,
+    ) -> Self {
+        let Some(previous) = recycled
+            .filter(|previous| previous.load_emoji == load_emoji && previous.fonts == fonts)
+        else {
+            return Self::new_with_web_fonts_and_emoji(fonts, load_emoji);
+        };
+        let mut recycled = HashMap::<String, Vec<InlineItem>>::new();
+        for item in previous.items {
+            if item.recyclable.is_none()
+                || item.source_buffer.is_some()
+                || !item.float_bands.is_empty()
+            {
+                continue;
+            }
+            if let [line] = item.buffer.lines.as_slice() {
+                recycled.entry(line.text().to_owned()).or_default().push(item);
+            }
+        }
+        Self {
+            recycled,
+            fonts: previous.fonts,
+            ..Self::with_font_system(previous.font_system, previous.loaded_families, load_emoji)
+        }
+    }
+
+    /// Free the previous layout's text that this layout had no use for.
+    pub(crate) fn discard_recycled(&mut self) {
+        self.recycled = HashMap::new();
+    }
+
+    /// Take over the previous layout's shaped text for the same input.
+    fn take_recycled(
+        &mut self,
+        text: &str,
+        attrs: &SpanAttrs,
+        metrics: Metrics,
+        layout_wrap: Wrap,
+        min_content_wrap: Wrap,
+        align: Option<Align>,
+    ) -> Option<InlineItem> {
+        let candidates = self.recycled.get_mut(text)?;
+        let index = candidates.iter().rposition(|item| {
+            item.recyclable.as_deref() == Some(attrs)
+                && item.buffer.metrics() == metrics
+                && item.layout_wrap == layout_wrap
+                && item.min_content_wrap == min_content_wrap
+                && item.align == align
+        })?;
+        Some(candidates.swap_remove(index))
+    }
+
     pub(crate) fn new_with_web_fonts_and_emoji(fonts: &[WebFont], load_emoji: bool) -> Self {
         let (db, loaded_families) = if fonts.is_empty() {
             (*base_font_database(load_emoji)).clone()
@@ -1437,6 +1527,17 @@ impl TextEngine {
             cache_web_font_database(fonts, load_emoji, (db, loaded_families))
         };
         let font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+        Self {
+            fonts: fonts.to_vec(),
+            ..Self::with_font_system(font_system, loaded_families, load_emoji)
+        }
+    }
+
+    fn with_font_system(
+        font_system: FontSystem,
+        loaded_families: HashMap<String, LoadedFamily>,
+        load_emoji: bool,
+    ) -> Self {
         TextEngine {
             font_system,
             loaded_families,
@@ -1446,8 +1547,13 @@ impl TextEngine {
             shape_template_count: 0,
             #[cfg(test)]
             shape_template_hits: 0,
+            #[cfg(test)]
+            recycled_hits: 0,
             items: Vec::new(),
             replaced: Vec::new(),
+            fonts: Vec::new(),
+            load_emoji,
+            recycled: HashMap::new(),
         }
     }
 
@@ -1920,12 +2026,55 @@ impl TextEngine {
         // ~invisible, matching the intent, and one page can never abort a worker.
         let cosmic_size = base_size.max(1.0);
         let metrics = Metrics::new(cosmic_size, line_h.max(1.0));
-        let cacheable_template = clip_fills.is_empty()
+        let single_span = clip_fills.is_empty()
             && owner_ranges.is_empty()
             && owner_boxes.is_empty()
             && boundary_events.is_empty()
-            && text_len <= SHAPE_TEMPLATE_TEXT_LIMIT
             && spans.len() == 1;
+        let line_clamp = (base.webkit_box_display.is_some() && base.webkit_box_orient_vertical)
+            .then_some(base.webkit_line_clamp)
+            .flatten()
+            .map(|lines| lines as usize);
+        let ellipsis_overflow =
+            base.text_overflow == crate::TextOverflow::Ellipsis && base.clips_overflow_x();
+        let balance_wrap = base.text_wrap_style == Some(crate::TextWrapStyle::Balance);
+        let text_indent = base.text_indent.unwrap_or(Dimension::Px(0.0));
+        let indented = !matches!(text_indent, Dimension::Px(value) if value == 0.0);
+        let align = match base.text_align {
+            Some(taffy::AlignItems::CENTER) => Some(Align::Center),
+            Some(taffy::AlignItems::FLEX_END) => Some(Align::End),
+            _ => None,
+        };
+        // Text that is one unbroken paragraph with no extra line state: its
+        // shape and its measurements follow from the inputs compared below.
+        let recyclable = single_span
+            && line_clamp.is_none()
+            && !ellipsis_overflow
+            && !balance_wrap
+            && !indented
+            && !spans[0]
+                .0
+                .contains(|ch: char| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'));
+        if recyclable {
+            let (text, attrs) = &spans[0];
+            if let Some(item) =
+                self.take_recycled(text, attrs, metrics, layout_wrap, min_content_wrap, align)
+            {
+                #[cfg(test)]
+                {
+                    self.recycled_hits += 1;
+                }
+                self.items.push(InlineItem {
+                    first_line_offset: 0.0,
+                    origin: (0.0, 0.0),
+                    clip: None,
+                    caret_run: None,
+                    ..item
+                });
+                return Some(self.items.len() - 1);
+            }
+        }
+        let cacheable_template = single_span && text_len <= SHAPE_TEMPLATE_TEXT_LIMIT;
         let template_text = cacheable_template.then(|| spans[0].0.as_str());
         let cached_buffer = template_text.and_then(|text| {
             self.shape_templates.get(text).and_then(|templates| {
@@ -1966,12 +2115,6 @@ impl TextEngine {
                 }
             }
         }
-        let line_clamp = (base.webkit_box_display.is_some() && base.webkit_box_orient_vertical)
-            .then_some(base.webkit_line_clamp)
-            .flatten()
-            .map(|lines| lines as usize);
-        let ellipsis_overflow =
-            base.text_overflow == crate::TextOverflow::Ellipsis && base.clips_overflow_x();
         let marker_attrs = (line_clamp.is_some() || ellipsis_overflow)
             .then(|| spans.last().map(|(_, attrs)| attrs.clone()))
             .flatten();
@@ -2040,11 +2183,6 @@ impl TextEngine {
             marker
         });
 
-        let align = match base.text_align {
-            Some(taffy::AlignItems::CENTER) => Some(Align::Center),
-            Some(taffy::AlignItems::FLEX_END) => Some(Align::End),
-            _ => None,
-        };
         if let Some(a) = align {
             for line in buffer.lines.iter_mut() {
                 line.set_align(Some(a));
@@ -2052,10 +2190,9 @@ impl TextEngine {
         }
 
         let idx = self.items.len();
-        let text_indent = base.text_indent.unwrap_or(Dimension::Px(0.0));
-        let source_buffer = (!matches!(text_indent, Dimension::Px(value) if value == 0.0)
-            || !boundary_events.is_empty())
-        .then(|| buffer.clone());
+        let recyclable = recyclable.then(|| Box::new(spans[0].1.clone()));
+        let source_buffer =
+            (indented || !boundary_events.is_empty()).then(|| buffer.clone());
         self.items.push(InlineItem {
             buffer,
             layout_wrap,
@@ -2064,7 +2201,7 @@ impl TextEngine {
             float_bands: Vec::new(),
             text_indent,
             first_line_offset: 0.0,
-            balance_wrap: base.text_wrap_style == Some(crate::TextWrapStyle::Balance),
+            balance_wrap,
             align,
             forced_min_height,
             origin: (0.0, 0.0),
@@ -2082,6 +2219,7 @@ impl TextEngine {
             relative_owner_ranges: Vec::new(),
             caret_run: None,
             measured: Vec::new(),
+            recyclable,
         });
         Some(idx)
     }
