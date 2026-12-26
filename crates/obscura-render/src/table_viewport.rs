@@ -1,8 +1,8 @@
-//! Cold viewport captures and scrollable dimensions for long plain tables.
+//! Cold viewport captures and scrollable dimensions for long text tables.
 //!
 //! Keep the partial layout isolated from live geometry and retained caches.
-//! Validate every row, including omitted rows. A single-column capture only
-//! needs the visible prefix: if it fits, widening a start-aligned column
+//! Validate every row, including omitted rows. A plain single-column capture
+//! needs only the visible prefix: if it fits, widening a start-aligned column
 //! cannot move its text. Other captures and document measurements retain
 //! representative cells from the suffix so every track's maximum is seen.
 use crate::{
@@ -18,6 +18,126 @@ const MAX_COLUMNS: usize = 16;
 const MAX_EXTRA_ROWS: usize = 192;
 const MAX_ROWS: usize = 10_000;
 
+// Paint-only rules may depend on a row's original position from the start
+// of its group. They cannot depend on later siblings, counts or descendants.
+// The stylesheet is still parsed, cascaded and painted by the normal engine.
+fn prefix_stable_selector(selector: &str) -> bool {
+    let simple = |text: &str| {
+        text.bytes().all(|c| {
+            c.is_ascii_alphanumeric()
+                || c.is_ascii_whitespace()
+                || matches!(c, b'#' | b'.' | b'-' | b'_' | b'>')
+        })
+    };
+    let mut parts = selector.split(':');
+    if !simple(parts.next().unwrap_or_default()) {
+        return false;
+    }
+    parts.all(|part| {
+        if let Some(rest) = part.strip_prefix("first-child") {
+            return simple(rest);
+        }
+        let Some((index, rest)) = part
+            .strip_prefix("nth-child(")
+            .and_then(|arg| arg.split_once(')'))
+        else {
+            return false;
+        };
+        let index = index.trim();
+        (matches!(index, "odd" | "even") || index.parse::<u16>().is_ok()) && simple(rest)
+    })
+}
+
+// Fractional spacing or padding could round differently in each row. Keep
+// the row pitch integral, and small enough that the total grid height
+// stays exactly representable in f32 even at the row limit.
+fn pixel_lengths(value: &str, max_count: usize) -> bool {
+    let mut count = 0;
+    for token in value.split_ascii_whitespace() {
+        count += 1;
+        if count > max_count
+            || !(token == "0"
+                || token
+                    .strip_suffix("px")
+                    .and_then(|n| n.parse::<u16>().ok())
+                    .is_some_and(|n| n <= 256))
+        {
+            return false;
+        }
+    }
+    count != 0
+}
+
+// Every supported cell has the same ancestry of element types. Geometry
+// cannot depend on an individual row or cell's index, ID or class.
+fn uniform_cell_selector(selector: &str) -> bool {
+    let mut parts = selector
+        .split(|c: char| c == '>' || c.is_ascii_whitespace())
+        .filter(|part| !part.is_empty());
+    parts.next_back() == Some("td")
+        && parts.all(|part| matches!(part, "html" | "body" | "table" | "tbody" | "tr"))
+}
+
+fn eligible_declaration(selector: &str, decl: &str) -> bool {
+    let Some((name, value)) = decl.split_once(':') else {
+        return false;
+    };
+    let value = value.trim();
+    match name.trim() {
+        "color" | "background" | "background-color" => {
+            if let Some(hex) = value.strip_prefix('#') {
+                matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            } else {
+                !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphabetic())
+            }
+        }
+        // Width representatives use text alone. Only uniform
+        // geometry is safe, never a class or stripe-dependent inset.
+        "border-spacing" if selector == "table" => pixel_lengths(value, 2),
+        "border-collapse" if selector == "table" => matches!(value, "collapse" | "separate"),
+        "padding" if uniform_cell_selector(selector) => pixel_lengths(value, 4),
+        "padding-top" | "padding-right" | "padding-bottom" | "padding-left"
+            if uniform_cell_selector(selector) =>
+        {
+            pixel_lengths(value, 1)
+        }
+        _ => false,
+    }
+}
+
+fn eligible_stylesheet(css: &str) -> bool {
+    // No at-rules (including media/container conditions), escapes, strings
+    // or nesting. Reject them before the unconditional rule parser can drop
+    // context. Only solid colors are eligible, never URLs or gradients.
+    if css.len() > 16_384 || !css.is_ascii() || css.contains(['@', '\\', '\'', '"']) {
+        return false;
+    }
+    let mut in_rule = false;
+    for c in css.bytes() {
+        match c {
+            b'{' if !in_rule => in_rule = true,
+            b'}' if in_rule => in_rule = false,
+            b'{' | b'}' => return false,
+            _ => {}
+        }
+    }
+    if in_rule {
+        return false;
+    }
+    crate::css::parse_stylesheet(css)
+        .iter()
+        .all(|(selectors, declarations)| {
+            selectors.split(',').map(str::trim).all(|selector| {
+                prefix_stable_selector(selector)
+                    && declarations
+                        .split(';')
+                        .map(str::trim)
+                        .filter(|d| !d.is_empty())
+                        .all(|decl| eligible_declaration(selector, decl))
+            })
+        })
+}
+
 struct Prefix {
     tree: DomTree,
     limit: usize,
@@ -25,7 +145,7 @@ struct Prefix {
     table: Option<NodeId>,
     tbody: Option<NodeId>,
     columns: usize,
-    metrics: bool,
+    measure_columns: bool,
     first_cells: Vec<NodeId>,
     seen: Vec<HashSet<Vec<u8>>>,
     key: Vec<u8>,
@@ -37,7 +157,7 @@ impl Prefix {
     // kerning with printable ASCII. Keep every other byte exact, including
     // spaces. The key selects rows; actual widths come from normal layout.
     fn needs_representative(&mut self, tree: &DomTree, row: NodeId) -> Option<bool> {
-        if !self.metrics && self.columns == 1 {
+        if !self.measure_columns && self.columns == 1 {
             return Some(false);
         }
         if self.rows > MAX_ROWS {
@@ -93,6 +213,10 @@ impl Prefix {
                 NodeData::Text { contents } => {
                     match tag {
                         "script" | "title" => {}
+                        "style" => {
+                            let copy = target?;
+                            self.tree.append_child(copy, self.tree.new_node(item.data.clone()));
+                        }
                         "td" if contents.is_ascii() => {
                             if let Some(copy) = target {
                                 self.tree
@@ -129,6 +253,16 @@ impl Prefix {
                 | ("head", "meta" | "title")
                 | ("head" | "body", "script")
                 | ("table", "tbody") => {}
+                ("head" | "body", "style") => {
+                    // CSSOM edits can replace the sheet without changing
+                    // its text or the external sheet generation.
+                    if src.has_cssom_stylesheet(id) {
+                        return None;
+                    }
+                    // A body sheet can follow the omitted rows and still
+                    // affect the first row. Keep it in document order.
+                    copy_to = Some(target?);
+                }
                 ("body", "table") if self.table.is_none() => {}
                 ("tbody", "tr") => {
                     self.rows += 1;
@@ -162,6 +296,9 @@ impl Prefix {
                 new_id
             });
             self.visit(src, id, copy)?;
+            if local == "style" && !eligible_stylesheet(&src.text_content(id)) {
+                return None;
+            }
         }
         if tag == "tr" {
             if self.rows == 1 {
@@ -209,7 +346,9 @@ fn prepare_table(
         table: None,
         tbody: None,
         columns: 0,
-        metrics,
+        // A background can reveal a late increase in width even if the
+        // table has only one column. Check for sheets before visiting rows.
+        measure_columns: metrics || tree.may_contain_element_named(&"style".into()),
         first_cells: Vec::new(),
         seen: Vec::new(),
         key: Vec::new(),
@@ -230,7 +369,7 @@ fn prepare_table(
     {
         return None;
     }
-    if (prefix.columns > 1 || metrics) && crate::inline::uses_custom_font_directories() {
+    if (prefix.columns > 1 || prefix.measure_columns) && crate::inline::uses_custom_font_directories() {
         return None;
     }
     Some((prefix, prepared, resources))
