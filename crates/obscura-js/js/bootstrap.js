@@ -8558,6 +8558,15 @@ function _isWindowReflectingBodyElement(element) {
 }
 
 globalThis.Window = globalThis.Window || function Window() {};
+{
+  const eventTargetPrototype = Object.create(Object.getPrototypeOf(globalThis));
+  for (const name of ["addEventListener", "removeEventListener", "dispatchEvent"]) {
+    Object.defineProperty(eventTargetPrototype, name, Object.getOwnPropertyDescriptor(globalThis, name));
+    delete globalThis[name];
+  }
+  Object.setPrototypeOf(globalThis.Window.prototype, eventTargetPrototype);
+  Object.setPrototypeOf(globalThis, globalThis.Window.prototype);
+}
 Object.defineProperty(globalThis.Window, Symbol.hasInstance, {
   value(obj) { return obj === globalThis || (obj && obj.window === obj); },
   configurable: true,
