@@ -1953,7 +1953,12 @@ impl ObscuraJsRuntime {
     /// populate retained geometry, so a subsequent viewport paint stays cheap.
     #[cfg(feature = "render")]
     pub fn cold_table_document_size(&self) -> Option<(f32, f32)> {
-        Some(self.state.borrow_mut().cold_table_geometry()?.document_size())
+        let mut state = self.state.borrow_mut();
+        // Page.getLayoutMetrics infers a zero page offset from this shortcut.
+        if state.scroll_offset != (0.0, 0.0) {
+            return None;
+        }
+        Some(state.cold_table_geometry()?.document_size())
     }
 
     /// Current clamped root scroll offset shared by CSSOM geometry and paint.
@@ -2274,9 +2279,16 @@ impl ObscuraJsRuntime {
         native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
-            // Playwright supplies an explicit top-left clip even for a normal
-            // viewport screenshot. Keep other document-space captures intact.
-            if region.matches_unscaled_viewport(state.viewport) {
+            // Only a clip at the live scroll position can use viewport pixels.
+            // Recheck the clamp after mutations before comparing origins.
+            let mut relative = region;
+            if state.scroll_offset != (0.0, 0.0) && state.cold_table_geometry().is_some() {
+                let requested = state.scroll_offset;
+                let offset = clamp_scroll_offset(state, requested);
+                relative.x -= offset.0;
+                relative.y -= offset.1;
+            }
+            if relative.matches_unscaled_viewport(state.viewport) {
                 if let Some(pixels) = state.paint_cold_table(surface_color) {
                     return Ok(pixels);
                 }
@@ -15213,6 +15225,31 @@ mod tests {
             result,
             serde_json::json!([expected, expected, 1, "x", false])
         );
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn table_geometry_scroll_reuses_layout_until_style_mutation() {
+        let html = format!("<!doctype html><table><tbody>{}</tbody></table>",
+            "<tr><td>item</td></tr>".repeat(600));
+        let mut rt = setup_runtime(&html);
+        let values = rt.evaluate(r#"(() => {
+            const cell = document.querySelector('td');
+            const top = cell.getBoundingClientRect().top;
+            scrollTo(0, 1200);
+            return [scrollY, top - cell.getBoundingClientRect().top,
+                document.documentElement.scrollHeight > innerHeight + 1200];
+        })()"#).unwrap();
+        assert_eq!(values, serde_json::json!([1200, 1200, true]));
+        assert!(rt.cold_table_document_size().is_none());
+        assert!(rt.state.borrow().prepared_render.is_none());
+        let values = rt.evaluate(r#"(() => {
+            const cell = document.querySelector('td');
+            cell.style.height = '240px';
+            return [cell.getBoundingClientRect().height >= 240, scrollY];
+        })()"#).unwrap();
+        assert_eq!(values, serde_json::json!([true, 1200]));
+        assert!(rt.state.borrow().prepared_render.is_some());
     }
 
     /// Issue #468: window.scrollTo/scrollBy/scroll were no-op stubs, so the

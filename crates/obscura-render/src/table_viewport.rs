@@ -415,6 +415,9 @@ pub struct TableGeometry {
     positions: Vec<(NodeId, u32)>,
     // First row followed by its cells in tree order.
     boxes: Vec<Rect>,
+    // In document order, separate from the ID-sorted geometry index.
+    rows: Vec<NodeId>,
+    retained: usize,
     tree: DomTree,
     prepared: PreparedRender,
     resources: RenderResourceCache,
@@ -433,6 +436,60 @@ impl TableGeometry {
         let mut rect = self.boxes[position % self.boxes.len()];
         rect.y += self.step * (position / self.boxes.len()) as f32;
         Some(rect)
+    }
+
+    /// Root-only scrolling uses the same CSSOM rounding and range as full layout.
+    pub fn clamp_scroll(&self, requested: (f32, f32)) -> (f32, f32) {
+        PreparedRender::clamp_scroll_to_size(requested, self.prepared.viewport(), self.size)
+    }
+
+    /// The caller must supply the unchanged source DOM with the same viewport,
+    /// media, fonts and animation state used to create this geometry.
+    pub fn paint_scrolled(
+        &mut self, source: &DomTree, offset: (f32, f32), color: [u8; 4],
+    ) -> Option<Pixmap> {
+        let (x, y) = self.clamp_scroll(offset);
+        if (x, y) == (0.0, 0.0) {
+            return self.paint(color);
+        }
+        // Only unstyled tables have position-independent row paint. Keep the
+        // original prefix (including all column-width representatives), then
+        // append the visible rows plus a guard band on either side. Translating
+        // by whole row pitches preserves glyph rounding at any scroll position.
+        if x != 0.0 || self.rows.is_empty() {
+            return None;
+        }
+        let top = self.boxes[0].y;
+        let viewport = self.prepared.viewport();
+        let start = (((y - top) / self.step).floor() as usize).saturating_sub(4);
+        let end = (((y + viewport.1 - top) / self.step).ceil() as usize + 4)
+            .min(self.rows.len());
+        if start == 0 {
+            // Use the retained prefix only if no sampled suffix row is visible.
+            let prefix = (viewport.1 / 16.0).ceil() as usize + 8;
+            if end > prefix {
+                return None;
+            }
+            let scroll = self.prepared.resolve_scroll_state(&self.tree, (x, y), &Default::default());
+            return paint_prepared_with_scroll_and_surface_color(
+                &self.tree, &mut self.prepared, &mut self.resources, &scroll, color,
+            );
+        }
+        let slice = DomTree::new();
+        slice.import_children_from(slice.document(), &self.tree, self.tree.document());
+        let tbody = slice.query_selector_all("tbody").ok()?.last().copied()?;
+        for &row in self.rows.get(start..end)? {
+            slice.import_node_from(tbody, source, row)?;
+        }
+        let mut layout = prepare_dom(&slice, viewport, None, &mut self.resources)?;
+        let local = (x, y + (self.retained as f32 - start as f32) * self.step);
+        let scroll = layout.resolve_scroll_state(&slice, local, &Default::default());
+        if scroll.root_offset() != local {
+            return None;
+        }
+        paint_prepared_with_scroll_and_surface_color(
+            &slice, &mut layout, &mut self.resources, &scroll, color,
+        )
     }
 
     /// Paint the same unscrolled viewport without repeating layout.
@@ -498,10 +555,14 @@ pub fn try_table_geometry(tree: &DomTree, viewport: (f32, f32)) -> Option<TableG
     let boxes = prefix.positions.as_ref()
         .and_then(|_| uniform_boxes(&prefix, &prepared, step))
         .unwrap_or_default();
+    let mut rows = Vec::new();
     let positions = if boxes.is_empty() {
         Vec::new()
     } else {
         let mut positions = prefix.positions.take()?;
+        if !tree.may_contain_element_named(&"style".into()) {
+            rows.extend(positions.iter().step_by(boxes.len()).map(|(id, _)| *id));
+        }
         // Ordinals reflect tree order even when rows were moved or IDs reused.
         positions.sort_unstable_by_key(|(id, _)| id.raw());
         positions
@@ -511,6 +572,8 @@ pub fn try_table_geometry(tree: &DomTree, viewport: (f32, f32)) -> Option<TableG
         step,
         positions,
         boxes,
+        rows,
+        retained: prefix.first_cells.len(),
         tree: prefix.tree,
         prepared,
         resources,
@@ -586,6 +649,37 @@ mod tests {
                 assert!(geometry.paint(color).unwrap().data() == reference.data());
             }
         }
+    }
+
+    #[test]
+    fn table_geometry_scrolled_window_matches_full_paint() {
+        let viewport = (800.0, 320.0);
+        let mut html = String::from("<!doctype html><table><tbody>");
+        for i in 0..1200 {
+            let value = if i == 1199 { "Wider final row" } else { "item" };
+            html.push_str(&format!("<tr><td>{value} {i}</td><td>more</td></tr>"));
+        }
+        let tree = obscura_dom::parse_html(&html);
+        let rows = tree.query_selector_all("tr").unwrap();
+        tree.insert_before(rows[600], rows[2]);
+        let mut geometry = try_table_geometry(&tree, viewport).unwrap();
+        let mut resources = RenderResourceCache::default();
+        let mut full = prepare_dom(&tree, viewport, None, &mut resources).unwrap();
+        for y in [1.0, 76.25, 1000.5, 13200.0, 1e7, 0.0, -10.0] {
+            let request = (4.0, y);
+            let scroll = full.resolve_scroll_state(&tree, request, &Default::default());
+            assert_eq!(geometry.clamp_scroll(request), scroll.root_offset());
+            let color = [14, 25, 36, 255];
+            let normal = super::paint_prepared_with_scroll_and_surface_color(
+                &tree, &mut full, &mut resources, &scroll, color,
+            ).unwrap();
+            let fast = geometry.paint_scrolled(&tree, request, color).unwrap();
+            assert!(normal.data() == fast.data(), "scroll {y}");
+        }
+        let styled = obscura_dom::parse_html(&html.replace("<table>",
+            "<style>tr:nth-child(even){background:#abc}</style><table>"));
+        let mut geometry = try_table_geometry(&styled, viewport).unwrap();
+        assert!(geometry.paint_scrolled(&styled, (0.0, 900.0), [255; 4]).is_none());
     }
 
     #[test]

@@ -1617,6 +1617,12 @@ impl PreparedRender {
     }
 
     fn clamp_scroll_for_viewport(&self, requested: (f32, f32), viewport: (f32, f32)) -> (f32, f32) {
+        Self::clamp_scroll_to_size(requested, viewport, self.content_size)
+    }
+
+    pub(crate) fn clamp_scroll_to_size(
+        requested: (f32, f32), viewport: (f32, f32), content: (f32, f32),
+    ) -> (f32, f32) {
         let clamp_axis = |requested: f32, content: f32, viewport: f32| {
             if requested.is_finite() {
                 crate::quantize_scroll_value(requested, 1.0)
@@ -1626,8 +1632,8 @@ impl PreparedRender {
             }
         };
         (
-            clamp_axis(requested.0, self.content_size.0, viewport.0),
-            clamp_axis(requested.1, self.content_size.1, viewport.1),
+            clamp_axis(requested.0, content.0, viewport.0),
+            clamp_axis(requested.1, content.1, viewport.1),
         )
     }
 

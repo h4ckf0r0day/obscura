@@ -11487,14 +11487,16 @@ fn clamp_scroll_offset_for_consumer(
     requested: (f32, f32),
     geometry_only: bool,
 ) -> (f32, f32) {
-    let prepared = if geometry_only {
-        ensure_prepared_geometry(state)
+    let clamped = if let Some(table) = state.cold_table_geometry() {
+        table.clamp_scroll(requested)
     } else {
-        ensure_prepared_render(state)
+        let prepared = if geometry_only {
+            ensure_prepared_geometry(state)
+        } else {
+            ensure_prepared_render(state)
+        };
+        prepared.map(|p| p.clamp_scroll(requested)).unwrap_or((0.0, 0.0))
     };
-    let clamped = prepared
-        .map(|prepared| prepared.clamp_scroll(requested))
-        .unwrap_or((0.0, 0.0));
     if state.scroll_offset != clamped {
         state.scroll_offset = clamped;
         state.activity_generation = state.activity_generation.wrapping_add(1);
@@ -11524,7 +11526,6 @@ impl ObscuraState {
     // those that bypass JS activity tracking, change the DOM generation.
     fn cold_table_tree(&self) -> Option<&DomTree> {
         if self.prepared_render.is_some()
-            || self.scroll_offset != (0.0, 0.0)
             || !self.element_scroll_offsets.is_empty()
             || self.render_media != obscura_render::CssMediaType::Screen
             || !self.dynamic_fonts.is_empty()
@@ -11550,6 +11551,14 @@ impl ObscuraState {
     }
 
     pub(crate) fn paint_cold_table(&mut self, color: [u8; 4]) -> Option<obscura_render::Pixmap> {
+        if self.scroll_offset != (0.0, 0.0) {
+            self.cold_table_geometry()?;
+            let offset = self.scroll_offset;
+            clamp_scroll_offset(self, offset);
+            return self.table_geometry.as_mut()?.geometry.paint_scrolled(
+                self.dom.as_ref()?, self.scroll_offset, color,
+            );
+        }
         let tree = self.cold_table_tree()?;
         let mutation = tree.mutation_generation();
         // A standalone screenshot only needs a visible prefix. Do not charge
@@ -11581,7 +11590,13 @@ fn op_layout_geometry(state: &OpState, #[string] nid_str: String, frame_id: u32)
     let nid = obscura_dom::tree::NodeId::new(nid);
     let mut gs = shared.borrow_mut();
     sample_live_document_animations(&mut gs);
-    if let Some(rect) = gs.cold_table_geometry().and_then(|table| table.rect(nid)) {
+    if let Some(mut rect) = gs.cold_table_geometry().and_then(|table| table.rect(nid)) {
+        let requested = gs.scroll_offset;
+        if requested != (0.0, 0.0) {
+            let (x, y) = clamp_scroll_offset_for_geometry(&mut gs, requested);
+            rect.x -= x;
+            rect.y -= y;
+        }
         return geometry_json(rect, rect.width, rect.height, &[rect], false, false);
     }
     if ensure_resolved_scroll_for_geometry(&mut gs).is_some() {
