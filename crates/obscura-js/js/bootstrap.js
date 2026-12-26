@@ -7720,8 +7720,36 @@ class DocumentType extends Node {
   }
 }
 
-const _cache = new Map();
-const _nodeCacheGet = Map.prototype.get.bind(_cache);
+// Adapted from #1156. Keep dense native IDs in small pages so one sparse
+// ID cannot grow a document-sized array. Neither level inherits indexed
+// getters or setters installed by page code.
+const _cache = (() => {
+  const limit = 1 << 23;
+  const Page = Array;
+  const setPrototypeOf = Object.setPrototypeOf;
+  const pages = setPrototypeOf([], null);
+  const other = new Map();
+  const otherGet = Map.prototype.get.bind(other);
+  const otherSet = Map.prototype.set.bind(other);
+  const get = nid => {
+    if (!_isNodeIndex(nid) || nid >= limit) return otherGet(nid);
+    return pages[nid >>> 8]?.[nid & 255];
+  };
+  return {
+    get,
+    set(nid, wrapper) {
+      if (_isNodeIndex(nid) && nid < limit) {
+        const page = pages[nid >>> 8] ??= setPrototypeOf(new Page(256), null);
+        page[nid & 255] = wrapper;
+      } else {
+        otherSet(nid, wrapper);
+      }
+      return this;
+    },
+    has(nid) { return get(nid) !== undefined; },
+  };
+})();
+const _nodeCacheGet = _cache.get;
 
 class TextTrackCue {
   constructor(startTime, endTime, text) {
