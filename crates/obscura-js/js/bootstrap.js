@@ -3056,6 +3056,12 @@ function _insertNode(parent, node, child, suppress, method) {
   return nodes;
 }
 
+// Every successful tree write advances the ancestry epoch. In a sequence
+// of fresh appends only the latest pair can still answer a cached lookup.
+// Keep that pair in the realm instead of populating caches on every wrapper.
+let _lastAppendEpoch = -1;
+let _lastAppendChild, _lastAppendParent, _lastAppendConnected;
+
 function _preInsertNode(parent, node, child, method) {
   // An element can have a parent in a detached subtree. Use the native
   // connection result for both caches instead of guessing from parentage.
@@ -3065,10 +3071,13 @@ function _preInsertNode(parent, node, child, method) {
     if (_isNodeIndex(p) && _isNodeIndex(n) && _nodeCacheGet(p) === parent && _nodeCacheGet(n) === node) {
       const result = __obscuraCore.ops.op_dom_append_detached(p, n, _realmFrameId, true);
       if (result) {
+        // A nested write from a mutation hook supersedes this append.
+        _lastAppendChild = node;
+        _lastAppendParent = parent;
+        _lastAppendConnected = result === 2;
+        _lastAppendEpoch = _treeMutationEpoch + 1;
+        node._treeDetachedExact = false;
         _noteDomMutation(true);
-        const connected = result === 2;
-        if (connected || !parent._treeDetachedExact) _seedUnchangedConnection(parent, connected);
-        _seedInsertedTreeState(node, parent, connected);
         return node;
       }
     }
@@ -3233,6 +3242,7 @@ class Node {
   get parentNode() {
     if (this._shadowParent) return this._shadowParent;
     if (this._treeDetachedExact) return null;
+    if (_lastAppendEpoch === _treeMutationEpoch && this === _lastAppendChild) return _lastAppendParent;
     if (this._treeParentEpoch === _treeMutationEpoch) return this._treeParent;
     const parent = _wrap(_domLink(this._nid, 0));
     this._treeParent = parent;
@@ -3398,6 +3408,8 @@ class Node {
   }
   get isConnected() {
     if (this._treeDetachedExact) return false;
+    if (_lastAppendEpoch === _treeMutationEpoch && (this === _lastAppendChild || this === _lastAppendParent))
+      return _lastAppendConnected;
     if (this._treeConnectedEpoch === _treeMutationEpoch) return this._treeConnected;
     const connected = _dom("is_connected", this._nid) === "true";
     this._treeConnected = connected;
@@ -15731,13 +15743,9 @@ for (const [name, tags] of Object.entries({
         this._lname = tag;
         this._ns = "http://www.w3.org/1999/xhtml";
         this._trackAttributes = true;
-        // Match _seedDetachedTreeState here so V8 can reserve these fields
-        // in the initial object instead of allocating an extra properties array.
+        // Detached lookups use this bit. Allocate ancestry caches only if
+        // parentNode or isConnected is read outside the last append.
         this._treeDetachedExact = true;
-        this._treeParent = null;
-        this._treeParentEpoch = _treeMutationEpoch;
-        this._treeConnected = false;
-        this._treeConnectedEpoch = _treeMutationEpoch;
       }
       HTMLWrapper.prototype = Interface.prototype;
       _htmlCreationInfo[tag] = HTMLWrapper;

@@ -141,3 +141,34 @@ fn nested_detached_appends_follow_connection_across_moves_and_reject_cycles() {
     })()"#).unwrap();
     assert_eq!(result, json!([true,"HierarchyRequestError",true,true,3,true,true,true]));
 }
+
+#[test]
+fn fresh_append_ancestry_survives_interleaved_reads_and_later_moves() {
+    let mut runtime = runtime();
+    let result = runtime.evaluate(r#"(() => {
+        const target = document.querySelector('main');
+        const detached = document.createElement('div');
+        const list = [];
+        for (let i = 0; i < 32; ++i) {
+            const parent = i % 2 ? target : detached;
+            const child = parent.appendChild(document.createElement('span'));
+            if (child.parentNode !== parent || child.isConnected !== !!(i % 2)
+                || parent.isConnected !== child.isConnected) return 'initial';
+            list.push(child);
+        }
+        const check = () => list.every((child, i) =>
+            child.parentNode === (i % 2 ? target : detached) &&
+            child.isConnected === child.parentNode.isConnected);
+        const before = check();
+        target.appendChild(detached);
+        const attached = check() && list.every(child => child.isConnected);
+        detached.remove();
+        const after = check() && !list[0].isConnected;
+        const last = list[list.length - 1];
+        detached.appendChild(last);
+        const moved = last.parentNode === detached && !last.isConnected;
+        target.appendChild(detached);
+        return [before, attached, after, moved, last.isConnected, last.parentNode === detached];
+    })()"#).unwrap();
+    assert_eq!(result, json!([true,true,true,true,true,true]));
+}
