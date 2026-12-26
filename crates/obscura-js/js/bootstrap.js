@@ -3247,7 +3247,7 @@ class Node {
       if (member) return Reflect.apply(member, this, []);
     }
     if (#childList in this) return this.#childList = _newChildNodes(nid);
-    // Indexed platform objects such as selects expose a proxy around the Node.
+    // Indexed selects and directly allocated HTML wrappers lack #childList.
     const existing = _childListGet(_proxyChildLists, this);
     if (existing) return existing;
     const list = _newChildNodes(nid);
@@ -7138,7 +7138,7 @@ class Document extends Node {
     }
     const nid = __obscuraCore.ops.op_dom_create_node(localName, false, _realmFrameId);
     if (entry) {
-      const el = new entry.Interface(nid, _htmlInterfaceToken, entry);
+      const el = new entry(nid);
       _cache.set(nid, el);
       if (this !== _document) _stampNodeDocument(el, this);
       return el;
@@ -15690,21 +15690,12 @@ for (const [name, tags] of Object.entries({
     };
   } else {
     Interface = class extends Element {
-      constructor(nid, token, creation) {
+      constructor(nid, token) {
         if (token !== _htmlInterfaceToken) {
           const entry = _customElementConstructionStack[_customElementConstructionStack.length - 1];
           if (!entry || new.target !== entry.constructor || entry.constructed) throw new TypeError('Illegal constructor');
         }
         super(nid);
-        // Initialize the known wrapper shape in its constructor so V8 can
-        // reserve in-object fields. Parsed nodes and upgrades have no entry.
-        if (token === _htmlInterfaceToken && creation) {
-          this._tagName = creation.tagName;
-          this._lname = creation.localName;
-          this._ns = "http://www.w3.org/1999/xhtml";
-          this._trackAttributes = true;
-          _seedDetachedTreeState(this);
-        }
       }
     };
   }
@@ -15720,7 +15711,27 @@ for (const [name, tags] of Object.entries({
     // per tag, including distinct names sharing an interface (e.g. h1 and h2).
     // Select changes its allocator lazily, and template creates a fragment.
     if (tag !== 'select' && tag !== 'template') {
-      _htmlCreationInfo[tag] = {Interface, tagName, localName: tag};
+      // Identity-only interfaces add no instance state. Allocate ordinary
+      // script-created wrappers directly on the public prototype, keeping
+      // the public constructor and upgrade stack for author construction.
+      // Like indexed selects these have no Node private field, so childNodes
+      // uses its lazy WeakMap path. Keep the _nid and metadata order stable.
+      function HTMLWrapper(nid) {
+        this._nid = nid;
+        this._tagName = tagName;
+        this._lname = tag;
+        this._ns = "http://www.w3.org/1999/xhtml";
+        this._trackAttributes = true;
+        // Match _seedDetachedTreeState here so V8 can reserve these fields
+        // in the initial object instead of allocating an extra properties array.
+        this._treeDetachedExact = true;
+        this._treeParent = null;
+        this._treeParentEpoch = _treeMutationEpoch;
+        this._treeConnected = false;
+        this._treeConnectedEpoch = _treeMutationEpoch;
+      }
+      HTMLWrapper.prototype = Interface.prototype;
+      _htmlCreationInfo[tag] = HTMLWrapper;
     }
   }
 }
