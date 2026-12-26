@@ -6,7 +6,7 @@ subcommand. `--obey-robots`
 applies to `fetch` and `scrape`. Pass `--port` after `serve`, `webdriver`, or `mcp`; the
 top-level port selects CDP when no subcommand is given.
 
-`--storage-dir` works before `serve`, `webdriver`, or `fetch`, or after `serve` or `fetch`.
+`--storage-dir` works before `serve`, `webdriver`, `fetch`, or `mcp`, or after `serve` or `fetch`.
 When both positions are set, the subcommand value wins. `mcp` reads the
 top-level value through `OBSCURA_STORAGE_DIR`. Multiworker `serve` does not
 yet forward the directory to its workers. Pass `--v8-flags` before the
@@ -193,6 +193,9 @@ Run obscura as an MCP server.
 `--host` only applies with `--http`. The default `127.0.0.1` keeps the server loopback-only. A non-loopback bind requires `OBSCURA_MCP_TOKEN` (at least 32 bytes); use `OBSCURA_MCP_ALLOWED_ORIGINS` as well when a browser-based client needs access.
 
 Default transport is stdio. See [Use the MCP server](Use-the-MCP-server.md).
+
+For a [persistent profile](Use-the-MCP-server.md#keep-a-separate-profile-for-a-local-client),
+put the directory before the subcommand, as in `obscura --storage-dir ./research mcp`.
 
 `--slim` changes tool discovery only. The default list and direct calls to
 other tools remain available; it is not an access-control setting.
