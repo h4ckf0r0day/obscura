@@ -218,7 +218,7 @@ function _noteDomMutation(treeChanged) {
 
 function _appendToParent(parent, nid) {
   if (_isNodeIndex(parent._nid) && _isNodeIndex(nid) &&
-      __obscuraCore.ops.op_dom_append_detached(parent._nid, nid, _realmFrameId, false)) {
+      __obscuraCore.ops.op_dom_append_detached(parent._nid, nid, _realmFrameId, 0)) {
     _noteDomMutation(true);
     return true;
   }
@@ -3049,19 +3049,20 @@ function _insertNode(parent, node, child, suppress, method) {
 }
 
 function _preInsertNode(parent, node, child, method) {
-  // A single, new element going into a connected element has no removal
-  // steps. The native guard checks the actual links, element kinds, cycle
-  // safety and connection work before writing. A miss uses the full path.
-  if (child === null && node._treeDetachedExact && !parent._treeDetachedExact &&
-      !node._shadowParent && !_foreignDocumentCount && !_hasMutationObservers() &&
-      !globalThis.customElements?._registry?.size &&
-      _isNodeIndex(parent._nid) && _nodeCacheGet(parent._nid) === parent &&
-      _isNodeIndex(node._nid) && _nodeCacheGet(node._nid) === node &&
-      __obscuraCore.ops.op_dom_append_detached(parent._nid, node._nid, _realmFrameId, true)) {
-    _noteDomMutation(true);
-    _seedUnchangedConnection(parent, true);
-    _seedInsertedTreeState(node, parent, true);
-    return node;
+  // A single new element has no removal steps. Pass the expected parent
+  // connectivity to the native guard, which verifies both elements, their
+  // actual links and any required connection work before mutating the tree.
+  if (child === null && node._treeDetachedExact && !node._shadowParent &&
+      !_foreignDocumentCount && !_hasMutationObservers() && !globalThis.customElements?._registry?.size) {
+    const p = parent._nid, n = node._nid;
+    const connected = !parent._treeDetachedExact;
+    if (_isNodeIndex(p) && _isNodeIndex(n) && _nodeCacheGet(p) === parent && _nodeCacheGet(n) === node &&
+        __obscuraCore.ops.op_dom_append_detached(p, n, _realmFrameId, connected ? 2 : 1)) {
+      _noteDomMutation(true);
+      if (connected) _seedUnchangedConnection(parent, true);
+      _seedInsertedTreeState(node, parent, connected);
+      return node;
+    }
   }
   _ensureInsertionValidity(parent, node, child, method, false);
   let reference = child;
@@ -4511,6 +4512,13 @@ function _offsetReference(element, horizontal) {
   return document.body || null;
 }
 
+// Keep script-created attribute mirrors off the wrapper. Reads and writes
+// must still work after Object.freeze(element). Namespace writes drop the
+// mirror because qualified names may change independently of local names.
+const _attributeMirrors = new WeakMap();
+const _attributeMirrorGet = WeakMap.prototype.get.bind(_attributeMirrors);
+const _attributeMirrorSet = WeakMap.prototype.set.bind(_attributeMirrors);
+
 class Element extends Node {
   get assignedSlot() { return _assignedSlot(this, 'element', 'elementAssignedSlot'); }
   constructor(nid) {
@@ -4731,15 +4739,18 @@ class Element extends Node {
   set style(v) { if (typeof v === "string") _elementStyle(this).cssText = v; }
   getAttribute(n) {
     n = _htmlAttrName(this, n);
-    // Script-created elements start with a provably empty attribute set. Keep
-    // that small null-namespace map coherent through the ordinary mutation
-    // APIs so React's write-then-read reflection does not cross the bridge.
-    if (this._nullNamespaceAttrs instanceof Map) {
-      return this._nullNamespaceAttrs.has(n)
-        ? this._nullNamespaceAttrs.get(n)
-        : null;
-    }
-    return _domParse("get_attribute", this._nid, n);
+    // Write-only wrappers need no second copy of every native attribute.
+    // Cache on the first read, and keep ordinary writes coherent thereafter.
+    // Parsed nodes and namespace-aware mutations continue to read natively.
+    if (!this._trackAttributes) return _domParse("get_attribute", this._nid, n);
+    let cache = _attributeMirrorGet(this);
+    if (cache === null) return _domParse("get_attribute", this._nid, n);
+    if (cache === undefined) _attributeMirrorSet(this, cache = new Map());
+    const hit = cache.get(n);
+    if (hit !== undefined) return hit;
+    const value = _domParse("get_attribute", this._nid, n);
+    if (value !== null) cache.set(n, value);
+    return value;
   }
   setAttribute(n, v) {
     n = _htmlAttrName(this, n);
@@ -4764,8 +4775,13 @@ class Element extends Node {
       if (value && value !== "about:blank") this._loadIframeSrc(value);
       else this._resetIframeFrame();
     }
-    if (this._nullNamespaceAttrs instanceof Map) {
-      this._nullNamespaceAttrs.set(n, value);
+    if (this._trackAttributes) {
+      let cache = _attributeMirrorGet(this);
+      // Preserve raw DOMStrings that cannot round-trip through Rust UTF-8.
+      if (cache === undefined && (/[\uD800-\uDFFF]/.test(value) || /[\0\uD800-\uDFFF]/.test(n))) {
+        _attributeMirrorSet(this, cache = new Map());
+      }
+      if (cache) cache.set(n, value);
     }
     if (n === 'srcdoc' && this.localName === 'iframe') this._loadIframeSrcdoc(true);
     if (n === "id" || (n === "name" && _windowNameEligibleElement(this))) {
@@ -4810,7 +4826,7 @@ class Element extends Node {
     // Namespace-aware writes can replace an attribute by namespace/local name
     // while changing its qualified name. Fall back to native reads afterwards
     // instead of maintaining a second, subtly different key space here.
-    this._nullNamespaceAttrs = null;
+    if (this._trackAttributes) _attributeMirrorSet(this, null);
     if (ns === '' && n === 'srcdoc' && this.localName === 'iframe') this._loadIframeSrcdoc(true);
     if (ns === "" && n === "style") _elementStyleGet(this)?._replaceFromAttribute(value);
     if (customOldValue !== undefined) _customElementCallback(this, 'attributeChangedCallback', [localName, customOldValue, value, ns || null]);
@@ -4831,9 +4847,7 @@ class Element extends Node {
     _dom("remove_attribute", this._nid, n);
     if (detailsWasOpen !== null) _queueDetailsToggle(this, detailsWasOpen);
     if (observedOldValue !== null) _queueAttributeMutationRecord(this, n, null, observedOldValue);
-    if (this._nullNamespaceAttrs instanceof Map) {
-      this._nullNamespaceAttrs.delete(n);
-    }
+    if (this._trackAttributes) _attributeMirrorGet(this)?.delete(n);
     if (n === 'srcdoc' && this.localName === 'iframe') this._loadIframeSrc(this.getAttribute('src') || 'about:blank');
     if (previousWindowName
         && (n === "id" || (n === "name" && _windowNameEligibleElement(this)))) {
@@ -4868,7 +4882,7 @@ class Element extends Node {
     if (handlerWasPresent) _eventHandlerAttributeChanged(this, n);
     if (detailsWasOpen !== null) _queueDetailsToggle(this, detailsWasOpen);
     if (observedOldValue !== null) _queueAttributeMutationRecord(this, n, ns || null, observedOldValue);
-    this._nullNamespaceAttrs = null;
+    if (this._trackAttributes) _attributeMirrorSet(this, null);
     if (ns === '' && n === 'srcdoc' && this.localName === 'iframe') this._loadIframeSrc(this.getAttribute('src') || 'about:blank');
     if (ns === "" && n === "style") _elementStyleGet(this)?._replaceFromAttribute("");
     if (customOldValue !== null) _customElementCallback(this, 'attributeChangedCallback', [n, customOldValue, null, ns || null]);
@@ -7110,7 +7124,7 @@ class Document extends Node {
     el._tagName = entry ? entry.tagName : localName.toUpperCase();
     el._lname = localName;
     el._ns = "http://www.w3.org/1999/xhtml";
-    el._nullNamespaceAttrs = new Map();
+    el._trackAttributes = true;
     _seedDetachedTreeState(el);
     _cache.set(nid, el);
     if (this !== _document) _stampNodeDocument(el, this);
@@ -7145,7 +7159,7 @@ class Document extends Node {
     el._tagName = effectiveNamespace === "http://www.w3.org/1999/xhtml" ? qualified.toUpperCase() : qualified;
     el._lname = localName;
     el._ns = effectiveNamespace;
-    el._nullNamespaceAttrs = new Map();
+    el._trackAttributes = true;
     _seedDetachedTreeState(el);
     _cache.set(nid, el);
     return _stampNodeDocument(el, this);

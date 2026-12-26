@@ -3025,9 +3025,11 @@ fn op_dom_init_text(state: &OpState, parent: u32, #[string] value: String, frame
 
 /// A parentless detached child cannot retire a frame or reset a previous
 /// scroll position. Retained layouts still use the full mutation planner.
+/// Mode 0 runs normal JS insertion steps. Modes 1 and 2 require a plain
+/// element append to a disconnected or connected element, respectively.
 #[op2(fast)]
 fn op_dom_append_detached(
-    state: &OpState, parent: u32, child: u32, frame_id: u32, plain_connection: bool,
+    state: &OpState, parent: u32, child: u32, frame_id: u32, mode: u32,
 ) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let shared = frame_state(state, frame_id);
@@ -3035,22 +3037,24 @@ fn op_dom_append_detached(
         let Some(dom) = &state.dom else { return false };
         let parent = NodeId::new(parent);
         let child = NodeId::new(child);
-        if dom.with_node(child, |node| !node.connected && node.parent.is_none()
-            && (!plain_connection || node.is_element())) != Some(true) {
-            return false;
-        }
-        let connected = dom.is_connected(parent);
+        let Some(connected) = dom.with_node(parent, |node| {
+            (mode == 0 || node.is_element()).then_some(node.connected)
+        }).flatten() else { return false };
+        if mode != 0 && connected != (mode == 2) { return false; }
         #[cfg(feature = "render")]
         if connected && state.prepared_render.is_some() {
             return false;
         }
-        // A fast JS append may skip the connection steps only if native
-        // state proves both are elements and no descendant needs those steps.
-        if plain_connection && (!connected || dom.with_node(parent, |node| node.is_element()) != Some(true)
-            || !plain_connection_subtree(dom, child))
-        {
+        if dom.with_node(child, |node| {
+            if node.connected || node.parent.is_some() { return false; }
+            if mode == 0 { return true; }
+            // A detached link can start stylesheet loading. Other resource
+            // hooks wait until the subtree is connected.
+            node.as_element().is_some_and(|tag| !tag.local.as_ref().eq_ignore_ascii_case("link"))
+        }) != Some(true) {
             return false;
         }
+        if mode == 2 && !plain_connection_subtree(dom, child) { return false; }
         dom.append_child(parent, child);
         if dom.with_node(child, |node| node.parent) != Some(Some(parent)) {
             return false;

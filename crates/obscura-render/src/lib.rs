@@ -2149,13 +2149,75 @@ pub struct WaapiAnimation {
     pub play_state: WaapiPlayState,
 }
 
+// Initial attachment usually visits consecutive arena slots. Anchor the
+// dense run at the first ID of this style flush, leaving distant or older
+// IDs in a map so a sparse edit never allocates up to the largest node ID.
+#[derive(Debug, Clone, Default)]
+struct AnimationStarts {
+    base: usize,
+    run: Vec<Option<f32>>,
+    live: usize,
+    sparse: std::collections::HashMap<obscura_dom::tree::NodeId, f32>,
+}
+
+impl AnimationStarts {
+    fn record(&mut self, id: obscura_dom::tree::NodeId, time: f32, overwrite: bool) {
+        if self.run.is_empty() { self.base = id.index(); }
+        let offset = id.index().checked_sub(self.base).unwrap_or(usize::MAX);
+        // Allow a small number of unrelated allocations between insertions.
+        // A previously sparse ID stays in the map if the run grows over it.
+        if offset > self.run.len() + 4 || (!self.sparse.is_empty() && self.sparse.contains_key(&id)) {
+            if overwrite {
+                self.sparse.insert(id, time);
+            } else {
+                self.sparse.entry(id).or_insert(time);
+            }
+            return;
+        }
+        if offset >= self.run.len() { self.run.resize(offset + 1, None); }
+        let slot = &mut self.run[offset];
+        if slot.is_none() {
+            self.live += 1;
+        } else if !overwrite {
+            return;
+        }
+        *slot = Some(time);
+    }
+
+    fn remove(&mut self, id: &obscura_dom::tree::NodeId) -> Option<f32> {
+        if let Some(time) = self.run.get_mut(id.index().checked_sub(self.base).unwrap_or(usize::MAX)).and_then(Option::take) {
+            self.live -= 1;
+            return Some(time);
+        }
+        self.sparse.remove(id)
+    }
+
+    fn retain(&mut self, keep: &mut impl FnMut(obscura_dom::tree::NodeId) -> bool) {
+        for (offset, slot) in self.run.iter_mut().enumerate() {
+            if slot.is_some() && !keep(obscura_dom::tree::NodeId::new((self.base + offset) as u32)) {
+                *slot = None;
+                self.live -= 1;
+            }
+        }
+        self.sparse.retain(|id, _| keep(*id));
+    }
+
+    fn is_empty(&self) -> bool { self.live == 0 && self.sparse.is_empty() }
+
+    fn clear(&mut self) {
+        self.run.clear();
+        self.live = 0;
+        self.sparse.clear();
+    }
+}
+
 /// Page-owned CSS animation instance history retained across layout rebuilds.
 /// Node ids are document-scoped, so navigation must replace this value.
 #[derive(Debug, Clone, Default)]
 pub struct AnimationTimelineState {
     display_suppressed: std::collections::HashSet<obscura_dom::tree::NodeId>,
     instances: std::collections::HashMap<obscura_dom::tree::NodeId, AnimationInstance>,
-    start_candidates: std::collections::HashMap<obscura_dom::tree::NodeId, f32>,
+    start_candidates: AnimationStarts,
     subtree_start_candidates: std::collections::HashMap<obscura_dom::tree::NodeId, f32>,
     waapi: std::collections::BTreeMap<u64, WaapiAnimation>,
 }
@@ -2167,7 +2229,7 @@ impl AnimationTimelineState {
         document_time_ms: f32,
     ) {
         if document_time_ms.is_finite() && document_time_ms >= 0.0 {
-            self.start_candidates.insert(node, document_time_ms);
+            self.start_candidates.record(node, document_time_ms, true);
         }
     }
 
@@ -2187,12 +2249,12 @@ impl AnimationTimelineState {
 
     pub fn materialize_start_candidates(&mut self, tree: &obscura_dom::DomTree) {
         for (root, start_ms) in std::mem::take(&mut self.subtree_start_candidates) {
-            if tree.get_node(root).is_none() {
+            if tree.with_node(root, |_| ()).is_none() {
                 continue;
             }
-            self.start_candidates.insert(root, start_ms);
-            for node in tree.descendants(root) {
-                self.start_candidates.entry(node).or_insert(start_ms);
+            self.start_candidates.record(root, start_ms, true);
+            for node in tree.descendants_iter(root) {
+                self.start_candidates.record(node, start_ms, false);
             }
         }
     }
@@ -2411,7 +2473,7 @@ impl AnimationTimelineState {
     ) {
         self.display_suppressed.retain(|node| keep(*node));
         self.instances.retain(|node, _| keep(*node));
-        self.start_candidates.retain(|node, _| keep(*node));
+        self.start_candidates.retain(&mut keep);
         self.subtree_start_candidates.retain(|node, _| keep(*node));
         self.waapi.retain(|_, animation| keep(animation.node));
     }
@@ -2858,6 +2920,34 @@ fn rect_auto(e: Edges, auto: [bool; 4]) -> taffy::Rect<taffy::style::LengthPerce
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animation_starts_keep_direct_epochs_across_sparse_edits_and_reuse() {
+        use obscura_dom::tree::NodeId;
+        let mut starts = AnimationStarts::default();
+        let distant = NodeId::new(u32::MAX);
+        starts.record(NodeId::new(10), 1., true);
+        starts.record(distant, 2., true);
+        starts.record(NodeId::new(18), 3., true);
+        assert_eq!(starts.run.len(), 1);
+        for i in 10..=20 { starts.record(NodeId::new(i), 4., false); }
+        assert_eq!(starts.remove(&NodeId::new(10)), Some(1.));
+        assert_eq!(starts.remove(&NodeId::new(18)), Some(3.));
+        assert_eq!(starts.remove(&NodeId::new(18)), None);
+        starts.record(NodeId::new(11), 5., true);
+        starts.retain(&mut |id| id == distant || id == NodeId::new(11));
+        assert_eq!(starts.remove(&distant), Some(2.));
+        assert_eq!(starts.remove(&NodeId::new(11)), Some(5.));
+        assert!(starts.is_empty());
+        starts.record(NodeId::new(2), 6., true);
+        starts.clear();
+        assert!(starts.is_empty());
+        starts.record(distant, 7., true);
+        starts.record(NodeId::new(0), 8., true);
+        assert_eq!(starts.run.len(), 1);
+        assert_eq!(starts.remove(&distant), Some(7.));
+        assert_eq!(starts.remove(&NodeId::new(0)), Some(8.));
+    }
 
     fn make_box(display: Display, w: f32, h: f32) -> LayoutStyle {
         LayoutStyle {
