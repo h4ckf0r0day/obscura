@@ -163,6 +163,18 @@
     {"name": "textarea intrinsic box comes from rows and cols", "color": "#f08c00", "x": 168, "y": 200, "width": 20, "height": 36},
     {"name": "rows attribute scales the textarea intrinsic height", "color": "#e64980", "x": 518, "y": 200, "width": 20, "height": 126}
   ],
+  "textarea-fluid-width": [
+    {"name": "fixed width textarea paints value", "color": "#087f5b", "x": 38, "y": 45, "width": 5, "height": 42},
+    {"name": "percentage width textarea paints value", "color": "#1971c2", "x": 258, "y": 45, "width": 5, "height": 42},
+    {"name": "calc width textarea paints value", "color": "#e8590c", "x": 478, "y": 45, "width": 5, "height": 42},
+    {"name": "stretched grid textarea paints value", "color": "#7048e8", "x": 38, "y": 165, "width": 5, "height": 42},
+    {"name": "percentage width flex textarea paints value", "color": "#c2255c", "x": 258, "y": 165, "width": 5, "height": 42},
+    {"name": "percentage width textarea paints script value", "color": "#2b8a3e", "x": 478, "y": 165, "width": 5, "height": 42},
+    {"name": "fixed width textarea paints value", "color": "#0b7285", "x": 38, "y": 285, "width": 5, "height": 42},
+    {"name": "fixed width textarea clips overlong value to padding box", "color": "#0b7285", "x": 38, "y": 355, "width": 5, "height": 42, "count": 0},
+    {"name": "percentage width textarea paints value", "color": "#a61e4d", "x": 258, "y": 285, "width": 5, "height": 42},
+    {"name": "percentage width textarea clips overlong value to padding box", "color": "#a61e4d", "x": 258, "y": 355, "width": 5, "height": 42, "count": 0}
+  ],
   "form-control-quirks": [
     {"name": "quirks form keeps legacy one-em bottom margin", "color": "#087f5b", "x": 0, "y": 37, "width": 100, "height": 20},
     {"name": "quirks author dimensions use border box", "color": "#e8590c", "x": 450, "y": 0, "width": 20, "height": 30}

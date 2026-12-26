@@ -6128,6 +6128,12 @@ fn paint_laid_dom_scrolled(
             )
         });
         if let Some(idx) = whole {
+            // Browsers clip or scroll overlong textarea values regardless of `overflow`.
+            // Obscura sets no overflow default on textarea, so clip to the padding box
+            // here to stop long values from painting over content below.
+            let clip = textarea_padding_box(tree, laid, nid, off).map_or(clip, |padding| {
+                Some(clip.map_or(padding, |clip| clip.intersect(&padding).unwrap_or_default()))
+            });
             laid.text_engine.paint_item_with_clip_mask_scaled_for_print(
                 idx,
                 &mut pixmap,
@@ -6156,6 +6162,30 @@ fn paint_laid_dom_scrolled(
     }
 
     Some(pixmap)
+}
+
+/// Returns a textarea's painted padding box for text clipping, or `None`.
+fn textarea_padding_box(
+    tree: &DomTree,
+    laid: &crate::DomLayout,
+    id: obscura_dom::tree::NodeId,
+    offset: (f32, f32),
+) -> Option<crate::Rect> {
+    let is_textarea = tree
+        .borrow_node(id)?
+        .as_element()
+        .is_some_and(|name| name.local.as_ref() == "textarea");
+    if !is_textarea {
+        return None;
+    }
+    let rect = laid.rects.get(&id)?;
+    let border = &laid.styles.get(&id)?.border;
+    Some(crate::Rect {
+        x: rect.x + offset.0 + border.left,
+        y: rect.y + offset.1 + border.top,
+        width: (rect.width - border.left - border.right).max(0.0),
+        height: (rect.height - border.top - border.bottom).max(0.0),
+    })
 }
 
 fn raster_transform(scale: f32) -> Transform {
@@ -21542,6 +21572,81 @@ mod tests {
             assert!(blue_pixels > 180, "{id}: loaded marker did not paint: {blue_pixels}");
             assert!((rightmost as f32) < text_left,
                 "{id}: marker overlaps content: rightmost={rightmost}, text_left={text_left}");
+        }
+    }
+
+    #[test]
+    fn textarea_text_paints_at_every_kind_of_used_width() {
+        let render = |wrapper: &str, sizing: &str| {
+            let tree = parse_html(&format!(
+                r#"<style>body{{margin:0;background:white}}
+                div{{width:200px;{wrapper}}}
+                textarea{{display:block;box-sizing:border-box;min-width:0;margin:0;padding:8px;
+                border:1px solid red;font:20px/22px Arial;color:blue;{sizing}}}
+                </style><div><textarea id=ta>one two three four five</textarea></div>"#
+            ));
+            let mut resources = RenderResourceCache::with_loader(|_: &str| None);
+            let prepared = prepare_dom(&tree, (240.0, 100.0), None, &mut resources).unwrap();
+            let rect = prepared.document_rect(tree.get_element_by_id("ta").unwrap()).unwrap();
+            assert_eq!((rect.width, rect.height), (200.0, 70.0),
+                "unexpected textarea box size: {wrapper} {sizing}");
+            paint_dom(&tree, (240.0, 100.0), None).unwrap()
+        };
+        let fixed = render("", "width:200px;height:70px");
+        let ink = fixed.pixels().iter()
+            .filter(|p| p.blue() > 200 && p.red() < 50 && p.green() < 50)
+            .count();
+        assert!(ink > 100, "fixed-width reference painted no text: {ink}");
+        for (wrapper, sizing) in [
+            ("", "width:100%;height:70px"),
+            ("", "width:calc(50% + 100px);height:70px"),
+            ("display:flex", "width:100%;height:70px"),
+            ("display:grid", "height:70px"),
+            ("display:grid;height:70px", ""),
+        ] {
+            let fluid = render(wrapper, sizing);
+            assert!(fluid.data() == fixed.data(),
+                "painted output differs from fixed-width reference: {wrapper} {sizing}");
+        }
+    }
+
+    #[test]
+    fn textarea_text_stays_inside_the_padding_box() {
+        for width in ["150px", "100%"] {
+            let tree = parse_html(&format!(
+                r#"<style>body{{margin:0;height:600px;background:white}}
+                div{{position:absolute;left:10px;top:40px;width:150px}}
+                textarea{{display:block;box-sizing:border-box;margin:0;width:{width};height:50px;
+                padding:6px;border:4px solid red;font:20px/22px Arial;color:blue;white-space:pre}}
+                </style><div><textarea id=ta>a line wider than the control
+two
+three
+four</textarea></div>"#
+            ));
+            let mut resources = RenderResourceCache::with_loader(|_: &str| None);
+            let mut prepared = prepare_dom(&tree, (320.0, 200.0), None, &mut resources).unwrap();
+            for (scroll_y, scale) in [(0.0, 1.0), (15.0, 1.0), (0.0, 2.0)] {
+                let scroll = prepared.resolve_scroll_state(&tree, (0.0, scroll_y), &HashMap::new());
+                let rect = prepared
+                    .viewport_rect_with_scroll(tree.get_element_by_id("ta").unwrap(), &scroll)
+                    .unwrap();
+                let pixmap = paint_prepared_region_with_scroll(&tree, &mut prepared, &mut resources,
+                    &scroll, CaptureRegion::new(0.0, scroll_y, 320.0, 200.0, scale)).unwrap();
+                let mut inside = 0;
+                for y in 0..pixmap.height() {
+                    for x in 0..pixmap.width() {
+                        let p = pixmap.pixel(x, y).unwrap();
+                        if p.blue() > 150 && p.red() < 120 && p.green() < 120 {
+                            let (cx, cy) = ((x as f32 + 0.5) / scale, (y as f32 + 0.5) / scale);
+                            assert!(cx >= rect.x + 4.0 && cx < rect.x + rect.width - 4.0
+                                && cy >= rect.y + 4.0 && cy < rect.y + rect.height - 4.0,
+                                "text pixel painted outside padding box: width={width}, scroll={scroll_y}, scale={scale}, ({cx},{cy}), {rect:?}");
+                            inside += 1;
+                        }
+                    }
+                }
+                assert!(inside > 50, "no text painted inside textarea: width={width}, scroll={scroll_y}, scale={scale}");
+            }
         }
     }
 
