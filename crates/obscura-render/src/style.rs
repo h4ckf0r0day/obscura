@@ -187,6 +187,15 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
             bottom: 1.0,
             left: 6.0,
         };
+    } else if matches!(tag, "meter" | "progress") {
+        // Native gauges are inline-level boxes. Their default dimensions
+        // are CSS lengths resolved against the control's computed font, so
+        // author declarations can override either axis independently.
+        style.display = Display::Inline;
+        style.is_inline_block = true;
+        style.box_sizing = crate::BoxSizing::BorderBox;
+        style.width = crate::Dimension::Em(if tag == "meter" { 5.0 } else { 10.0 });
+        style.height = crate::Dimension::Em(1.0);
     } else if tag == "select" {
         // A closed native select is an atomic inline control. Its option
         // children belong to the popup (and remain display:none in our frame

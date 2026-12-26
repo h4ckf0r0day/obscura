@@ -96,6 +96,10 @@ mod image_capability_tests {
 #[cfg(feature = "paint")]
 mod paint;
 #[cfg(feature = "paint")]
+mod table_viewport;
+#[cfg(feature = "paint")]
+pub use table_viewport::{try_paint_table_viewport, try_table_document_size};
+#[cfg(feature = "paint")]
 pub use tiny_skia::Pixmap;
 #[cfg(feature = "paint")]
 pub use paint::{
@@ -107,7 +111,8 @@ pub use paint::{
     paint_prepared_region_with_scroll, paint_prepared_region_with_scroll_and_surface_color,
     paint_prepared_region_with_scroll_and_surface_color_and_canvas_surfaces,
     paint_prepared_with_scroll, paint_prepared_with_scroll_and_surface_color,
-    paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces, pixmap_into_rgba,
+    paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces,
+    pixmap_into_png, pixmap_into_rgba,
     prepare_dom,
     prepare_dom_at_animation_time,
     prepare_dom_with_dynamic_fonts, prepare_dom_with_dynamic_fonts_at_animation_time,
@@ -320,7 +325,6 @@ pub mod inline {
 
     pub(crate) fn default_replaced_intrinsic_size(
         local: &str,
-        font_size: f32,
         has_controls: bool,
         has_resource: bool,
     ) -> Option<(f32, f32)> {
@@ -328,8 +332,6 @@ pub mod inline {
             "canvas" | "video" | "iframe" | "object" => Some((300.0, 150.0)),
             "embed" if has_resource => Some((300.0, 150.0)),
             "audio" if has_controls => Some((300.0, 54.0)),
-            "progress" => Some((font_size * 10.0, font_size)),
-            "meter" => Some((font_size * 5.0, font_size)),
             _ => None,
         }
     }

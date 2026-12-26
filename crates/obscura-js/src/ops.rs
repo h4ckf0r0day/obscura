@@ -1423,6 +1423,7 @@ pub struct RealmStates {
     frame_context_owners: HashMap<(*const RefCell<ObscuraState>, NodeId, u64), u32>,
     frame_context_children: HashMap<u32, Vec<u32>>,
     cdp_frame_owners: HashMap<i32, u32>,
+    cdp_frame_nodes: HashMap<u32, FrameBackendNodes>,
     last_frame_context: u32,
     pub(crate) frame_preload_scripts: Vec<String>,
 }
@@ -1441,9 +1442,22 @@ struct FrameContext {
     cdp_owner_id: Option<i32>,
 }
 
-// Document arenas use unsigned ids. Reserve negative protocol ids for nested
-// owners and never recycle one onto another document or target.
-static NEXT_CDP_FRAME_OWNER: AtomicI32 = AtomicI32::new(-1);
+// Frame documents have independent node arenas (including document id 0).
+// A backend id survives release of the JS handle but never a document or
+// node allocation change. Allocate these maps only for inspected frames.
+#[derive(Default)]
+struct FrameBackendNodes {
+    by_node: HashMap<(NodeId, u64, u64), i32>,
+    by_id: HashMap<i32, (NodeId, u64, u64)>,
+}
+
+// Reserve negative protocol ids for child nodes and nested frame owners.
+// Never recycle one onto another document or target.
+fn next_cdp_frame_backend_id() -> Option<i32> {
+    static NEXT_ID: AtomicI32 = AtomicI32::new(-1);
+    NEXT_ID.fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed,
+        |id| id.checked_sub(1)).ok()
+}
 
 impl RealmStates {
     #[cfg(all(feature = "native-webgl", target_os = "linux"))]
@@ -1479,6 +1493,7 @@ impl RealmStates {
         self.retire_frame(frame_id);
         self.entries.retain(|(_, id, _)| *id != frame_id);
         self.frame_timers.remove(&frame_id);
+        self.cdp_frame_nodes.remove(&frame_id);
         self.prune_frame_contexts();
     }
     pub fn register(
@@ -1769,12 +1784,40 @@ impl RealmStates {
         Some((parent.upgrade()?.try_borrow().ok()?.frame_id, *node))
     }
 
+    pub(crate) fn cdp_frame_node_id(&mut self, frame_id: u32, node: NodeId) -> Option<i32> {
+        if frame_id == 0 || self.frame_timers_active(frame_id) != Some(true) { return None; }
+        let state = self.by_frame_id(frame_id)?;
+        let state = state.try_borrow().ok()?;
+        let allocation = state.dom.as_ref()?.node_allocation_generation(node)?;
+        let key = (node, state.document_generation, allocation);
+        let nodes = self.cdp_frame_nodes.entry(frame_id).or_default();
+        if let Some(&id) = nodes.by_node.get(&key) { return Some(id); }
+        let id = next_cdp_frame_backend_id()?;
+        nodes.by_node.insert(key, id);
+        nodes.by_id.insert(id, key);
+        Some(id)
+    }
+
+    pub(crate) fn cdp_frame_node(&self, id: i32) -> Option<(SharedState, NodeId)> {
+        let (frame_id, (node, generation, allocation)) = self.cdp_frame_nodes.iter()
+            .find_map(|(&frame, nodes)| nodes.by_id.get(&id).map(|&key| (frame, key)))?;
+        if self.frame_timers_active(frame_id) != Some(true) { return None; }
+        let state = self.by_frame_id(frame_id)?;
+        {
+            let document = state.try_borrow().ok()?;
+            if document.document_generation != generation
+                || document.dom.as_ref()?.node_allocation_generation(node)? != allocation {
+                return None;
+            }
+        }
+        Some((state, node))
+    }
+
     pub(crate) fn cdp_nested_frame_owner_id(&mut self, frame_id: u32) -> Option<i32> {
         let context_id = self.context_for_frame(frame_id)?;
         let context = self.frame_contexts.get_mut(&context_id)?;
         if let Some(id) = context.cdp_owner_id { return Some(id); }
-        let id = NEXT_CDP_FRAME_OWNER.fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed,
-            |id| id.checked_sub(1)).ok()?;
+        let id = next_cdp_frame_backend_id()?;
         context.cdp_owner_id = Some(id);
         self.cdp_frame_owners.insert(id, context_id);
         Some(id)
@@ -2495,7 +2538,7 @@ fn render_timing_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("OBSCURA_RENDER_TIMING").is_some())
 }
 
-#[cfg(feature = "render")]
+// Keep in sync with render_mutation_impact, including activity tracking in non-render builds.
 fn is_render_mutation_command(cmd: &str) -> bool {
     matches!(
         cmd,
@@ -2902,6 +2945,190 @@ fn op_dom_link(state: &OpState, nid: u32, link: u32, frame_id: u32) -> i32 {
     .map_or(-1, |id| id.index() as i32)
 }
 
+/// A fresh detached HTML element or text node cannot invalidate layout or
+/// retire frames. Return its index directly and leave insertion to op_dom.
+#[op2(fast)]
+fn op_dom_create_node(
+    state: &OpState,
+    #[string] value: &str,
+    text: bool,
+    frame_id: u32,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let shared = frame_state(state, frame_id);
+        let state = shared.borrow();
+        let Some(dom) = &state.dom else { return -1 };
+        let data = if text {
+            NodeData::Text { contents: value.to_owned() }
+        } else {
+            NodeData::Element {
+                name: html5ever::QualName::new(
+                    None,
+                    html5ever::ns!(html),
+                    html5ever::LocalName::from(value),
+                ),
+                attrs: vec![],
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+            }
+        };
+        dom.new_node(data).index() as i32
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!("op_dom_create_node panicked");
+        -1
+    })
+}
+
+#[cfg(feature = "render")]
+fn record_animation_candidates(
+    state: &mut ObscuraState,
+    direct_root: Option<NodeId>,
+    scope_root: Option<NodeId>,
+) {
+    let time = (state.animation_timeline_origin.elapsed().as_secs_f64() * 1_000.0)
+        .min(f64::from(f32::MAX)) as f32;
+    // No JS callbacks run during this walk. Keep birth epochs local to the
+    // changed subtree without collecting a temporary vector of descendants.
+    if let (Some(root), Some(dom)) = (direct_root, state.dom.as_ref()) {
+        for node in std::iter::once(root).chain(dom.descendants_iter(root)) {
+            state.animation_timeline.note_start_candidate(node, time);
+        }
+    }
+    if let Some(root) = scope_root {
+        state.animation_timeline.note_subtree_start_candidate(root, time);
+    }
+}
+
+/// Initialize an empty detached element with its first Text child. Existing
+/// children and connected elements still use ordinary replacement steps.
+#[op2(fast)]
+fn op_dom_init_text(state: &OpState, parent: u32, #[string] value: String, frame_id: u32) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let shared = frame_state(state, frame_id);
+        let state = shared.borrow();
+        let Some(dom) = &state.dom else { return false };
+        let parent = NodeId::new(parent);
+        if value.is_empty() || dom.with_node(parent, |node| {
+            node.is_element() && !node.connected && node.first_child.is_none()
+        }) != Some(true) {
+            return false;
+        }
+        let text = dom.new_node(NodeData::Text { contents: value });
+        dom.append_child(parent, text);
+        dom.with_node(text, |node| node.parent) == Some(Some(parent))
+    })).unwrap_or_else(|_| {
+        tracing::error!("op_dom_init_text panicked");
+        false
+    })
+}
+
+/// A parentless detached child cannot retire a frame or reset a previous
+/// scroll position. Retained layouts still use the full mutation planner.
+#[op2(fast)]
+fn op_dom_append_detached(
+    state: &OpState, parent: u32, child: u32, frame_id: u32, plain_connection: bool,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let mut state = shared.borrow_mut();
+        let Some(dom) = &state.dom else { return false };
+        let parent = NodeId::new(parent);
+        let child = NodeId::new(child);
+        if dom.with_node(child, |node| !node.connected && node.parent.is_none()
+            && (!plain_connection || node.is_element())) != Some(true) {
+            return false;
+        }
+        let connected = dom.is_connected(parent);
+        #[cfg(feature = "render")]
+        if connected && state.prepared_render.is_some() {
+            return false;
+        }
+        // A fast JS append may skip the connection steps only if native
+        // state proves both are elements and no descendant needs those steps.
+        if plain_connection && (!connected || dom.with_node(parent, |node| node.is_element()) != Some(true)
+            || !plain_connection_subtree(dom, child))
+        {
+            return false;
+        }
+        dom.append_child(parent, child);
+        if dom.with_node(child, |node| node.parent) != Some(Some(parent)) {
+            return false;
+        }
+        if connected {
+            state.activity_generation = state.activity_generation.wrapping_add(1);
+            #[cfg(feature = "render")]
+            {
+                record_animation_candidates(&mut state, Some(child), Some(parent));
+                state.pending_style_mutations.clear();
+                state.resolved_scroll = None;
+            }
+        }
+        true
+    })).unwrap_or_else(|_| {
+        tracing::error!("op_dom_append_detached panicked");
+        false
+    })
+}
+
+/// Keep indexed IDs, resource invalidation and canvas resizing on the command
+/// path. Ordinary detached attributes need only the DOM's cache-aware write.
+#[op2(fast)]
+fn op_dom_set_detached_attribute(
+    state: &OpState,
+    nid: u32,
+    #[string] name: &str,
+    #[string] value: String,
+    frame_id: u32,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        if matches!(name, "id" | "src" | "srcset" | "sizes" | "crossorigin" | "width" | "height")
+            || name.contains('\0')
+        {
+            return false;
+        }
+        let shared = frame_state(state, frame_id);
+        let state = shared.borrow();
+        let Some(dom) = &state.dom else { return false };
+        let target = NodeId::new(nid);
+        if dom.is_connected(target) { return false; }
+        dom.with_node_mut(target, |node| node.set_attribute(name, value)).is_some()
+    })).unwrap_or_else(|_| {
+        tracing::error!("op_dom_set_detached_attribute panicked");
+        false
+    })
+}
+
+fn plain_connection_subtree(dom: &DomTree, root: NodeId) -> bool {
+    let plain = |id| dom.with_node(id, |node| {
+        let Some(tag) = node.as_element() else { return true };
+        let local = tag.local.as_ref();
+        !local.eq_ignore_ascii_case("script") && !local.eq_ignore_ascii_case("iframe")
+            && !local.eq_ignore_ascii_case("img") && !local.eq_ignore_ascii_case("link")
+            && window_named_attributes(node) == [None, None]
+    }).unwrap_or(false);
+    if !plain(root) { return false; }
+    let mut descendants = dom.descendants_iter(root);
+    descendants.all(plain)
+}
+
+/// For a single insertion without observers or custom elements, rule out
+/// window named access and resource preparation in one light-tree pass.
+/// Uncertain cases keep the full ordered JS steps.
+#[op2(fast)]
+fn op_dom_plain_subtree(state: &OpState, nid: u32, frame_id: u32) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let state = shared.borrow();
+        let Some(dom) = &state.dom else { return false };
+        let root = NodeId::new(nid);
+        plain_connection_subtree(dom, root)
+    })).unwrap_or_else(|_| {
+        tracing::error!("op_dom_plain_subtree panicked");
+        false
+    })
+}
+
 /// `op_dom`'s "text_content" without the JSON round trip.
 #[op2]
 #[string]
@@ -3007,7 +3234,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         }
         return "true".into();
     }
-    {
+    if is_render_mutation_command(&cmd) {
         // Scroll offsets belong to a node at its current tree position.
         // Temporary box/style loss keeps that latent state, but DOM removal,
         // reparenting, and subtree replacement reset the affected identities,
@@ -3026,7 +3253,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                     "append_child" => {
                         if let Ok(node) = arg2.parse::<u32>() {
                             let node = NodeId::new(node);
-                            if dom.get_node(node).and_then(|node| node.parent).is_some() {
+                            if dom.with_node(node, |node| node.parent).flatten().is_some() {
                                 roots.push(node);
                             }
                         }
@@ -3034,7 +3261,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                     "insert_before" => {
                         if let Ok(node) = arg1.parse::<u32>() {
                             let node = NodeId::new(node);
-                            if dom.get_node(node).and_then(|node| node.parent).is_some() {
+                            if dom.with_node(node, |node| node.parent).flatten().is_some() {
                                 roots.push(node);
                             }
                         }
@@ -3104,12 +3331,6 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         let had_prepared_render = state.prepared_render.is_some();
         #[cfg(feature = "render")]
         if invalidate_geometry {
-            let mutation_time_ms = (state.animation_timeline_origin.elapsed().as_secs_f64()
-                * 1_000.0)
-                .min(f64::from(f32::MAX)) as f32;
-            // Keep animation birth epochs local to the changed subtree. A
-            // single document-global timestamp made a later unrelated write
-            // restart every not-yet-sampled animation at the same instant.
             let direct_root = match cmd.as_str() {
                 "append_child" => arg2.parse::<u32>().ok(),
                 "insert_before"
@@ -3120,20 +3341,6 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 _ => None,
             }
             .map(NodeId::new);
-            let direct_nodes = direct_root
-                .and_then(|root| {
-                    state.dom.as_ref().map(|dom| {
-                        std::iter::once(root)
-                            .chain(dom.descendants(root))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .unwrap_or_default();
-            for node in direct_nodes {
-                state
-                    .animation_timeline
-                    .note_start_candidate(node, mutation_time_ms);
-            }
             let scope_root = match cmd.as_str() {
                 "append_child" => arg1.parse::<u32>().ok().map(NodeId::new),
                 "insert_before" => arg2
@@ -3151,11 +3358,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 }
                 _ => None,
             };
-            if let Some(root) = scope_root {
-                state
-                    .animation_timeline
-                    .note_subtree_start_candidate(root, mutation_time_ms);
-            }
+            record_animation_candidates(&mut state, direct_root, scope_root);
             if let Some(mutation) = retained_style_mutation {
                 let retained = state.prepared_render.is_some()
                     && queue_retained_style_mutation(&mut state.pending_style_mutations, mutation);
@@ -3170,7 +3373,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             state.resolved_scroll = None;
         }
         #[cfg(feature = "render")]
-        if had_prepared_render && is_render_mutation_command(&cmd) && render_timing_enabled() {
+        if had_prepared_render && render_timing_enabled() {
             static MUTATION_SEQUENCE: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(0);
             let sequence = MUTATION_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -3678,7 +3881,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             let parent = NodeId::new(parent);
             let child = NodeId::new(child);
             dom.append_child(parent, child);
-            (dom.get_node(child).and_then(|node| node.parent) == Some(parent)).to_string()
+            (dom.with_node(child, |node| node.parent) == Some(Some(parent))).to_string()
         }
         "remove_child" => {
             let child = match arg1.parse::<u32>() {
@@ -3961,19 +4164,6 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 None => "-1".into(),
             }
         }
-        "create_element" => dom
-            .new_node(NodeData::Element {
-                name: html5ever::QualName::new(
-                    None,
-                    html5ever::ns!(html),
-                    html5ever::LocalName::from(arg1.as_str()),
-                ),
-                attrs: vec![],
-                template_contents: None,
-                mathml_annotation_xml_integration_point: false,
-            })
-            .index()
-            .to_string(),
         "create_element_ns" => {
             let (namespace, qualified) = arg1.split_once('\0').unwrap_or(("", arg1.as_str()));
             let (prefix, local) = match qualified.split_once(':') {
@@ -3996,12 +4186,6 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             .index()
             .to_string()
         }
-        "create_text_node" => dom
-            .new_node(NodeData::Text {
-                contents: arg1.clone(),
-            })
-            .index()
-            .to_string(),
         "create_comment_node" => dom
             .new_node(NodeData::Comment {
                 contents: arg1.clone(),
@@ -10001,6 +10185,11 @@ pub fn build_extension() -> Extension {
         op_dom(),
         op_dom_mutation_generation(),
         op_dom_link(),
+        op_dom_create_node(),
+        op_dom_init_text(),
+        op_dom_append_detached(),
+        op_dom_set_detached_attribute(),
+        op_dom_plain_subtree(),
         op_dom_text_content(),
         op_dom_contains(),
         op_form_owner(),

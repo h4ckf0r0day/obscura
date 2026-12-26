@@ -2660,6 +2660,37 @@ fn apply_picture_source_hints(
     style.aspect_ratio_is_intrinsic = style.aspect_ratio.is_some();
 }
 
+/// Collect candidates while each cascaded style is already in use. These
+/// passes otherwise each scan every element, even on pages with no matches.
+#[derive(Default)]
+struct LayoutPasses {
+    generated_content: bool,
+    named_grid: bool,
+    native_controls: Vec<NodeId>,
+    table: bool,
+    table_row: bool,
+}
+
+impl LayoutPasses {
+    fn observe(&mut self, tree: &DomTree, id: NodeId, style: &crate::LayoutStyle) {
+        self.generated_content |= style.before_pseudo.is_some()
+            || style.after_pseudo.is_some()
+            || style.before_content.is_some()
+            || style.after_content.is_some();
+        self.named_grid |= style.grid_areas.is_some()
+            || style.grid_col_line_names.is_some()
+            || style.grid_row_line_names.is_some();
+        if let Some(node) = tree.borrow_node(id) {
+            match node.as_element().map(|element| element.local.as_ref()) {
+                Some("button" | "input" | "textarea" | "select") => self.native_controls.push(id),
+                Some("table") => self.table = true,
+                Some("tr") => self.table_row = true,
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Compute the UA + author style for every element in preorder, maintaining
 /// `matcher`'s ancestor filter as we descend so descendant-combinator rules
 /// fast-reject correctly. Non-element nodes (text, comments) are skipped but
@@ -2702,18 +2733,14 @@ fn cascade_node_style(
     let mut this_props = parent_props.clone();
     let mut descendant_cell_padding = inherited_cell_padding;
     let mut descendant_color_scheme_dark = inherited_color_scheme_dark;
-    let reuse_style = is_element
-        && fresh_styles.is_some_and(|fresh| !fresh.contains(&id))
-        && styles.contains_key(&id)
-        && custom_properties.contains_key(&id);
-    if reuse_style {
-        this_props = custom_properties
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| parent_props.clone());
-        descendant_color_scheme_dark = styles.get(&id).is_some_and(|style| style.color_scheme_dark);
+    let retained = (is_element && fresh_styles.is_some_and(|fresh| !fresh.contains(&id)))
+        .then(|| styles.get(&id).zip(custom_properties.get(&id)))
+        .flatten();
+    if let Some((style, props)) = retained {
+        this_props = props.clone();
+        descendant_color_scheme_dark = style.color_scheme_dark;
         if let Some(evaluator) = container_evaluator.as_deref_mut() {
-            evaluator.push_style_container(id, &styles[&id], &this_props);
+            evaluator.push_style_container(id, style, &this_props);
         }
         tree.with_node(id, |node| {
             if node.as_element().is_some_and(|elem| elem.local.as_ref() == "table") {
@@ -2853,7 +2880,7 @@ fn cascade_node_style(
             .shadow_root(id)
             .and_then(|root| shadow_sheets.get(&root));
         let mut slotted_scopes = Vec::new();
-        let mut assigned_slot = tree.assigned_slot(id);
+        let mut assigned_slot = tree.has_shadow_roots().then(|| tree.assigned_slot(id)).flatten();
         // len() counts live arena entries. Avoid scanning the entire document
         // for every ordinary, unslotted element in the cascade.
         let slot_limit = if assigned_slot.is_some() { tree.len() } else { 0 };
@@ -2965,7 +2992,9 @@ fn cascade_walk(
     inherited_cell_padding: Option<f32>,
     inherited_color_scheme_dark: bool,
     fresh_styles: Option<&HashSet<NodeId>>,
-) {
+) -> LayoutPasses {
+    let mut passes = LayoutPasses::default();
+    let has_shadow = tree.has_shadow_roots();
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum MatcherBase {
         // Push/pop on the matcher currently on top (the caller's matcher, or
@@ -3077,8 +3106,11 @@ fn cascade_walk(
                     continue;
                 };
 
-                let descendant_display_none = visit.display_none || styles.get(&visit.id)
-                    .is_some_and(|style| style.display == crate::Display::None);
+                let mut descendant_display_none = visit.display_none;
+                if let Some(style) = styles.get(&visit.id) {
+                    passes.observe(tree, visit.id, style);
+                    descendant_display_none |= style.display == crate::Display::None;
+                }
                 if is_element {
                     current_matcher.push_ancestor(tree, visit.id);
                     work.push(Work::PopAncestor(visit.id));
@@ -3086,7 +3118,8 @@ fn cascade_walk(
                 // LIFO: push the later phases first so regular children run
                 // first, then assigned nodes, then the shadow subtree, all in
                 // document order.
-                if let Some(root) = tree.shadow_root(visit.id) {
+                let shadow_root = has_shadow.then(|| tree.shadow_root(visit.id)).flatten();
+                if let Some(root) = shadow_root {
                     if let Some(shadow_sheet) = shadow_sheets.get(&root) {
                         for child in tree.children(root).into_iter().rev() {
                             work.push(Work::Visit(Visit {
@@ -3102,7 +3135,7 @@ fn cascade_walk(
                         }
                     }
                 }
-                if let Some(assigned_nodes) = tree.assigned_nodes(visit.id) {
+                if let Some(assigned_nodes) = has_shadow.then(|| tree.assigned_nodes(visit.id)).flatten() {
                     for cid in assigned_nodes.into_iter().rev() {
                         let assigned_sheet = tree
                             .containing_shadow_root(cid)
@@ -3120,12 +3153,19 @@ fn cascade_walk(
                         }));
                     }
                 }
-                let is_shadow_host = tree.shadow_root(visit.id).is_some();
+                let is_shadow_host = shadow_root.is_some();
                 for cid in tree.children(visit.id).into_iter().rev() {
                     // Assigned light children are cascaded from their flattened
                     // slot above. Unslotted children still need CSSOM-computed
                     // styles and stay on the ordinary host path.
                     if is_shadow_host && tree.assigned_slot(cid).is_some() {
+                        continue;
+                    }
+                    // Non-element leaves cannot contribute a style or pass
+                    // anything to descendants. Keep walking fragments.
+                    if !has_shadow && tree.with_node(cid, |node| {
+                        node.first_child.is_none() && !node.is_element()
+                    }) == Some(true) {
                         continue;
                     }
                     work.push(Work::Visit(Visit {
@@ -3142,6 +3182,7 @@ fn cascade_walk(
             }
         }
     }
+    passes
 }
 
 #[derive(Default)]
@@ -5573,9 +5614,29 @@ fn layout_dom_once(
 ) {
     let t1 = std::time::Instant::now();
     let mut matcher = tree.matcher();
+    // LayoutStyle is large. Count elements in the existing root/emoji scan
+    // to avoid repeatedly moving all styles as the maps grow. Detached nodes
+    // and text do not need slots. Shadow styles can still grow the maps.
+    let mut root = None;
+    let mut element_count = 0;
+    let mut text_needs_emoji = false;
+    for id in tree.descendants(tree.document()) {
+        tree.with_node(id, |node| {
+            if node.is_element() {
+                root.get_or_insert(id);
+                element_count += 1;
+            } else if let obscura_dom::tree::NodeData::Text { contents } = &node.data {
+                text_needs_emoji = text_needs_emoji || crate::inline::text_may_need_emoji_font(contents);
+            }
+        });
+    }
     let (mut styles, mut custom_properties, fresh_styles) = match retained {
         Some((retained, fresh)) => (retained.styles, retained.custom_properties, Some(fresh)),
-        None => (HashMap::new(), HashMap::new(), None),
+        None => (
+            HashMap::with_capacity(element_count),
+            HashMap::with_capacity(element_count),
+            None,
+        ),
     };
     let root_props = std::rc::Rc::new(HashMap::new());
     let empty_snapshot = crate::css::ContainerSnapshot::default();
@@ -5594,7 +5655,7 @@ fn layout_dom_once(
     // combinators (".mw-body .firstHeading") fast-reject via the filter
     // instead of falling back to the always-true "can't reject" case.
     let quirks_mode = tree.is_quirks();
-    cascade_walk(
+    let passes = cascade_walk(
         tree,
         tree.document(),
         &sheet,
@@ -5613,7 +5674,9 @@ fn layout_dom_once(
         false,
         fresh_styles.as_ref(),
     );
-    resolve_css_counters(tree, &mut styles);
+    if passes.generated_content {
+        resolve_css_counters(tree, &mut styles);
+    }
     let cascade_time = t1.elapsed();
     let (signature, query_stats) = evaluator.map_or_else(
         || (None, crate::css::ContainerQueryStats::default()),
@@ -5622,17 +5685,11 @@ fn layout_dom_once(
             (Some(signature), stats)
         },
     );
-    grow_trailing_auto_cells(tree, &mut styles);
+    if passes.table_row {
+        grow_trailing_auto_cells(tree, &mut styles);
+    }
 
-    let descendants = tree.descendants(tree.document());
-    let needs_emoji_font = descendants.iter().any(|id| {
-        tree.with_node(*id, |node| match &node.data {
-            obscura_dom::tree::NodeData::Text { contents } => {
-                crate::inline::text_may_need_emoji_font(contents)
-            }
-            _ => false,
-        }).unwrap_or(false)
-    }) || styles.values().any(|style| {
+    let needs_emoji_font = text_needs_emoji || passes.generated_content && styles.values().any(|style| {
         style
             .before_content
             .as_deref()
@@ -5651,13 +5708,7 @@ fn layout_dom_once(
     let mut engine = make_text_engine(&styles, needs_emoji_font);
     let mut ifc_items = IfcRegistry::default();
 
-    // The document node itself is not an element; lay out from the first
-    // element descendant (the <html> root).
-    let root = descendants
-        .into_iter()
-        .find(|id| tree.with_node(*id, |node| node.is_element()).unwrap_or(false));
-
-    let mut rects = HashMap::new();
+    let mut rects = HashMap::with_capacity(styles.len());
     let mut grid_overflow = HashMap::new();
     let mut inline_fragments = HashMap::new();
     let mut text_runs = HashMap::new();
@@ -5822,6 +5873,22 @@ fn layout_dom_once(
         // sufficient: under an auto-height containing block it computes to
         // auto and must never become a post-layout percentage basis.
         let mut definite_height_nodes = HashSet::new();
+        // Only branching nodes need a copy of inherited strings and vectors.
+        // Text/comment leaves have no style and no descendants to inherit it.
+        let has_shadow = tree.has_shadow_roots();
+        let push_children = |queue: &mut Vec<(NodeId, Inherited)>, id, inh: Inherited| {
+            let mut children = style_children(tree, id).into_iter().filter(|&child| {
+                has_shadow || tree.with_node(child, |node| {
+                    node.is_element() || node.first_child.is_some()
+                }).unwrap_or(false)
+            });
+            if let Some(first) = children.next() {
+                for child in children.rev() {
+                    queue.push((child, inh.clone()));
+                }
+                queue.push((first, inh));
+            }
+        };
         let mut queue = vec![(root_id, root_inh)];
         while let Some((id, mut inh)) = queue.pop() {
             // Default the child containing-block width to this element's own
@@ -5831,57 +5898,38 @@ fn layout_dom_once(
             let mut child_cb_height_definite = false;
             // A ratio-derived height becomes definite during layout; keep
             // descendant percentages for Taffy to resolve against that size.
-            let mut child_cb_height_deferred = styles.get(&id).is_some_and(|style| {
-                style.height == crate::Dimension::Auto
-                    && style.aspect_ratio.is_some()
-                    && !style.ignores_used_box_sizes()
-            }) || (inh.cb_height_definite || inh.cb_height_deferred)
-                    && styles.get(&id).is_some_and(|style| {
-                        style.height == crate::Dimension::Auto
-                            && !style.display_contents
-                            && !matches!(style.position, Some(taffy::Position::Absolute))
-                            && rendered_parent(tree, id)
-                                .and_then(|parent| styles.get(&parent))
-                                .is_some_and(|parent| {
-                                    parent.display == crate::Display::Flex
-                                        && !parent.internal_flex_container
-                                        && matches!(parent.flex_direction, Some(
-                                            taffy::FlexDirection::Column
-                                                | taffy::FlexDirection::ColumnReverse
-                                        ))
-                                })
-                    })
-                // CSS Flexbox 9.4 step 11: a stretched item's used cross size
-                // is definite, so percentage heights inside a row flex item
-                // resolve against the line, even under an auto-height row.
-                || styles.get(&id).is_some_and(|style| {
-                    style.height == crate::Dimension::Auto
-                        && !style.display_contents
-                        && !matches!(style.position, Some(taffy::Position::Absolute))
-                        && !style.margin_auto[0]
-                        && !style.margin_auto[2]
-                        && rendered_parent(tree, id)
-                            .and_then(|parent| styles.get(&parent))
-                            .is_some_and(|parent| {
-                                let stretch = |alignment: Option<taffy::AlignItems>| {
-                                    alignment.is_none_or(|alignment| matches!(
-                                        alignment.keyword(),
-                                        taffy::AlignItemsKeyword::Normal
-                                            | taffy::AlignItemsKeyword::Stretch
-                                    ))
-                                };
-                                parent.display == crate::Display::Flex
-                                    && !parent.internal_flex_container
-                                    && matches!(parent.flex_direction, None | Some(
-                                        taffy::FlexDirection::Row
-                                            | taffy::FlexDirection::RowReverse
-                                    ))
-                                    && match style.align_self {
-                                        Some(align_self) => stretch(Some(align_self)),
-                                        None => stretch(parent.align_items),
-                                    }
+            let current_style = styles.get(&id);
+            let mut child_cb_height_deferred = current_style.is_some_and(|style| {
+                if style.height != crate::Dimension::Auto {
+                    return false;
+                }
+                if style.aspect_ratio.is_some() && !style.ignores_used_box_sizes() {
+                    return true;
+                }
+                if style.display_contents || matches!(style.position, Some(taffy::Position::Absolute)) {
+                    return false;
+                }
+                let Some(parent) = rendered_parent(tree, id).and_then(|parent| styles.get(&parent))
+                else { return false };
+                if parent.display != crate::Display::Flex || parent.internal_flex_container {
+                    return false;
+                }
+                match parent.flex_direction {
+                    Some(taffy::FlexDirection::Column | taffy::FlexDirection::ColumnReverse) => {
+                        inh.cb_height_definite || inh.cb_height_deferred
+                    }
+                    // CSS Flexbox 9.4 step 11: a stretched item's used cross
+                    // size is definite even under an auto-height row.
+                    None | Some(taffy::FlexDirection::Row | taffy::FlexDirection::RowReverse) => {
+                        !style.margin_auto[0]
+                            && !style.margin_auto[2]
+                            && style.align_self.or(parent.align_items).is_none_or(|alignment| {
+                                matches!(alignment.keyword(),
+                                    taffy::AlignItemsKeyword::Normal | taffy::AlignItemsKeyword::Stretch)
                             })
-                });
+                    }
+                }
+            });
             let reused_computed_style = fresh_styles
                 .as_ref()
                 .is_some_and(|fresh| !fresh.contains(&id));
@@ -5891,7 +5939,7 @@ fn layout_dom_once(
                 // CSS-wide inheritance markers a second time. Seed the
                 // inherited context for a fresh descendant directly from the
                 // prior computed values, then retain the style byte-for-byte.
-                if let Some(style) = styles.get(&id) {
+                if let Some(style) = current_style {
                     crate::style::set_grid_calc_context(
                         style,
                         style.font_size.or(inh.font_size).unwrap_or(16.0),
@@ -6037,12 +6085,10 @@ fn layout_dom_once(
                 inh.cb_height = child_cb_height;
                 inh.cb_height_definite = child_cb_height_definite;
                 inh.cb_height_deferred = child_cb_height_deferred;
-                for child in style_children(tree, id).into_iter().rev() {
-                    queue.push((child, inh.clone()));
-                }
+                push_children(&mut queue, id, inh);
                 continue;
             }
-            let inherited_grid_auto_tracks = styles.get(&id).and_then(|style| {
+            let inherited_grid_auto_tracks = current_style.and_then(|style| {
                 (style.grid_auto_columns_inherit || style.grid_auto_rows_inherit).then(|| {
                     rendered_parent(tree, id)
                         .and_then(|parent| styles.get(&parent))
@@ -6560,9 +6606,9 @@ fn layout_dom_once(
                 let host_letter_spacing_non_normal =
                     style.letter_spacing_non_normal.unwrap_or(false);
                 let host_weight = crate::style::used_font_weight(style);
-                let host_family = style.font_family.clone();
+                let host_family = &style.font_family;
                 let host_optical_sizing = style.font_optical_sizing;
-                let host_variation_settings = style.font_variation_settings.clone();
+                let host_variation_settings = &style.font_variation_settings;
                 let host_line_height = style.line_height;
                 let host_white_space = style.white_space;
                 let host_overflow_wrap = style.overflow_wrap;
@@ -6581,10 +6627,10 @@ fn layout_dom_once(
                 let host_is_table_box = style.is_table_box;
                 let host_is_table_cell_box = style.is_table_cell_box;
                 let host_table_row_display = style.table_row_display;
-                let host_grid_auto_columns = style.grid_auto_columns.clone();
-                let host_grid_auto_rows = style.grid_auto_rows.clone();
-                let host_grid_auto_column_calcs = style.grid_calc_expressions[2].clone();
-                let host_grid_auto_row_calcs = style.grid_calc_expressions[3].clone();
+                let host_grid_auto_columns = &style.grid_auto_columns;
+                let host_grid_auto_rows = &style.grid_auto_rows;
+                let host_grid_auto_column_calcs = &style.grid_calc_expressions[2];
+                let host_grid_auto_row_calcs = &style.grid_calc_expressions[3];
                 let (host_overflow_x, host_overflow_y) =
                     crate::style::computed_overflow_axes(style);
                 let settle_pseudo = |pseudo: &mut crate::LayoutStyle| {
@@ -6864,9 +6910,7 @@ fn layout_dom_once(
             inh.cb_height = child_cb_height;
             inh.cb_height_definite = child_cb_height_definite;
             inh.cb_height_deferred = child_cb_height_deferred;
-            for child in style_children(tree, id).into_iter().rev() {
-                queue.push((child, inh.clone()));
-            }
+            push_children(&mut queue, id, inh);
         }
 
         // Root/body overflow propagated to the viewport leaves the source
@@ -6876,7 +6920,9 @@ fn layout_dom_once(
         // Border-collapse is inherited, so only distribute a table's
         // effective spacing to the legacy flex fallback after the computed
         // top-down values are known.
-        propagate_border_spacing(tree, &mut styles);
+        if passes.table {
+            propagate_border_spacing(tree, &mut styles);
+        }
 
         // Resolve native form-control intrinsic border-box geometry after
         // inheritance and author cascading. Text-like inputs use the HTML
@@ -6884,9 +6930,10 @@ fn layout_dom_once(
         // font; author CSS widths/heights remain authoritative. Without this
         // replaced-control sizing, inputs/selects are empty auto-sized leaves
         // (0px tall and often stretched to their container).
-        let native_button_contents: HashMap<NodeId, NativeButtonIntrinsicContent> = styles
+        let native_button_contents: HashMap<NodeId, NativeButtonIntrinsicContent> = passes.native_controls
             .iter()
-            .filter_map(|(&id, style)| {
+            .filter_map(|&id| {
+                let style = styles.get(&id)?;
                 let node = tree.borrow_node(id)?;
                 let element = node.as_element()?;
                 (element.local.as_ref() == "button"
@@ -6902,9 +6949,10 @@ fn layout_dom_once(
                     })
             })
             .collect();
-        let native_control_grid_stretch: HashMap<NodeId, (bool, bool)> = styles
+        let native_control_grid_stretch: HashMap<NodeId, (bool, bool)> = passes.native_controls
             .iter()
-            .filter_map(|(&id, style)| {
+            .filter_map(|&id| {
+                let style = styles.get(&id)?;
                 let node = tree.borrow_node(id)?;
                 let element = node.as_element()?;
                 matches!(element.local.as_ref(), "input" | "select" | "textarea").then(|| {
@@ -6920,7 +6968,8 @@ fn layout_dom_once(
                 })
             })
             .collect();
-        for (&id, style) in styles.iter_mut() {
+        for &id in &passes.native_controls {
+            let Some(style) = styles.get_mut(&id) else { continue };
             let Some(node) = tree.borrow_node(id) else {
                 continue;
             };
@@ -7168,7 +7217,9 @@ fn layout_dom_once(
             );
         }
 
-        resolve_grid_areas(tree, root_id, &mut styles);
+        if passes.named_grid {
+            resolve_grid_areas(tree, root_id, &mut styles);
+        }
 
         // The root's outer display is always blockified. Keep a declared
         // inline-flex/grid root's inner mode, but remove its inline
@@ -7235,7 +7286,9 @@ fn layout_dom_once(
                 crate::blockify_outer_display(style);
             }
         }
-        blockify_generated_pseudos(&mut styles);
+        if passes.generated_content {
+            blockify_generated_pseudos(&mut styles);
+        }
 
         // The initial containing block is modelled by the root taffy node's
         // definite viewport height (set at build), which is what `html,body{
@@ -7416,10 +7469,13 @@ fn layout_dom_once(
                 // wide cell, e.g. a fixed-width image row in an infobox, makes the
                 // table grow rather than overflow), at most the available width,
                 // preferring the author's specified width when there is one.
-                let mut tables: Vec<(taffy::NodeId, NodeId, usize)> = id_map
-                    .iter()
-                    .filter(|(taffy, _)| ifc_items.table_rows.contains_key(taffy))
-                    .map(|(t, d)| (*t, *d, table_ancestor_depth(tree, *d, &styles)))
+                let mut tables: Vec<(taffy::NodeId, NodeId, usize)> = ifc_items
+                    .table_rows
+                    .keys()
+                    .filter_map(|t| {
+                        let d = *id_map.get(t)?;
+                        Some((*t, d, table_ancestor_depth(tree, d, &styles)))
+                    })
                     .collect();
                 // Outer tables consume their nested tables' intrinsic sizes.
                 // Only after an outer depth is fixed can a root layout expose
@@ -7543,56 +7599,15 @@ fn layout_dom_once(
                         if matches!(width_style, crate::Dimension::Percent(_)) {
                             continue;
                         }
-                        let min_c = {
-                            let _ = taffy_tree.compute_layout_with_measure_context(
-                                tnode,
-                                taffy::Size {
-                                    width: taffy::AvailableSpace::MinContent,
-                                    height: taffy::AvailableSpace::MaxContent,
-                                },
-                                &mut measure,
-                            );
-                            taffy_tree
-                                .layout(tnode)
-                                .map(|l| l.size.width)
-                                .unwrap_or(0.0)
-                        };
-                        // A table can never be narrower than an unshrinkable
-                        // fixed-width descendant. A Wikipedia infobox holds a
-                        // ~267px image montage and a ~250px geologic-timeline
-                        // widget, each with an explicit px width; taffy's grid
-                        // min-content does not surface such a deep descendant's
-                        // definite width up through the intervening flex/absolute
-                        // boxes, leaving the table too narrow so those widgets
-                        // overflow it. Floor min-content by the widest fixed child,
-                        // matching CSS (a table's min-content is at least any
-                        // fixed-width content it contains).
-                        let min_c = min_c.max(
-                            max_definite_table_content_width(tree, dom, &styles).unwrap_or(0.0),
-                        );
-                        let max_c = {
-                            let _ = taffy_tree.compute_layout_with_measure_context(
-                                tnode,
-                                taffy::Size {
-                                    width: taffy::AvailableSpace::MaxContent,
-                                    height: taffy::AvailableSpace::MaxContent,
-                                },
-                                &mut measure,
-                            );
-                            taffy_tree
-                                .layout(tnode)
-                                .map(|l| l.size.width)
-                                .unwrap_or(0.0)
-                        };
                         let inline_outer_edges = table_inline_outer_edges(table_style);
-                        let preferred_outer = match width_style {
+                        let specified_outer = match width_style {
                             crate::Dimension::Px(w)
                                 if table_style.box_sizing == crate::BoxSizing::ContentBox =>
                             {
-                                w + inline_outer_edges
+                                Some(w + inline_outer_edges)
                             }
-                            crate::Dimension::Px(w) => w,
-                            _ => max_c,
+                            crate::Dimension::Px(w) => Some(w),
+                            _ => None,
                         };
                         let available_outer = available_widths
                             .get(&tnode)
@@ -7601,13 +7616,27 @@ fn layout_dom_once(
                                 reliable_table_available_width(tree, dom, &styles, initial_cb_width)
                             })
                             .unwrap_or(initial_cb_width);
-                        let mut used_outer = match width_style {
-                            // A definite table width is not clamped to its
-                            // containing block. Like other fixed boxes it may
-                            // overflow, while min-content can still make it wider.
-                            crate::Dimension::Px(_) => preferred_outer.max(min_c),
-                            _ => preferred_outer.max(min_c).min(available_outer.max(min_c)),
-                        };
+                        // The grid may miss fixed descendants nested inside
+                        // flex or absolute boxes. Keep their width as a floor
+                        // even when no min-content probe is needed.
+                        let definite_floor =
+                            max_definite_table_content_width(tree, dom, &styles).unwrap_or(0.0);
+                        let (mut used_outer, auto_limit) = table_used_outer_width(
+                            specified_outer,
+                            available_outer,
+                            definite_floor,
+                            |width| {
+                                let _ = taffy_tree.compute_layout_with_measure_context(
+                                    tnode,
+                                    taffy::Size {
+                                        width,
+                                        height: taffy::AvailableSpace::MaxContent,
+                                    },
+                                    &mut measure,
+                                );
+                                taffy_tree.layout(tnode).map_or(0.0, |l| l.size.width)
+                            },
+                        );
                         let mut used_declaration =
                             if table_style.box_sizing == crate::BoxSizing::ContentBox {
                                 (used_outer - inline_outer_edges).max(0.0)
@@ -7757,7 +7786,7 @@ fn layout_dom_once(
                                     percentage_floor + inline_outer_edges + interior_spacing;
                                 used_outer = used_outer
                                     .max(percentage_outer)
-                                    .min(available_outer.max(min_c));
+                                    .min(auto_limit);
                                 used_declaration =
                                     if table_style.box_sizing == crate::BoxSizing::ContentBox {
                                         (used_outer - inline_outer_edges).max(0.0)
@@ -8587,6 +8616,14 @@ fn container_snapshot(tree: &DomTree, layout: &DomLayout) -> crate::css::Contain
     snapshot
 }
 
+// Table fixup walks every node, including text and unrelated elements.
+// Compare the interned local name directly instead of allocating a String.
+fn has_local_name(tree: &DomTree, id: NodeId, names: &[&str]) -> bool {
+    tree.borrow_node(id).is_some_and(|node| {
+        node.as_element().is_some_and(|element| names.contains(&element.local.as_ref()))
+    })
+}
+
 /// HTML table auto-layout approximation: for each `<tr>`, the last `<td>`/
 /// `<th>` child with no explicit width absorbs the row's leftover space. Real
 /// browsers run a genuine column-width-negotiation algorithm across every row
@@ -8598,21 +8635,12 @@ fn container_snapshot(tree: &DomTree, layout: &DomLayout) -> crate::css::Contain
 /// leaves the others shrink-to-fit, matching a shrink-to-fit table exactly
 /// when there is no surplus width to distribute in the first place.
 fn grow_trailing_auto_cells(tree: &DomTree, styles: &mut HashMap<NodeId, crate::LayoutStyle>) {
-    let is_tag = |id: NodeId, tags: &[&str]| -> bool {
-        match tree
-            .borrow_node(id)
-            .and_then(|n| n.as_element().map(|e| e.local.to_string()))
-        {
-            Some(local) => tags.contains(&local.as_str()),
-            None => false,
-        }
-    };
     for tr in rendered_descendants(tree, tree.document()) {
-        if !is_tag(tr, &["tr"]) {
+        if !has_local_name(tree, tr, &["tr"]) {
             continue;
         }
         let last_auto_cell = tree.children(tr).into_iter().rev().find(|&cid| {
-            is_tag(cid, &["td", "th"])
+            has_local_name(tree, cid, &["td", "th"])
                 && styles
                     .get(&cid)
                     .map(|s| s.width == crate::Dimension::Auto && s.flex_grow.is_none())
@@ -8634,11 +8662,6 @@ fn grow_trailing_auto_cells(tree: &DomTree, styles: &mut HashMap<NodeId, crate::
 /// descendant `<tr>`'s column gap (space between cells within a row), without
 /// crossing into a nested `<table>`'s own scope.
 fn propagate_border_spacing(tree: &DomTree, styles: &mut HashMap<NodeId, crate::LayoutStyle>) {
-    fn local_name(tree: &DomTree, id: NodeId) -> Option<String> {
-        tree.borrow_node(id)
-            .and_then(|n| n.as_element().map(|e| e.local.to_string()))
-    }
-
     fn apply_to_rows(
         tree: &DomTree,
         id: NodeId,
@@ -8647,10 +8670,14 @@ fn propagate_border_spacing(tree: &DomTree, styles: &mut HashMap<NodeId, crate::
         styles: &mut HashMap<NodeId, crate::LayoutStyle>,
     ) {
         for cid in tree.children(id) {
-            if local_name(tree, cid).as_deref() == Some("table") {
+            let Some(node) = tree.borrow_node(cid) else {
+                continue;
+            };
+            let name: Option<&str> = node.as_element().map(|element| element.local.as_ref());
+            if name == Some("table") {
                 continue;
             }
-            if local_name(tree, cid).as_deref() == Some("tr") {
+            if name == Some("tr") {
                 if let Some(s) = styles.get_mut(&cid) {
                     s.column_gap = Some(h);
                     s.row_gap = Some(v);
@@ -8663,7 +8690,7 @@ fn propagate_border_spacing(tree: &DomTree, styles: &mut HashMap<NodeId, crate::
     }
 
     for id in rendered_descendants(tree, tree.document()) {
-        if local_name(tree, id).as_deref() != Some("table") {
+        if !has_local_name(tree, id, &["table"]) {
             continue;
         }
         let Some(table_style) = styles.get(&id) else {
@@ -9941,6 +9968,11 @@ fn apply_table_row_geometry(
         // cell stretches to its complete (possibly spanned) grid area.
         for (cell, _, _, _) in cells {
             if let Ok(current) = taffy_tree.style(cell) {
+                // set_style invalidates the cell's cached layout even if the
+                // style is identical. Most cells already stretch by default.
+                if current.size.height.is_auto() {
+                    continue;
+                }
                 let mut stretched = current.clone();
                 stretched.size.height = taffy::Dimension::auto();
                 let _ = taffy_tree.set_style(cell, stretched);
@@ -10283,6 +10315,9 @@ fn resolve_static_positions_and_reparent(
 /// Fallback children remain in the style traversal even when not rendered.
 fn style_children(tree: &DomTree, id: NodeId) -> Vec<NodeId> {
     let mut children = tree.children(id);
+    if !tree.has_shadow_roots() {
+        return children;
+    }
     if let Some(shadow_children) = tree.shadow_children(id) {
         children.retain(|child| tree.assigned_slot(*child).is_none());
         children.extend(shadow_children);
@@ -10302,14 +10337,16 @@ fn style_children(tree: &DomTree, id: NodeId) -> Vec<NodeId> {
 /// ordinary children remain its fallback content.
 /// Return the flattened-tree children that generate boxes for `id`.
 pub(crate) fn rendered_children(tree: &DomTree, id: NodeId) -> Vec<NodeId> {
-    if let Some(shadow_children) = tree.shadow_children(id) {
-        // A shadow host's light children stay in the DOM but its box tree is
-        // generated from the shadow root. Matching light children re-enter at
-        // slot insertion points below; unslotted children generate no boxes.
-        return shadow_children;
-    }
-    if let Some(assigned_or_fallback) = tree.slot_rendered_children(id) {
-        return assigned_or_fallback;
+    if tree.has_shadow_roots() {
+        if let Some(shadow_children) = tree.shadow_children(id) {
+            // A shadow host's light children stay in the DOM but its box tree is
+            // generated from the shadow root. Matching light children re-enter at
+            // slot insertion points below; unslotted children generate no boxes.
+            return shadow_children;
+        }
+        if let Some(assigned_or_fallback) = tree.slot_rendered_children(id) {
+            return assigned_or_fallback;
+        }
     }
 
     // Box-tree traversal needs only this predicate, not an owned copy of the
@@ -11821,6 +11858,33 @@ fn table_inline_outer_edges(style: &crate::LayoutStyle) -> f32 {
         + spacing * 2.0
 }
 
+/// Return the used border-box width and the cap for subsequent percentage
+/// column expansion. Each probe lays out the entire grid, including all rows.
+fn table_used_outer_width(
+    specified: Option<f32>,
+    available: f32,
+    definite_floor: f32,
+    mut measure: impl FnMut(taffy::AvailableSpace) -> f32,
+) -> (f32, f32) {
+    if let Some(width) = specified {
+        // A specified width may overflow its container, and only the minimum
+        // can force it wider. Max-content cannot affect the result.
+        let used = width
+            .max(definite_floor)
+            .max(measure(taffy::AvailableSpace::MinContent));
+        return (used, used);
+    }
+    let preferred = measure(taffy::AvailableSpace::MaxContent).max(definite_floor);
+    // Min-content cannot exceed max-content. When the preferred width fits,
+    // the available width is also the cap for percentage column expansion.
+    if preferred <= available {
+        return (preferred, available);
+    }
+    let minimum = measure(taffy::AvailableSpace::MinContent).max(definite_floor);
+    let limit = available.max(minimum);
+    (preferred.max(minimum).min(limit), limit)
+}
+
 /// Minimum track width implied by percentage columns in an auto-width table.
 ///
 /// Percentage table-cell widths participate in the table's intrinsic width.
@@ -12187,8 +12251,9 @@ fn build_table(
     }
     let nrows = rows.len();
 
-    // Assign every cell a (row, column) with a rowspan-occupancy grid so a cell
-    // that spans down pushes later rows' cells past the columns it still covers.
+    // Rows are visited in order. Track just the exclusive end row of each
+    // occupied column, so a rowspan costs O(colspan) space and work to place.
+    // A table without rowspans needs no occupancy storage.
     let span_attr = |cid: NodeId, name: &str| -> usize {
         tree.borrow_node(cid)
             .and_then(|n| {
@@ -12197,8 +12262,8 @@ fn build_table(
             })
             .unwrap_or(1)
     };
-    let mut occupied: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
-    let mut placed: Vec<(NodeId, usize, usize, usize, usize)> = Vec::new();
+    let mut occupied_until: Vec<usize> = Vec::new();
+    let mut placed: Vec<(NodeId, usize, usize, usize, usize)> = Vec::with_capacity(nrows);
     let mut ncols = 0usize;
     for (r, &(tr, group_end)) in rows.iter().enumerate() {
         let mut c = 0usize;
@@ -12208,11 +12273,8 @@ fn build_table(
             authored_row_children.clone().unwrap_or_default()
         };
         for cid in row_children {
-            let local = tree
-                .borrow_node(cid)
-                .and_then(|n| n.as_element().map(|e| e.local.to_string()));
             let is_cell = if native_html_table {
-                matches!(local.as_deref(), Some("td") | Some("th"))
+                has_local_name(tree, cid, &["td", "th"])
             } else {
                 styles.get(&cid).is_some_and(|cell| cell.is_table_cell_box)
             };
@@ -12228,7 +12290,7 @@ fn build_table(
             {
                 continue;
             }
-            while occupied.contains(&(r, c)) {
+            while occupied_until.get(c).is_some_and(|&end| r < end) {
                 c += 1;
             }
             if c >= MAX_COLS {
@@ -12253,9 +12315,16 @@ fn build_table(
                 rs_raw
             }
             .clamp(1, rows_left_in_group);
-            for dr in 0..rs {
-                for dc in 0..cs {
-                    occupied.insert((r + dr, c + dc));
+            // Advancing c below already reserves this row. Only future
+            // rows need an entry, and columns beyond the cap are never read.
+            if rs > 1 {
+                let end = (c + cs).min(MAX_COLS);
+                if end > occupied_until.len() {
+                    occupied_until.resize(end, 0);
+                }
+                for until in &mut occupied_until[c..end] {
+                    // Malformed overlapping spans must retain the longer one.
+                    *until = (*until).max(r + rs);
                 }
             }
             placed.push((cid, r, c, rs, cs));
@@ -12268,7 +12337,7 @@ fn build_table(
     }
 
     // Build each cell and pin it to its grid area.
-    let mut children: Vec<taffy::NodeId> = Vec::new();
+    let mut children: Vec<taffy::NodeId> = Vec::with_capacity(placed.len());
     for (cid, r, c, rs, cs) in &placed {
         let Some(cell_node) = build(
             tree, *cid, taffy_tree, id_map, words, engine, ifc_items, styles,
@@ -13621,13 +13690,20 @@ fn build(
         }
     }
 
+    // Gauge dimensions come from the UA sheet. An authored auto axis
+    // has no intrinsic image ratio or fallback text to measure.
+    if matches!(_name.local.as_ref(), "meter" | "progress") {
+        let leaf = taffy_tree.new_leaf(taffy_style).ok()?;
+        id_map.insert(leaf, id);
+        return Some(leaf);
+    }
+
     // A loaded poster supplies `<video>`'s replaced-content dimensions before
     // decoded video metadata exists. Only use HTML's 300x150 fallback when no
     // poster intrinsic is available.
     if !(_name.local.as_ref() == "video" && style.replaced_intrinsic.is_some()) {
         if let Some((width, height)) = crate::inline::default_replaced_intrinsic_size(
             _name.local.as_ref(),
-            style.font_size.unwrap_or(16.0),
             has_controls,
             has_embed_source,
         ) {
@@ -15034,33 +15110,25 @@ fn max_definite_table_content_width(
 ) -> Option<f32> {
     let mut best: Option<f32> = None;
     for descendant in tree.descendants(id) {
-        let structural = styles
-            .get(&descendant)
-            .is_some_and(|style| style.is_table_cell_box)
-            || tree.borrow_node(descendant).is_some_and(|node| {
-                node.as_element().is_some_and(|element| {
-                    matches!(
-                        element.local.as_ref(),
-                        "caption"
-                            | "col"
-                            | "colgroup"
-                            | "thead"
-                            | "tbody"
-                            | "tfoot"
-                            | "tr"
-                            | "td"
-                            | "th"
-                    )
-                })
-            });
-        if structural {
+        let Some(style) = styles.get(&descendant) else {
+            continue;
+        };
+        let crate::Dimension::Px(width) = style.width else {
+            continue;
+        };
+        if width <= 0.0 || width.is_nan() || style.is_table_cell_box {
             continue;
         }
-        if let Some(crate::Dimension::Px(width)) = styles.get(&descendant).map(|style| style.width)
-        {
-            if width > 0.0 {
-                best = Some(best.map_or(width, |current| current.max(width)));
-            }
+        let structural = tree.borrow_node(descendant).is_some_and(|node| {
+            node.as_element().is_some_and(|element| {
+                matches!(
+                    element.local.as_ref(),
+                    "caption" | "col" | "colgroup" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th"
+                )
+            })
+        });
+        if !structural {
+            best = Some(best.map_or(width, |current| current.max(width)));
         }
     }
     best
@@ -16213,6 +16281,41 @@ mod tests {
         }
         tree.remove(source);
         root
+    }
+
+    #[test]
+    fn cascade_passes_find_native_controls_inside_shadow_trees() {
+        let tree = parse_html(
+            r#"<!doctype html><div id="host"></div><div id="source">
+                <input id="hidden" type="hidden" style="display:block">
+                <textarea id="field" rows="3" cols="8"></textarea>
+            </div>"#,
+        );
+        let id = |name| tree.get_element_by_id(name).unwrap();
+        let hidden = id("hidden");
+        let field = id("field");
+        attach_programmatic_shadow(&tree, id("host"), id("source"));
+        let laid = layout_dom(&tree, (400.0, 200.0));
+        assert_eq!(laid.styles[&hidden].display, crate::Display::None);
+        assert!(laid.rects[&field].height > 30.0);
+        assert!(laid.rects[&field].width > 40.0);
+    }
+
+    #[test]
+    fn cascade_inherits_through_branches_with_text_and_comment_leaves() {
+        let tree = parse_html(
+            r#"<!doctype html><div style="color:#123456; font-size:20px">
+                <!-- first --><p>text<span id="first">one</span> tail</p>
+                <p style="font-size:12px"><b id="middle">two</b></p>
+                <!-- last --><p><span id="last">three</span></p>
+            </div>"#,
+        );
+        let laid = layout_dom(&tree, (400.0, 300.0));
+        for (name, size) in [("first", 20.0), ("middle", 12.0), ("last", 20.0)] {
+            let style = &laid.styles[&tree.get_element_by_id(name).unwrap()];
+            assert_eq!(style.font_size, Some(size));
+            assert_eq!(style.color, Some([0x12, 0x34, 0x56, 255]));
+        }
     }
 
     #[cfg(feature = "paint")]
@@ -21626,6 +21729,79 @@ mod tests {
         let (_, stops) = pseudo.background_radial_gradient.as_ref().unwrap();
         assert_eq!(stops[0].0, [0xeb, 0xf3, 0xf9, 255]);
         assert_eq!(stops[1].0, [0xd6, 0xde, 0xe4, 255]);
+    }
+
+    #[test]
+    fn table_used_width_skips_redundant_grid_probes() {
+        use taffy::AvailableSpace::{MaxContent, MinContent};
+        let probe = |specified, available, floor| {
+            let mut calls = Vec::new();
+            let widths = table_used_outer_width(specified, available, floor, |space| {
+                calls.push(space);
+                if space == MinContent { 80.0 } else { 160.0 }
+            });
+            (widths, calls)
+        };
+        assert_eq!(probe(None, 200.0, 0.0), ((160.0, 200.0), vec![MaxContent]));
+        assert_eq!(probe(None, 160.0, 0.0), ((160.0, 160.0), vec![MaxContent]));
+        assert_eq!(probe(Some(60.0), 50.0, 0.0), ((80.0, 80.0), vec![MinContent]));
+        assert_eq!(probe(Some(200.0), 50.0, 0.0), ((200.0, 200.0), vec![MinContent]));
+        assert_eq!(probe(None, 100.0, 0.0), ((100.0, 100.0), vec![MaxContent, MinContent]));
+        assert_eq!(probe(None, 50.0, 0.0), ((80.0, 80.0), vec![MaxContent, MinContent]));
+        assert_eq!(probe(None, 200.0, 240.0), ((240.0, 240.0), vec![MaxContent, MinContent]));
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn auto_table_keeps_intrinsic_width_and_stretches_auto_height_cells() {
+        for available in [50, 180] {
+            let tree = parse_html(&format!(
+                r#"<!doctype html><style>
+                    html,body {{ margin:0 }}
+                    table {{ border-spacing:0 }}
+                    td {{ padding:0; border:0; vertical-align:middle }}
+                    #small {{ width:80px; height:10px }}
+                    #tall {{ width:40px; height:30px }}
+                </style>
+                <div style="width:{available}px"><table id="outer"><tr>
+                    <td id="short"><div id="small"></div></td>
+                    <td id="long"><div id="tall"></div></td>
+                </tr></table></div>"#
+            ));
+            let laid = layout_dom(&tree, (800.0, 300.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("outer").width, 120.0);
+            assert_eq!(rect("short").height, 30.0);
+            assert_eq!(rect("small").y, 10.0);
+            assert_eq!(rect("long").x, 80.0);
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn table_rowspans_expire_per_column_and_at_group_boundaries() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                html,body { margin:0 }
+                table { border-spacing:0; table-layout:fixed; width:400px }
+                td { padding:0; border:0; height:20px }
+            </style>
+            <table><tbody>
+                <tr><td id="anchor" colspan="2" rowspan="0"></td>
+                    <td id="pair" rowspan="2"></td><td></td></tr>
+                <tr><td id="second"></td></tr>
+                <tr><td id="third"></td><td></td></tr>
+            </tbody><tbody>
+                <tr><td id="next"></td><td colspan="3"></td></tr>
+            </tbody></table>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 300.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("anchor").width, 200.0);
+        assert_eq!(rect("pair").height, 40.0);
+        assert_eq!(rect("second").x, 300.0);
+        assert_eq!(rect("third").x, 200.0);
+        assert_eq!(rect("next").x, 0.0);
     }
 
     #[test]

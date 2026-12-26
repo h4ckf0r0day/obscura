@@ -228,6 +228,7 @@ pub async fn handle(
         "detachFromTarget" => {
             if let Some(session_id) = params.get("sessionId").and_then(Value::as_str) {
                 let page_id = ctx.detach_session(session_id);
+                ctx.dom_sessions.remove(&Some(session_id.to_string()));
                 ctx.dom_documents.remove(&Some(session_id.to_string()));
                 ctx.runtime_enabled_sessions.remove(session_id);
                 ctx.lifecycle_enabled_sessions.remove(session_id);

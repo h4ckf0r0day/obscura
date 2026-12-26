@@ -943,35 +943,36 @@ pub fn emit_navigation_events(
         }
     }
 
-    let contexts = ctx.commit_default_context(page_id, frame_id, page_url);
     let runtime_sessions = ctx.runtime_sessions_for_page(page_id);
-    let mut phase1 = vec![CdpEvent {
+    ctx.pending_events.push(CdpEvent {
         method: "Page.lifecycleEvent".into(),
         params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "init", "timestamp": ts}),
         session_id: es.clone(),
-    }];
+    });
     for runtime_session in &runtime_sessions {
-        phase1.push(CdpEvent::with_session(
+        ctx.pending_events.push(CdpEvent::with_session(
             "Runtime.executionContextsCleared",
             json!({}),
             runtime_session.clone(),
         ));
     }
-    phase1.push(CdpEvent {
+    ctx.pending_events.push(CdpEvent {
         method: "Page.frameNavigated".into(),
         params: json!({"frame": frame_value(frame_id, None, loader_id, page_url, &nav_mime), "type": "Navigation"}),
         session_id: es.clone(),
     });
+    // chromedp replaces its frame on frameNavigated and requests the root
+    // on documentUpdated. Publish the new frame before the DOM notification.
+    let contexts = ctx.commit_default_context(page_id, frame_id, page_url);
     for runtime_session in runtime_sessions {
         for context in &contexts {
-            phase1.push(super::runtime::execution_context_created_event(
+            ctx.pending_events.push(super::runtime::execution_context_created_event(
                 context,
                 Some(runtime_session.clone()),
             ));
         }
     }
-    phase1.push(CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "commit", "timestamp": ts}), session_id: es.clone() });
-    ctx.pending_events.extend(phase1);
+    ctx.pending_events.push(CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "commit", "timestamp": ts}), session_id: es.clone() });
 
     for (i, net_event) in network_events.iter().enumerate() {
         let rid = &nav_request_ids[i];
@@ -1062,6 +1063,11 @@ pub fn emit_navigation_events(
     } else {
         ctx.pending_load_sessions.remove(page_id);
     }
+    // A navigation waiter can resolve as soon as it sees the top-level
+    // load event. Publish child frames and their realms before that point.
+    if loaded {
+        crate::dispatch::drain_frame_events(ctx);
+    }
     ctx.pending_events.extend(phase3);
     ctx.lifecycle_timestamps.insert(page_id.to_string(), lifecycle_timestamps);
 
@@ -1103,6 +1109,7 @@ pub(crate) fn emit_deferred_load_events(ctx: &mut CdpContext, page_id: &str) {
     timestamps[2] = Some(ts);
     timestamps[3] = Some(ts);
     timestamps[4] = Some(ts);
+    crate::dispatch::drain_frame_events(ctx);
     ctx.pending_events.extend([
         CdpEvent { method: "Page.lifecycleEvent".into(),
             params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "load", "timestamp": ts}),
@@ -1742,7 +1749,19 @@ pub async fn handle(
             let mut page_y = 0.0;
             let mut content_width = width;
             let mut content_height = height;
-            if let Some(values) = ctx
+            // Reading window.scrollX/Y through JS would flush the whole tree
+            // before the viewport capture. The native shortcut only succeeds
+            // for zero scroll and exact dimensions. Match CSSOM integer sizes.
+            #[cfg(feature = "render")]
+            let size = ctx.get_session_page(session_id)
+                .and_then(|page| page.js.as_ref())
+                .and_then(|js| js.cold_table_document_size());
+            #[cfg(not(feature = "render"))]
+            let size: Option<(f32, f32)> = None;
+            if let Some((w, h)) = size {
+                content_width = f64::from(w.round());
+                content_height = f64::from(h.round());
+            } else if let Some(values) = ctx
                 .get_session_page_mut(session_id)
                 .map(|page| {
                     page.evaluate(
@@ -2016,14 +2035,6 @@ pub async fn handle(
                 } else {
                     None
                 };
-                let scroll = if clip_region.is_none() && full_page_size.is_none() {
-                    let trusted_scroll =
-                        page.screenshot_scroll_offset_with_animation_sample(animation_sample);
-                    (f64::from(trusted_scroll.0), f64::from(trusted_scroll.1))
-                } else {
-                    (0.0, 0.0)
-                };
-
                 let region = if let Some(region) = clip_region {
                     Some(region)
                 } else if let Some(content_size) = full_page_size {
@@ -2035,9 +2046,13 @@ pub async fn handle(
                         page.device_scale_factor,
                     ))
                 } else if surface_scale != 1.0 {
+                    // Only an explicit scaled region needs a document-space origin.
+                    // Native viewport paint resolves the live scroll itself. Asking
+                    // for clamped offsets here would force a full layout first.
+                    let scroll = page.screenshot_scroll_offset_with_animation_sample(animation_sample);
                     Some(obscura_browser::CaptureRegion::new(
-                        scroll.0 as f32,
-                        scroll.1 as f32,
+                        scroll.0,
+                        scroll.1,
                         viewport.0,
                         viewport.1,
                         surface_scale,
@@ -2086,8 +2101,8 @@ pub async fn handle(
                     None => {
                         obscura_browser::validate_capture_region(
                             obscura_browser::CaptureRegion::new(
-                                scroll.0 as f32,
-                                scroll.1 as f32,
+                                0.0,
+                                0.0,
                                 viewport.0,
                                 viewport.1,
                                 1.0,

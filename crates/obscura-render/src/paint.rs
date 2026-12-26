@@ -1280,6 +1280,16 @@ pub struct CaptureRegion {
 }
 
 impl CaptureRegion {
+    /// A document-origin clip can use the viewport raster only if the protocol
+    /// requested the same output pixels, including its rounding and limits.
+    pub fn matches_unscaled_viewport(self, viewport: (f32, f32)) -> bool {
+        self.x == 0.0 && self.y == 0.0 && self.scale == 1.0
+            && (self.width, self.height) == viewport
+            && self.width.fract() == 0.0 && self.height.fract() == 0.0
+            && checked_capture_dimensions(self, true)
+                .is_ok_and(|(w, h, out_w, out_h)| w == out_w && h == out_h)
+    }
+
     pub fn new(x: f32, y: f32, width: f32, height: f32, scale: f32) -> Self {
         Self {
             x,
@@ -4706,10 +4716,18 @@ fn paint_laid_dom_scrolled(
     // tree order). The unit is recursively painted at its sorted position,
     // preventing its backgrounds, replaced content, and shaped text from
     // leaking into different global paint phases.
-    let mut neg_layers: Vec<(i32, Vec<obscura_dom::tree::NodeId>)> = Vec::new();
-    let mut pos_layers: Vec<(i32, Vec<obscura_dom::tree::NodeId>)> = Vec::new();
-    let mut float_layers: Vec<obscura_dom::tree::NodeId> = Vec::new();
-    let mut normal: Vec<obscura_dom::tree::NodeId> = Vec::new();
+    // Classify once. Each atomic layer has exactly one root in this pass.
+    // Its descendants are painted only when we recurse into that root.
+    #[derive(Clone, Copy)]
+    enum Band {
+        Stacking,
+        Normal,
+        Float,
+    }
+    let mut neg_layers = Vec::new();
+    let mut pos_layers = Vec::new();
+    let mut float_layers = Vec::new();
+    let mut normal = Vec::new();
     let mut consumed: std::collections::HashSet<obscura_dom::tree::NodeId> =
         std::collections::HashSet::new();
     let mut paint_nodes = paint_root.into_iter().collect::<Vec<_>>();
@@ -4733,48 +4751,26 @@ fn paint_laid_dom_scrolled(
             .then(|| stacking_z_index(tree, laid, nid))
             .flatten();
         let is_float_root = paint_root != Some(nid) && is_effective_float(tree, laid, nid);
-        if is_opacity_root || is_transform_root {
-            let mut sub = vec![nid];
-            sub.extend(crate::dom::rendered_descendants(tree, nid));
-            for &member in &sub {
-                consumed.insert(member);
-            }
-            // An opacity effect is one atomic paint-order unit. Its internal
-            // z-order is resolved while painting its isolated surface.
-            match z {
-                Some(z) if z < 0 => neg_layers.push((z, vec![nid])),
-                Some(z) => pos_layers.push((z, vec![nid])),
-                None if is_float_root => float_layers.push(nid),
-                None => normal.push(nid),
-            }
-        } else if let Some(z) = z {
-            let mut sub = vec![nid];
-            sub.extend(crate::dom::rendered_descendants(tree, nid));
-            for &m in &sub {
-                consumed.insert(m);
-            }
-            if z < 0 {
-                neg_layers.push((z, vec![nid]));
-            } else {
-                pos_layers.push((z, vec![nid]));
-            }
-        } else if is_float_root {
-            consumed.insert(nid);
+        if is_opacity_root || is_transform_root || z.is_some() || is_float_root {
             consumed.extend(crate::dom::rendered_descendants(tree, nid));
-            float_layers.push(nid);
-        } else {
-            normal.push(nid);
+        }
+        match z {
+            Some(z) if z < 0 => neg_layers.push((z, nid)),
+            Some(z) => pos_layers.push((z, nid)),
+            None if is_float_root => float_layers.push(nid),
+            None => normal.push(nid),
         }
     }
+    drop(consumed);
     neg_layers.sort_by_key(|(z, _)| *z);
     pos_layers.sort_by_key(|(z, _)| *z);
-    let paint_order: Vec<obscura_dom::tree::NodeId> = neg_layers
-        .into_iter()
-        .flat_map(|(_, sub)| sub)
-        .chain(normal)
-        .chain(float_layers)
-        .chain(pos_layers.into_iter().flat_map(|(_, sub)| sub))
-        .collect();
+    let paint_count = neg_layers.len() + normal.len() + float_layers.len() + pos_layers.len();
+    let paint_order = neg_layers
+        .iter()
+        .map(|&(_, id)| (id, Band::Stacking))
+        .chain(normal.iter().map(|&id| (id, Band::Normal)))
+        .chain(float_layers.iter().map(|&id| (id, Band::Float)))
+        .chain(pos_layers.iter().map(|&(_, id)| (id, Band::Stacking)));
 
     // Generated boxes are anonymous layout children. ::before paints directly
     // after its host's own box; ::after paints after the host's last DOM
@@ -4786,19 +4782,18 @@ fn paint_laid_dom_scrolled(
         obscura_dom::tree::NodeId,
         Vec<crate::dom::GeneratedBox>,
     > = std::collections::HashMap::new();
-    let mut generated_after_at: Vec<Vec<crate::dom::GeneratedBox>> =
-        vec![Vec::new(); paint_order.len()];
+    let mut generated_after_at: Vec<Vec<crate::dom::GeneratedBox>> = Vec::new();
     if !laid.generated_boxes.is_empty() {
+        generated_after_at.resize_with(paint_count, Vec::new);
         let paint_indices: std::collections::HashMap<obscura_dom::tree::NodeId, usize> =
             paint_order
-                .iter()
+                .clone()
                 .enumerate()
-                .map(|(index, &nid)| (nid, index))
+                .map(|(index, (nid, _))| (nid, index))
                 .collect();
         let mut last_index: std::collections::HashMap<obscura_dom::tree::NodeId, usize> =
             paint_indices.clone();
-        let dom_preorder = paint_nodes.clone();
-        for nid in dom_preorder.into_iter().rev() {
+        for &nid in paint_nodes.iter().rev() {
             let Some(index) = last_index.get(&nid).copied() else {
                 continue;
             };
@@ -4830,11 +4825,11 @@ fn paint_laid_dom_scrolled(
         }
     }
 
-    for (paint_index, nid) in paint_order.into_iter().enumerate() {
+    for (paint_index, (nid, band)) in paint_order.enumerate() {
         if svg_subtree_skip.contains(&nid) {
             continue;
         }
-        if suppress_stacking_for != Some(nid) && stacking_z_index(tree, laid, nid).is_some() {
+        if matches!(band, Band::Stacking) {
             opacity_subtree_skip.insert(nid);
             opacity_subtree_skip.extend(crate::dom::rendered_descendants(tree, nid));
             // A stacking context is one structural paint item in its parent.
@@ -4873,7 +4868,7 @@ fn paint_laid_dom_scrolled(
             )?;
             continue;
         }
-        if paint_root != Some(nid) && is_effective_float(tree, laid, nid) {
+        if matches!(band, Band::Float) {
             opacity_subtree_skip.insert(nid);
             opacity_subtree_skip.extend(crate::dom::rendered_descendants(tree, nid));
             // CSS paints each float as an atomic unit in the float band. The
@@ -4945,7 +4940,7 @@ fn paint_laid_dom_scrolled(
             } else {
                 paint_text_node(tree, nid, laid, &scroll_state, &mut pixmap, raster_scale);
             }
-            for generated in &generated_after_at[paint_index] {
+            for generated in generated_after_at.get(paint_index).into_iter().flatten() {
                 paint_in_flow_generated_box(
                     &mut pixmap,
                     generated,
@@ -6074,7 +6069,7 @@ fn paint_laid_dom_scrolled(
                 }
             }
         }
-        for generated in &generated_after_at[paint_index] {
+        for generated in generated_after_at.get(paint_index).into_iter().flatten() {
             paint_in_flow_generated_box(
                 &mut pixmap,
                 generated,
@@ -6098,7 +6093,7 @@ fn paint_laid_dom_scrolled(
             continue;
         }
         let whole = laid.ifc_items.get(&nid).copied();
-        let run_items = laid.run_ifc_items.get(&nid).cloned();
+        let run_items = laid.run_ifc_items.get(&nid);
         if whole.is_none() && run_items.is_none() {
             continue;
         }
@@ -6141,7 +6136,7 @@ fn paint_laid_dom_scrolled(
         // Anonymous inline-run leaves of a mixed block (see
         // `build_mixed_block`), pinned to their own boxes at finalize.
         if let Some(items) = run_items {
-            for idx in items {
+            for &idx in items {
                 laid.text_engine.paint_item_with_clip_mask_scaled_for_print(
                     idx,
                     &mut pixmap,
@@ -7599,14 +7594,29 @@ pub fn pixmap_into_rgba(pixmap: tiny_skia::Pixmap) -> (u32, u32, Vec<u8>) {
     (width, height, pixels)
 }
 
+/// Consume the capture surface so encoding never needs a second full-size
+/// pixmap. Use the same fast, lossless encoder and adaptive filtering as
+/// regular CDP screenshots so repeated rows and solid fills compress well.
+pub fn pixmap_into_png(pixmap: tiny_skia::Pixmap) -> Result<Vec<u8>, CaptureError> {
+    use image::codecs::png::PngEncoder;
+    use image::ImageEncoder as _;
+
+    let (width, height, pixels) = pixmap_into_rgba(pixmap);
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(&pixels, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|_| CaptureError::EncodeFailed)?;
+    Ok(png)
+}
+
 /// Render `tree` at `viewport` to PNG bytes (RGBA 8-bit). Returns None if the
-/// viewport is zero-sized. Convenience over `paint_dom` + `encode_png`.
+/// viewport is zero-sized. Convenience over `paint_dom` + `pixmap_into_png`.
 pub fn screenshot_png(
     tree: &DomTree,
     viewport: (f32, f32),
     base_url: Option<&str>,
 ) -> Option<Vec<u8>> {
-    paint_dom(tree, viewport, base_url)?.encode_png().ok()
+    paint_dom(tree, viewport, base_url).and_then(|pixmap| pixmap_into_png(pixmap).ok())
 }
 
 /// PNG convenience wrapper for a scrolled root viewport.
@@ -7616,7 +7626,8 @@ pub fn screenshot_png_scrolled(
     base_url: Option<&str>,
     scroll: (f32, f32),
 ) -> Option<Vec<u8>> {
-    paint_dom_scrolled(tree, viewport, base_url, scroll).and_then(|pixmap| pixmap.encode_png().ok())
+    paint_dom_scrolled(tree, viewport, base_url, scroll)
+        .and_then(|pixmap| pixmap_into_png(pixmap).ok())
 }
 
 pub fn screenshot_png_scrolled_at_animation_time(
@@ -7627,7 +7638,7 @@ pub fn screenshot_png_scrolled_at_animation_time(
     animation_sample_time: crate::AnimationSampleTime,
 ) -> Option<Vec<u8>> {
     paint_dom_scrolled_at_animation_time(tree, viewport, base_url, scroll, animation_sample_time)
-    .and_then(|pixmap| pixmap.encode_png().ok())
+    .and_then(|pixmap| pixmap_into_png(pixmap).ok())
 }
 
 pub fn screenshot_png_scrolled_at_animation_time_with_surface_color(
@@ -7646,7 +7657,7 @@ pub fn screenshot_png_scrolled_at_animation_time_with_surface_color(
         animation_sample_time,
         surface_color,
     )
-    .and_then(|pixmap| pixmap.encode_png().ok())
+    .and_then(|pixmap| pixmap_into_png(pixmap).ok())
 }
 
 /// PNG wrapper for [`paint_dom_scrolled_at_animation_time_with_surface_color_and_resources`].
@@ -7668,7 +7679,7 @@ pub fn screenshot_png_scrolled_at_animation_time_with_surface_color_and_resource
         surface_color,
         resources,
     )
-    .and_then(|pixmap| pixmap.encode_png().ok())
+    .and_then(|pixmap| pixmap_into_png(pixmap).ok())
 }
 
 /// PNG convenience wrapper for a retained resource-aware layout.
@@ -7678,9 +7689,8 @@ pub fn screenshot_prepared(
     resources: &mut RenderResourceCache,
     scroll: (f32, f32),
 ) -> Option<Vec<u8>> {
-    paint_prepared(tree, prepared, resources, scroll)?
-        .encode_png()
-        .ok()
+    paint_prepared(tree, prepared, resources, scroll)
+        .and_then(|pixmap| pixmap_into_png(pixmap).ok())
 }
 
 pub fn screenshot_prepared_with_scroll(
@@ -7689,9 +7699,8 @@ pub fn screenshot_prepared_with_scroll(
     resources: &mut RenderResourceCache,
     scroll: &ResolvedScrollState,
 ) -> Option<Vec<u8>> {
-    paint_prepared_with_scroll(tree, prepared, resources, scroll)?
-        .encode_png()
-        .ok()
+    paint_prepared_with_scroll(tree, prepared, resources, scroll)
+        .and_then(|pixmap| pixmap_into_png(pixmap).ok())
 }
 
 pub fn screenshot_prepared_with_scroll_and_surface_color(
@@ -7701,9 +7710,8 @@ pub fn screenshot_prepared_with_scroll_and_surface_color(
     scroll: &ResolvedScrollState,
     surface_color: [u8; 4],
 ) -> Option<Vec<u8>> {
-    paint_prepared_with_scroll_and_surface_color(tree, prepared, resources, scroll, surface_color)?
-    .encode_png()
-    .ok()
+    paint_prepared_with_scroll_and_surface_color(tree, prepared, resources, scroll, surface_color)
+    .and_then(|pixmap| pixmap_into_png(pixmap).ok())
 }
 
 pub fn screenshot_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
@@ -7721,9 +7729,8 @@ pub fn screenshot_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
         scroll,
         surface_color,
         canvas_surfaces,
-    )?
-    .encode_png()
-    .ok()
+    )
+    .and_then(|pixmap| pixmap_into_png(pixmap).ok())
 }
 
 /// PNG convenience wrapper for [`paint_prepared_region_with_scroll`].
@@ -7734,9 +7741,8 @@ pub fn screenshot_prepared_region_with_scroll(
     scroll: &ResolvedScrollState,
     region: CaptureRegion,
 ) -> Result<Vec<u8>, CaptureError> {
-    paint_prepared_region_with_scroll(tree, prepared, resources, scroll, region)?
-        .encode_png()
-        .map_err(|_| CaptureError::EncodeFailed)
+    paint_prepared_region_with_scroll(tree, prepared, resources, scroll, region)
+        .and_then(pixmap_into_png)
 }
 
 pub fn screenshot_prepared_region_with_scroll_and_surface_color(
@@ -7754,9 +7760,8 @@ pub fn screenshot_prepared_region_with_scroll_and_surface_color(
         scroll,
         region,
         surface_color,
-    )?
-    .encode_png()
-    .map_err(|_| CaptureError::EncodeFailed)
+    )
+    .and_then(pixmap_into_png)
 }
 
 pub fn screenshot_prepared_region_with_scroll_and_surface_color_and_canvas_surfaces(
@@ -7776,9 +7781,8 @@ pub fn screenshot_prepared_region_with_scroll_and_surface_color_and_canvas_surfa
         region,
         surface_color,
         canvas_surfaces,
-    )?
-    .encode_png()
-    .map_err(|_| CaptureError::EncodeFailed)
+    )
+    .and_then(pixmap_into_png)
 }
 
 /// Capture a retained region using the PDF print-background policy. Ordinary
@@ -7822,9 +7826,8 @@ pub fn screenshot_prepared_region_with_scroll_and_backgrounds_and_canvas_surface
             region,
             [255, 255, 255, 255],
             canvas_surfaces,
-        )?
-        .encode_png()
-        .map_err(|_| CaptureError::EncodeFailed);
+        )
+        .and_then(pixmap_into_png);
     }
 
     let snapshots = prepared
@@ -7841,7 +7844,7 @@ pub fn screenshot_prepared_region_with_scroll_and_backgrounds_and_canvas_surface
         region,
         canvas_surfaces,
     )
-    .and_then(|pixmap| pixmap.encode_png().map_err(|_| CaptureError::EncodeFailed));
+    .and_then(pixmap_into_png);
     for (node, snapshot) in snapshots {
         if let Some(style) = prepared.layout.styles.get_mut(&node) {
             snapshot.restore(style);

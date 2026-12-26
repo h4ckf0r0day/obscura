@@ -1103,6 +1103,20 @@ impl DomTree {
         result
     }
 
+    /// Connecting a freshly inserted chain of only children needs no stack
+    /// or visited set. Fall back at the first branch or hosted shadow root.
+    fn connect_inserted_subtree(inner: &mut DomTreeInner, mut root: NodeId) {
+        while !inner.shadow_roots_by_host.contains_key(&root) {
+            let Some(Some(node)) = inner.nodes.get_mut(root.index()) else { return };
+            // A repeated node (corrupt cycle) also stops the fast walk.
+            if node.connected || node.first_child != node.last_child { break; }
+            node.connected = true;
+            let Some(child) = node.first_child else { return };
+            root = child;
+        }
+        Self::set_subtree_connected(inner, root, true);
+    }
+
     pub fn append_child(&self, parent_id: NodeId, child_id: NodeId) {
         self.parser_depth_cache.set(None);
         // Per DOM spec, appending a node to itself is a HierarchyRequestError;
@@ -1116,51 +1130,32 @@ impl DomTree {
         // A ShadowRoot is never itself an ordinary child, and moving a host
         // below its own root would create a cycle even though the root's parent
         // pointer is null. Follow both ordinary parents and root-to-host edges.
-        let (parent_connected, child_connected) = {
+        let (parent_connected, child_connected, unparented) = {
             let inner = self.inner.borrow();
-            let parent_exists = inner
-                .nodes
-                .get(parent_id.index())
-                .is_some_and(Option::is_some);
-            let child_exists = inner
-                .nodes
-                .get(child_id.index())
-                .is_some_and(Option::is_some);
-            // A leaf which is not a shadow host cannot be an inclusive
-            // ancestor of the destination parent. Detached framework tree
-            // construction appends thousands of freshly-created leaves; doing
-            // a complete parent walk for each one makes a deep chain O(n²).
-            // Non-leaves and shadow hosts retain the full host-including cycle
-            // check, where reparenting really can create a cycle.
-            let child_can_be_ancestor = inner
-                .nodes
-                .get(child_id.index())
-                .and_then(|entry| entry.as_ref())
-                .is_some_and(|child| child.first_child.is_some())
-                || inner.shadow_roots_by_host.contains_key(&child_id);
-            if !parent_exists
-                || !child_exists
-                || inner.shadow_roots.contains_key(&child_id)
-                || (child_can_be_ancestor
+            let Some(Some(parent)) = inner.nodes.get(parent_id.index()) else { return };
+            let Some(Some(child)) = inner.nodes.get(child_id.index()) else { return };
+            // Shadow-including connectivity is uniform along every ancestor
+            // chain. A disconnected child cannot contain a connected parent.
+            if inner.shadow_roots.contains_key(&child_id)
+                || ((!parent.connected || child.connected)
                     && Self::would_create_host_including_cycle(&inner, parent_id, child_id))
             {
                 return;
             }
-            let parent_connected = inner
-                .nodes
-                .get(parent_id.index())
-                .and_then(|entry| entry.as_ref())
-                .is_some_and(|parent| parent.connected);
-            let child_connected = inner
-                .nodes
-                .get(child_id.index())
-                .and_then(|entry| entry.as_ref())
-                .is_some_and(|child| child.connected);
-            (parent_connected, child_connected)
+            (parent.connected, child.connected,
+                !child.connected && child.parent.is_none()
+                    && child.prev_sibling.is_none() && child.next_sibling.is_none())
         };
-        self.detach_for_reparent(child_id, child_connected && !parent_connected);
+        if unparented {
+            // Preserve form and stylesheet invalidation even for a subtree
+            // that has no old sibling or parent links to remove.
+            self.invalidate_form_caches();
+        } else {
+            self.detach_for_reparent(child_id, child_connected && !parent_connected);
+        }
 
         let mut inner = self.borrow_inner_mut();
+        if unparented { Self::invalidate_cssom_source(&mut inner, child_id); }
         Self::invalidate_cssom_source(&mut inner, parent_id);
 
         let old_last = inner.nodes.get(parent_id.index())
@@ -1186,7 +1181,7 @@ impl DomTree {
             parent.last_child = Some(child_id);
         }
         if parent_connected && !child_connected {
-            Self::set_subtree_connected(&mut inner, child_id, true);
+            Self::connect_inserted_subtree(&mut inner, child_id);
         }
     }
 
@@ -1271,7 +1266,7 @@ impl DomTree {
             parent.first_child = Some(new_sibling_id);
         }
         if parent_connected && !child_connected {
-            Self::set_subtree_connected(&mut inner, new_sibling_id, true);
+            Self::connect_inserted_subtree(&mut inner, new_sibling_id);
         }
     }
 
@@ -1844,11 +1839,13 @@ impl DomTree {
         Some(self.children(root))
     }
 
-    /// Internal preorder traversal for synchronous reads such as selectors.
+    /// Preorder traversal for synchronous reads such as selectors.
     /// Unlike `descendants`, this does not allocate a snapshot of the subtree
     /// before the first result. Only deferred siblings on the current ancestor
     /// path are retained, and no RefCell borrow survives an iterator step.
-    pub(crate) fn descendants_iter(&self, node_id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    /// Callers that can mutate the tree or run callbacks during traversal
+    /// should use `descendants` to snapshot the original order instead.
+    pub fn descendants_iter(&self, node_id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         let mut next = self.with_node(node_id, |node| node.first_child).flatten();
         let mut siblings = Vec::new();
         let mut remaining = self.node_slot_count();

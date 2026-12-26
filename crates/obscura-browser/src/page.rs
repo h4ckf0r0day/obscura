@@ -3983,7 +3983,13 @@ impl Page {
             return false;
         }
         self.pending_load_deadline = None;
+        // The parser watchdog has already been disarmed. A deferred load
+        // listener is a new synchronous page task and needs its own guard.
+        let watchdog = self.js.as_mut().map(|js| js.arm_watchdog(std::time::Duration::from_secs(5)));
         self.finish_load_event(deadline).await;
+        if let (Some(js), Some(token)) = (self.js.as_mut(), watchdog) {
+            js.disarm_watchdog(token);
+        }
         self.lifecycle = LifecycleState::Loaded;
         true
     }
@@ -4123,22 +4129,25 @@ impl Page {
             if remaining == 0 {
                 break;
             }
-            if let Some(js) = &mut self.js {
-                if std::env::var_os("OBSCURA_STRICT_SETTLE").is_some() {
-                    Self::settle_runtime_for_duration(js, remaining).await;
-                } else {
-                    // A deno_core event loop remains "busy" for any future timer,
-                    // including analytics intervals and animation loops which do
-                    // not make the page more ready. Require a short window without
-                    // observable document/network/script activity instead. The
-                    // absolute caller budget and V8 watchdog still bound both
-                    // asynchronous work and synchronous microtask storms.
-                    let _ = js.run_event_loop_until_quiescent(remaining, 150).await;
-                }
+            if std::env::var_os("OBSCURA_STRICT_SETTLE").is_some() {
+                self.settle_runtime_for_duration(remaining).await;
+            } else if let Some(js) = &mut self.js {
+                // A deno_core event loop remains "busy" for any future timer,
+                // including analytics intervals and animation loops which do
+                // not make the page more ready. Require a short window without
+                // observable document/network/script activity instead. The
+                // absolute caller budget and V8 watchdog still bound both
+                // asynchronous work and synchronous microtask storms.
+                let _ = js.run_event_loop_until_quiescent(remaining, 150).await;
             }
             #[cfg(feature = "render")]
             {
                 self.queue_pending_render_resources();
+                // A script or image can finish while pumping the runtime.
+                // A load handler can in turn schedule hydration or navigation.
+                if self.finish_deferred_load_if_ready().await {
+                    continue;
+                }
             }
             let frame_work = self.advance_frames().await;
             if self.has_pending_navigation() {
@@ -4157,28 +4166,34 @@ impl Page {
                     }
                 }
             }
-            if !frame_work {
-                break;
+            if frame_work {
+                continue;
             }
-        }
-        #[cfg(feature = "render")]
-        {
-            // Timers, fetch completions, and framework commits commonly append
-            // images or @font-face rules during settling. Seed those resources
-            // here so a following capture remains a fast observation of the
-            // retained page rather than initiating its own network phase.
-            let warmup_ms = std::env::var("OBSCURA_RENDER_RESOURCE_SETTLE_WARMUP_MS")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(1_000);
-            let remaining_ms = remaining_settle_resource_warmup_ms(
-                max_ms,
-                settle_started.elapsed(),
-                warmup_ms,
-            );
-            if remaining_ms != 0 {
-                let _ = self.prepare_screenshot_resources(remaining_ms).await;
+            #[cfg(feature = "render")]
+            {
+                // Timers, fetch completions, and framework commits commonly append
+                // images or @font-face rules during settling. Seed those resources
+                // here so a following capture remains a fast observation of the
+                // retained page rather than initiating its own network phase.
+                let warmup_ms = std::env::var("OBSCURA_RENDER_RESOURCE_SETTLE_WARMUP_MS")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(1_000);
+                let remaining_ms = remaining_settle_resource_warmup_ms(
+                    max_ms,
+                    settle_started.elapsed(),
+                    warmup_ms,
+                );
+                if remaining_ms != 0 {
+                    let _ = self.prepare_screenshot_resources(remaining_ms).await;
+                    // The last blocker may have completed during resource warmup
+                    // after the JS runtime had already reported idle.
+                    if self.finish_deferred_load_if_ready().await {
+                        continue;
+                    }
+                }
             }
+            break;
         }
     }
 
@@ -4191,13 +4206,8 @@ impl Page {
         if duration_ms == 0 {
             return;
         }
-        if let Some(js) = &mut self.js {
-            Self::settle_runtime_for_duration(js, duration_ms).await;
-        }
-        // A fixed wait must retain its full wall clock, so frames get their
-        // realms once at the end instead of being interleaved as in `settle`.
-        // Their document scripts still run; only their own deferred work is
-        // left for a later settle.
+        self.settle_runtime_for_duration(duration_ms).await;
+        // Include any frames attached by timers after the load event.
         self.advance_frames().await;
         if self.has_pending_navigation() {
             if let Err(error) = self.process_pending_navigation().await {
@@ -4289,10 +4299,30 @@ impl Page {
         Ok(reached_idle && !frame_work)
     }
 
-    async fn settle_runtime_for_duration(js: &mut ObscuraJsRuntime, duration_ms: u64) {
+    async fn settle_runtime_for_duration(&mut self, duration_ms: u64) {
+        if self.js.is_none() {
+            return;
+        }
         let started = tokio::time::Instant::now();
-        let _ = js.run_event_loop_for_duration(duration_ms).await;
         let requested = tokio::time::Duration::from_millis(duration_ms);
+        // DOMContentLoaded can return before the window load event. While it
+        // is deferred, wake on resource completions as well as JS tasks so
+        // load handlers and their timers run *inside* the requested delay.
+        #[cfg(feature = "render")]
+        while self.pending_load_deadline.is_some() && !self.has_pending_navigation() {
+            let remaining = requested.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, self.run_autonomous_event_loop_turn()).await {
+                Ok(Ok(false)) => {}
+                _ => break,
+            }
+        }
+        let remaining_ms = duration_ms.saturating_sub(duration_millis_u64(started.elapsed()));
+        if let Some(js) = &mut self.js {
+            let _ = js.run_event_loop_for_duration(remaining_ms).await;
+        }
         let elapsed = started.elapsed();
         if elapsed < requested {
             tokio::time::sleep(requested - elapsed).await;
@@ -12066,6 +12096,75 @@ mod tests {
             "load returned before the image: {:?}", started.elapsed());
         assert_eq!(load_page.evaluate_script("document.readyState + ':' + window.__loaded").unwrap(),
             serde_json::json!("complete:true"));
+    }
+
+    #[cfg(feature = "render")]
+    async fn assert_settle_delivers_deferred_load(fixed: bool) {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Keep the image blocked until *after* a first, short settle.
+        // Neither DOMContentLoaded nor an expired settle budget releases it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let html = r#"<img src="/slow.svg"><p id="result">waiting</p>
+                <script>
+                window.loads = 0;
+                addEventListener('load', () => {
+                    ++window.loads;
+                    setTimeout(() => document.getElementById('result').textContent = 'ready', 10);
+                });
+                </script>"#;
+            let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
+            let mut gate = Some(gate);
+            for (kind, body) in [("text/html", html), ("image/svg+xml", svg)] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 2048];
+                socket.read(&mut request).await.unwrap();
+                if kind == "image/svg+xml" {
+                    gate.take().unwrap().await.unwrap();
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let mut page = chain_page("deferred-load", 3);
+        page.navigate_with_wait(&url, crate::lifecycle::WaitUntil::DomContentLoaded)
+            .await.unwrap();
+        let state = "[document.readyState, window.loads, document.getElementById('result').textContent]";
+        page.settle(10).await;
+        assert_eq!(page.lifecycle, LifecycleState::DomContentLoaded);
+        assert_eq!(page.evaluate_script(state).unwrap(), serde_json::json!(["interactive", 0, "waiting"]));
+        release.send(()).unwrap();
+        if fixed {
+            let start = std::time::Instant::now();
+            page.settle_for_duration(500).await;
+            assert!(start.elapsed() >= Duration::from_millis(500));
+        } else {
+            page.settle(1_000).await;
+        }
+        tokio::time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
+        assert_eq!(page.lifecycle, LifecycleState::Loaded);
+        assert_eq!(page.evaluate_script(state).unwrap(), serde_json::json!(["complete", 1, "ready"]));
+        page.settle(20).await;
+        assert_eq!(page.evaluate_script("window.loads").unwrap().as_f64(), Some(1.0));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn adaptive_settle_delivers_deferred_load_and_its_timers() {
+        assert_settle_delivers_deferred_load(false).await;
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn fixed_settle_delivers_deferred_load_and_its_timers() {
+        assert_settle_delivers_deferred_load(true).await;
     }
 
     /// A page with a transport and one `<img>`, wired the way `init_js` does

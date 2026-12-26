@@ -8,6 +8,45 @@ use serde_json::{json, Value};
 use crate::dispatch::CdpContext;
 use crate::types::CdpEvent;
 
+// DOM.enable persists across navigations. A published node tree only lives
+// until the next document replacement, and may not have been requested yet.
+pub(crate) struct DomSession {
+    pub page_id: String,
+    pub searches: HashMap<String, Vec<NodeId>>,
+}
+
+fn enable(ctx: &mut CdpContext, session_id: &Option<String>) -> Result<(), String> {
+    let page_id = session_id.as_ref().and_then(|sid| ctx.sessions.get(sid)).ok_or("No page")?;
+    ctx.dom_sessions.entry(session_id.clone()).or_insert_with(|| DomSession {
+        page_id: page_id.clone(),
+        searches: HashMap::new(),
+    });
+    Ok(())
+}
+
+fn search(dom: &DomTree, query: &str) -> Vec<NodeId> {
+    // CSS is the common chromedp path. Fall back to plain text in the light DOM.
+    if let Ok(ids) = dom.query_selector_all(query) {
+        if !ids.is_empty() { return ids; }
+    }
+    let needle = query.to_lowercase();
+    let contains = |text: &str| {
+        if text.is_ascii() && !text.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            text.contains(&needle)
+        } else {
+            text.to_lowercase().contains(&needle)
+        }
+    };
+    dom.descendants(dom.document()).into_iter().filter(|&id| {
+        dom.borrow_node(id).is_some_and(|node| match &node.data {
+            NodeData::Text { contents } | NodeData::Comment { contents } => contains(contents),
+            NodeData::Element { name, attrs, .. } => contains(name.local.as_ref())
+                || attrs.iter().any(|a| contains(a.name.local.as_ref()) || contains(&a.value)),
+            _ => false,
+        })
+    }).collect()
+}
+
 pub(crate) struct DomDocument {
     pub page_id: String,
     children_sent: HashMap<NodeId, bool>,
@@ -65,6 +104,14 @@ fn annotate_frame_owners(page: &Page, parent_frame_id: u32, root: &mut Value) {
                 }
             }
         }
+        // Never hand a client a child-local index as a main-document id.
+        // Nested iframe owners above already have their own negative ids.
+        if parent_frame_id != 0 {
+            if let Some(raw) = node["backendNodeId"].as_u64().and_then(|id| u32::try_from(id).ok()) {
+                node["backendNodeId"] = json!(js.cdp_frame_node_id(parent_frame_id, NodeId::new(raw)));
+                node["nodeId"] = json!(0);
+            }
+        }
         if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
             pending.extend(children.iter_mut());
         }
@@ -76,9 +123,8 @@ fn push_children(page: &Page, dom: &DomTree, state: &mut DomDocument, node: Node
     let mut pending = vec![(node, depth.min(MAX_SERIALIZE_DEPTH))];
     while let Some((parent, depth)) = pending.pop() {
         let Some(sent) = state.children_sent.get(&parent).copied() else { continue };
-        let children = dom.children(parent);
         if !sent {
-            let mut nodes: Vec<_> = children.iter()
+            let mut nodes: Vec<_> = dom.children(parent).iter()
                 .map(|child| serialize_node(dom, *child, depth - 1, 0)).collect();
             for node in &mut nodes { annotate_frame_owners(page, 0, node); }
             for node in &nodes { state.remember(node); }
@@ -89,7 +135,7 @@ fn push_children(page: &Page, dom: &DomTree, state: &mut DomDocument, node: Node
                 session_id: session_id.clone(),
             });
         } else if depth > 1 {
-            pending.extend(children.into_iter().rev().map(|child| (child, depth - 1)));
+            pending.extend(dom.children(parent).into_iter().rev().map(|child| (child, depth - 1)));
         }
     }
 }
@@ -122,14 +168,14 @@ fn push_node(ctx: &mut CdpContext, session_id: &Option<String>, node: NodeId,
     result
 }
 
-fn nested_owner_id(params: &Value) -> Option<i32> {
+fn frame_backend_id(params: &Value) -> Option<i32> {
     if params["nodeId"].as_u64().is_some() { return None; }
     i32::try_from(params["backendNodeId"].as_i64()?).ok().filter(|id| *id < 0)
 }
 
-fn with_nested_owner<R>(page: &Page, owner_id: i32,
+fn with_frame_node<R>(page: &Page, owner_id: i32,
     inspect: impl FnOnce(&DomTree, u32, NodeId) -> R) -> Result<R, String> {
-    page.js.as_ref().and_then(|js| js.with_cdp_nested_frame_owner(owner_id, inspect))
+    page.js.as_ref().and_then(|js| js.with_cdp_frame_node(owner_id, inspect))
         .ok_or_else(|| "Could not find node with given id".into())
 }
 
@@ -266,8 +312,12 @@ pub async fn handle(
     session_id: &Option<String>,
 ) -> Result<Value, String> {
     match method {
-        "enable" => Ok(json!({})),
+        "enable" => {
+            enable(ctx, session_id)?;
+            Ok(json!({}))
+        }
         "disable" => {
+            ctx.dom_sessions.remove(session_id);
             ctx.dom_documents.remove(session_id);
             Ok(json!({}))
         }
@@ -279,8 +329,46 @@ pub async fn handle(
             annotate_frame_owners(page, 0, &mut root);
             let mut state = DomDocument { page_id: page.id.clone(), children_sent: HashMap::new() };
             state.remember(&root);
+            enable(ctx, session_id)?;
             ctx.dom_documents.insert(session_id.clone(), state);
             Ok(json!({"root":root}))
+        }
+        "performSearch" => {
+            let query = params["query"].as_str().map(str::trim)
+                .filter(|query| !query.is_empty()).ok_or("Non-empty query required")?;
+            let session = ctx.dom_sessions.get(session_id).ok_or("DOM agent is not enabled")?;
+            // Bound snapshots even when a client never discards its results.
+            if session.searches.len() >= 64 { return Err("Too many active DOM searches".into()); }
+            let page = ctx.get_session_page(session_id).ok_or("No page")?;
+            let nodes = page.with_dom(|dom| search(dom, query)).ok_or("No DOM loaded")?;
+            let count = nodes.len();
+            if session.searches.values().map(Vec::len).sum::<usize>() + count > 1_000_000 {
+                return Err("Too many active DOM search results".into());
+            }
+            let id = uuid::Uuid::new_v4().to_string();
+            let session = ctx.dom_sessions.get_mut(session_id).ok_or("DOM agent is not enabled")?;
+            session.searches.insert(id.clone(), nodes);
+            Ok(json!({"searchId":id,"resultCount":count}))
+        }
+        "getSearchResults" => {
+            let id = params["searchId"].as_str().ok_or("searchId required")?;
+            let nodes = ctx.dom_sessions.get(session_id).and_then(|s| s.searches.get(id))
+                .ok_or("No search with given id found")?;
+            let index = |key: &str| params[key].as_u64().and_then(|v| usize::try_from(v).ok())
+                .ok_or("Invalid search result range");
+            let (from, to) = (index("fromIndex")?, index("toIndex")?);
+            if from >= to || to > nodes.len() { return Err("Invalid search result range".into()); }
+            let nodes = nodes[from..to].to_vec();
+            if ctx.dom_documents.contains_key(session_id) {
+                // Publish paths before returning IDs so clients can read node attributes.
+                for &node in &nodes { push_node(ctx, session_id, node, false)?; }
+            }
+            Ok(json!({"nodeIds":nodes.iter().map(|id| id.index()).collect::<Vec<_>>()}))
+        }
+        "discardSearchResults" => {
+            let id = params["searchId"].as_str().ok_or("searchId required")?;
+            if let Some(session) = ctx.dom_sessions.get_mut(session_id) { session.searches.remove(id); }
+            Ok(json!({}))
         }
         "getFrameOwner" => {
             const NOT_FOUND: &str = "Frame with the given id was not found.";
@@ -406,8 +494,8 @@ pub async fn handle(
             // accepts all three identifiers here; accepting nodeId alone made
             // every rod page.HTML() fail with "nodeId required".
             let page = ctx.get_session_page_mut(session_id).ok_or("No page")?;
-            if let Some(id) = nested_owner_id(params) {
-                let html = with_nested_owner(page, id, |dom, _, node| dom.outer_html(node))?;
+            if let Some(id) = frame_backend_id(params) {
+                let html = with_frame_node(page, id, |dom, _, node| dom.outer_html(node))?;
                 return Ok(json!({"outerHTML":html}));
             }
             if params["nodeId"].as_u64().is_none() && params["backendNodeId"].as_u64().is_none() {
@@ -426,8 +514,8 @@ pub async fn handle(
         "describeNode" => {
             let page = ctx.get_session_page_mut(session_id).ok_or("No page")?;
             let depth = params.get("depth").and_then(|v| v.as_i64()).unwrap_or(0);
-            if let Some(id) = nested_owner_id(params) {
-                let (mut node, parent) = with_nested_owner(page, id, |dom, parent, node|
+            if let Some(id) = frame_backend_id(params) {
+                let (mut node, parent) = with_frame_node(page, id, |dom, parent, node|
                     (serialize_node(dom, node, depth as u32, 0), parent))?;
                 annotate_frame_owners(page, parent, &mut node);
                 node["backendNodeId"] = json!(id);
@@ -497,9 +585,9 @@ pub async fn handle(
             let (frame_id, context_id) = super::runtime::validate_context(
                 params, "executionContextId", ctx, session_id, "resolveNode",
             )?;
-            if let Some(id) = nested_owner_id(params) {
+            if let Some(id) = frame_backend_id(params) {
                 let page = ctx.get_session_page(session_id).ok_or("No page")?;
-                let (parent, node) = with_nested_owner(page, id, |_, parent, node| (parent, node))?;
+                let (parent, node) = with_frame_node(page, id, |_, parent, node| (parent, node))?;
                 let context_id = if frame_id == Some(parent) {
                     context_id
                 } else if params.get("executionContextId").is_none() && params.get("uniqueContextId").is_none() {
@@ -877,6 +965,54 @@ mod tests {
     use crate::dispatch::CdpContext;
 
     #[tokio::test(flavor = "current_thread")]
+    async fn chromedp_search_publishes_matching_nodes_after_first_navigation() {
+        let mut ctx = CdpContext::new();
+        let page = ctx.create_page();
+        let session = Some(format!("{page}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), page.clone());
+        let other = Some("other".to_string());
+        ctx.sessions.insert(other.clone().unwrap(), page);
+        handle("enable", &json!({}), &mut ctx, &session).await.unwrap();
+        let url = "data:text/html,<main><a href='one'>first</a><a href='two'>second</a></main>";
+        crate::domains::page::handle("navigate", &json!({"url":url}), &mut ctx, &session).await.unwrap();
+        let frame = ctx.pending_events.iter().position(|e| e.method == "Page.frameNavigated").unwrap();
+        let updates: Vec<_> = ctx.pending_events.iter().enumerate()
+            .filter(|(_, event)| event.method == "DOM.documentUpdated").collect();
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].0 > frame);
+        assert_eq!(updates[0].1.session_id, session);
+        handle("getDocument", &json!({}), &mut ctx, &session).await.unwrap();
+        ctx.pending_events.clear();
+
+        let search = handle("performSearch", &json!({"query":"a[href]"}), &mut ctx, &session).await.unwrap();
+        assert_eq!(search["resultCount"], 2);
+        let range = json!({"searchId":search["searchId"], "fromIndex":1, "toIndex":2});
+        handle("enable", &json!({}), &mut ctx, &other).await.unwrap();
+        assert!(handle("getSearchResults", &range, &mut ctx, &other).await.is_err());
+        let invalid = json!({"searchId":search["searchId"], "fromIndex":0, "toIndex":3});
+        assert!(handle("getSearchResults", &invalid, &mut ctx, &session).await.is_err());
+        let results = handle("getSearchResults", &range, &mut ctx, &session).await.unwrap();
+        assert_eq!(results["nodeIds"].as_array().unwrap().len(), 1);
+        assert!(ctx.pending_events.iter().any(|event| event.method == "DOM.setChildNodes"
+            && event.session_id == session && event.params["nodes"].as_array().unwrap().iter()
+                .any(|node| node["nodeId"] == results["nodeIds"][0]
+                    && node["attributes"] == json!(["href","two"]))));
+        handle("discardSearchResults", &range, &mut ctx, &session).await.unwrap();
+        assert!(handle("getSearchResults", &range, &mut ctx, &session).await.is_err());
+
+        let text = handle("performSearch", &json!({"query":"FIRST"}), &mut ctx, &session).await.unwrap();
+        assert_eq!(text["resultCount"], 1);
+        handle("disable", &json!({}), &mut ctx, &other).await.unwrap();
+        ctx.pending_events.clear();
+        crate::domains::page::handle("navigate", &json!({"url":"data:text/html,new"}), &mut ctx, &session).await.unwrap();
+        let stale = json!({"searchId":text["searchId"], "fromIndex":0, "toIndex":1});
+        assert!(handle("getSearchResults", &stale, &mut ctx, &session).await.is_err());
+        let mut updates = ctx.pending_events.iter().filter(|e| e.method == "DOM.documentUpdated");
+        assert_eq!(updates.next().unwrap().session_id, session);
+        assert!(updates.next().is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn dom_node_tracking_is_released_on_navigation_detach_and_close() {
         let mut ctx = CdpContext::new();
         let page = ctx.create_page();
@@ -895,12 +1031,14 @@ mod tests {
         crate::domains::target::handle("detachFromTarget", &json!({"sessionId":session}),
             &mut ctx, &None).await.unwrap();
         assert!(ctx.dom_documents.is_empty(), "detach must release session-owned nodes");
+        assert!(ctx.dom_sessions.is_empty());
         let closing_session = Some("closing".to_string());
         ctx.sessions.insert(closing_session.clone().unwrap(), page.clone());
         handle("getDocument", &json!({}), &mut ctx, &closing_session).await.unwrap();
         assert_eq!(ctx.dom_documents.len(), 1);
         ctx.remove_page(&page);
         assert!(ctx.dom_documents.is_empty(), "close must release the target's node cache");
+        assert!(ctx.dom_sessions.is_empty());
     }
 
     // The escaping this file used to own now lives in `util::object_id_literal`,

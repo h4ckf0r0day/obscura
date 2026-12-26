@@ -1949,6 +1949,30 @@ impl ObscuraJsRuntime {
         let _ = self.execute_runtime_script("<device-metrics>", script);
     }
 
+    // Keep partial layouts out of the live geometry cache. A scrolled page,
+    // an existing layout or non-default style inputs require the full path.
+    #[cfg(feature = "render")]
+    fn cold_table_tree(state: &ObscuraState) -> Option<&DomTree> {
+        if state.prepared_render.is_some()
+            || state.scroll_offset != (0.0, 0.0)
+            || !state.element_scroll_offsets.is_empty()
+            || state.render_media != obscura_render::CssMediaType::Screen
+            || !state.dynamic_fonts.is_empty()
+            || !state.animation_timeline.waapi_nodes().is_empty()
+        {
+            return None;
+        }
+        state.dom.as_ref()
+    }
+
+    /// Exact document size for an unscrolled, uniform table. This does not
+    /// populate retained geometry, so a subsequent viewport paint stays cheap.
+    #[cfg(feature = "render")]
+    pub fn cold_table_document_size(&self) -> Option<(f32, f32)> {
+        let state = self.state.borrow();
+        obscura_render::try_table_document_size(Self::cold_table_tree(&state)?, state.viewport)
+    }
+
     /// Current clamped root scroll offset shared by CSSOM geometry and paint.
     #[cfg(feature = "render")]
     pub fn scroll_offset(&self) -> (f32, f32) {
@@ -2139,9 +2163,8 @@ impl ObscuraJsRuntime {
             scroll,
             animation_sample_time,
             surface_color,
-        )?
-        .encode_png()
-        .ok()
+        )
+        .and_then(|pixmap| obscura_render::pixmap_into_png(pixmap).ok())
     }
 
     /// Capture an ad-hoc viewport directly as straight 8-bit RGBA pixels while
@@ -2180,6 +2203,11 @@ impl ObscuraJsRuntime {
             return None;
         }
         with_sync_render_loading_disabled(&mut state, |state| {
+            if let Some(pixels) = Self::cold_table_tree(state).and_then(|tree| {
+                obscura_render::try_paint_table_viewport(tree, viewport, surface_color)
+            }) {
+                return Some(pixels);
+            }
             ensure_resolved_scroll(state)?;
             let ObscuraState {
                 dom,
@@ -2209,9 +2237,8 @@ impl ObscuraJsRuntime {
         base_url: Option<&str>,
         surface_color: [u8; 4],
     ) -> Option<Vec<u8>> {
-        self.paint_prepared_with_surface_color(viewport, base_url, surface_color)?
-            .encode_png()
-            .ok()
+        self.paint_prepared_with_surface_color(viewport, base_url, surface_color)
+            .and_then(|pixmap| obscura_render::pixmap_into_png(pixmap).ok())
     }
 
     #[cfg(feature = "render")]
@@ -2242,9 +2269,8 @@ impl ObscuraJsRuntime {
         region: obscura_render::CaptureRegion,
         surface_color: [u8; 4],
     ) -> Result<Vec<u8>, obscura_render::CaptureError> {
-        self.paint_prepared_region_with_surface_color(region, surface_color)?
-            .encode_png()
-            .map_err(|_| obscura_render::CaptureError::EncodeFailed)
+        self.paint_prepared_region_with_surface_color(region, surface_color)
+            .and_then(obscura_render::pixmap_into_png)
     }
 
     #[cfg(feature = "render")]
@@ -2267,6 +2293,15 @@ impl ObscuraJsRuntime {
         native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
+            // Playwright supplies an explicit top-left clip even for a normal
+            // viewport screenshot. Keep other document-space captures intact.
+            if region.matches_unscaled_viewport(state.viewport) {
+                if let Some(pixels) = Self::cold_table_tree(state).and_then(|tree| {
+                    obscura_render::try_paint_table_viewport(tree, state.viewport, surface_color)
+                }) {
+                    return Ok(pixels);
+                }
+            }
             ensure_resolved_scroll(state).ok_or(obscura_render::CaptureError::PaintFailed)?;
             let ObscuraState {
                 dom,
@@ -4857,6 +4892,21 @@ impl ObscuraJsRuntime {
     #[doc(hidden)]
     pub fn cdp_nested_frame_owner_id(&self, frame_id: u32) -> Option<i32> {
         self.realm_states().borrow_mut().cdp_nested_frame_owner_id(frame_id)
+    }
+
+    #[doc(hidden)]
+    pub fn cdp_frame_node_id(&self, frame_id: u32, node: NodeId) -> Option<i32> {
+        self.realm_states().borrow_mut().cdp_frame_node_id(frame_id, node)
+    }
+
+    #[doc(hidden)]
+    pub fn with_cdp_frame_node<R>(&self, id: i32,
+        inspect: impl FnOnce(&DomTree, u32, NodeId) -> R) -> Option<R> {
+        let realms = self.realm_states();
+        let realms = realms.borrow();
+        let (owner, node) = realms.cdp_nested_frame_owner(id).or_else(|| realms.cdp_frame_node(id))?;
+        let state = owner.borrow();
+        Some(inspect(state.dom.as_ref()?, state.frame_id, node))
     }
 
     #[doc(hidden)]

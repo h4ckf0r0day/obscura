@@ -183,33 +183,47 @@ const _dom = (cmd, a1, a2) => {
     }
   }
   if (_DOM_MUTATION_COMMANDS.has(cmd)) {
-    _domMutationEpoch++;
-    if (_activeFontDemandSet?._hasUnloadedFaces && !_activeFontDemandSet._demandDirty)
-      _activeFontDemandSet._scheduleDemand();
-    // Resize observation is tied to rendering-invalidating DOM work. The
-    // hook is installed later in bootstrap, before page script can run.
-    if (typeof globalThis.__obscura_recompute_resizes === "function") {
-      globalThis.__obscura_recompute_resizes();
-    }
-    // Intersection geometry is invalidated synchronously as well. Deferring
-    // this solely through MutationObserver misses the IO phase of the current
-    // rendering opportunity when an rAF callback changes layout.
-    if (typeof globalThis.__obscura_recompute_intersections === "function") {
-      globalThis.__obscura_recompute_intersections();
-    }
+    _noteDomMutation(result === "true" && _DOM_TREE_MUTATION_COMMANDS.has(cmd));
+  }
+  return result;
+};
+
+// Typed writes must run the same observer, font and focus hooks as commands.
+function _noteDomMutation(treeChanged) {
+  _domMutationEpoch++;
+  if (_activeFontDemandSet?._hasUnloadedFaces && !_activeFontDemandSet._demandDirty)
+    _activeFontDemandSet._scheduleDemand();
+  // Resize observation is tied to rendering-invalidating DOM work. The
+  // hook is installed later in bootstrap, before page script can run.
+  if (typeof globalThis.__obscura_recompute_resizes === "function") {
+    globalThis.__obscura_recompute_resizes();
+  }
+  // Intersection geometry is invalidated synchronously as well. Deferring
+  // this solely through MutationObserver misses the IO phase of the current
+  // rendering opportunity when an rAF callback changes layout.
+  if (typeof globalThis.__obscura_recompute_intersections === "function") {
+    globalThis.__obscura_recompute_intersections();
   }
   // Native mutation ops report their verified postcondition. Only a real tree
   // change invalidates ancestry caches; rejected cycles and invalid roots must
   // not make JS believe a move happened.
-  if (result === "true" && _DOM_TREE_MUTATION_COMMANDS.has(cmd)) {
+  if (treeChanged) {
     _treeMutationEpoch++;
     // HTML removal steps reset the focused area to the viewport without
     // dispatching blur/change events. Cover native replacement paths too.
     const focused = globalThis.__obscura_focused;
     if (focused && !focused.isConnected) globalThis.__obscura_focused = null;
   }
-  return result;
-};
+}
+
+function _appendToParent(parent, nid) {
+  if (_isNodeIndex(parent._nid) && _isNodeIndex(nid) &&
+      __obscuraCore.ops.op_dom_append_detached(parent._nid, nid, _realmFrameId, false)) {
+    _noteDomMutation(true);
+    return true;
+  }
+  return _dom("append_child", parent._nid, nid) === "true";
+}
 
 const _nativeFns = new WeakSet();
 const _nativeFnHas = _nativeFns.has.bind(_nativeFns);
@@ -827,6 +841,7 @@ const _domParse = (cmd, a1, a2) => { try { return JSON.parse(_dom(cmd, a1, a2));
 // and its string coercion.
 const _isNodeIndex = (nid) => typeof nid === 'number' && nid === (nid >>> 0);
 const _LINK_COMMANDS = ["parent_node", "first_child", "last_child", "next_sibling", "prev_sibling"];
+const _createTextNodeId = text => __obscuraCore.ops.op_dom_create_node(text, true, _realmFrameId);
 const _domLink = (nid, link) => _isNodeIndex(nid)
   ? __obscuraCore.ops.op_dom_link(nid, link, _realmFrameId)
   : +_dom(_LINK_COMMANDS[link], nid);
@@ -2972,7 +2987,7 @@ function _removeNode(parent, child, suppress, method = "removeChild") {
 // Move one node under `parent` before `child` (append when null). A node
 // that still has a parent is removed from it first, which old-parent
 // observers see as a removal (adopt runs "remove" before inserting).
-function _insertOneNode(parent, node, child, method, queueOldParentRecord) {
+function _insertOneNode(parent, node, child, method, queueOldParentRecord, single = false) {
   let leavingCustomElements = null;
   if (node._shadowParent) {
     node._shadowParent.removeChild(node);
@@ -2989,7 +3004,7 @@ function _insertOneNode(parent, node, child, method, queueOldParentRecord) {
   }
   const parentConnected = parent.isConnected;
   const inserted = child === null
-    ? _dom("append_child", parent._nid, node._nid) === "true"
+    ? _appendToParent(parent, node._nid)
     : _dom("insert_before", node._nid, child._nid) === "true";
   if (!inserted) {
     // The native guard rejects cycles, the case the skipped ancestor walk covers.
@@ -2998,8 +3013,16 @@ function _insertOneNode(parent, node, child, method, queueOldParentRecord) {
   _seedUnchangedConnection(parent, parentConnected);
   _seedInsertedTreeState(node, parent, parentConnected);
   if (node._nodeDocument !== undefined) node._nodeDocument = undefined;
+  // A batch can contain a script that mutates a later sibling before its
+  // connection steps. Only elide scans for one independent, inert subtree.
+  if (single && !leavingCustomElements && !globalThis.customElements?._registry?.size &&
+      node.tagName !== 'LINK' && _isNodeIndex(node._nid) && _nodeCacheGet(node._nid) === node &&
+      (!parentConnected || __obscuraCore.ops.op_dom_plain_subtree(node._nid, _realmFrameId))) {
+    return true;
+  }
   _registerWindowNamedTree(node);
   _disconnectCustomElements(leavingCustomElements);
+  return false;
 }
 
 // "Insert": returns the inserted nodes. `suppress` skips parent's record.
@@ -3026,10 +3049,28 @@ function _insertNode(parent, node, child, suppress, method) {
 }
 
 function _preInsertNode(parent, node, child, method) {
+  // A single, new element going into a connected element has no removal
+  // steps. The native guard checks the actual links, element kinds, cycle
+  // safety and connection work before writing. A miss uses the full path.
+  if (child === null && node._treeDetachedExact && !parent._treeDetachedExact &&
+      !node._shadowParent && !_foreignDocumentCount && !_hasMutationObservers() &&
+      !globalThis.customElements?._registry?.size &&
+      _isNodeIndex(parent._nid) && _nodeCacheGet(parent._nid) === parent &&
+      _isNodeIndex(node._nid) && _nodeCacheGet(node._nid) === node &&
+      __obscuraCore.ops.op_dom_append_detached(parent._nid, node._nid, _realmFrameId, true)) {
+    _noteDomMutation(true);
+    _seedUnchangedConnection(parent, true);
+    _seedInsertedTreeState(node, parent, true);
+    return node;
+  }
   _ensureInsertionValidity(parent, node, child, method, false);
   let reference = child;
   if (reference === node) reference = node.nextSibling;
-  _insertNode(parent, node, reference, false, method);
+  if (node.nodeType !== 11 && !_hasMutationObservers()) {
+    if (!_insertOneNode(parent, node, reference, method, true, true)) _runPostConnectionSteps([node]);
+  } else {
+    _insertNode(parent, node, reference, false, method);
+  }
   return node;
 }
 
@@ -3123,6 +3164,20 @@ class Node {
     if (type !== 1 && type !== 11) {
       this.data = value;
       return;
+    }
+    // On an empty element there are no removal steps. With no observers
+    // or foreign documents the Text wrapper can wait until the first read.
+    if (type === 1 && !_foreignDocumentCount && !_hasMutationObservers() &&
+        _isNodeIndex(this._nid) && _nodeCacheGet(this._nid) === this) {
+      if (value !== "" && this._treeDetachedExact &&
+          __obscuraCore.ops.op_dom_init_text(this._nid, value, _realmFrameId)) {
+        _noteDomMutation(true);
+        return;
+      }
+      if (_domLink(this._nid, 1) === -1) {
+        if (value !== "") _appendToParent(this, _createTextNodeId(value));
+        return;
+      }
     }
     // "String replace all". Removal keeps the old cheap per-child steps; the
     // record rules are the spec's: one record, and none when nothing changed.
@@ -3452,7 +3507,7 @@ class Text extends CharacterData {
       super(data);
       return;
     }
-    super(+_dom("create_text_node", `${data}`));
+    super(_createTextNodeId(`${data}`));
     _seedDetachedTreeState(this);
     _cache.set(this._nid, this);
   }
@@ -3466,7 +3521,7 @@ class Text extends CharacterData {
     if (offset > d.length) throw new DOMException("Offset is outside the data", "IndexSizeError");
     const tail = d.slice(offset);
     this.data = d.slice(0, offset);
-    const newNid = +_dom("create_text_node", tail);
+    const newNid = _createTextNodeId(tail);
     const parent = this.parentNode;
     if (parent) {
       const ref = this.nextSibling;
@@ -3611,7 +3666,7 @@ class CDATASection extends Text {
   get nodeType() { return 4; }
   get nodeValue() { return this.data; }
   set nodeValue(v) { this.data = v; }
-  cloneNode() { return _stampNodeDocument(new CDATASection(+_dom("create_text_node", this.data), _textNodeKey), this.ownerDocument); }
+  cloneNode() { return _stampNodeDocument(new CDATASection(_createTextNodeId(this.data), _textNodeKey), this.ownerDocument); }
 }
 
 // ProcessingInstruction: nodeType 7, nodeName === target. Extends CharacterData
@@ -3624,7 +3679,7 @@ class ProcessingInstruction extends CharacterData {
   get nodeType() { return 7; }
   get nodeValue() { return this.data; }
   set nodeValue(v) { this.data = v; }
-  cloneNode() { return new ProcessingInstruction(+_dom("create_text_node", this.data), this._target); }
+  cloneNode() { return new ProcessingInstruction(_createTextNodeId(this.data), this._target); }
 }
 
 // Document character encoding (WHATWG canonical name, e.g. "UTF-8", "EUC-JP").
@@ -4459,7 +4514,8 @@ function _offsetReference(element, horizontal) {
 class Element extends Node {
   get assignedSlot() { return _assignedSlot(this, 'element', 'elementAssignedSlot'); }
   constructor(nid) {
-    const entry = _customElementConstructionStack[_customElementConstructionStack.length - 1];
+    const depth = _customElementConstructionStack.length;
+    const entry = depth ? _customElementConstructionStack[depth - 1] : null;
     const matchesUpgrade = entry && new.target === entry.constructor;
     const upgrading = matchesUpgrade && !entry.constructed ? entry.element : null;
     super(upgrading ? upgrading._nid : nid);
@@ -4697,7 +4753,12 @@ class Element extends Node {
     const observedOldValue = _attributeOldValuesWanted() ? this.getAttribute(n) : null;
     const customOldValue = _customElementObserves(this, n) ? this.getAttribute(n) : undefined;
     const value = String(v);
-    _dom("set_attribute", this._nid, n + "\0" + value);
+    if (this._treeDetachedExact && _isNodeIndex(this._nid) &&
+        __obscuraCore.ops.op_dom_set_detached_attribute(this._nid, n, value, _realmFrameId)) {
+      _noteDomMutation(false);
+    } else {
+      _dom("set_attribute", this._nid, n + "\0" + value);
+    }
     if (detailsWasOpen !== null) _queueDetailsToggle(this, detailsWasOpen);
     if (n === "src" && this.localName === "iframe" && !this.hasAttribute('srcdoc')) {
       if (value && value !== "about:blank") this._loadIframeSrc(value);
@@ -7036,8 +7097,9 @@ class Document extends Node {
   }
   createElement(t) {
     const localName = String(t).toLowerCase();
-    const nid = +_dom("create_element", localName);
-    const C = _elementClassForKnownName(
+    const entry = _htmlCreationInfo[localName];
+    const nid = __obscuraCore.ops.op_dom_create_node(localName, false, _realmFrameId);
+    const C = entry ? entry.Interface : _elementClassForKnownName(
       "http://www.w3.org/1999/xhtml",
       localName,
     );
@@ -7045,13 +7107,14 @@ class Document extends Node {
     // This node was just created from values already known to JS. Seed its
     // immutable metadata instead of rediscovering it through native calls in
     // hydration's tag/local-name checks.
-    el._tagName = localName.toUpperCase();
+    el._tagName = entry ? entry.tagName : localName.toUpperCase();
     el._lname = localName;
     el._ns = "http://www.w3.org/1999/xhtml";
     el._nullNamespaceAttrs = new Map();
     _seedDetachedTreeState(el);
     _cache.set(nid, el);
-    _stampNodeDocument(el, this);
+    if (this !== _document) _stampNodeDocument(el, this);
+    if (entry) return el;
     if (el && localName === 'template') {
       el._templateContent = this.createDocumentFragment();
       el._templateContent._fragmentContext = 'template';
@@ -7088,7 +7151,7 @@ class Document extends Node {
     return _stampNodeDocument(el, this);
   }
   createTextNode(t) {
-    const nid = +_dom("create_text_node", String(t));
+    const nid = _createTextNodeId(String(t));
     const n = new Text(nid, _textNodeKey);
     _seedDetachedTreeState(n);
     _cache.set(nid, n);
@@ -7111,7 +7174,7 @@ class Document extends Node {
     if (str.indexOf("]]>") !== -1) {
       throw new DOMException("CDATA section data must not contain ']]>'", "InvalidCharacterError");
     }
-    const nid = +_dom("create_text_node", str);
+    const nid = _createTextNodeId(str);
     const n = new CDATASection(nid, _textNodeKey);
     return _stampNodeDocument(n, this);
   }
@@ -7126,7 +7189,7 @@ class Document extends Node {
     if (str.indexOf("?>") !== -1) {
       throw new DOMException("Processing instruction data must not contain '?>'", "InvalidCharacterError");
     }
-    const nid = +_dom("create_text_node", str);
+    const nid = _createTextNodeId(str);
     const n = new ProcessingInstruction(nid, tgt);
     _seedDetachedTreeState(n);
     _cache.set(nid, n);
@@ -8172,6 +8235,7 @@ globalThis.VTTCue = VTTCue;
 
 const _htmlInterfaceToken = {};
 const _additionalHtmlElementClasses = Object.create(null);
+const _htmlCreationInfo = Object.create(null);
 const _elementClassFor = (function _elementClassFor(nid) {
   // Canonical HTML names keep the scalar fast path. Other names carry their
   // namespace/local name in the same native read rather than two more ops.
@@ -13637,13 +13701,13 @@ globalThis.DOMParser = class DOMParser {
         if (mimeType === "text/html") throw new DOMException("createCDATASection is not supported in HTML documents", "NotSupportedError");
         const s = String(data);
         if (s.indexOf("]]>") !== -1) throw new DOMException("CDATA section data must not contain ']]>'", "InvalidCharacterError");
-        return _stampNodeDocument(new CDATASection(+_dom("create_text_node", s), _textNodeKey), docNode);
+        return _stampNodeDocument(new CDATASection(_createTextNodeId(s), _textNodeKey), docNode);
       },
       createProcessingInstruction: (target, data) => {
         const t = String(target), s = String(data);
         if (!_isValidPITarget(t)) throw new DOMException("Invalid processing instruction target", "InvalidCharacterError");
         if (s.indexOf("?>") !== -1) throw new DOMException("Processing instruction data must not contain '?>'", "InvalidCharacterError");
-        return _stampNodeDocument(new ProcessingInstruction(+_dom("create_text_node", s), t), docNode);
+        return _stampNodeDocument(new ProcessingInstruction(_createTextNodeId(s), t), docNode);
       },
       adoptNode: (n) => n,
       importNode: (n) => n,
@@ -15558,8 +15622,15 @@ for (const [name, tags] of Object.entries({
   Object.defineProperty(Interface.prototype, Symbol.toStringTag, {value: name, configurable: true});
   Object.defineProperty(globalThis, name, {value: Interface, writable: true, configurable: true});
   for (const tag of tags) {
+    const tagName = tag.toUpperCase();
     _additionalHtmlElementClasses[tag] = Interface;
-    _additionalHtmlElementClasses[tag.toUpperCase()] = Interface;
+    _additionalHtmlElementClasses[tagName] = Interface;
+    // Built-in names can't be autonomous custom elements. Keep a fixed entry
+    // per tag, including distinct names sharing an interface (e.g. h1 and h2).
+    // Select changes its allocator lazily, and template creates a fragment.
+    if (tag !== 'select' && tag !== 'template') {
+      _htmlCreationInfo[tag] = {Interface, tagName};
+    }
   }
 }
 
@@ -18265,6 +18336,51 @@ function _canvasIntersectSpans(a, b) {
   }
   return result;
 }
+// Postmultiply in canvas order. Replace the tuple on each change so saved
+// drawing states can share it. Paths store coordinates in bitmap space.
+const _canvasIdentity = Object.freeze([1, 0, 0, 1, 0, 0]);
+function _canvasMultiply([a,b,c,d,e,f], [x,y,u,v,s,t]) {
+  return [a*x+c*y, b*x+d*y, a*u+c*v, b*u+d*v, a*s+c*t+e, b*s+d*t+f];
+}
+function _canvasInverse([a,b,c,d,e,f]) {
+  const det = a*d - b*c;
+  if (!det || !Number.isFinite(det)) return null;
+  return [d/det, -b/det, -c/det, a/det, (c*f-d*e)/det, (b*e-a*f)/det];
+}
+function _canvasMatrixInit(value) {
+  if (value == null) return _canvasIdentity;
+  if (typeof value !== 'object' && typeof value !== 'function') throw new TypeError('Expected a matrix');
+  const component = (key, alias, fallback) => {
+    const x = value[key], y = value[alias];
+    if (x === undefined) return y === undefined ? fallback : +y;
+    const n = +x;
+    const other = y === undefined ? n : +y;
+    if (n !== other && !(Number.isNaN(n) && Number.isNaN(other))) {
+      throw new TypeError('Conflicting matrix components');
+    }
+    return n;
+  };
+  return [component('a','m11',1), component('b','m12',0), component('c','m21',0),
+          component('d','m22',1), component('e','m41',0), component('f','m42',0)];
+}
+function _canvasPathPoint(path, [a,b,c,d,e,f], t, x, y) {
+  const px = a*x + c*y + e, py = b*x + d*y + f;
+  if (Number.isFinite(px) && Number.isFinite(py)) path.push({t, x:px, y:py});
+}
+function _canvasAppendRect(path, m, x, y, w, h) {
+  const right = x + w, bottom = y + h;
+  if (![x, y, right, bottom].every(Number.isFinite)) return;
+  if (m[1] === 0 && m[2] === 0) {
+    path.push({t:'R', x:m[0]*x+m[4], y:m[3]*y+m[5],
+               right:m[0]*right+m[4], bottom:m[3]*bottom+m[5]});
+    return;
+  }
+  _canvasPathPoint(path, m, 'M', x, y);
+  _canvasPathPoint(path, m, 'L', right, y);
+  _canvasPathPoint(path, m, 'L', right, bottom);
+  _canvasPathPoint(path, m, 'L', x, bottom);
+  path.push({t:'Z'});
+}
 class _Canvas2D {
   constructor(canvas) {
     this.canvas = canvas;
@@ -18284,6 +18400,7 @@ class _Canvas2D {
     this.globalAlpha = 1;
     this.globalCompositeOperation = 'source-over';
     this._stateStack = [];
+    this._matrix = _canvasIdentity;
     this._path = [];
     this._clip = null;
   }
@@ -18393,48 +18510,77 @@ class _Canvas2D {
       }
     }
   }
-  fillRect(x, y, w, h) {
-    const paint = this.fillStyle;
+  _rectRows(m, x, y, w, h, paint) {
+    if (m === _canvasIdentity && w > 0 && h > 0 && Number.isFinite(x+w) && Number.isFinite(y+h)) {
+      this._paintRows(_canvasPixelEdge(x), _canvasPixelEdge(y), _canvasPixelEdge(x+w), _canvasPixelEdge(y+h), paint);
+      return;
+    }
+    const [a,b,c,d,e,f] = m;
+    if (b === 0 && c === 0) {
+      // Axis-aligned rectangles (including devicePixelRatio scaling) need no path.
+      const x0 = a*x+e, x1 = a*(x+w)+e, y0 = d*y+f, y1 = d*(y+h)+f;
+      if (![x0, y0, x1, y1].every(Number.isFinite)) return;
+      this._paintRows(_canvasPixelEdge(Math.min(x0, x1)), _canvasPixelEdge(Math.min(y0, y1)),
+                      _canvasPixelEdge(Math.max(x0, x1)), _canvasPixelEdge(Math.max(y0, y1)), paint);
+    } else if (a*d !== b*c) {
+      const path = [];
+      _canvasAppendRect(path, m, x, y, w, h);
+      const shape = _canvasPathGeometry(path);
+      this._paintRows(0, shape.top, this._w, shape.bottom, paint, shape);
+    }
+  }
+  _paintSpan(paint) {
     const style = this._resolvePaint(paint);
-    x=Math.round(x); y=Math.round(y); w=Math.round(w); h=Math.round(h);
     const solid = typeof paint === 'string' ? style.at(0, 0) : null;
     const globalAlpha = this.globalAlpha;
     const sourceAlpha = solid ? (solid[3] / 255) * globalAlpha : 0;
     const multiply = this.globalCompositeOperation === 'multiply';
-    this._paintRows(x, y, x+w, y+h, (py, start, end) => {
+    return (py, start, end) => {
       let idx = (py * this._w + start) * 4;
       for (let px = start; px < end; px++, idx+=4) {
         const c = solid || style.at(px, py);
         _canvasBlendPixel(this._buf, idx, c[0], c[1], c[2], solid ? sourceAlpha : (c[3] / 255) * globalAlpha, multiply);
       }
-    });
+    };
+  }
+  fillRect(x, y, w, h) {
+    this._rectRows(this._matrix, +x, +y, +w, +h, this._paintSpan(this.fillStyle));
     this._markPaintDamage();
   }
   clearRect(x, y, w, h) {
-    x=Math.round(x); y=Math.round(y); w=Math.round(w); h=Math.round(h);
-    this._paintRows(x, y, x+w, y+h, (py, start, end) => {
+    this._rectRows(this._matrix, +x, +y, +w, +h, (py, start, end) => {
       const offset = py * this._w;
       this._buf.fill(0, (offset + start) * 4, (offset + end) * 4);
     });
     this._markPaintDamage();
   }
   strokeRect(x, y, w, h) {
-    const style = this._resolvePaint(this.strokeStyle);
-    const put = (px, py) => {
-      const c = style.at(px, py);
-      this._setPixel(px, py, c[0], c[1], c[2], c[3]);
-    };
-    const lw = this.lineWidth;
-    for (let px = Math.round(x); px < Math.round(x+w); px++) {
-      for (let l = 0; l < lw; l++) { put(px, Math.round(y)+l); put(px, Math.round(y+h)-1-l); }
-    }
-    for (let py = Math.round(y); py < Math.round(y+h); py++) {
-      for (let l = 0; l < lw; l++) { put(Math.round(x)+l, py); put(Math.round(x+w)-1-l, py); }
+    x = +x; y = +y; w = +w; h = +h;
+    if (w < 0) { x += w; w = -w; }
+    if (h < 0) { y += h; h = -h; }
+    const lw = +this.lineWidth, half = lw/2, m = this._matrix;
+    if (![x,y,w,h,lw].every(Number.isFinite) || (!w && !h) || lw <= 0) return;
+    if (!w || !h) {
+      this._rectRows(m, w ? x : x-half, h ? y : y-half, w || lw, h || lw, this._paintSpan(this.strokeStyle));
+    } else if (w <= lw || h <= lw) {
+      this._rectRows(m, x-half, y-half, w+lw, h+lw, this._paintSpan(this.strokeStyle));
+    } else if (m[1] === 0 && m[2] === 0) {
+      // Four disjoint strips avoid both path allocation and corner overdraw.
+      const paint = this._paintSpan(this.strokeStyle);
+      this._rectRows(m, x-half, y-half, w+lw, lw, paint);
+      this._rectRows(m, x-half, y+h-half, w+lw, lw, paint);
+      this._rectRows(m, x-half, y+half, lw, h-lw, paint);
+      this._rectRows(m, x+w-half, y+half, lw, h-lw, paint);
+    } else {
+      const path = [];
+      _canvasAppendRect(path, m, x-half, y-half, w+lw, h+lw);
+      _canvasAppendRect(path, m, x+half, y+half, w-lw, h-lw);
+      this._fillPath(path, this.strokeStyle, true);
     }
     this._markPaintDamage();
   }
   fillText(text, x, y) {
-    const [r,g,b,a] = this._parseColor(this.fillStyle);
+    const paint = this._paintSpan(this.fillStyle);
     const fontSize = parseInt(this.font) || 10;
     const scale = Math.max(1, Math.round(fontSize / 10));
     const str = String(text);
@@ -18447,11 +18593,7 @@ class _Canvas2D {
                       (row > 0 && row < 6 && col > 0 && col < 4)) ||
                      (_fpRand(code * 200 + row * 7 + col) > 0.7);
           if (on) {
-            for (let sy = 0; sy < scale; sy++) {
-              for (let sx = 0; sx < scale; sx++) {
-                this._setPixel(cx + col*scale + sx, Math.round(y) - 7*scale + row*scale + sy, r, g, b, a);
-              }
-            }
+            this._rectRows(this._matrix, cx + col*scale, Math.round(y) - 7*scale + row*scale, scale, scale, paint);
           }
         }
       }
@@ -18503,115 +18645,134 @@ class _Canvas2D {
   }
   createImageData(w, h) { return { data: new Uint8ClampedArray(w*h*4), width: w, height: h }; }
   drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh) {
-    if (img && img._ctx && img._ctx._buf) {
-      const src = img._ctx;
-      dx = dx ?? sx; dy = dy ?? sy; dw = dw ?? (sw ?? src._w); dh = dh ?? (sh ?? src._h);
-      for (let py = 0; py < dh; py++) {
-        for (let px = 0; px < dw; px++) {
-          const srcX = Math.floor((sx||0) + px * (sw||src._w) / dw);
-          const srcY = Math.floor((sy||0) + py * (sh||src._h) / dh);
-          if (srcX >= 0 && srcX < src._w && srcY >= 0 && srcY < src._h) {
-            const srcIdx = (srcY * src._w + srcX) * 4;
-            this._setPixel(dx+px, dy+py, src._buf[srcIdx], src._buf[srcIdx+1], src._buf[srcIdx+2], src._buf[srcIdx+3]);
-          }
+    const src = img && img._ctx;
+    if (!src || !src._buf) return;
+    if (arguments.length === 3 || arguments.length === 5) {
+      dx = sx; dy = sy;
+      dw = arguments.length === 3 ? src._w : sw;
+      dh = arguments.length === 3 ? src._h : sh;
+      sx = sy = 0; sw = src._w; sh = src._h;
+    }
+    sx = +sx; sy = +sy; sw = +sw; sh = +sh;
+    dx = +dx; dy = +dy; dw = +dw; dh = +dh;
+    if (!sw || !sh || !dw || !dh) return;
+    if (sw < 0) { sx += sw; sw = -sw; }
+    if (sh < 0) { sy += sh; sh = -sh; }
+    if (dw < 0) { dx += dw; dw = -dw; }
+    if (dh < 0) { dy += dh; dh = -dh; }
+    const inverse = this._matrix === _canvasIdentity ? _canvasIdentity : _canvasInverse(this._matrix);
+    if (!inverse) return;
+    const [a,b,c,d,e,f] = inverse;
+    // Sample destination pixel centers so magnification and rotation leave no holes.
+    const pixels = src === this ? src._buf.slice() : src._buf;
+    const alpha = this.globalAlpha, multiply = this.globalCompositeOperation === 'multiply';
+    if (inverse === _canvasIdentity && sw === dw && sh === dh &&
+        [sx,sy,dx,dy,dw,dh].every(Number.isInteger) &&
+        sx >= 0 && sy >= 0 && sx+sw <= src._w && sy+sh <= src._h) {
+      this._paintRows(dx, dy, dx+dw, dy+dh, (py, left, right) => {
+        let i = ((sy+py-dy)*src._w + sx+left-dx)*4;
+        let j = (py*this._w + left)*4;
+        for (let px = left; px < right; px++, i+=4, j+=4) {
+          _canvasBlendPixel(this._buf, j, pixels[i], pixels[i+1], pixels[i+2], pixels[i+3]/255 * alpha, multiply);
+        }
+      });
+      this._markPaintDamage();
+      return;
+    }
+    this._rectRows(this._matrix, dx, dy, dw, dh, (py, left, right) => {
+      const tx = c*(py+0.5) + e - dx, ty = d*(py+0.5) + f - dy;
+      for (let px = left; px < right; px++) {
+        const x = Math.floor(sx + (a*(px+0.5) + tx) * sw/dw);
+        const y = Math.floor(sy + (b*(px+0.5) + ty) * sh/dh);
+        if (x >= 0 && x < src._w && y >= 0 && y < src._h) {
+          const i = (y*src._w + x)*4;
+          _canvasBlendPixel(this._buf, (py*this._w + px)*4, pixels[i], pixels[i+1], pixels[i+2],
+                            pixels[i+3]/255 * alpha, multiply);
         }
       }
-    }
+    });
     this._markPaintDamage();
   }
   beginPath() { this._path = []; }
   closePath() { if (this._path.length) this._path.push({t:'Z'}); }
-  moveTo(x, y) {
-    x = +x; y = +y;
-    if (Number.isFinite(x) && Number.isFinite(y)) this._path.push({t:'M',x,y});
-  }
-  lineTo(x, y) {
-    x = +x; y = +y;
-    if (Number.isFinite(x) && Number.isFinite(y)) this._path.push({t:'L',x,y});
-  }
+  moveTo(x, y) { _canvasPathPoint(this._path, this._matrix, 'M', +x, +y); }
+  lineTo(x, y) { _canvasPathPoint(this._path, this._matrix, 'L', +x, +y); }
   bezierCurveTo() {} quadraticCurveTo() {}
-  arc(x, y, r, s, e) {
-    x = +x; y = +y; r = +r;
-    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(r) && r >= 0) {
-      this._path.push({t:'A',x,y,r});
+  arc(x, y, r, s, e, counterclockwise=false) {
+    x = +x; y = +y; r = +r; s = +s; e = +e;
+    if (![x,y,r,s,e].every(Number.isFinite) || r < 0) return;
+    const [a,b,c,d,tx,ty] = this._matrix;
+    const turn = 2*Math.PI;
+    let sweep = counterclockwise ? s-e : e-s;
+    if (sweep >= turn) sweep = turn;
+    else if (sweep < 0) sweep = sweep % turn + turn;
+    if (sweep === turn && !counterclockwise && a === d && b === -c && !this._path.length) {
+      this._path.push({t:'A', x:a*x+c*y+tx, y:b*x+d*y+ty, r:r*Math.hypot(a,b)});
+      return;
+    }
+    // Approximate elliptical arcs in bitmap space with bounded tessellation.
+    const radius = r * Math.hypot(a,b,c,d);
+    const steps = Math.min(4096, Math.max(1, Math.ceil(sweep * Math.sqrt(radius))));
+    if (counterclockwise) sweep = -sweep;
+    for (let i = 0; i <= steps; i++) {
+      const angle = s + sweep * i / steps;
+      this.lineTo(x + r*Math.cos(angle), y + r*Math.sin(angle));
     }
   }
   arcTo() {}
-  rect(x, y, w, h) {
-    x = +x; y = +y;
-    const right = x + +w, bottom = y + +h;
-    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(right) && Number.isFinite(bottom)) {
-      this._path.push({t:'R',x,y,right,bottom});
+  rect(x, y, w, h) { _canvasAppendRect(this._path, this._matrix, +x, +y, +w, +h); }
+  _fillPath(path, style, evenOdd) {
+    const rect = path.length === 1 && path[0];
+    const paint = this._paintSpan(style);
+    if (rect && rect.t === 'R') {
+      this._rectRows(_canvasIdentity, rect.x, rect.y, rect.right-rect.x, rect.bottom-rect.y, paint);
+      return;
     }
+    const shape = _canvasPathGeometry(path);
+    shape.evenOdd = evenOdd;
+    this._paintRows(0, shape.top, this._w, shape.bottom, paint, shape);
   }
   fill(rule = 'nonzero') {
     if (typeof rule !== 'string') return;
     if (rule !== 'nonzero' && rule !== 'evenodd') throw new TypeError('Invalid CanvasFillRule');
     if (!this._path.length) return;
-    const rect = this._path.length === 1 && this._path[0];
-    if (rect && rect.t === 'R') {
-      const x = _canvasPixelEdge(Math.min(rect.x, rect.right));
-      const y = _canvasPixelEdge(Math.min(rect.y, rect.bottom));
-      const right = _canvasPixelEdge(Math.max(rect.x, rect.right));
-      const bottom = _canvasPixelEdge(Math.max(rect.y, rect.bottom));
-      this.fillRect(x, y, right - x, bottom - y);
-      return;
-    }
-    const shape = _canvasPathGeometry(this._path);
-    shape.evenOdd = rule === 'evenodd';
-    const style = this._resolvePaint(this.fillStyle);
-    const alpha = this.globalAlpha;
-    const multiply = this.globalCompositeOperation === 'multiply';
-    this._paintRows(0, shape.top, this._w, shape.bottom, (py, left, right) => {
-      let idx = (py * this._w + left) * 4;
-      for (let px = left; px < right; px++, idx += 4) {
-        const c = style.at(px, py);
-        _canvasBlendPixel(this._buf, idx, c[0], c[1], c[2], (c[3] / 255) * alpha, multiply);
-      }
-    }, shape);
+    this._fillPath(this._path, this.fillStyle, rule === 'evenodd');
     this._markPaintDamage();
   }
-  // Draw the accumulated path. Was a no-op, so every line chart, sparkline and
-  // axis rendered as blank space while bar charts (fillRect) came out fine --
-  // the shape most dashboards actually use was the one that disappeared.
-  // Bresenham per segment, thickened perpendicular to the run so lineWidth is
-  // honoured; arcs are stroked as a circle outline of the same width.
   stroke() {
-    if (!this._path || this._path.length === 0) return;
+    if (!this._path.length) return;
+    const [a,b,c,d] = this._matrix;
+    if (a*d === b*c) return;
+    const lw = Math.max(0, +this.lineWidth);
+    const circle = this._path[0];
+    if (this._path.length === 1 && circle.t === 'A' && a === d && b === -c) {
+      if (!circle.r) return;
+      // Paint each pixel once even for translucent strokes.
+      const half = lw * Math.hypot(a,b) / 2;
+      this._fillPath([{...circle, r:circle.r+half}, {...circle, r:circle.r-half}], this.strokeStyle, true);
+      this._markPaintDamage();
+      return;
+    }
     const style = this._resolvePaint(this.strokeStyle);
-    const lw = Math.max(1, Math.round(this.lineWidth || 1));
-    const half = (lw - 1) / 2;
     const dot = (px, py) => {
       const c = style.at(px, py);
       this._setPixel(px, py, c[0], c[1], c[2], c[3]);
     };
-    const thick = (px, py, steep) => {
-      for (let o = -Math.floor(half); o <= Math.ceil(half); o++) {
-        if (steep) dot(px + o, py); else dot(px, py + o);
-      }
-    };
     const segment = (x0, y0, x1, y1) => {
-      x0 = Math.round(x0); y0 = Math.round(y0); x1 = Math.round(x1); y1 = Math.round(y1);
-      if (y0 === y1) {
-        const end = Math.min(this._w - 1, Math.max(x0, x1));
-        for (let x = Math.max(0, Math.min(x0, x1)); x <= end; x++) thick(x, y0, false);
-        return;
-      }
-      if (x0 === x1) {
-        const end = Math.min(this._h - 1, Math.max(y0, y1));
-        for (let y = Math.max(0, Math.min(y0, y1)); y <= end; y++) thick(x0, y, true);
-        return;
-      }
-      const dx = Math.abs(x1 - x0), dy = Math.abs(y1 - y0);
-      const steep = dy > dx;
-      const sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
-      let err = dx - dy;
-      for (;;) {
-        thick(x0, y0, steep);
-        if (x0 === x1 && y0 === y1) break;
-        const e2 = 2 * err;
-        if (e2 > -dy) { err -= dy; x0 += sx; }
-        if (e2 < dx) { err += dx; y0 += sy; }
+      // Clip the dominant axis before walking. Even enormous transformed lines
+      // perform at most one pass across the bitmap, with no offscreen stepping.
+      const steep = Math.abs(y1-y0) > Math.abs(x1-x0);
+      if (steep) { [x0,y0] = [y0,x0]; [x1,y1] = [y1,x1]; }
+      if (x0 === x1) return;
+      const slope = (y1-y0)/(x1-x0);
+      const half = lw/2 * (steep ? Math.hypot(a-b*slope, c-d*slope) : Math.hypot(b-a*slope, d-c*slope));
+      const end = Math.min(steep ? this._h : this._w, _canvasPixelEdge(Math.max(x0,x1)));
+      for (let x = Math.max(0, _canvasPixelEdge(Math.min(x0,x1))); x < end; x++) {
+        const center = y0 + (x+0.5-x0)*slope;
+        const limit = Math.min(steep ? this._w : this._h, _canvasPixelEdge(center+half));
+        for (let y = Math.max(0, _canvasPixelEdge(center-half)); y < limit; y++) {
+          if (steep) dot(y,x); else dot(x,y);
+        }
       }
     };
     let cur = null, sub = null;
@@ -18630,7 +18791,7 @@ class _Canvas2D {
         cur = sub = seg;
       }
       else if (seg.t === 'A') {
-        const steps = Math.max(24, Math.round(seg.r * 8));
+        const steps = Math.min(4096, Math.max(24, Math.ceil(Math.sqrt(seg.r) * 8)));
         let prev = null;
         for (let i = 0; i <= steps; i++) {
           const a = (i / steps) * Math.PI * 2;
@@ -18667,10 +18828,33 @@ class _Canvas2D {
     if (left >= right || top >= bottom) shapes = null;
     this._clip = {left, top, right, bottom, shapes, row: -1, spans: null};
   }
-  save() { this._stateStack.push({fillStyle: this.fillStyle, strokeStyle: this.strokeStyle, globalAlpha: this.globalAlpha, font: this.font, lineWidth: this.lineWidth, _clip: this._clip}); }
+  save() {
+    this._stateStack.push({
+      fillStyle:this.fillStyle, strokeStyle:this.strokeStyle, lineWidth:this.lineWidth,
+      font:this.font, textAlign:this.textAlign, textBaseline:this.textBaseline,
+      globalAlpha:this.globalAlpha, globalCompositeOperation:this.globalCompositeOperation,
+      _clip:this._clip, _matrix:this._matrix,
+    });
+  }
   restore() { const s = this._stateStack.pop(); if (s) Object.assign(this, s); }
-  translate() {} rotate() {} scale() {}
-  setTransform() {} resetTransform() {} transform() {}
+  translate(x, y) { this.transform(1, 0, 0, 1, x, y); }
+  rotate(angle) {
+    angle = +angle;
+    const c = Math.cos(angle), s = Math.sin(angle);
+    this.transform(c, s, -s, c, 0, 0);
+  }
+  scale(x, y) { this.transform(x, 0, 0, y, 0, 0); }
+  transform(a, b, c, d, e, f) {
+    const next = _canvasMultiply(this._matrix, [+a,+b,+c,+d,+e,+f]);
+    if (next.every(Number.isFinite)) this._matrix = next;
+  }
+  setTransform(a, b, c, d, e, f) {
+    if (arguments.length > 1 && arguments.length < 6) throw new TypeError('Expected a matrix or six numbers');
+    const next = arguments.length <= 1 ? _canvasMatrixInit(a) : [+a,+b,+c,+d,+e,+f];
+    if (next.every(Number.isFinite)) this._matrix = next;
+  }
+  getTransform() { return new DOMMatrix(this._matrix); }
+  resetTransform() { this._matrix = _canvasIdentity; }
   // Gradients used to swallow their colour stops (addColorStop was a no-op), so
   // any fillStyle set to a gradient painted nothing at all. Keep the stops and
   // let _resolvePaint interpolate them per pixel.
@@ -18704,20 +18888,24 @@ class _Canvas2D {
         }
         return cols[cols.length-1].c;
       };
+      const inverse = _canvasInverse(this._matrix);
+      if (!inverse) return { at: () => [0,0,0,0] };
+      const [a,b,c,d,e,f] = inverse;
+      const sample = fn => ({at: (x,y) => fn(a*(x+0.5)+c*(y+0.5)+e, b*(x+0.5)+d*(y+0.5)+f)});
       if (style._kind === 'radial') {
         const r1 = style._r1 || 0;
-        return { at: (x, y) => {
-          const d = Math.hypot(x - style._x1, y - style._y1);
-          return lerp(r1 <= 0 ? 1 : Math.min(1, Math.max(0, d / r1)));
-        } };
+        return sample((x, y) => {
+          const distance = Math.hypot(x - style._x1, y - style._y1);
+          return lerp(r1 <= 0 ? 1 : Math.min(1, Math.max(0, distance / r1)));
+        });
       }
       const dx = style._x1 - style._x0, dy = style._y1 - style._y0;
       const len2 = dx*dx + dy*dy;
-      return { at: (x, y) => {
+      return sample((x, y) => {
         if (len2 <= 0) return lerp(0);
         const t = ((x - style._x0) * dx + (y - style._y0) * dy) / len2;
         return lerp(Math.min(1, Math.max(0, t)));
-      } };
+      });
     }
     const c = this._parseColor(style);
     return { at: () => c };
@@ -20154,16 +20342,38 @@ if (typeof DOMPoint === 'undefined') {
 }
 if (typeof DOMMatrix === 'undefined') {
   globalThis.DOMMatrix = class DOMMatrix {
-    constructor() { this.a=1;this.b=0;this.c=0;this.d=1;this.e=0;this.f=0;this.is2D=true;this.isIdentity=true; }
-    static fromMatrix() { return new DOMMatrix(); }
-    static fromFloat32Array() { return new DOMMatrix(); }
-    static fromFloat64Array() { return new DOMMatrix(); }
-    multiply() { return new DOMMatrix(); }
-    inverse() { return new DOMMatrix(); }
-    translate() { return new DOMMatrix(); }
-    scale() { return new DOMMatrix(); }
-    rotate() { return new DOMMatrix(); }
-    transformPoint(p) { return new DOMPoint(p?.x||0,p?.y||0); }
+    constructor(values) {
+      const m = values && values.length === 6 ? Array.from(values, Number) : _canvasIdentity;
+      [this.a,this.b,this.c,this.d,this.e,this.f] = m;
+      this.is2D = true;
+    }
+    get isIdentity() { return this.a===1 && this.d===1 && this.b===0 && this.c===0 && this.e===0 && this.f===0; }
+    get m11() { return this.a; } set m11(n) { this.a = +n; }
+    get m12() { return this.b; } set m12(n) { this.b = +n; }
+    get m21() { return this.c; } set m21(n) { this.c = +n; }
+    get m22() { return this.d; } set m22(n) { this.d = +n; }
+    get m41() { return this.e; } set m41(n) { this.e = +n; }
+    get m42() { return this.f; } set m42(n) { this.f = +n; }
+    static fromMatrix(m) { return new DOMMatrix(_canvasMatrixInit(m)); }
+    static fromFloat32Array(m) { return new DOMMatrix(m); }
+    static fromFloat64Array(m) { return new DOMMatrix(m); }
+    multiply(m) { return new DOMMatrix(_canvasMultiply(_canvasMatrixInit(this), _canvasMatrixInit(m))); }
+    inverse() {
+      const m = _canvasInverse(_canvasMatrixInit(this));
+      if (m) return new DOMMatrix(m);
+      const invalid = new DOMMatrix(Array(6).fill(NaN));
+      invalid.is2D = false;
+      return invalid;
+    }
+    translate(x=0, y=0) { return this.multiply({e:x, f:y}); }
+    scale(x=1, y=x) { return this.multiply({a:x, d:y}); }
+    rotate(angle=0) {
+      const radians = angle * Math.PI/180, c = Math.cos(radians), s = Math.sin(radians);
+      return this.multiply({a:c, b:s, c:-s, d:c});
+    }
+    transformPoint({x=0,y=0,z=0,w=1}={}) {
+      return new DOMPoint(this.a*x+this.c*y+this.e*w, this.b*x+this.d*y+this.f*w, z, w);
+    }
   };
 }
 
@@ -22291,6 +22501,11 @@ if (typeof globalThis.__obscura_snapshot_compile === 'function') {
     _scheduleIntersectionRenderCheckpoint, _attachResponseAbort, _nodeList,
     _ensureWindowNamedProperty, _windowNamedNamesInTree, _registerWindowNamedTree,
     _reconcileWindowNamedProperties, _installFramingRelationships,
+    // Per-navigation initialization runs even on documents without scripts.
+    globalThis.__obscura_init, globalThis.__obscura_init_frames,
+    globalThis.__obscura_recompute_media_queries, globalThis.__obscura_update_media_preferences,
+    globalThis.__obscura_set_screen_override, _documentPart, _updateOrientation,
+    _domEventInvoke, _domEventInvokeHandlers,
   ]);
 }
 

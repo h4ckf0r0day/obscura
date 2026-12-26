@@ -1,0 +1,304 @@
+//! Cold viewport captures and scrollable dimensions for long plain tables.
+//!
+//! Keep the partial layout isolated from live geometry and retained caches.
+//! Validate every row, including omitted rows. A single-column capture only
+//! needs the visible prefix: if it fits, widening a start-aligned column
+//! cannot move its text. Other captures and document measurements retain
+//! representative cells from the suffix so every track's maximum is seen.
+use crate::{
+    paint_prepared_with_scroll_and_surface_color, prepare_dom, Pixmap, PreparedRender,
+    RenderResourceCache,
+};
+use obscura_dom::{DomTree, NodeData, NodeId};
+use std::collections::HashSet;
+
+// Bound the extra layout work when a table has little repetition. The full
+// table builder caps layout at 10,000 rows; never extrapolate past that cap.
+const MAX_COLUMNS: usize = 16;
+const MAX_EXTRA_ROWS: usize = 192;
+const MAX_ROWS: usize = 10_000;
+
+struct Prefix {
+    tree: DomTree,
+    limit: usize,
+    rows: usize,
+    table: Option<NodeId>,
+    tbody: Option<NodeId>,
+    columns: usize,
+    metrics: bool,
+    first_cells: Vec<NodeId>,
+    seen: Vec<HashSet<Vec<u8>>>,
+    key: Vec<u8>,
+}
+
+impl Prefix {
+    // Every cell in the supported grammar uses the same regular bundled
+    // Liberation Sans face. Its decimal digits have equal advances and no
+    // kerning with printable ASCII. Keep every other byte exact, including
+    // spaces. The key selects rows; actual widths come from normal layout.
+    fn needs_representative(&mut self, tree: &DomTree, row: NodeId) -> Option<bool> {
+        if !self.metrics && self.columns == 1 {
+            return Some(false);
+        }
+        if self.rows > MAX_ROWS {
+            return None;
+        }
+        let mut next = tree.borrow_node(row)?.first_child;
+        let mut column = 0;
+        let mut keep = false;
+        while let Some(id) = next {
+            let cell = tree.borrow_node(id)?;
+            next = cell.next_sibling;
+            if !cell.is_element() {
+                continue;
+            }
+            // Multiple text runs can have different shaping boundaries.
+            let text = tree.borrow_node(cell.first_child?)?;
+            let NodeData::Text { contents } = &text.data else { return None };
+            if text.next_sibling.is_some() || contents.len() > 256 || contents.trim().is_empty() {
+                return None;
+            }
+            self.key.clear();
+            for byte in contents.bytes() {
+                self.key.push(match byte {
+                    b'0'..=b'9' => b'0',
+                    b' '..=b'~' => byte,
+                    _ => return None,
+                });
+            }
+            let keys = self.seen.get_mut(column)?;
+            if !keys.contains(self.key.as_slice()) {
+                keys.insert(self.key.clone());
+                keep = true;
+            }
+            column += 1;
+        }
+        if keep && self.first_cells.len() >= self.limit + MAX_EXTRA_ROWS {
+            return None;
+        }
+        Some(keep)
+    }
+
+    // The whitelist bounds recursion to document/html/body/table/tbody/tr/td.
+    fn visit(&mut self, src: &DomTree, parent: NodeId, target: Option<NodeId>) -> Option<()> {
+        let node = src.borrow_node(parent)?;
+        let tag = node.as_element().map_or("", |n| n.local.as_ref());
+        let mut next = node.first_child;
+        let mut cells = 0;
+        while let Some(id) = next {
+            let item = src.borrow_node(id)?;
+            next = item.next_sibling;
+            let (name, attrs) = match &item.data {
+                NodeData::Doctype { .. } | NodeData::Comment { .. } => continue,
+                NodeData::Text { contents } => {
+                    match tag {
+                        "script" | "title" => {}
+                        "td" if contents.is_ascii() => {
+                            if let Some(copy) = target {
+                                self.tree
+                                    .append_child(copy, self.tree.new_node(item.data.clone()));
+                            }
+                        }
+                        _ if contents
+                            .bytes()
+                            .all(|b| matches!(b, b' ' | b'\n' | b'\r' | b'\t' | 12)) => {}
+                        _ => return None,
+                    }
+                    continue;
+                }
+                NodeData::Element { name, attrs, .. } => (name, attrs),
+                _ => return None,
+            };
+            let local = name.local.as_ref();
+            if name.ns.as_ref() != "http://www.w3.org/1999/xhtml"
+                || !attrs.iter().all(|attr| {
+                    let key = attr.name.local.as_ref();
+                    attr.name.ns.as_ref().is_empty()
+                        && (matches!(key, "id" | "class")
+                            || key.starts_with("data-")
+                            || (local == "html" && key == "lang")
+                            || (local == "meta" && key == "charset"))
+                })
+            {
+                return None;
+            }
+            let mut copy_to = target.filter(|_| self.rows <= self.limit || tag == "tr");
+            match (tag, local) {
+                ("", "html")
+                | ("html", "head" | "body")
+                | ("head", "meta" | "title")
+                | ("head" | "body", "script")
+                | ("table", "tbody") => {}
+                ("body", "table") if self.table.is_none() => {}
+                ("tbody", "tr") => {
+                    self.rows += 1;
+                    if self.rows > self.limit {
+                        copy_to = if self.needs_representative(src, id)? {
+                            // All groups have identical UA styles. Keep new
+                            // samples after the prefix even across groups.
+                            self.tbody
+                        } else {
+                            None
+                        };
+                    }
+                }
+                ("tr", "td") => {
+                    cells += 1;
+                    if cells > MAX_COLUMNS {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+            let copy = copy_to.map(|parent| {
+                let new_id = self.tree.new_node(item.data.clone());
+                self.tree.append_child(parent, new_id);
+                match local {
+                    "table" => self.table = Some(new_id),
+                    "tbody" => self.tbody = Some(new_id),
+                    "td" if cells == 1 => self.first_cells.push(new_id),
+                    _ => {}
+                }
+                new_id
+            });
+            self.visit(src, id, copy)?;
+        }
+        if tag == "tr" {
+            if self.rows == 1 {
+                self.columns = cells;
+                self.seen.resize_with(cells, HashSet::new);
+            }
+            if cells == 0 || cells != self.columns {
+                return None;
+            }
+        }
+        Some(())
+    }
+}
+
+fn prepare_table(
+    tree: &DomTree,
+    viewport: (f32, f32),
+    metrics: bool,
+) -> Option<(Prefix, PreparedRender, RenderResourceCache)> {
+    // A row normally occupies more than a default 16px em. The estimate
+    // only bounds work. Measured coverage below decides eligibility.
+    if !viewport.0.is_finite()
+        || viewport.0 <= 0.0
+        || viewport.0.fract() != 0.0
+        || !viewport.1.is_finite()
+        || viewport.1 <= 0.0
+        || viewport.1 > 16384.0
+    {
+        return None;
+    }
+    let limit = (viewport.1 / 16.0).ceil() as usize + 8;
+    if tree.len() < 6 * limit
+        || tree.has_shadow_roots()
+        || tree.is_quirks()
+        || tree.external_stylesheet_generation() != 0
+        || tree.focused_node().is_some()
+        || !tree.may_contain_element_named(&"table".into())
+    {
+        return None;
+    }
+    let mut prefix = Prefix {
+        tree: DomTree::new(),
+        limit,
+        rows: 0,
+        table: None,
+        tbody: None,
+        columns: 0,
+        metrics,
+        first_cells: Vec::new(),
+        seen: Vec::new(),
+        key: Vec::new(),
+    };
+    prefix.visit(tree, tree.document(), Some(prefix.tree.document()))?;
+    // Avoid a second full layout when nearly every suffix row is distinct.
+    if prefix.rows < 2 * limit || prefix.first_cells.len() * 4 > prefix.rows * 3 {
+        return None;
+    }
+    let mut resources = RenderResourceCache::default();
+    resources.set_sync_loading_enabled(false);
+    let prepared = prepare_dom(&prefix.tree, viewport, None, &mut resources)?;
+    let bounds = prepared.document_rect(prefix.table?)?;
+    // Reject constrained columns and leave four ems below the viewport for
+    // overhang. Empty or unexpectedly short rows fail the coverage check.
+    if bounds.width + 2.0 * bounds.x >= viewport.0
+        || prepared.document_rect(*prefix.first_cells.get(limit - 1)?)?.y < viewport.1 + 64.0
+    {
+        return None;
+    }
+    if (prefix.columns > 1 || metrics) && crate::inline::uses_custom_font_directories() {
+        return None;
+    }
+    Some((prefix, prepared, resources))
+}
+
+/// Return full scrollable document dimensions including viewport minima.
+/// Callers must exclude author animation overrides, dynamic fonts and print.
+pub fn try_table_document_size(tree: &DomTree, viewport: (f32, f32)) -> Option<(f32, f32)> {
+    let (prefix, prepared, _) = prepare_table(tree, viewport, true)?;
+    let mut cells = prefix.first_cells.iter().copied();
+    let first = prepared.document_rect(cells.next()?)?;
+    let step = prepared.document_rect(cells.next()?)?.y - first.y;
+    // The measured content extent includes the body's margins and both outer
+    // spacing bands. Only add the missing row pitches. Require a uniform
+    // integral pitch to exclude rounding accumulation and variable rows.
+    if step <= 0.0 || step.fract() != 0.0 {
+        return None;
+    }
+    for (index, &id) in prefix.first_cells.iter().enumerate() {
+        let rect = prepared.document_rect(id)?;
+        if rect.height != first.height || rect.y != first.y + step * index as f32 {
+            return None;
+        }
+    }
+    let (width, height) = prepared.content_size();
+    let omitted = prefix.rows.checked_sub(prefix.first_cells.len())?;
+    Some((width, height + omitted as f32 * step))
+}
+
+/// Try a first-screen capture. The caller must exclude Web Animations,
+/// dynamic fonts, non-screen media and scrolled or region captures.
+pub fn try_paint_table_viewport(
+    tree: &DomTree,
+    viewport: (f32, f32),
+    surface_color: [u8; 4],
+) -> Option<Pixmap> {
+    let (prefix, mut prepared, mut resources) = prepare_table(tree, viewport, false)?;
+    let scroll = prepared.resolve_scroll_state(&prefix.tree, (0.0, 0.0), &Default::default());
+    paint_prepared_with_scroll_and_surface_color(
+        &prefix.tree,
+        &mut prepared,
+        &mut resources,
+        &scroll,
+        surface_color,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::inline::TextEngine;
+
+    #[test]
+    fn table_viewport_digit_keys_preserve_unrounded_ascii_advances() {
+        // A font or shaping change that introduces proportional figures or
+        // kerning against digits invalidates the representative-row key.
+        let mut engine = TextEngine::new();
+        let style = crate::style::ua_style("td");
+        let mut width = |text: &str| {
+            let idx = engine.push_generated_text(text, &style).unwrap();
+            engine.measure_word(idx)
+        };
+        for c in ' '..='~' {
+            let before = width(&format!("0{c}"));
+            let after = width(&format!("{c}0"));
+            for digit in '1'..='9' {
+                assert_eq!(width(&format!("{digit}{c}")), before, "{digit}{c}");
+                assert_eq!(width(&format!("{c}{digit}")), after, "{c}{digit}");
+            }
+        }
+    }
+}

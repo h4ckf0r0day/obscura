@@ -304,6 +304,10 @@ pub fn configure_font_directories(directories: Vec<PathBuf>) -> bool {
     FONT_DIRECTORIES.set(directories).is_ok()
 }
 
+pub(crate) fn uses_custom_font_directories() -> bool {
+    FONT_DIRECTORIES.get().is_some_and(|dirs| !dirs.is_empty())
+}
+
 fn load_font_directories(
     database: &mut cosmic_text::fontdb::Database,
     directories: &[PathBuf],
@@ -3734,7 +3738,6 @@ pub(crate) fn has_replaced_sizing(local: &str) -> bool {
 /// these defaults before layout when present.
 pub(crate) fn default_replaced_intrinsic_size(
     local: &str,
-    font_size: f32,
     has_controls: bool,
     has_resource: bool,
 ) -> Option<(f32, f32)> {
@@ -3742,8 +3745,6 @@ pub(crate) fn default_replaced_intrinsic_size(
         "canvas" | "video" | "iframe" | "object" => Some((300.0, 150.0)),
         "embed" if has_resource => Some((300.0, 150.0)),
         "audio" if has_controls => Some((300.0, 54.0)),
-        "progress" => Some((font_size * 10.0, font_size)),
-        "meter" => Some((font_size * 5.0, font_size)),
         _ => None,
     }
 }

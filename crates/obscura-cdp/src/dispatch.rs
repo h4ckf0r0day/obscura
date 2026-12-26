@@ -71,6 +71,7 @@ pub struct CdpContext {
     /// is announced once and a frame that goes away can be retracted.
     pub announced_frames: HashMap<String, Vec<String>>,
     pub pending_events: Vec<CdpEvent>,
+    pub(crate) dom_sessions: HashMap<Option<String>, domains::dom::DomSession>,
     pub(crate) dom_documents: HashMap<Option<String>, domains::dom::DomDocument>,
     pub(crate) pressed_mouse_frames: HashMap<String, u32>,
     pub(crate) hovered_mouse_frames: HashMap<String, Vec<u32>>,
@@ -195,6 +196,7 @@ impl CdpContext {
             nav_events_emitted: std::collections::HashSet::new(),
             announced_frames: HashMap::new(),
             pending_events: Vec::new(),
+            dom_sessions: HashMap::new(),
             dom_documents: HashMap::new(),
             pressed_mouse_frames: HashMap::new(),
             hovered_mouse_frames: HashMap::new(),
@@ -383,6 +385,7 @@ impl CdpContext {
         self.preload_scripts.retain(|(script_id, _)|
             self.preload_script_pages.get(script_id).is_none_or(|owner| owner != id));
         self.preload_script_pages.retain(|_, owner| owner != id);
+        self.dom_sessions.retain(|_, session| session.page_id != id);
         self.dom_documents.retain(|_, document| document.page_id != id);
         self.pressed_mouse_frames.remove(id);
         self.hovered_mouse_frames.remove(id);
@@ -485,13 +488,14 @@ impl CdpContext {
         self.announced_frames.remove(page_id);
         self.pressed_mouse_frames.remove(page_id);
         self.hovered_mouse_frames.remove(page_id);
-        self.dom_documents.retain(|session, document| {
-            if document.page_id != page_id { return true; }
+        self.dom_documents.retain(|_, document| document.page_id != page_id);
+        for (session, state) in &mut self.dom_sessions {
+            if state.page_id != page_id { continue; }
+            state.searches.clear();
             self.pending_events.push(CdpEvent {
                 method: "DOM.documentUpdated".into(), params: json!({}), session_id: session.clone(),
             });
-            false
-        });
+        }
         if let Some(previous) = self.page_contexts.remove(page_id) {
             for id in previous {
                 self.execution_contexts.remove(&id);
