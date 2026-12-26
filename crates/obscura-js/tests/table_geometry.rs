@@ -62,7 +62,7 @@ fn table_geometry_follows_edits_moves_and_resizes() {
     assert_eq!(new[1], old[2][0][1]);
     assert!(new[2].as_f64().unwrap() < old[0].as_f64().unwrap());
     rt.set_viewport(880.0, 260.0);
-    assert_eq!(rt.evaluate("document.documentElement.scrollWidth").unwrap(), 880);
+    assert_eq!(rt.evaluate("document.documentElement.scrollWidth").unwrap().as_f64(), Some(880.0));
     compare_with_full(&mut rt);
 }
 
