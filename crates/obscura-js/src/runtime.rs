@@ -861,13 +861,6 @@ impl ObscuraJsRuntime {
                 heap_limit_state.clone(),
             );
 
-            runtime
-                .execute_script(
-                    "<obscura:init>",
-                    "globalThis.__obscura_objects = {}; globalThis.__obscura_oid = 0; if (typeof _installWasmStreamingFallback === 'function') _installWasmStreamingFallback();".to_string(),
-                )
-                .expect("init should not fail");
-
             ISOLATE_INITIALIZED.store(true, std::sync::atomic::Ordering::Release);
             (runtime, isolate_handle, heap_limit_state)
         };
@@ -971,6 +964,21 @@ impl ObscuraJsRuntime {
         let bootstrap_key = v8::String::new(scope, "__bootstrap")?;
         let ops_key = v8::String::new(scope, "ops")?;
         let global = context.global(scope);
+
+        // Avoid compiling a tiny initialization script for every document.
+        // These predeclared main-realm slots retain their existing descriptors.
+        let store_key = v8::String::new(scope, "__obscura_objects").unwrap();
+        let oid_key = v8::String::new(scope, "__obscura_oid").unwrap();
+        let store = v8::Object::new(scope);
+        let zero = v8::Integer::new(scope, 0);
+        assert_eq!(global.set(scope, store_key.into(), store.into()), Some(true));
+        assert_eq!(global.set(scope, oid_key.into(), zero.into()), Some(true));
+        let fallback_key = v8::String::new(scope, "_installWasmStreamingFallback").unwrap();
+        let fallback = global.get(scope, fallback_key.into()).unwrap();
+        if let Ok(install) = v8::Local::<v8::Function>::try_from(fallback) {
+            let receiver = v8::undefined(scope);
+            install.call(scope, receiver.into(), &[]).expect("wasm streaming init failed");
+        }
 
         let core = global.get(scope, handoff_key.into())?;
         let core = core.to_object(scope)?;
@@ -6591,6 +6599,21 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_accessor_names_survive_renaming_and_repeated_reads() {
+        let mut rt = setup_runtime("<!doctype html><body></body>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const descriptor = Object.getOwnPropertyDescriptor(Node.prototype, "textContent");
+            Object.defineProperty(descriptor.get, "name", {value: "changed"});
+            Object.defineProperty(descriptor.set, "name", {value: "changed"});
+            const pair = () => [descriptor.get.toString(), descriptor.set.toString()];
+            return [pair(), pair()];
+        })()"#).unwrap(), serde_json::json!([
+            ["function get textContent() { [native code] }", "function set textContent() { [native code] }"],
+            ["function get textContent() { [native code] }", "function set textContent() { [native code] }"]
+        ]));
+    }
+
+    #[test]
     fn bootstrap_source_uses_ascii_snapshot_storage() {
         #[cfg(all(feature = "native-webgl", target_os = "linux"))]
         let native_webgl = include_str!("../js/webgl.js");
@@ -6605,6 +6628,22 @@ mod tests {
             assert_eq!(super::SNAPSHOT.windows(source.len())
                 .filter(|window| *window == source.as_bytes()).count(), 1,
                 "native snapshots must retain one shared source backing");
+        }
+    }
+
+    #[test]
+    fn snapshot_main_object_store_is_fresh_before_page_init() {
+        for _ in 0..2 {
+            let mut rt = super::ObscuraJsRuntime::new();
+            assert_eq!(rt.evaluate(r#"(() => {
+                const store = globalThis.__obscura_objects;
+                const before = [globalThis.__obscura_oid, Object.hasOwn(store, "prior"),
+                    Object.getPrototypeOf(store) === Object.prototype,
+                    Object.getOwnPropertyDescriptor(globalThis, "__obscura_objects").enumerable];
+                store.prior = true;
+                globalThis.__obscura_oid = 12;
+                return before;
+            })()"#).unwrap(), serde_json::json!([0, false, true, false]));
         }
     }
 

@@ -235,10 +235,11 @@ const _nativeFnAdd = _nativeFns.add.bind(_nativeFns);
 const _nativeStr = new WeakMap();
 const _nativeStrGet = _nativeStr.get.bind(_nativeStr);
 const _nativeStrSet = _nativeStr.set.bind(_nativeStr);
-// Accessors found on builtin prototypes print as `function get <key>() {
-// [native code] }`. There are thousands of them, and a ready-made string for
-// each was restored into every new realm. Keep the kind and the existing key
-// in the same table as exact strings so ordinary toString calls need one lookup.
+// Keep the snapshot's accessor names in one dense array. The signed,
+// one-based index encodes getter (+) or setter (-), avoiding a separate
+// [kind, key] array and backing store per accessor on every context restore.
+// Only the build-time prototype walk adds entries.
+const _accessorNames = [];
 const _origToString = Function.prototype.toString;
 // Method syntax matches the native function's non-constructible shape and
 // does not add an own `prototype` property.
@@ -247,7 +248,9 @@ const _functionToString = {
     const native = _nativeStrGet(this);
     if (native !== undefined) {
       if (typeof native === 'string') return native;
-      const text = 'function ' + native[0] + ' ' + native[1] + '() { [native code] }';
+      const text = (native > 0 ? 'function get ' + _accessorNames[native - 1]
+                               : 'function set ' + _accessorNames[-native - 1])
+                 + '() { [native code] }';
       _nativeStrSet(this, text);
       return text;
     }
@@ -266,8 +269,8 @@ function _markNativeAs(fn, str) {
 }
 // The last registration for a function decides what it prints, whichever of
 // the two forms it takes.
-function _markNativeGetter(fn, key) { _nativeStrSet(fn, ['get', key]); }
-function _markNativeSetter(fn, key) { _nativeStrSet(fn, ['set', key]); }
+function _markNativeGetter(fn, key) { _nativeStrSet(fn, _accessorNames.push(key)); }
+function _markNativeSetter(fn, key) { _nativeStrSet(fn, -_accessorNames.push(key)); }
 _nativeFnAdd(_functionToString);
 
 // unusualWindowProperties: obscura's internal globals are made non-enumerable
