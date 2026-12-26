@@ -2675,27 +2675,26 @@ fn op_shadow_attach(
     }
 }
 
-/// Return native host-owned shadow identity as `root-id\0mode`. Closed roots
-/// are included here; the Web-facing `Element.shadowRoot` getter applies mode
-/// visibility in bootstrap.js.
-#[op2]
-#[string]
-fn op_shadow_root_info(state: &OpState, host_nid: u32, frame_id: u32) -> String {
-    let shared = frame_state(state, frame_id);
-    let state = shared.borrow();
-    let Some(dom) = state.dom.as_ref() else {
-        return String::new();
-    };
-    dom.shadow_root(NodeId::new(host_nid))
-        .and_then(|root| dom.shadow_root_info(root))
-        .map(|shadow| {
-            let mode = match shadow.mode {
-                ShadowRootMode::Open => "open",
-                ShadowRootMode::Closed => "closed",
-            };
-            format!("{}\0{mode}", shadow.id.raw())
-        })
-        .unwrap_or_default()
+/// Zero means no shadow root. Use a signed one-based ID so closed roots
+/// remain distinguishable to internal callers without formatting strings.
+/// Every u32 ID and its successor are exactly representable in a JS Number.
+#[op2(fast)]
+fn op_shadow_root_info(state: &OpState, host_nid: u32, frame_id: u32) -> f64 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let state = shared.borrow();
+        let Some(dom) = state.dom.as_ref() else { return 0.0 };
+        let Some(shadow) = dom.shadow_root(NodeId::new(host_nid))
+            .and_then(|root| dom.shadow_root_info(root)) else { return 0.0 };
+        let id = f64::from(shadow.id.raw()) + 1.0;
+        match shadow.mode {
+            ShadowRootMode::Open => id,
+            ShadowRootMode::Closed => -id,
+        }
+    })).unwrap_or_else(|_| {
+        tracing::error!("op_shadow_root_info panicked");
+        0.0
+    })
 }
 
 fn stylesheet_origin_clean(document_url: &str, response_url: &str) -> bool {
@@ -2922,6 +2921,31 @@ fn op_dom_mutation_generation(state: &OpState, frame_id: u32) -> f64 {
             .and_then(|gs| gs.dom.as_ref().map(|dom| dom.mutation_generation() as f64))
             .unwrap_or(f64::NAN)
     })).unwrap_or(f64::NAN)
+}
+
+/// TreeWalker with SHOW_ELEMENT and no callback. Consult the live
+/// links for each step so edits between calls are immediately visible.
+/// Non-elements are skipped, without creating wrappers or pruning children.
+#[op2(fast)]
+fn op_dom_next_element(state: &OpState, root: u32, current: u32, frame_id: u32) -> f64 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let state = shared.borrow();
+        let Some(dom) = state.dom.as_ref() else { return -1.0 };
+        let root = NodeId::new(root);
+        let mut current = NodeId::new(current);
+        for _ in 0..dom.len() {
+            let Some(next) = dom.next_in_subtree(root, current) else { break };
+            if dom.with_node(next, |n| n.is_element()) == Some(true) {
+                return f64::from(next.raw());
+            }
+            current = next;
+        }
+        -1.0
+    })).unwrap_or_else(|_| {
+        tracing::error!("op_dom_next_element panicked");
+        -1.0
+    })
 }
 
 /// `op_dom`'s "parent_node", "first_child", "last_child", "next_sibling" and
@@ -10216,6 +10240,7 @@ pub fn build_extension() -> Extension {
         op_dom(),
         op_dom_mutation_generation(),
         op_dom_link(),
+        op_dom_next_element(),
         op_dom_create_node(),
         op_dom_init_text(),
         op_dom_append_detached(),

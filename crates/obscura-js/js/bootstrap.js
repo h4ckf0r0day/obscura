@@ -7321,6 +7321,17 @@ class Document extends Node {
       },
       _accept(node) { return this._filter(node) === 1; },
       nextNode() {
+        // With no callback the mask is the only test. A live step avoids
+        // retaining a stale list across mutations or currentNode changes.
+        if (whatToShow === 1 && this.filter === null) {
+          const rootId = this.root._nid, id = this.currentNode._nid;
+          if (_isNodeIndex(rootId) && _isNodeIndex(id) &&
+              _nodeCacheGet(rootId) === this.root && _nodeCacheGet(id) === this.currentNode) {
+            const next = __obscuraCore.ops.op_dom_next_element(rootId, id, _realmFrameId);
+            if (next < 0) return null;
+            return this.currentNode = _wrapEl(next);
+          }
+        }
         let node = _wrap(+_dom("next_in_subtree", this.root._nid, this.currentNode._nid));
         while (node) {
           const verdict = this._filter(node);
@@ -19221,12 +19232,12 @@ function _shadowRootForHost(host, includeClosed) {
   if (!host) return null;
   const info = __obscuraCore.ops.op_shadow_root_info(host._nid, _realmFrameId);
   if (!info) return null;
-  const parts = info.split('\0');
-  if (!includeClosed && parts[1] !== 'open') return null;
-  const rootNid = +parts[0];
+  const closed = info < 0;
+  if (closed && !includeClosed) return null;
+  const rootNid = (closed ? -info : info) - 1;
   let root = _cache.get(rootNid);
   if (!(root instanceof ShadowRoot)) {
-    root = new ShadowRoot(rootNid, host, { mode: parts[1] });
+    root = new ShadowRoot(rootNid, host, { mode: closed ? 'closed' : 'open' });
     _cache.set(rootNid, root);
   }
   return root;
@@ -22602,9 +22613,11 @@ if (typeof globalThis.__obscura_snapshot_compile === 'function') {
     // Startup and the first DOM writes otherwise compile these in every
     // new isolate. Keep the selectors and event handlers uninvoked.
     globalThis.__markParserScripts, globalThis.Event, globalThis.NodeList,
+    _cache.get, _cache.set, _performanceNow, globalThis.__obscura_nextPendingTimeoutDelay,
+    Document.prototype.dispatchEvent, globalThis.dispatchEvent,
     _fp, _documentRealmMember, _windowReflectingBodyElement, _nativeEventHandler,
     _eventHandlerValue, _nativeResolveInlineHandler, _scheduleResizeRenderCheckpoint,
-    _domLink, _isNodeIndex, _elementNodeList, _htmlAttrName, _noteDomMutation,
+    _shadowRootForHost, _wrapEl, _domLink, _isNodeIndex, _elementNodeList, _htmlAttrName, _noteDomMutation,
     _preInsertNode, _requireNodeArgument, _isDomNode, _hasMutationObservers,
     _seedDetachedTreeState, _seedInsertedTreeState, _seedUnchangedConnection,
     _appendToParent, _customElementObserves, _eventHandlerAttributeChanged,
