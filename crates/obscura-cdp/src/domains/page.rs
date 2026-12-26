@@ -972,6 +972,15 @@ pub fn emit_navigation_events(
             ));
         }
     }
+    // Some clients process these events serially and synchronously fetch
+    // the root on documentUpdated. Publish the frame's execution contexts
+    // first so the root request cannot block their installation.
+    for (session, state) in &ctx.dom_sessions {
+        if state.page_id != page_id { continue; }
+        ctx.pending_events.push(CdpEvent {
+            method: "DOM.documentUpdated".into(), params: json!({}), session_id: session.clone(),
+        });
+    }
     ctx.pending_events.push(CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "commit", "timestamp": ts}), session_id: es.clone() });
 
     for (i, net_event) in network_events.iter().enumerate() {
@@ -2754,6 +2763,55 @@ mod tests {
         assert_eq!(responses.len(), 2);
         assert_eq!(responses[0].params["requestId"], document.request_id);
         assert_eq!(responses[1].params["requestId"], "fetch-1");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn navigation_publishes_contexts_before_requesting_a_new_dom_root() {
+        let mut ctx = CdpContext::new();
+        let page = ctx.create_page();
+        let other = ctx.create_page();
+        ctx.get_page_mut(&page).unwrap().navigate_blank();
+        for (sid, owner, dom, runtime) in [
+            ("both", &page, true, true), ("dom", &page, true, false),
+            ("runtime", &page, false, true), ("other", &other, true, true),
+        ] {
+            ctx.sessions.insert(sid.into(), owner.clone());
+            if runtime { ctx.runtime_enabled_sessions.insert(sid.into()); }
+            if dom {
+                crate::domains::dom::handle("enable", &json!({}), &mut ctx, &Some(sid.into())).await.unwrap();
+            }
+        }
+        for loader in ["first", "second"] {
+            ctx.pending_events.clear();
+            emit_navigation_events(&mut ctx, &Some("both".into()), &page, loader,
+                "https://example.test/", &page, &[], WaitUntil::Load, true);
+            let events = &ctx.pending_events;
+            let frame = events.iter().position(|e| e.method == "Page.frameNavigated").unwrap();
+            let load = events.iter().position(|e| e.method == "Page.loadEventFired").unwrap();
+            let positions = |method: &str, session: &str| {
+                events.iter().enumerate().filter_map(|(index, e)|
+                    (e.method == method && e.session_id.as_deref() == Some(session)).then_some(index)
+                ).collect::<Vec<_>>()
+            };
+            for session in ["both", "runtime"] {
+                let contexts = positions("Runtime.executionContextCreated", session);
+                assert!(!contexts.is_empty());
+                assert!(contexts.iter().all(|&idx| frame < idx && idx < load));
+                assert_eq!(events[contexts[0]].params["context"]["auxData"]["isDefault"], true);
+                for observer in ["both", "dom"] {
+                    let updates = positions("DOM.documentUpdated", observer);
+                    assert_eq!(updates.len(), 1);
+                    assert!(*contexts.last().unwrap() < updates[0] && updates[0] < load);
+                }
+            }
+            for session in ["other", "dom"] {
+                assert!(positions("Runtime.executionContextCreated", session).is_empty());
+                assert!(positions("Runtime.executionContextsCleared", session).is_empty());
+            }
+            for session in ["other", "runtime"] {
+                assert!(positions("DOM.documentUpdated", session).is_empty());
+            }
+        }
     }
 
     #[test]

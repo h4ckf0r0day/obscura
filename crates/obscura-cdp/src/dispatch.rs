@@ -489,12 +489,10 @@ impl CdpContext {
         self.pressed_mouse_frames.remove(page_id);
         self.hovered_mouse_frames.remove(page_id);
         self.dom_documents.retain(|_, document| document.page_id != page_id);
-        for (session, state) in &mut self.dom_sessions {
-            if state.page_id != page_id { continue; }
-            state.document_replaced();
-            self.pending_events.push(CdpEvent {
-                method: "DOM.documentUpdated".into(), params: json!({}), session_id: session.clone(),
-            });
+        // Invalidate the previous document immediately. The navigation
+        // emitter announces the new root after publishing its contexts.
+        for state in self.dom_sessions.values_mut() {
+            if state.page_id == page_id { state.document_replaced(); }
         }
         if let Some(previous) = self.page_contexts.remove(page_id) {
             for id in previous {
