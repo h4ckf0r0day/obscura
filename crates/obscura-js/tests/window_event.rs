@@ -118,3 +118,32 @@ fn event_is_not_exposed_to_listeners_inside_a_shadow_tree() {
         .unwrap();
     assert_eq!(result, json!({"shadow": "undefined", "light": "object"}));
 }
+
+#[test]
+fn window_event_methods_are_inherited_and_can_be_wrapped_through_the_window_prototype() {
+    let mut rt = runtime();
+    let result = rt
+        .evaluate(
+            r#"(() => {
+        const names = ['addEventListener', 'removeEventListener', 'dispatchEvent'];
+        const own = names.filter(name => Object.hasOwn(window, name) || Object.hasOwn(Window.prototype, name));
+        const original = Window.prototype.dispatchEvent;
+        let dispatches = 0;
+        Window.prototype.dispatchEvent = function(event) {
+            ++dispatches;
+            return original.call(this, event);
+        };
+        let calls = 0;
+        function listener(event) {
+            if (this === window && event.target === window) ++calls;
+        }
+        addEventListener('probe', listener);
+        window.dispatchEvent(new Event('probe'));
+        removeEventListener('probe', listener);
+        window.dispatchEvent(new Event('probe'));
+        return [Object.getPrototypeOf(window) === Window.prototype, own, calls, dispatches];
+    })()"#,
+        )
+        .unwrap();
+    assert_eq!(result, json!([true, [], 1, 2]));
+}
