@@ -698,13 +698,22 @@ fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
             },
             {
                 "name": "browser_extract",
-                "description": "Extract a structured object from the page given a map of {field_name: css_selector}. Returns one JSON object with each field set to the matching element's text content (or attribute via 'selector@attr' syntax, e.g. 'a@href'). For list extraction, append '[]' to the field name (e.g. 'rows[]') and the value will be an array.",
+                "description": "Extract a structured object from the page given a map of {field_name: css_selector}. Returns one JSON object with each field set to the matching element's text content (or attribute via 'selector@attr' syntax, e.g. 'a@href'). For list extraction, append '[]' to the field name (e.g. 'rows[]') and the value will be an array. Pass an optional 'urls' array to run the same schema on each URL instead of the current page: one JSON object per line, in input order, with 'url' plus 'data' or 'error'; pages use the session's cookies and the active tab does not change. 'waitFor' (load / domcontentloaded / networkidle0) controls each page's load condition.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "schema": {
                             "type": "object",
                             "description": "Map of field_name to CSS selector. Suffix selector with '@attr' for attribute, suffix field name with '[]' for array."
+                        },
+                        "urls": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional list of URLs to visit and extract from, one output line per URL in input order."
+                        },
+                        "waitFor": {
+                            "type": "string",
+                            "description": "Load condition for each URL page with 'urls': load (default), domcontentloaded, or networkidle0."
                         }
                     },
                     "required": ["schema"]
@@ -899,7 +908,7 @@ async fn handle_tool_call(id: Value, params: &Value, state: &mut BrowserState) -
         "browser_scroll" => tool_scroll(args, state),
         "browser_get_attribute" => tool_get_attribute(args, state),
         "browser_count" => tool_count(args, state),
-        "browser_extract" => tool_extract(args, state),
+        "browser_extract" => tool_extract(args, state).await,
         "browser_tab_new" => tool_tab_new(args, state).await,
         "browser_tab_list" => tool_tab_list(state),
         "browser_tab_switch" => tool_tab_switch(args, state),
@@ -1954,7 +1963,7 @@ fn tool_count(args: &Value, state: &mut BrowserState) -> Result<String, String> 
 /// selector. Suffix selector with `@attr` to read an attribute instead
 /// of text. Suffix field name with `[]` to return an array (queries all
 /// matching elements rather than the first).
-fn tool_extract(args: &Value, state: &mut BrowserState) -> Result<String, String> {
+async fn tool_extract(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let schema = args.get("schema").and_then(Value::as_object)
         .ok_or("Missing schema object")?
         .clone();
@@ -1991,8 +2000,55 @@ fn tool_extract(args: &Value, state: &mut BrowserState) -> Result<String, String
         }}
         return out;
     }})()"#, schema = schema_json);
+    if let Some(urls) = args.get("urls").and_then(Value::as_array) {
+        return extract_urls(args, urls, &js, state).await;
+    }
     let res = evaluate_tool_script(state.page_mut(), &js)?;
     serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+}
+
+/// Visit a list of URLs (#2067) with the session's cookies and run the same
+/// extract schema on each: one JSON object per line, in input order, with
+/// `url` and either `data` or `error`. A navigation or evaluation failure
+/// records the error for that URL and keeps going. Each URL gets its own
+/// temporary tab, so the active tab (and the agent's place on it) does not
+/// move. ponytail ceiling: visits are sequential because a tool call owns
+/// `&mut BrowserState`; fan the tabs out across tasks if extract volume ever
+/// dominates, alongside a `timeout` (there is no per-navigation knob to feed
+/// one today, so none is exposed instead of a dead flag).
+async fn extract_urls(args: &Value, urls: &[Value], js: &str, state: &mut BrowserState) -> Result<String, String> {
+    const MAX_URLS: usize = 100;
+    if urls.len() > MAX_URLS {
+        return Err(format!("urls accepts at most {MAX_URLS} entries"));
+    }
+    let wait_until = obscura_browser::lifecycle::WaitUntil::from_str(
+        args.get("waitFor").and_then(Value::as_str).unwrap_or("load"));
+    let resume_tab = state.active_tab.clone();
+
+    let mut lines = Vec::with_capacity(urls.len());
+    for entry in urls {
+        let Some(url) = entry.as_str() else {
+            lines.push(serde_json::json!({"url": entry, "error": "url must be a string"}).to_string());
+            continue;
+        };
+        let tab = state.new_tab();
+        let outcome = state.page_mut()
+            .navigate_with_wait(url, wait_until).await
+            .map_err(|e| e.to_string())
+            .and_then(|_| evaluate_tool_script(state.page_mut(), js))
+            .map(|data| serde_json::json!({"url": url, "data": data}))
+            .unwrap_or_else(|error| serde_json::json!({"url": url, "error": error}));
+        state.close_tab(&tab);
+        lines.push(outcome.to_string());
+    }
+
+    if let Some(id) = resume_tab {
+        if state.tabs.contains_key(&id) {
+            state.active_tab = Some(id);
+            state.interactive_refs.clear();
+        }
+    }
+    Ok(lines.join("\n"))
 }
 
 async fn tool_tab_new(args: &Value, state: &mut BrowserState) -> Result<String, String> {
@@ -2654,7 +2710,7 @@ mod tests {
         let mut state = BrowserState::new(None, None, false);
         state.page_mut().navigate("data:text/html,<p>Content</p>").await.unwrap();
         assert_eq!(state.page_mut().evaluate("(function(){globalThis.savedStringify=JSON.stringify;JSON.stringify=function(){while(true){}};return true;})()"), json!(true));
-        let result = tool_extract(&json!({"schema":{"text":"p"}}), &mut state);
+        let result = tool_extract(&json!({"schema":{"text":"p"}}), &mut state).await;
         state.page_mut().evaluate("(function(){JSON.stringify=savedStringify;return true;})()");
         assert_eq!(state.page_mut().evaluate("6 * 7").as_f64(), Some(42.0), "the terminated page must remain usable");
         stop.send(()).unwrap();
@@ -2716,6 +2772,29 @@ mod tests {
         for (tool, result) in results {
             assert_eq!(result["isError"], json!(true), "throwing action must not report success: {tool}: {result}");
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn extract_urls_visits_each_page_in_order_without_moving_the_active_tab() {
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate("data:text/html,<p>home</p>").await.unwrap();
+        let urls = [
+            "data:text/html,<h1>A</h1><p>pa</p>",
+            "http://127.0.0.1:9/unreachable",
+            "data:text/html,<h1>B</h1><p>pb</p>",
+        ];
+        let result = tool_extract(&json!({
+            "schema": {"heading": "h1", "body": "p"},
+            "urls": urls,
+        }), &mut state).await.unwrap();
+        let lines: Vec<Value> = result.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["url"], json!(urls[0]));
+        assert_eq!(lines[0]["data"], json!({"heading": "A", "body": "pa"}));
+        assert!(lines[1].get("error").is_some(), "a failing page records its own error and the run continues: {result}");
+        assert_eq!(lines[2]["data"], json!({"heading": "B", "body": "pb"}), "output order follows the input order");
+        assert_eq!(state.page_mut().evaluate("document.querySelector('p').textContent"), json!("home"), "the active tab does not move");
+        assert_eq!(state.tabs.len(), 1, "temporary tabs are closed");
     }
 
     #[tokio::test(flavor = "current_thread")]
