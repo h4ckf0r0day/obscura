@@ -21,6 +21,10 @@
   Capture screenshots, screencast live pages, and export PDFs directly with Obscura.
 </p>
 
+<p align="center">
+  <a href="assets/benchmark.svg"><img src="assets/benchmark.svg" width="100%" alt="Time to crawl 997 pages. Obscura 4.67 s, Blood Browser 5.94 s, Lightpanda 7.40 s, Chrome 35.70 s." /></a>
+</p>
+
 ---
 
 Obscura is a headless browser engine written in Rust for web scraping and AI
