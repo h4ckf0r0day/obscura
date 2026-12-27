@@ -54,11 +54,47 @@ pub(crate) struct ExecutionContextRecord {
 
 pub(crate) type InterruptRoutes = Arc<std::sync::Mutex<HashMap<String, String>>>;
 
+#[derive(Clone, Debug)]
+pub(crate) struct AutoAttachEntry {
+    pub target_type: Option<String>,
+    pub exclude: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AutoAttachSubscription {
+    pub filter: Option<Vec<AutoAttachEntry>>,
+    pub attached_pages: HashMap<String, String>,
+}
+
+impl AutoAttachSubscription {
+    pub(crate) fn matches(&self, target_type: &str) -> bool {
+        let Some(entries) = &self.filter else {
+            return true;
+        };
+        for entry in entries {
+            if entry.target_type.as_deref().is_none_or(|t| t == target_type) {
+                return !entry.exclude;
+            }
+        }
+        false
+    }
+
+    /// Obscura models tabs directly as `page` targets with no separate `tab`
+    /// target layer. Clients such as Puppeteer subscribe at browser level with
+    /// `filter: [{type: "page", exclude: true}, {}]` expecting `tab` targets
+    /// to carry pages, so admit a page whenever the filter admits `page` or
+    /// `tab`.
+    pub(crate) fn matches_page(&self) -> bool {
+        self.matches("page") || self.matches("tab")
+    }
+}
+
 /// A live connection owns thread-local pages. During a navigation handoff,
 /// the same protocol state can instead carry transfer-safe page seeds.
 pub struct CdpContext<P = Page> {
     pub pages: Vec<P>,
     pub sessions: HashMap<String, String>, // session_id -> page_id
+    pub(crate) auto_attach: HashMap<Option<String>, AutoAttachSubscription>,
     pub(crate) interrupt_routes: InterruptRoutes,
     /// Current document loader per page. Navigation events and later
     /// script-initiated Network events must share this id; inventing a loader
@@ -153,6 +189,7 @@ impl<P> CdpContext<P> {
         CdpContext {
             pages: self.pages.into_iter().map(&mut f).collect(),
             sessions: self.sessions,
+            auto_attach: self.auto_attach,
             interrupt_routes: self.interrupt_routes,
             current_loader_ids: self.current_loader_ids,
             nav_events_emitted: self.nav_events_emitted,
@@ -242,6 +279,7 @@ impl CdpContext {
         CdpContext {
             pages: Vec::new(),
             sessions: HashMap::new(),
+            auto_attach: HashMap::new(),
             interrupt_routes: Default::default(),
             current_loader_ids: HashMap::new(),
             nav_events_emitted: std::collections::HashSet::new(),
@@ -399,6 +437,10 @@ impl CdpContext {
     pub(crate) fn detach_session(&mut self, session_id: &str) -> Option<String> {
         self.interrupt_routes.lock().unwrap().remove(session_id);
         let page_id = self.sessions.remove(session_id);
+        self.auto_attach.remove(&Some(session_id.to_string()));
+        for sub in self.auto_attach.values_mut() {
+            sub.attached_pages.retain(|_, sid| sid != session_id);
+        }
         self.fetch_intercept.remove_session(&Some(session_id.to_string()));
         if let Some(page_id) = &page_id {
             if let Some(page) = self.pages.iter_mut().find(|page| &page.id == page_id) {
@@ -477,6 +519,9 @@ impl CdpContext {
             }
         }
         self.page_isolated_worlds.remove(id);
+        for sub in self.auto_attach.values_mut() {
+            sub.attached_pages.remove(id);
+        }
         self.sessions.retain(|_, v| v != id);
         self.interrupt_routes.lock().unwrap().retain(|_, page| page != id);
     }
@@ -701,6 +746,46 @@ impl CdpContext {
 #[cfg(test)]
 mod context_ownership_tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn auto_attach_routes_survive_page_owner_changes_without_phantom_sessions() {
+        use crate::domains::{page::network_observer_sessions, target::handle};
+
+        // A client attaches explicitly and enables child auto-attach on that
+        // page. It should own a single session, even across an owner change.
+        let mut ctx = CdpContext::new();
+        let created = handle("createTarget", &json!({"url":"about:blank"}), &mut ctx, &None)
+            .await.unwrap();
+        let page = created["targetId"].as_str().unwrap();
+        let attached = handle("attachToTarget", &json!({"targetId":page,"flatten":true}), &mut ctx, &None)
+            .await.unwrap();
+        let driver = Some(attached["sessionId"].as_str().unwrap().to_string());
+        let params = json!({"autoAttach":true,"flatten":true,"waitForDebuggerOnStart":false});
+        handle("setAutoAttach", &params, &mut ctx, &driver).await.unwrap();
+        let mut ctx = ctx.map_pages(Some).map_pages(Option::unwrap);
+        assert!(network_observer_sessions(&ctx, page, &driver).is_empty());
+        ctx.pending_events.clear();
+        handle("detachFromTarget", &json!({"sessionId":driver}), &mut ctx, &None).await.unwrap();
+        handle("closeTarget", &json!({"targetId":page}), &mut ctx, &None).await.unwrap();
+        let detached: Vec<_> = ctx.pending_events.iter()
+            .filter(|event| event.method == "Target.detachedFromTarget")
+            .map(|event| event.params["sessionId"].as_str().unwrap())
+            .collect();
+        assert_eq!(detached, vec![driver.as_deref().unwrap()]);
+        assert!(ctx.sessions.is_empty());
+
+        // A real browser subscriber must retain both its existing page map
+        // and its right to receive new pages when ownership moves.
+        handle("setAutoAttach", &params, &mut ctx, &None).await.unwrap();
+        handle("createTarget", &json!({"url":"about:blank"}), &mut ctx, &None).await.unwrap();
+        assert_eq!(ctx.sessions.len(), 1);
+        let mut ctx = ctx.map_pages(Some).map_pages(Option::unwrap);
+        handle("setAutoAttach", &params, &mut ctx, &None).await.unwrap();
+        assert_eq!(ctx.sessions.len(), 1);
+        let mut ctx = ctx.map_pages(Some).map_pages(Option::unwrap);
+        handle("createTarget", &json!({"url":"about:blank"}), &mut ctx, &None).await.unwrap();
+        assert_eq!(ctx.sessions.len(), 2);
+    }
 
     #[test]
     fn repeated_page_teardown_does_not_grow_context_maps() {
