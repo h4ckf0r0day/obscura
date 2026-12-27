@@ -54,3 +54,17 @@ Only a byte-for-byte matching context can use the generated plan. For bytes in a
 The shared literal table contains raw words, immutable roots and references to sealed read-only pages. Each restore checks the two page bases and bounds and all referenced constant roots. Concurrent initialization or different identities use a local table. Movable references and attached objects are always resolved in the active isolate. Each object uses the V8 allocator, an indirect handle, regular initialization, write barriers for movable references, and normal postprocessing. No JS object or mutable page data is shared by the plan. The verified format excludes trailing embedder fields.
 
 The reader assumes the exact pinned V8 ABI and trusted snapshots. The generated program uses compact indices without per-slot release bounds checks. Do not bypass generation or verification. Repeat normal and forced-moving-GC tests, old-context lifetime checks, rollback, delayed callbacks, CDP content verification, pressure and fallback tests after each change. The [tracing issue and missing forced allocation-retry coverage](../BINDINGS.md) remain open.
+
+## Separate experiment with a contiguous root table
+
+The optional [root table patch](root-table.patch) replaces the second lookup through a handle location with a contiguous array of GC roots. To try it, copy the kit to a new directory before generating any overlays. Use new output paths for the overlay and archive.
+
+```sh
+cp -R "$kit" "$work/table-kit"
+kit="$work/table-kit"
+patch --fuzz=0 -p1 -d "$kit/compact" < "$kit/compact/root-table.patch"
+```
+
+Run the same check, generation, archive and build commands above. Use a profile trained on this variant or omit the optional profile. The recorded frame must match the bindings build.
+
+The decoder uses V8's StrongRootAllocator to register a zeroed table for a single context restoration. This keeps object addresses current across moving collections. A thread-local owner identifies the outer decoder. Nested reads use the ordinary reader. The returned context gets a normal handle before leaving the decoder. The table remains registered through map logging, descriptor weakening and rehashing. The owning decoder releases it at destruction on the same thread. The pinned implementation assumes synchronous context deserialization, no escaping table handles and no transfer between threads during the call. Re-audit those assumptions before changing the V8 revision. Apply the same controlled-use limits and GC checks as for the ordinary compact reader.
