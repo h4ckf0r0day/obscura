@@ -211,8 +211,18 @@ Restart Claude Desktop. The obscura tools appear in the tool list.
 ## Claude Code
 
 ```bash
-claude mcp add obscura /path/to/obscura mcp
+claude mcp add obscura -- /path/to/obscura mcp
 ```
+
+Keep the `--` before the command. Without it, Claude Code tries to parse
+Obscura's flags as its own and fails with `unknown option`:
+
+```bash
+claude mcp add obscura -- /path/to/obscura mcp --slim
+```
+
+Add `--scope user` before the name to make the server available in all your
+projects.
 
 ## With stealth in config
 

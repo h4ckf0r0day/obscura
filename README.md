@@ -538,6 +538,17 @@ Optional flags (both transports):
 | `--user-agent <UA>` | Custom User-Agent string |
 | `--font-dir <DIR>` | Load additional fonts before rendering (repeatable; render build) |
 | `--stealth` | Enable anti-detection mode |
+| `--slim` | Advertise a compact tool list to reduce agent context |
+| `--allow-private-network` | Allow loopback, private and link-local addresses, e.g. local dev servers |
+
+### Claude Code
+
+```bash
+claude mcp add obscura -- obscura mcp
+```
+
+Put any Obscura flags after `mcp`, and keep the `--` so Claude Code does not
+parse them as its own.
 
 ### Claude Desktop config
 
