@@ -834,6 +834,13 @@ fn is_v8_free_method(method: &str) -> bool {
             | "Page.enable"
             | "Page.disable"
             | "Page.getFrameTree"
+            // These commands inspect the native tree and update only CDP
+            // publication and search state. Even frame owner lookup here
+            // uses Rust realm metadata. DOM.resolveNode still enters JS.
+            | "DOM.getDocument"
+            | "DOM.performSearch"
+            | "DOM.getSearchResults"
+            | "DOM.discardSearchResults"
             | "DOM.getFrameOwner"
             | "Page.setDownloadBehavior"
             | "Page.setLifecycleEventsEnabled"
@@ -1445,6 +1452,50 @@ mod tests {
             params: json!({}),
             session_id: None,
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_dom_search_round_trip_does_not_enter_the_execution_lock() {
+        use futures_util::FutureExt;
+
+        let mut ctx = CdpContext::new();
+        let page = ctx.create_page();
+        let session = Some("reader".to_string());
+        ctx.sessions.insert(session.clone().unwrap(), page);
+        let url = "data:text/html,<main><a href='one'>first</a><a href='two'>second</a></main>";
+        domains::page::handle("navigate", &json!({"url":url}), &mut ctx, &session)
+            .await.unwrap();
+        ctx.pending_events.clear();
+
+        // Hold the same lock used by navigation. Native DOM reads must finish
+        // in one poll, whereas a script command must still wait for the lock.
+        let _held = ctx.v8_lock.clone().lock_owned().await;
+        let command = |method: &str, params| CdpRequest {
+            session_id: session.clone(), params, ..req(method)
+        };
+        let evaluate = command("Runtime.evaluate", json!({"expression":"1"}));
+        assert!(dispatch(&evaluate, &mut ctx).now_or_never().is_none());
+        let resolve = command("DOM.resolveNode", json!({"nodeId":1}));
+        assert!(dispatch(&resolve, &mut ctx).now_or_never().is_none());
+
+        let read = |ctx: &mut CdpContext, method: &str, params| {
+            dispatch(&command(method, params), ctx).now_or_never()
+                .unwrap_or_else(|| panic!("{method} waited for the execution lock"))
+        };
+        let doc = read(&mut ctx, "DOM.getDocument", json!({"depth":0})).result.unwrap();
+        assert_eq!(doc["root"]["nodeType"], 9);
+        let found = read(&mut ctx, "DOM.performSearch", json!({"query":"a[href]"})).result.unwrap();
+        assert_eq!(found["resultCount"], 2);
+        let range = json!({"searchId":found["searchId"], "fromIndex":0, "toIndex":2});
+        let result = read(&mut ctx, "DOM.getSearchResults", range.clone()).result.unwrap();
+        assert_eq!(result["nodeIds"].as_array().unwrap().len(), 2);
+        assert!(ctx.pending_events.iter().any(|event| event.method == "DOM.setChildNodes"
+            && event.session_id == session && event.params["nodes"].as_array().unwrap().iter()
+                .any(|node| node["nodeId"] == result["nodeIds"][1]
+                    && node["attributes"] == json!(["href","two"]))));
+        let discard = json!({"searchId":found["searchId"]});
+        assert_eq!(read(&mut ctx, "DOM.discardSearchResults", discard).result, Some(json!({})));
+        assert!(read(&mut ctx, "DOM.getSearchResults", range).error.is_some());
     }
 
     #[tokio::test(flavor = "current_thread")]
