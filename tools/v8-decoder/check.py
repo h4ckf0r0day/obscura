@@ -2,6 +2,8 @@
 """Compile the inline decoder test with the exact local V8 release flags."""
 from pathlib import Path
 import argparse
+import hashlib
+from variant import CHANGES
 import shlex
 import subprocess
 import tempfile
@@ -18,8 +20,24 @@ for line in (out / "obj/v8/v8_base_without_compiler.ninja").read_text().splitlin
         flags[key] = shlex.split(value)
 options = [flag for group in ("defines", "include_dirs", "cflags", "cflags_cc")
            for flag in flags[group]]
-source = Path(__file__).resolve().with_name("native-check.cc")
+here = Path(__file__).resolve().parent
 with tempfile.TemporaryDirectory(dir=out) as directory:
     exe = Path(directory) / "check"
-    subprocess.run([args.compiler, *options, source, "-o", exe], cwd=out, check=True)
-    subprocess.run([exe], check=True)
+    sources = [here / "native-check.cc", here / "slots-check.cc"]
+    snapshot = out.parent / "v8/src/snapshot"
+    decoder = (snapshot / "deserializer.cc").read_bytes()
+    if hashlib.sha256(decoder).hexdigest() == CHANGES["loop"][-1]:
+        # The template checks all 256 opcodes with spies for the native helpers.
+        table = (snapshot / "serializer-deserializer.h").read_bytes()
+        if hashlib.sha256(table).hexdigest() != "166ac7a34951ae7ec2586366e5953c81efd43dd7fe5fcda9721187b760b2c34c":
+            raise SystemExit("Unexpected bytecode table")
+        body = decoder.decode()
+        start = body.index("  DirectHandle<HeapObject> map_object;")
+        end = body.index("  AllocationType allocation = SpaceToAllocation(space);", start)
+        template = (here / "map-routing.cc.in").read_text()
+        harness = Path(directory) / "map-routing.cc"
+        harness.write_text(template.replace("@MAP_READ@", body[start:end]))
+        sources.append(harness)
+    for source in sources:
+        subprocess.run([args.compiler, *options, source, "-o", exe], cwd=out, check=True)
+        subprocess.run([exe], check=True)
