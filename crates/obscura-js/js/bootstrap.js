@@ -4874,8 +4874,9 @@ class Element extends Node {
     if (typeof v === "symbol") throw new TypeError("Cannot convert a Symbol value to a string");
     const value = typeof v === "string" ? v : String(v);
     if (_batchSize && !_batchName && !_foreignDocumentCount && !_hasMutationObservers() &&
-        /^data-[a-z0-9_.:-]+$/.test(n) && !/[\uD800-\uDFFF]/.test(value) &&
-        _pendingElements[_batchSize - 1] === this) {
+        _pendingElements[_batchSize - 1] === this &&
+        ((n === "href" && (_batchTags >>> ((_batchSize - 1) * 4)) === 0) ||
+          /^data-[a-z0-9_.:-]+$/.test(n)) && !/[\uD800-\uDFFF]/.test(value)) {
       _batchName = n;
       _batchValue = value;
       _noteDomMutation(false);
@@ -8153,6 +8154,9 @@ class HTMLImageElement extends Element {
 
   _queueImageRequest(reportCachedCompletion = false) {
     if (this._imageQueued || (this._imageComplete && !reportCachedCompletion)) return;
+    // A synchronous embedder cannot wake the posted-task queue. Avoid
+    // retaining each image there or blocking a later asynchronous retry.
+    if (!__obscuraCore.ops.op_async_runtime_available()) return;
     this._imageQueued = true;
     const request = this._imageRequest;
     // Start selection on a subsequent browser task. A page may replace
@@ -8438,9 +8442,11 @@ const _htmlCreationInfo = Object.create(null);
 // The tag word holds eight four-bit HTML opcodes in creation order. Only
 // ordinary, disconnected wrappers can be pending. An access to any pending
 // native ID publishes the entire packet, including the last element's initial
-// text and data attribute. No connected writes are deferred. Keep the codes
-// in sync with op_dom_build_batch.
+// text and attribute. No connected writes are deferred. Keep the codes in
+// sync with op_dom_build_batch. Code 16 is truthy for the creation check
+// and occupies nibble zero. The packet carries its length separately.
 const _packedTags = Object.assign(Object.create(null), {
+  a: 16,
   div: 1, span: 2, p: 3, ul: 4, table: 5, thead: 6, tbody: 7,
   tfoot: 8, tr: 9, td: 10, th: 11, caption: 12, h1: 13, h2: 14, pre: 15,
 });
@@ -8465,7 +8471,7 @@ let _batchTags = 0, _batchSize = 0;
 let _batchText = "", _batchName = "", _batchValue = "";
 function _publishElements(joinLast) {
   if (!__obscuraCore.ops.op_dom_build_batch(_batchTags >>> 0, _batchText, _batchName,
-      _batchValue, _batchIds, joinLast, _realmFrameId)) {
+      _batchValue, _batchIds, (_batchSize << 1) | joinLast, _realmFrameId)) {
     throw new Error("Unable to allocate detached elements");
   }
   for (let i = 0; i < _batchSize; ++i) {
@@ -8484,7 +8490,7 @@ function _queueElement(entry) {
   const el = new entry();
   if (_batchSize === 8 || _batchText || _batchName) _publishElements(false);
   _batchSlots[_batchSize] = el[_elementSlot];
-  _batchTags |= entry.code << (_batchSize * 4);
+  _batchTags |= (entry.code & 15) << (_batchSize * 4);
   _pendingElements[_batchSize++] = el;
   return el;
 }

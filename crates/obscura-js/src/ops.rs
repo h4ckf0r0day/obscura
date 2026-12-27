@@ -3079,7 +3079,7 @@ fn record_animation_candidates(
 }
 
 /// Decode up to eight detached HTML elements. The last can carry its first
-/// text and data attribute. Never assume that the arena returned consecutive
+/// text and a data attribute or anchor href. Never assume the arena returned consecutive
 /// IDs (reclaimed slots have distinct allocation generations).
 #[op2(fast)]
 fn op_dom_build_batch(
@@ -3089,28 +3089,31 @@ fn op_dom_build_batch(
     #[string] name: &str,
     #[string] value: String,
     #[buffer] ids: &mut [u32],
-    join_last: bool,
+    count_and_join: u32,
     frame_id: u32,
 ) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         // Keep in sync with _packedTags in bootstrap.js. No custom elements,
         // resource hooks, named properties, templates or indexed collections.
         const NAMES: [&str; 16] = [
-            "", "div", "span", "p", "ul", "table", "thead", "tbody",
+            "a", "div", "span", "p", "ul", "table", "thead", "tbody",
             "tfoot", "tr", "td", "th", "caption", "h1", "h2", "pre",
         ];
         let mut names = [""; 8];
-        let mut len = 0;
-        while tags != 0 {
-            let tag = NAMES[(tags & 15) as usize];
-            if tag.is_empty() { return false; }
-            names[len] = tag;
-            len += 1;
+        // An all-zero tag word is a valid batch of anchors. The low bit
+        // requests joining the final two elements, the other bits count them.
+        let len = (count_and_join >> 1) as usize;
+        let join_last = count_and_join & 1 != 0;
+        if len == 0 || len > names.len() || ids.len() < len || (join_last && len < 2) {
+            return false;
+        }
+        for slot in &mut names[..len] {
+            *slot = NAMES[(tags & 15) as usize];
             tags >>= 4;
         }
-        if len == 0 || ids.len() < len || (join_last && len < 2)
-            || !name.is_empty() && (!name.starts_with("data-") || name.contains('\0'))
-        {
+        let anchor_href = name == "href" && names[len - 1] == "a";
+        if tags != 0 || !name.is_empty() && !anchor_href
+            && (!name.starts_with("data-") || name.contains('\0')) {
             return false;
         }
         let shared = frame_state(state, frame_id);

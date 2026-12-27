@@ -7004,6 +7004,71 @@ mod tests {
     }
 
     #[test]
+    fn packed_anchors_preserve_all_eight_slots_and_mixed_tags() {
+        let mut rt = setup_runtime("<!doctype html><body><nav></nav>");
+        let result = rt.evaluate_script(r#"(() => {
+            const nav = document.querySelector('nav');
+            // All eight four-bit fields in this packet are zero.
+            const empty = Array.from({length: 8}, () => document.createElement('a'));
+            empty[7].setAttribute('href', 'eighth');
+            const distinct = empty.every((a, i) => a.getAttribute('href') === (i === 7 ? 'eighth' : null));
+            const links = Array.from({length: 8}, (_, i) => {
+                const a = document.createElement(i % 2 ? 'A' : 'a');
+                a.setAttribute('href', 'p' + i + '?x=1&y=2');
+                a.textContent = 'link <' + i + '>';
+                return a;
+            });
+            const mixed = ['pre', 'a', 'span', 'div', 'td', 'h1', 'p', 'a']
+                .map(name => document.createElement(name));
+            mixed[7].href = 'last';
+            mixed[7].textContent = 'last';
+            const earlier = mixed[1].childNodes;
+            mixed[1].appendChild(document.createTextNode('first'));
+            for (const a of links) nav.appendChild(a);
+            for (const node of mixed) nav.appendChild(node);
+            const found = nav.querySelectorAll('a[href]');
+            const intact = distinct && links.every((a, i) => found[i] === a && a instanceof HTMLAnchorElement &&
+                a.getAttribute('href') === 'p' + i + '?x=1&y=2' &&
+                a.firstChild.data === 'link <' + i + '>' && a.firstChild.isConnected);
+            return [intact, found.length, found[8] === mixed[7], earlier[0] === mixed[1].firstChild,
+                mixed.map(n => n.localName).join(','), mixed[1].getAttribute('href'), mixed[7].href];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([
+            true, 9, true, true, "pre,a,span,div,td,h1,p,a", null, "http://example.com/last"
+        ]));
+    }
+
+    #[test]
+    fn packed_anchors_keep_live_url_reflection_and_observer_order() {
+        let mut rt = setup_runtime("<!doctype html><base href='https://links.test/old/'><body>");
+        let result = rt.evaluate_script(r#"(() => {
+            const base = document.querySelector('base');
+            const a = Object.freeze(document.createElement('a'));
+            a.href = 'start';
+            a.textContent = 'old';
+            const observer = new MutationObserver(() => {});
+            observer.observe(a, {childList: true, attributes: true, attributeOldValue: true});
+            const old = a.firstChild;
+            const first = a.href;
+            base.setAttribute('href', 'https://links.test/new/');
+            const rebased = a.href;
+            a.setAttribute('href', 'next');
+            a.textContent = 'new';
+            document.body.appendChild(a);
+            const records = observer.takeRecords();
+            return [first, rebased, a.href, a.getAttribute('href'), document.querySelector('a') === a,
+                records.map(r => r.type), records[0].attributeName, records[0].oldValue,
+                records[1].removedNodes[0] === old, records[1].addedNodes[0] === a.firstChild,
+                old.parentNode === null, a.textContent];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([
+            "https://links.test/old/start", "https://links.test/new/start",
+            "https://links.test/new/next", "next", true,
+            ["attributes", "childList"], "href", "start", true, true, true, "new"
+        ]));
+    }
+
+    #[test]
     fn snapshot_main_object_store_is_fresh_before_page_init() {
         for _ in 0..2 {
             let mut rt = super::ObscuraJsRuntime::new();
@@ -7264,7 +7329,7 @@ mod tests {
         }
         drop(held);
         assert_eq!(free(), slots);
-        assert_eq!(active.evaluate("marker").unwrap(), serde_json::json!(123));
+        assert_eq!(active.evaluate("marker === 123").unwrap(), serde_json::json!(true));
     }
 
     // The bound is real: with every slot held, a constructor waits, and it
@@ -21633,6 +21698,34 @@ mod tests {
                     .replace(char::is_whitespace, ""),
             )
             .unwrap()
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn image_tasks_without_a_reactor_do_not_accumulate_or_block_retry() {
+        let png = two_by_three_png();
+        let mut rt = parser_image_runtime("<body></body>", move |_: &str| Some(png.clone()));
+        rt.execute_script("sync-images", r#"
+            globalThis.seen = [];
+            for (let i = 0; i < 32; i++) {
+                const image = document.createElement("img");
+                document.body.appendChild(image);
+                image.onload = () => seen.push("load:" + i);
+                image.onerror = () => seen.push("error:" + i);
+                image.src = "image-" + i + ".png";
+                if (i === 31) globalThis.retryImage = image;
+            }
+        "#).unwrap();
+        assert_eq!(rt.evaluate("seen").unwrap(), serde_json::json!([]));
+
+        // Only the observed image should start a request when the host
+        // enters Tokio. Its wake must not release a backlog of old tasks.
+        let reactor = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        reactor.block_on(async {
+            rt.execute_script("retry-image", "void retryImage.complete;").unwrap();
+            rt.run_event_loop_bounded(200).await.unwrap();
+        });
+        assert_eq!(rt.evaluate("seen").unwrap(), serde_json::json!(["load:31"]));
     }
 
     #[cfg(feature = "render")]
