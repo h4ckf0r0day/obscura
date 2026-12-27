@@ -2719,6 +2719,19 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn form_required_reflects_the_content_attribute() {
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate("data:text/html,<input id=i required><select id=s></select><textarea id=t></textarea>").await.unwrap();
+        assert_eq!(state.page_mut().evaluate(r#"(function(){
+            var i = document.getElementById('i'), t = document.getElementById('t');
+            var out = [i.required, 'required' in HTMLInputElement.prototype, 'required' in HTMLSelectElement.prototype, 'required' in HTMLTextAreaElement.prototype];
+            i.required = false; t.required = true;
+            out.push(i.hasAttribute('required'), t.hasAttribute('required'));
+            return JSON.stringify(out);
+        })()"#), json!(r#"[true,true,true,true,false,true]"#));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn form_errors_prevent_submission() {
         let mut state = BrowserState::new(None, None, false);
         state.page_mut().navigate("data:text/html,<input id=q><button id=go onclick='window.submits++'>Submit</button><script>window.submits=0</script>").await.unwrap();

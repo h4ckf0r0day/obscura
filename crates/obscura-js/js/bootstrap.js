@@ -15574,6 +15574,21 @@ for (const [name, tags] of Object.entries({
   delete Element.prototype.form;
 }
 
+// `required` reflects its boolean content attribute on the controls scripts
+// inspect for mandatory fields (#2076); in Chromium `[i.required, 'required'
+// in HTMLInputElement.prototype]` is [true, true].
+for (const Interface of [HTMLInputElement, HTMLSelectElement, HTMLTextAreaElement]) {
+  Object.defineProperty(Interface.prototype, 'required', {
+    get() { return this.hasAttribute('required'); },
+    set(required) {
+      if (required) this.setAttribute('required', '');
+      else this.removeAttribute('required');
+    },
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 // URL members on ordinary elements make detached roots look like shadow hosts.
 for (const name of ['protocol','username','password','host','hostname',
     'port','pathname','search','hash','origin']) {
