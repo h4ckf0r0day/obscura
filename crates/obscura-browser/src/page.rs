@@ -4,7 +4,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use obscura_dom::{parse_html, DomTree};
 use obscura_js::frame::FrameRealm;
 use obscura_js::ops::{CachedNetworkResponseBody, OriginStorage, max_live_frames, NavigationTiming, StoredNetworkResponseBody};
-use obscura_js::runtime::{HistoryUpdate, ObscuraJsRuntime};
+use obscura_js::runtime::{HistoryUpdate, InitialNavigator, ObscuraJsRuntime};
 use obscura_net::{
     CallbackRegistry, DocumentInterruption, DocumentProgress, DocumentRequest, InterruptedDocument,
     ObscuraHttpClient, ObscuraNetError, RequestCallback, ResourceRequest, ResourceType, Response, ResponseCallback,
@@ -2421,12 +2421,10 @@ impl Page {
         // and op_fetch_url so dynamic imports and JS fetch() honour the
         // configured upstream proxy (#139). When proxy_url is None this is
         // equivalent to with_base_url() (direct connection).
-        let mut rt = ObscuraJsRuntime::with_base_url_and_proxy(
-            &self.url_string(),
-            self.context.proxy_url.clone(),
-        );
+        let url = self.url.as_ref().map_or("about:blank", Url::as_str);
+        let mut rt = ObscuraJsRuntime::with_base_url_and_proxy(url, self.context.proxy_url.clone());
         rt.set_watchdog_scope(&self.id);
-        rt.set_url(&self.url_string());
+        rt.set_url(url);
         rt.set_encoding(&self.encoding);
         rt.set_content_type(&self.content_type);
         rt.set_title(&self.title);
@@ -2434,48 +2432,41 @@ impl Page {
         let (session_history, session_index) = self.predicted_session_history();
         rt.set_session_history(session_history, session_index, session_index);
 
+        let locale = self.locale_override.as_deref();
+        let geolocation = env_geolocation();
+        let set_default_navigator = |rt: &mut ObscuraJsRuntime| {
+            let ua = self.http_client.user_agent.try_read().ok();
+            rt.set_initial_navigator(InitialNavigator {
+                user_agent: ua.as_deref().map(String::as_str),
+                platform: &self.context.platform,
+                ua_platform: &self.context.ua_platform,
+                ua_platform_version: &self.context.ua_platform_version,
+                stealth: false,
+                locale,
+                geolocation,
+            });
+        };
         #[cfg(feature = "stealth")]
         if self.stealth_client.is_some() {
-            // A --user-agent override names its own OS; the wire hints are
-            // derived from it, so navigator must follow it too.
+            // Keep navigator and the wire hints in sync with a UA override.
             let override_ua = self.context.user_agent_override.as_deref();
             let p = override_ua
                 .map(obscura_net::StealthPlatform::from_user_agent)
                 .unwrap_or(self.context.stealth_platform);
-            rt.set_stealth(true);
-            rt.set_user_agent(override_ua.unwrap_or(p.user_agent()));
-            rt.set_platform(
-                p.navigator_platform(),
-                p.ua_platform(),
-                p.ua_platform_version(),
-            );
+            rt.set_initial_navigator(InitialNavigator {
+                user_agent: Some(override_ua.unwrap_or(p.user_agent())),
+                platform: p.navigator_platform(),
+                ua_platform: p.ua_platform(),
+                ua_platform_version: p.ua_platform_version(),
+                stealth: true,
+                locale,
+                geolocation,
+            });
         } else {
-            if let Ok(ua) = self.http_client.user_agent.try_read() {
-                rt.set_user_agent(&ua);
-            }
-            rt.set_platform(
-                &self.context.platform,
-                &self.context.ua_platform,
-                &self.context.ua_platform_version,
-            );
+            set_default_navigator(&mut rt);
         }
         #[cfg(not(feature = "stealth"))]
-        {
-            if let Ok(ua) = self.http_client.user_agent.try_read() {
-                rt.set_user_agent(&ua);
-            }
-            rt.set_platform(
-                &self.context.platform,
-                &self.context.ua_platform,
-                &self.context.ua_platform_version,
-            );
-        }
-        if let Some(locale) = &self.locale_override {
-            rt.set_locale(locale);
-        }
-        if let Some((lat, lon)) = env_geolocation() {
-            rt.set_geolocation(lat, lon);
-        }
+        set_default_navigator(&mut rt);
         let layout = self.layout_viewport();
         rt.set_initial_display_metrics(
             (layout.0 as f64, layout.1 as f64),
@@ -2518,9 +2509,8 @@ impl Page {
 
         rt.set_navigation_timing(self.navigation_timing.clone());
         rt.set_frame_preload_scripts(&self.preload_scripts);
-        if incomplete { rt.run_incomplete_page_init(); } else { rt.run_page_init(); }
         self.device.scale = self.device_scale_factor;
-        rt.set_device_preferences(self.device);
+        rt.initialize_main_document(incomplete, self.device);
         if self.page_scale_factor() != 1.0 {
             rt.set_page_scale(self.page_scale_factor(), self.viewport);
         }
@@ -3622,7 +3612,7 @@ impl Page {
                                 "<current-script>",
                                 &format!("globalThis.__currentScriptNid={};", script.nid),
                             );
-                            if let Err(error) = js.execute_script_guarded(&execution_url, &code) {
+                            if let Err(error) = js.execute_fetched_classic_guarded(&execution_url, &code) {
                                 tracing::warn!("Script error ({}): {}", execution_url, error);
                             }
                             let _ = js.execute_script(

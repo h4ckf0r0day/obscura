@@ -170,6 +170,23 @@ const CLASSIC_CODE_CACHE_BYTES: usize = 32 * 1024 * 1024;
 static CLASSIC_CODE_CACHE: std::sync::Mutex<std::collections::VecDeque<ClassicCodeCacheEntry>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
+// Short external scripts often define callbacks first invoked by a later
+// inline script. Avoid eager compilation and eviction of a useful code entry
+// on a one-off fetch. Each candidate holds at most 8 KiB and no VM handles.
+fn repeated_small_classic(origin: &str, name: &str, source: &str) -> bool {
+    static CANDIDATES: std::sync::Mutex<std::collections::VecDeque<(String, String, String)>> =
+        std::sync::Mutex::new(std::collections::VecDeque::new());
+    if origin.len() + name.len() + source.len() > 8192 { return false; }
+    let mut recent = CANDIDATES.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(index) = recent.iter().position(|(o, n, s)| o == origin && n == name && s == source) {
+        recent.remove(index);
+        return true;
+    }
+    if recent.len() >= 32 { recent.pop_front(); }
+    recent.push_back((origin.into(), name.into(), source.into()));
+    false
+}
+
 fn cached_classic_code(origin: &str, name: &str, source: &str) -> Option<std::sync::Arc<[u8]>> {
     let cache = CLASSIC_CODE_CACHE.lock().unwrap_or_else(|error| error.into_inner());
     cache.iter().rev().find(|entry| {
@@ -369,6 +386,24 @@ struct CdpObjectRecord {
     retrieval: String,
     // The evaluation world can differ from the value's creation realm.
     frame: Option<(u32, v8::Global<v8::Context>)>,
+}
+
+/// Browser identity for a pristine page, before DOM and frame installation.
+/// Optional values leave the corresponding snapshot defaults untouched.
+pub struct InitialNavigator<'a> {
+    pub user_agent: Option<&'a str>,
+    pub platform: &'a str,
+    pub ua_platform: &'a str,
+    pub ua_platform_version: &'a str,
+    pub stealth: bool,
+    pub locale: Option<&'a str>,
+    pub geolocation: Option<(f64, f64)>,
+}
+
+#[derive(Clone, Copy)]
+enum PageHook {
+    Init { incomplete: bool },
+    RefreshMedia,
 }
 
 pub struct ObscuraJsRuntime {
@@ -1820,6 +1855,44 @@ impl ObscuraJsRuntime {
         self.state.borrow_mut().intercept_block_patterns = patterns;
     }
 
+    /// Seed a fresh snapshot with typed data in one V8 scope. No generated
+    /// source, JSON escaping, or changes to live emulation setters.
+    pub fn set_initial_navigator(&mut self, nav: InitialNavigator<'_>) {
+        debug_assert!(self.state.borrow().dom.is_none());
+        {
+            let mut entered = self.runtime();
+            let context = entered.main_context();
+            v8::scope_with_context!(scope, entered.v8_isolate(), context);
+            v8::tc_scope!(let scope, scope);
+            let global = scope.get_current_context().global(scope);
+            if nav.stealth {
+                let key = v8::String::new(scope, "__obscura_stealth").unwrap();
+                let value = v8::Boolean::new(scope, true);
+                let _ = global.set(scope, key.into(), value.into());
+            }
+            for (name, value) in [
+                ("__obscura_ua", nav.user_agent),
+                ("__obscura_platform", Some(nav.platform)),
+                ("__obscura_ua_platform", Some(nav.ua_platform)),
+                ("__obscura_ua_platform_version", Some(nav.ua_platform_version)),
+                ("__obscura_language", nav.locale),
+            ] {
+                let Some(value) = value else { continue };
+                let key = v8::String::new(scope, name).unwrap();
+                let Some(value) = v8::String::new(scope, value) else { continue };
+                let _ = global.set(scope, key.into(), value.into());
+            }
+            if let Some((lat, lon)) = nav.geolocation {
+                for (name, number) in [("__obscura_geo_lat", lat), ("__obscura_geo_lon", lon)] {
+                    let key = v8::String::new(scope, name).unwrap();
+                    let value = v8::Number::new(scope, number);
+                    let _ = global.set(scope, key.into(), value.into());
+                }
+            }
+        }
+        self.recover_heap_limit();
+    }
+
     pub fn set_user_agent(&mut self, ua: &str) {
         let _ = self.execute_runtime_script(
             "<set-ua>",
@@ -1950,6 +2023,10 @@ impl ObscuraJsRuntime {
     }
 
     pub fn set_device_preferences(&mut self, prefs: crate::ops::DevicePreferences) {
+        self.apply_device_preferences(prefs, false);
+    }
+
+    fn apply_device_preferences(&mut self, prefs: crate::ops::DevicePreferences, initial: bool) {
         if prefs.points == 0 {
             self.touch_frame = None;
         }
@@ -1973,7 +2050,11 @@ impl ObscuraJsRuntime {
             }
         }
         let script = "globalThis.__obscura_update_media_preferences();";
-        let _ = self.execute_runtime_script("<media-preferences>", script.into());
+        if initial {
+            self.invoke_page_hook(PageHook::RefreshMedia);
+        } else {
+            let _ = self.execute_runtime_script("<media-preferences>", script.into());
+        }
         for (context, _) in realms {
             let _ = self.eval_in_realm(&context, script, true);
         }
@@ -3123,6 +3204,73 @@ impl ObscuraJsRuntime {
         self.realm_states().borrow_mut().frame_preload_scripts = scripts.to_vec();
     }
 
+    /// Only for a new main realm. The snapshot already contains both
+    /// functions. Keep the media refresh after the init task and its
+    /// microtasks, including propagation to any newly created frame.
+    pub fn initialize_main_document(&mut self, incomplete: bool, prefs: crate::ops::DevicePreferences) {
+        if !incomplete {
+            self.state.borrow_mut().navigation_timing.record("domLoading");
+        }
+        let watchdog = self.arm_watchdog(std::time::Duration::from_secs(5));
+        self.begin_javascript_task();
+        self.invoke_page_hook(PageHook::Init { incomplete });
+        self.disarm_watchdog(watchdog);
+        self.apply_device_preferences(prefs, true);
+    }
+
+    fn invoke_page_hook(&mut self, hook: PageHook) {
+        let initializing = matches!(hook, PageHook::Init { .. });
+        let error = {
+            let mut entered = self.runtime();
+            let context = entered.main_context();
+            v8::scope_with_context!(scope, entered.v8_isolate(), context);
+            v8::tc_scope!(let scope, scope);
+            let global = scope.get_current_context().global(scope);
+            let invoked = (|| -> Option<()> {
+                let name = match hook {
+                    PageHook::Init { .. } => "__obscura_init",
+                    PageHook::RefreshMedia => "__obscura_update_media_preferences",
+                };
+                let incomplete = matches!(hook, PageHook::Init { incomplete: true });
+                if incomplete {
+                    let key = v8::String::new(scope, "__documentReadyState__")?;
+                    let loading = v8::String::new(scope, "loading")?;
+                    global.set(scope, key.into(), loading.into())?;
+                }
+                let key = v8::String::new(scope, name)?;
+                let function = v8::Local::<v8::Function>::try_from(global.get(scope, key.into())?).ok()?;
+                if incomplete {
+                    let skip_frames = v8::Boolean::new(scope, true);
+                    function.call(scope, global.into(), &[skip_frames.into()])?;
+                } else {
+                    function.call(scope, global.into(), &[])?;
+                }
+                Some(())
+            })();
+            // Only init used a classic script task. The media hook formerly
+            // used execute_runtime_script, without a checkpoint or CDP event.
+            if invoked.is_some() {
+                if initializing {
+                    scope.perform_microtask_checkpoint();
+                }
+                None
+            } else if scope.is_execution_terminating() {
+                scope.cancel_terminate_execution();
+                None
+            } else if initializing {
+                scope.exception().map(|exception| {
+                    deno_core::error::JsError::from_v8_exception(scope, exception)
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(error) = error {
+            self.record_uncaught_exception(&error, "<obscura:page-init>");
+        }
+        self.recover_heap_limit();
+    }
+
     /// Run __obscura_init() after all per-page properties (UA, platform, stealth, etc.)
     /// have been set. Must be called once per page setup, after all set_* methods.
     pub fn run_page_init(&mut self) {
@@ -3954,20 +4102,25 @@ impl ObscuraJsRuntime {
         result
     }
 
-    fn execute_classic_script(&mut self, name: &str, source: &str) -> Result<(), String> {
+    fn execute_classic_script(&mut self, name: &str, source: &str, fetched: bool) -> Result<(), String> {
         self.begin_javascript_task();
         let script_url = name.to_string();
         // Reuse only serialized compilation data, never a context or live value.
         // Exact source matching also protects same-URL, same-length edits that
         // V8's cache validation alone does not identify. Internal/eval snippets
         // and opaque document origins do not enter this process-wide cache.
-        let cache_origin = (source.len() >= 4096 && source.len() <= CLASSIC_CODE_CACHE_BYTES / 2
+        let small = fetched && (1024..4096).contains(&source.len());
+        let cache_origin = ((small || source.len() >= 4096) && source.len() <= CLASSIC_CODE_CACHE_BYTES / 2
             && url::Url::parse(name).is_ok_and(|url| matches!(url.scheme(), "http" | "https")))
             .then(|| url::Url::parse(&self.state.borrow().url).ok())
             .flatten()
             .filter(|url| matches!(url.scheme(), "http" | "https"))
             .map(|url| url.origin().ascii_serialization());
         let cached = cache_origin.as_deref().and_then(|origin| cached_classic_code(origin, name, source));
+        // Keep inline scripts out of the small-script cache even when the
+        // document's base URL happens to match the external script URL.
+        let eager = small && cached.is_none() && cache_origin.as_deref().is_some_and(|origin|
+            repeated_small_classic(origin, name, source));
         let source_text = source;
         // JsRuntime::execute_script in deno_core 0.350 restricts `name` to a
         // &'static str. Browser script URLs are runtime data, and V8 uses this
@@ -4006,6 +4159,7 @@ impl ObscuraJsRuntime {
             let script = v8::script_compiler::compile(
                 tc_scope, &mut compilation,
                 if cached.is_some() { v8::script_compiler::CompileOptions::ConsumeCodeCache }
+                else if eager { v8::script_compiler::CompileOptions::EagerCompile }
                 else { v8::script_compiler::CompileOptions::NoCompileOptions },
                 v8::script_compiler::NoCacheReason::NoReason,
             );
@@ -4058,7 +4212,7 @@ impl ObscuraJsRuntime {
             // queueMicrotask/observer delivery from this script is observable
             // to the caller (canvas damage, resize/intersection bookkeeping).
             tc_scope.perform_microtask_checkpoint();
-            if !cache_accepted {
+            if !cache_accepted && (!small || eager || cached.is_some()) {
                 if let Some(cache_origin) = cache_origin.as_deref() {
                     if let Some(data) = script.get_unbound_script(tc_scope).create_code_cache() {
                         remember_classic_code(cache_origin, &script_url, source_text, &data);
@@ -4080,12 +4234,22 @@ impl ObscuraJsRuntime {
     }
 
     pub fn execute_script(&mut self, name: &str, source: &str) -> Result<(), String> {
-        self.execute_classic_script(name, source)
+        self.execute_classic_script(name, source, false)
     }
 
     pub fn execute_script_guarded(&mut self, name: &str, source: &str) -> Result<(), String> {
+        self.execute_guarded_classic(name, source, false)
+    }
+
+    /// An external classic script with a known response URL. Use the same
+    /// execution budget as inline scripts, including on a cache hit.
+    pub fn execute_fetched_classic_guarded(&mut self, name: &str, source: &str) -> Result<(), String> {
+        self.execute_guarded_classic(name, source, true)
+    }
+
+    fn execute_guarded_classic(&mut self, name: &str, source: &str, fetched: bool) -> Result<(), String> {
         if source.len() < 10_000 {
-            self.execute_script(name, source)
+            self.execute_classic_script(name, source, fetched)
         } else {
             self.execute_script_with_timeout(name, source, std::time::Duration::from_secs(5))
         }
@@ -4098,11 +4262,11 @@ impl ObscuraJsRuntime {
         timeout: std::time::Duration,
     ) -> Result<(), String> {
         if timeout.is_zero() {
-            return self.execute_classic_script(name, source);
+            return self.execute_classic_script(name, source, false);
         }
 
         let watchdog = self.arm_watchdog(timeout);
-        let result = self.execute_classic_script(name, source);
+        let result = self.execute_classic_script(name, source, false);
         self.disarm_watchdog(watchdog);
 
         match result {
@@ -6690,6 +6854,75 @@ mod tests {
         }
     }
 
+    // Diagnostic only. These secondary contexts intentionally never run page code.
+    // Keep an idle main runtime alive in both arms, matching the retained V8 heap
+    // used by the CDP server. GC pauses are charged to the measured blocks.
+    #[test]
+    #[ignore = "cost comparison only, run with an idle machine"]
+    fn compare_snapshot_context_restore_with_isolate_turnover() {
+        use deno_core::v8;
+        use std::time::Instant;
+
+        fn restored(host: &mut super::ObscuraJsRuntime) {
+            let ctx = host.create_realm_context().expect("restore browser snapshot");
+            std::hint::black_box(&ctx);
+            drop(ctx);
+        }
+        fn isolated() {
+            let rt = super::ObscuraJsRuntime::new();
+            std::hint::black_box(&rt);
+            drop(rt);
+        }
+
+        let mut host = super::ObscuraJsRuntime::new();
+        // Check raw globals and prototype freshness without invoking JS callbacks.
+        // This deliberately does not claim asynchronous or host-state isolation.
+        for _ in 0..4 {
+            let ctx = host.create_realm_context().unwrap();
+            let mut entered = host.runtime();
+            let isolate = entered.v8_isolate();
+            v8::scope!(let scope, isolate);
+            let ctx = v8::Local::new(scope, &ctx);
+            let scope = &mut v8::ContextScope::new(scope, ctx);
+            let global = ctx.global(scope);
+            let built_in = v8::String::new(scope, "Object").unwrap();
+            let ctor = global.get(scope, built_in.into()).unwrap().to_object(scope).unwrap();
+            let key = v8::String::new(scope, "prototype").unwrap();
+            let prototype = ctor.get(scope, key.into()).unwrap().to_object(scope).unwrap();
+            let marker = v8::String::new(scope, "__obscura_probe_generation_marker").unwrap();
+            let value = v8::Integer::new(scope, 9);
+            for object in [global, prototype] {
+                assert_eq!(object.has_own_property(scope, marker.into()), Some(false));
+                assert_eq!(object.set(scope, marker.into(), value.into()), Some(true));
+                assert_eq!(object.has_own_property(scope, marker.into()), Some(true));
+            }
+        }
+        const BLOCKS: usize = 16;
+        const REPEATS: usize = 16;
+        for _ in 0..4 { isolated(); restored(&mut host); }
+        let mut ns = [0u128; 2];
+        for block in 0..BLOCKS {
+            for arm in [block % 2, 1 - block % 2] {
+                let start = Instant::now();
+                for _ in 0..REPEATS {
+                    if arm == 0 { isolated(); } else { restored(&mut host); }
+                }
+                let elapsed = start.elapsed().as_nanos();
+                ns[arm] += elapsed;
+                println!("block={block} arm={arm} count={REPEATS} elapsed_ns={elapsed}");
+            }
+        }
+        let heap_before = host.heap_statistics().used_heap_size();
+        let collect_start = Instant::now();
+        host.collect_garbage();
+        let collect_ns = collect_start.elapsed().as_nanos();
+        let heap_after = host.heap_statistics().used_heap_size();
+        let n = (BLOCKS * REPEATS) as f64;
+        println!("fresh_us={:.2} context_us={:.2} context_plus_final_gc_us={:.2} heap_before={} heap_after={}",
+            ns[0] as f64 / n / 1000.0, ns[1] as f64 / n / 1000.0,
+            (ns[1] + collect_ns) as f64 / n / 1000.0, heap_before, heap_after);
+    }
+
     #[test]
     fn snapshot_main_object_store_is_fresh_before_page_init() {
         for _ in 0..2 {
@@ -6713,6 +6946,61 @@ mod tests {
             customElements.define(name, class extends HTMLElement {});
             return typeof customElements.get(name) === 'function';
         })"#).unwrap(), serde_json::json!(true));
+    }
+
+    #[test]
+    fn small_classic_cache_admits_repeats_and_compiles_late_functions() {
+        use std::sync::atomic::Ordering;
+        crate::v8_flags::set_v8_flags("--allow-natives-syntax");
+        let url = "https://cdn.test/lib.js";
+        let origin = "https://repeat.test";
+        let page = "https://repeat.test/app";
+        let source = format!("/*{}*/ function later() {{ return 137; }}
+            globalThis.counter = (globalThis.counter || 0) + 1;", "x".repeat(1100));
+        let fresh = |page: &str| {
+            let rt = super::ObscuraJsRuntime::with_base_url(page);
+            rt.set_url(page);
+            rt
+        };
+        // A matching URL alone, even on the same origin, does not opt in.
+        for _ in 0..2 {
+            fresh(page).execute_script_guarded(url, &source).unwrap();
+        }
+        for turn in 1..=3 {
+            let mut rt = fresh(page);
+            rt.execute_fetched_classic_guarded(url, &source).unwrap();
+            assert_eq!(super::cached_classic_code(origin, url, &source).is_some(), turn >= 2);
+            if turn >= 2 {
+                // Check the restored function before its first invocation.
+                assert_eq!(rt.evaluate("!!(%GetOptimizationStatus(later) & (1 << 6))").unwrap(), true);
+            }
+            assert_eq!(rt.evaluate("[later(),counter]").unwrap(), serde_json::json!([137, 1]));
+            rt.execute_script("<change>", "counter=99; later=()=>0;").unwrap();
+        }
+        assert_eq!(super::CLASSIC_CODE_CACHE_ACCEPTED.load(Ordering::Relaxed), 1);
+        let changed = source.replace("137", "731");
+        let mut rt = fresh(page);
+        rt.execute_fetched_classic_guarded(url, &changed).unwrap();
+        assert_eq!(rt.evaluate("later()").unwrap().as_f64(), Some(731.0));
+        fresh("https://other.test/app").execute_fetched_classic_guarded(url, &source).unwrap();
+        fresh("about:blank").execute_fetched_classic_guarded(url, &source).unwrap();
+        fresh(page).execute_script_guarded(url, &source).unwrap();
+        assert_eq!(super::CLASSIC_CODE_CACHE_ACCEPTED.load(Ordering::Relaxed), 1);
+        assert!(super::cached_classic_code(origin, url, &changed).is_none());
+    }
+
+    #[test]
+    fn small_classic_cache_skips_tiny_sources_and_opaque_documents() {
+        let url = "https://cdn.test/lib.js";
+        let source = format!("/*{}*/ globalThis.loaded = true;", "x".repeat(1100));
+        for _ in 0..3 {
+            let mut rt = super::ObscuraJsRuntime::new();
+            rt.set_url("about:blank");
+            rt.execute_fetched_classic_guarded(url, &source).unwrap();
+            rt.set_url("https://repeat.test/");
+            rt.execute_fetched_classic_guarded(url, "globalThis.loaded = true;").unwrap();
+        }
+        assert!(super::CLASSIC_CODE_CACHE.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -6929,6 +7217,96 @@ mod tests {
         }
         assert!(armed <= before + 8,
             "bounded operations created unbounded watchdog threads: {before} -> {armed}");
+        assert_eq!(rt.evaluate("1 + 1").unwrap(), serde_json::json!(2.0));
+    }
+
+    #[test]
+    fn native_page_init_matches_scripted_initialization() {
+        for incomplete in [false, true] {
+            for configured in [false, true] {
+                let probe = |native: bool| {
+                    let mut rt = ObscuraJsRuntime::new();
+                    let nav = InitialNavigator {
+                        user_agent: configured.then_some("UA \"\\\n\0🧭"),
+                        platform: "Platform / λ",
+                        ua_platform: "MacOS",
+                        ua_platform_version: "12.1.0",
+                        stealth: configured,
+                        locale: configured.then_some("fr-CA"),
+                        geolocation: configured.then_some((-0.0, 4.25)),
+                    };
+                    if native {
+                        rt.set_initial_navigator(nav);
+                    } else {
+                        if nav.stealth { rt.set_stealth(true); }
+                        if let Some(ua) = nav.user_agent { rt.set_user_agent(ua); }
+                        rt.set_platform(nav.platform, nav.ua_platform, nav.ua_platform_version);
+                        if let Some(locale) = nav.locale { rt.set_locale(locale); }
+                        if let Some((lat, lon)) = nav.geolocation { rt.set_geolocation(lat, lon); }
+                    }
+                    rt.set_initial_display_metrics((640.0, 480.0), Some((800.0, 600.0)), true);
+                    let dom = parse_html("<!doctype html><body><p>ok</p></body>");
+                    dom.mark_document_incomplete(incomplete);
+                    rt.set_dom(dom);
+                    rt.set_url("https://example.test/page");
+                    let mut prefs = crate::ops::DevicePreferences::default();
+                    if configured {
+                        prefs.points = 2;
+                        prefs.reduce = true;
+                        prefs.dark = true;
+                        prefs.scale = 2.0;
+                    }
+                    if native {
+                        rt.initialize_main_document(incomplete, prefs);
+                    } else {
+                        if incomplete { rt.run_incomplete_page_init(); } else { rt.run_page_init(); }
+                        rt.set_device_preferences(prefs);
+                    }
+                    let read = r#"[document.readyState, document.body.textContent,
+                      navigator.userAgent, navigator.platform, navigator.language,
+                      navigator.userAgentData.platform, navigator.maxTouchPoints,
+                      globalThis.__obscura_ua_platform_version,
+                      globalThis.__obscura_stealth, Object.is(globalThis.__obscura_geo_lat, -0),
+                      globalThis.__obscura_geo_lon, screen.width, innerWidth, devicePixelRatio,
+                      matchMedia('(prefers-color-scheme: dark)').matches,
+                      matchMedia('(prefers-reduced-motion: reduce)').matches,
+                      typeof globalThis.__obscura_init]"#;
+                    let first = rt.evaluate(read).unwrap();
+                    rt.set_locale("de-DE");
+                    rt.set_device_preferences(crate::ops::DevicePreferences::default());
+                    (first, rt.evaluate(read).unwrap())
+                };
+                assert_eq!(probe(true), probe(false), "incomplete={incomplete} configured={configured}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_page_init_checkpoints_before_media_and_reports_exceptions() {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<!doctype html><body></body>"));
+        rt.execute_script("test-init", r#"
+            globalThis.initOrder = [];
+            globalThis.__obscura_init = function(skipFrames) {
+                initOrder.push(this === globalThis, skipFrames, globalThis.__documentReadyState__);
+                Promise.resolve().then(() => initOrder.push("microtask"));
+            };
+            globalThis.__obscura_update_media_preferences = () => initOrder.push("media");
+        "#).unwrap();
+        rt.initialize_main_document(true, Default::default());
+        assert_eq!(rt.evaluate("initOrder").unwrap(),
+            serde_json::json!([true, true, "loading", "microtask", "media"]));
+
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<!doctype html><body></body>"));
+        rt.set_runtime_events_enabled(true);
+        rt.execute_script("test-throw", r#"
+            globalThis.__obscura_init = () => { throw new TypeError("failed init"); };
+        "#).unwrap();
+        rt.initialize_main_document(false, Default::default());
+        assert!(rt.take_pending_runtime_events().iter().any(|event| {
+            matches!(event, RuntimeEvent::Exception(e) if e.description.contains("failed init"))
+        }));
         assert_eq!(rt.evaluate("1 + 1").unwrap(), serde_json::json!(2.0));
     }
 
