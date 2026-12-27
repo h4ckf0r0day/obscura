@@ -985,15 +985,40 @@ const MAX_SERIALIZE_DEPTH: u32 = 256;
 fn node_value(dom: &DomTree, node_id: NodeId, expand: bool,
     publication: &mut Option<(&Page, &mut DomDocument)>) -> Option<(Value, Vec<NodeId>)> {
     let node = dom.borrow_node(node_id)?;
-    let children_ids = if node.first_child.is_some() { dom.children(node_id) } else { Vec::new() };
-    let child_count = children_ids.len();
+    // A depth boundary still reports childNodeCount, but does not
+    // need to retain a child list for a single unexpanded child.
+    let (children_ids, child_count) = match node.first_child {
+        None => (Vec::new(), 0),
+        Some(first) if !expand && dom.with_node(first, |child| child.next_sibling.is_none()) == Some(true) => {
+            (Vec::new(), 1)
+        }
+        Some(_) => {
+            let ids = dom.children(node_id);
+            let count = ids.len();
+            (ids, count)
+        }
+    };
     let mut frontend = u64::from(node_id.raw());
     if let Some((_, document)) = publication.as_mut() {
         document.children_sent.insert(node_id, expand || child_count == 0);
         frontend += document.offset;
         document.highest_published = document.highest_published.max(frontend);
     }
-    let mut result = json!({ "nodeId": frontend, "backendNodeId": node_id.raw(), "childNodeCount": child_count });
+    // Reserve the final shape up front in preserve_order builds.
+    // Frame owners may have one extra field. Keep the existing wire order.
+    let fields = match &node.data {
+        NodeData::Document => 10,
+        NodeData::Doctype { .. } => 9,
+        NodeData::Element { name, .. } => {
+            8 + usize::from(matches!(name.local.as_ref(), "iframe" | "frame"))
+        }
+        _ => 7,
+    };
+    let mut object = serde_json::Map::with_capacity(fields + usize::from(expand && child_count != 0));
+    object.insert("nodeId".into(), Value::from(frontend));
+    object.insert("backendNodeId".into(), Value::from(node_id.raw()));
+    object.insert("childNodeCount".into(), Value::from(child_count));
+    let mut result = Value::Object(object);
 
     match &node.data {
         NodeData::Document => {
@@ -1060,28 +1085,30 @@ fn serialize_tree(dom: &DomTree, node_id: NodeId, max_depth: u32, current_depth:
         next: usize,
         built: Vec<Value>,
         depth: u32,
-        expand: bool,
     }
 
     let (root_value, root_children) = match node_value(dom, node_id, current_depth < max_depth, &mut publication) {
         Some(v) => v,
         None => return json!(null),
     };
-    let root_expand = current_depth < max_depth && !root_children.is_empty();
+    // node_value already recorded publication, even for a shallow root.
+    // Only ancestors with children left to serialize need a stack frame.
+    if current_depth >= max_depth || root_children.is_empty() {
+        return root_value;
+    }
     let mut stack = vec![Frame {
         value: root_value,
-        built: Vec::with_capacity(if root_expand { root_children.len() } else { 0 }),
+        built: Vec::with_capacity(root_children.len()),
         children: root_children,
         next: 0,
         depth: current_depth,
-        expand: root_expand,
     }];
 
     loop {
         // Decide the next step without holding a borrow across a push.
         let next_child = {
             let top = stack.last_mut().expect("stack is non-empty in loop");
-            if top.expand && top.next < top.children.len() {
+            if top.next < top.children.len() {
                 let cid = top.children[top.next];
                 top.next += 1;
                 Some(cid)
@@ -1095,15 +1122,17 @@ fn serialize_tree(dom: &DomTree, node_id: NodeId, max_depth: u32, current_depth:
                 let child_depth = stack.last().unwrap().depth + 1;
                 match node_value(dom, cid, child_depth < max_depth, &mut publication) {
                     Some((cval, cchildren)) => {
-                        let cexpand = child_depth < max_depth && !cchildren.is_empty();
-                        stack.push(Frame {
-                            value: cval,
-                            built: Vec::with_capacity(if cexpand { cchildren.len() } else { 0 }),
-                            children: cchildren,
-                            next: 0,
-                            depth: child_depth,
-                            expand: cexpand,
-                        });
+                        if child_depth >= max_depth || cchildren.is_empty() {
+                            stack.last_mut().unwrap().built.push(cval);
+                        } else {
+                            stack.push(Frame {
+                                value: cval,
+                                built: Vec::with_capacity(cchildren.len()),
+                                children: cchildren,
+                                next: 0,
+                                depth: child_depth,
+                            });
+                        }
                     }
                     // Missing child: match the old recursive behavior of emitting null.
                     None => stack.last_mut().unwrap().built.push(json!(null)),
@@ -1128,6 +1157,41 @@ fn serialize_tree(dom: &DomTree, node_id: NodeId, max_depth: u32, current_depth:
 mod tests {
     use super::*;
     use crate::dispatch::CdpContext;
+
+    #[test]
+    fn shallow_dom_publication_keeps_counts_and_wire_order() {
+        let dom = obscura_dom::parse_html(
+            r#"<main><a href="x" id="a">été</a><br><!--tail--></main>"#,
+        );
+        let root = dom.query_selector("main").unwrap().unwrap();
+        let ids = dom.children(root);
+        assert_eq!(ids.len(), 3);
+        let expected = json!({
+            "nodeId": root.raw(), "backendNodeId": root.raw(), "childNodeCount": 3,
+            "nodeType": 1, "nodeName": "MAIN", "localName": "main", "nodeValue": "",
+            "attributes": [],
+        });
+        let encode = |node: &Value| serde_json::to_string(node).unwrap();
+        assert_eq!(encode(&serialize_node(&dom, root, 0, 0)), encode(&expected));
+        let anchor = json!({
+            "nodeId": ids[0].raw(), "backendNodeId": ids[0].raw(), "childNodeCount": 1,
+            "nodeType": 1, "nodeName": "A", "localName": "a", "nodeValue": "",
+            "attributes": ["href", "x", "id", "a"],
+        });
+        assert_eq!(encode(&serialize_node(&dom, ids[0], 0, 0)), encode(&anchor));
+        let shallow = serialize_node(&dom, root, 1, 0);
+        let nodes = shallow["children"].as_array().unwrap();
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(encode(&nodes[0]), encode(&anchor));
+        assert_eq!(nodes[1]["nodeName"], "BR");
+        assert_eq!(nodes[2]["nodeValue"], "tail");
+        assert!(nodes.iter().all(|node| node.get("children").is_none()));
+        let deep = serialize_node(&dom, root, 2, 0);
+        assert_eq!(deep["children"][0]["children"][0]["nodeValue"], "été");
+        assert_eq!(deep["children"][1], nodes[1]);
+        assert_eq!(deep["children"][2], nodes[2]);
+        assert_eq!(serialize_node(&dom, NodeId::new(u32::MAX), 0, 0), Value::Null);
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn published_subtrees_match_full_document_after_navigation() {
