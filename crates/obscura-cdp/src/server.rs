@@ -2791,6 +2791,47 @@ fn fast_path_response(
     }
 }
 
+const REPLY_BURST_BYTES: usize = 32 * 1024;
+const REPLY_BURST_FRAMES: usize = 32;
+
+// Batch only frames already queued. Each remains a separate WebSocket message.
+// The final reply is flushed even if the client sends nothing else.
+async fn write_cdp_replies<S>(
+    mut sink: S,
+    mut rx: mpsc::UnboundedReceiver<String>,
+) -> Result<(), S::Error>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    while let Some(mut msg) = rx.recv().await {
+        let mut bytes = 0;
+        for index in 0..REPLY_BURST_FRAMES {
+            if msg.is_empty() {
+                sink.flush().await?;
+                return sink.close().await;
+            }
+            if !msg.contains("\"__init\"") {
+                // Isolate large payloads so earlier small frames cannot push
+                // an otherwise valid screenshot over the write-buffer limit.
+                if bytes > 0 && msg.len() >= REPLY_BURST_BYTES {
+                    sink.flush().await?;
+                }
+                bytes += msg.len();
+                sink.feed(Message::Text(msg.into())).await?;
+            }
+            if index + 1 == REPLY_BURST_FRAMES || bytes >= REPLY_BURST_BYTES {
+                break;
+            }
+            match rx.try_recv() {
+                Ok(next) => msg = next,
+                Err(_) => break,
+            }
+        }
+        sink.flush().await?;
+    }
+    Ok(())
+}
+
 async fn handle_connection_ws(
     stream: TcpStream,
     msg_tx: mpsc::UnboundedSender<ServerMessage>,
@@ -2798,18 +2839,15 @@ async fn handle_connection_ws(
     connection_thread: std::thread::ThreadId,
     user_agent: &str,
 ) -> anyhow::Result<()> {
-    // tokio_tungstenite wraps the stream in a 128 KiB write BufWriter by
-    // default. CDP traffic is many small (~100-byte) frames, and that buffer
-    // adds extra latency per frame. write_buffer_size=0 makes every WS write
-    // hit the socket directly. Combined with set_nodelay(true) above, gets
-    // per-frame latency on localhost down toward ideal.
+    // Allow adjacent CDP events to share a socket write. The writer
+    // explicitly flushes each burst, including every single-frame reply.
     use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
     let mut cfg = WebSocketConfig::default();
-    cfg.write_buffer_size = 0;
+    cfg.write_buffer_size = REPLY_BURST_BYTES;
     cfg.max_write_buffer_size = 64 << 20;
     let ws_stream = tokio_tungstenite::accept_async_with_config(stream, Some(cfg)).await?;
     info!("WebSocket connected");
-    let (mut ws_sender, mut ws_receiver) = ws_stream.split();
+    let (ws_sender, mut ws_receiver) = ws_stream.split();
 
     let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<String>();
 
@@ -2821,19 +2859,7 @@ async fn handle_connection_ws(
     }
 
     let send_task = tokio::task::spawn_local(async move {
-        while let Some(msg) = reply_rx.recv().await {
-            // An empty internal message closes the writer after queued replies flush.
-            if msg.is_empty() {
-                let _ = ws_sender.close().await;
-                break;
-            }
-            if msg.contains("\"__init\"") {
-                continue;
-            }
-            if ws_sender.send(Message::Text(msg.into())).await.is_err() {
-                break;
-            }
-        }
+        let _ = write_cdp_replies(ws_sender, reply_rx).await;
     });
 
     while let Some(msg) = ws_receiver.next().await {
@@ -2875,6 +2901,56 @@ async fn handle_connection_ws(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn cdp_reply_bursts_preserve_frames_and_flush_before_close() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use super::Message;
+
+        #[derive(Default)]
+        struct Recorder { frames: Vec<String>, flushes: Vec<usize>, closed: bool }
+        impl futures_util::Sink<Message> for Recorder {
+            type Error = ();
+            fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn start_send(mut self: Pin<&mut Self>, frame: Message) -> Result<(), ()> {
+                self.frames.push(frame.into_text().unwrap().to_string());
+                Ok(())
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                let count = self.frames.len();
+                self.flushes.push(count);
+                Poll::Ready(Ok(()))
+            }
+            fn poll_close(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                assert_eq!(self.flushes.last(), Some(&self.frames.len()));
+                self.closed = true;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut sink = Recorder::default();
+        for i in 0..35 { tx.send(i.to_string()).unwrap(); }
+        tx.send(String::new()).unwrap();
+        tx.send("after close".into()).unwrap();
+        super::write_cdp_replies(&mut sink, rx).await.unwrap();
+        assert_eq!(sink.frames, (0..35).map(|i| i.to_string()).collect::<Vec<_>>());
+        assert_eq!(sink.flushes, [32, 35]);
+        assert!(sink.closed);
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut sink = Recorder::default();
+        tx.send("first".into()).unwrap();
+        tx.send("x".repeat(super::REPLY_BURST_BYTES)).unwrap();
+        tx.send("last".into()).unwrap();
+        drop(tx);
+        super::write_cdp_replies(&mut sink, rx).await.unwrap();
+        assert_eq!(sink.flushes, [1, 2, 3]);
+        assert!(!sink.closed);
+    }
+
     #[test]
     fn local_storage_delta_does_not_discard_existing_values_when_profile_is_full() {
         use obscura_js::ops::OriginStorage;
