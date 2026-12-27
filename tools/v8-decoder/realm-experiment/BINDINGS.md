@@ -44,3 +44,5 @@ The measured launcher also preloaded the local gperftools tcmalloc minimal libra
 Run the [lifecycle checks](README.md) and `cargo nextest run --release --features render --no-fail-fast`. Include navigation rollback, asynchronous main and child frame requests, interception, heavy DOM writes, forced compaction and stale CDP handles. Compare both the original and the embedded paths. Before using this design on uncontrolled content, complete the lifetime and sanitizer work listed in the [retirement audit](retire/readme.md).
 
 The developer flag `--trace-deserialization` caused a segmentation fault in both the reference and modified native release builds during a separate diagnostic. The cause is unresolved. Ordinary runs, compaction and fresh-engine probes are separate tests. A release without V8 allocation-timeout instrumentation cannot force a collection at one specific dispatch-allocation retry.
+
+For the optional Linux x86-64 predecoded context experiment, keep a copy of the exact embedded frame. The [compact reader instructions](compact/README.md) explain how to verify its operations and build a matching native archive.
