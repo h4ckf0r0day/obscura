@@ -16350,81 +16350,188 @@ _markNative(SVGAnimatedString);
 class SVGElement extends Element {
   get [Symbol.toStringTag]() { return "SVGElement"; }
 }
-// All other SVG interfaces are identity-only subclasses. One class expression
-// keeps a single default constructor body in the snapshot. Each invocation
-// still creates a distinct constructor and prototype at bootstrap, including
-// abstract interfaces used only as bases. Computed names preserve .name.
-//
-// Match the tree's case-sensitive SVG local names in both wrapper paths.
-// Markup such as <constructor> must never resolve an Object.prototype member.
-const _svgElementClasses = Object.create(null);
-{
-  function define(base, name, tag) {
-    const Interface = { [name]: class extends base {} }[name];
-    globalThis[name] = Interface;
-    if (tag) _svgElementClasses[tag] = Interface;
-    return Interface;
-  }
-
-  // Filter and light-source interfaces inherit SVGElement directly.
-  for (const kind of [
-    "Blend", "ColorMatrix", "ComponentTransfer", "Composite", "ConvolveMatrix",
-    "DiffuseLighting", "DisplacementMap", "DistantLight", "DropShadow", "Flood",
-    "GaussianBlur", "Image", "Merge", "MergeNode", "Morphology", "Offset",
-    "PointLight", "SpecularLighting", "SpotLight", "Tile", "Turbulence",
-  ]) {
-    define(SVGElement, "SVGFE" + kind + "Element", "fe" + kind);
-  }
-  globalThis.SVGElement = SVGElement;
-  const Graphics = define(SVGElement, "SVGGraphicsElement");
-  const Geometry = define(Graphics, "SVGGeometryElement");
-  const TextContent = define(Graphics, "SVGTextContentElement");
-  const TextPositioning = define(TextContent, "SVGTextPositioningElement");
-  const Gradient = define(SVGElement, "SVGGradientElement");
-  const Animation = define(SVGElement, "SVGAnimationElement");
-  const ComponentTransferFunction = define(SVGElement, "SVGComponentTransferFunctionElement");
-  define(Geometry, "SVGPathElement", "path");
-  define(Geometry, "SVGRectElement", "rect");
-  define(Geometry, "SVGCircleElement", "circle");
-  define(Geometry, "SVGEllipseElement", "ellipse");
-  define(Geometry, "SVGLineElement", "line");
-  define(Geometry, "SVGPolylineElement", "polyline");
-  define(Geometry, "SVGPolygonElement", "polygon");
-  define(TextPositioning, "SVGTextElement", "text");
-  define(TextPositioning, "SVGTSpanElement", "tspan");
-  define(TextContent, "SVGTextPathElement", "textPath");
-  define(Graphics, "SVGSVGElement", "svg");
-  define(Graphics, "SVGGElement", "g");
-  define(Graphics, "SVGDefsElement", "defs");
-  define(Graphics, "SVGSymbolElement", "symbol");
-  define(Graphics, "SVGUseElement", "use");
-  define(SVGElement, "SVGMarkerElement", "marker");
-  define(Graphics, "SVGAElement", "a");
-  define(Graphics, "SVGSwitchElement", "switch");
-  define(Graphics, "SVGImageElement", "image");
-  define(Graphics, "SVGForeignObjectElement", "foreignObject");
-  define(Gradient, "SVGLinearGradientElement", "linearGradient");
-  define(Gradient, "SVGRadialGradientElement", "radialGradient");
-  define(SVGElement, "SVGClipPathElement", "clipPath");
-  define(SVGElement, "SVGMaskElement", "mask");
-  define(SVGElement, "SVGPatternElement", "pattern");
-  define(SVGElement, "SVGFilterElement", "filter");
-  define(SVGElement, "SVGScriptElement", "script");
-  define(SVGElement, "SVGStyleElement", "style");
-  define(SVGElement, "SVGViewElement", "view");
-  define(SVGElement, "SVGTitleElement", "title");
-  define(SVGElement, "SVGDescElement", "desc");
-  define(SVGElement, "SVGMetadataElement", "metadata");
-  define(SVGElement, "SVGStopElement", "stop");
-  define(Animation, "SVGAnimateElement", "animate");
-  define(Animation, "SVGAnimateMotionElement", "animateMotion");
-  define(Animation, "SVGAnimateTransformElement", "animateTransform");
-  define(Animation, "SVGSetElement", "set");
-  define(ComponentTransferFunction, "SVGFEFuncRElement", "feFuncR");
-  define(ComponentTransferFunction, "SVGFEFuncGElement", "feFuncG");
-  define(ComponentTransferFunction, "SVGFEFuncBElement", "feFuncB");
-  define(ComponentTransferFunction, "SVGFEFuncAElement", "feFuncA");
+class SVGGraphicsElement extends SVGElement {}
+class SVGGeometryElement extends SVGGraphicsElement {}
+class SVGTextContentElement extends SVGGraphicsElement {}
+class SVGTextPositioningElement extends SVGTextContentElement {}
+class SVGGradientElement extends SVGElement {}
+class SVGAnimationElement extends SVGElement {}
+class SVGComponentTransferFunctionElement extends SVGElement {}
+class SVGPathElement extends SVGGeometryElement {}
+class SVGRectElement extends SVGGeometryElement {}
+class SVGCircleElement extends SVGGeometryElement {}
+class SVGEllipseElement extends SVGGeometryElement {}
+class SVGLineElement extends SVGGeometryElement {}
+class SVGPolylineElement extends SVGGeometryElement {}
+class SVGPolygonElement extends SVGGeometryElement {}
+class SVGTextElement extends SVGTextPositioningElement {}
+class SVGTSpanElement extends SVGTextPositioningElement {}
+class SVGTextPathElement extends SVGTextContentElement {}
+class SVGSVGElement extends SVGGraphicsElement {}
+class SVGGElement extends SVGGraphicsElement {}
+class SVGDefsElement extends SVGGraphicsElement {}
+class SVGSymbolElement extends SVGGraphicsElement {}
+class SVGUseElement extends SVGGraphicsElement {}
+class SVGMarkerElement extends SVGElement {}
+class SVGAElement extends SVGGraphicsElement {}
+class SVGSwitchElement extends SVGGraphicsElement {}
+class SVGImageElement extends SVGGraphicsElement {}
+class SVGForeignObjectElement extends SVGGraphicsElement {}
+class SVGLinearGradientElement extends SVGGradientElement {}
+class SVGRadialGradientElement extends SVGGradientElement {}
+class SVGClipPathElement extends SVGElement {}
+class SVGMaskElement extends SVGElement {}
+class SVGPatternElement extends SVGElement {}
+class SVGFilterElement extends SVGElement {}
+class SVGScriptElement extends SVGElement {}
+class SVGStyleElement extends SVGElement {}
+class SVGViewElement extends SVGElement {}
+class SVGTitleElement extends SVGElement {}
+class SVGDescElement extends SVGElement {}
+class SVGMetadataElement extends SVGElement {}
+class SVGStopElement extends SVGElement {}
+class SVGAnimateElement extends SVGAnimationElement {}
+class SVGAnimateMotionElement extends SVGAnimationElement {}
+class SVGAnimateTransformElement extends SVGAnimationElement {}
+class SVGSetElement extends SVGAnimationElement {}
+class SVGFEFuncRElement extends SVGComponentTransferFunctionElement {}
+class SVGFEFuncGElement extends SVGComponentTransferFunctionElement {}
+class SVGFEFuncBElement extends SVGComponentTransferFunctionElement {}
+class SVGFEFuncAElement extends SVGComponentTransferFunctionElement {}
+// Filter and light-source interfaces inherit SVGElement. Transfer functions
+// use SVGComponentTransferFunctionElement and are declared above.
+const _feClasses = Object.create(null);
+for (const _feName of [
+  "Blend", "ColorMatrix", "ComponentTransfer", "Composite", "ConvolveMatrix",
+  "DiffuseLighting", "DisplacementMap", "DistantLight", "DropShadow", "Flood",
+  "GaussianBlur", "Image", "Merge", "MergeNode", "Morphology", "Offset",
+  "PointLight", "SpecularLighting", "SpotLight", "Tile", "Turbulence",
+]) {
+  class _FE extends SVGElement {}
+  Object.defineProperty(_FE, "name", { value: "SVGFE" + _feName + "Element" });
+  _feClasses[_feName] = _FE;
+  globalThis["SVGFE" + _feName + "Element"] = _FE;
 }
+globalThis.SVGElement = SVGElement;
+globalThis.SVGGraphicsElement = SVGGraphicsElement;
+globalThis.SVGGeometryElement = SVGGeometryElement;
+globalThis.SVGTextContentElement = SVGTextContentElement;
+globalThis.SVGTextPositioningElement = SVGTextPositioningElement;
+globalThis.SVGGradientElement = SVGGradientElement;
+globalThis.SVGAnimationElement = SVGAnimationElement;
+globalThis.SVGComponentTransferFunctionElement = SVGComponentTransferFunctionElement;
+globalThis.SVGPathElement = SVGPathElement;
+globalThis.SVGRectElement = SVGRectElement;
+globalThis.SVGCircleElement = SVGCircleElement;
+globalThis.SVGEllipseElement = SVGEllipseElement;
+globalThis.SVGLineElement = SVGLineElement;
+globalThis.SVGPolylineElement = SVGPolylineElement;
+globalThis.SVGPolygonElement = SVGPolygonElement;
+globalThis.SVGTextElement = SVGTextElement;
+globalThis.SVGTSpanElement = SVGTSpanElement;
+globalThis.SVGTextPathElement = SVGTextPathElement;
+globalThis.SVGSVGElement = SVGSVGElement;
+globalThis.SVGGElement = SVGGElement;
+globalThis.SVGDefsElement = SVGDefsElement;
+globalThis.SVGSymbolElement = SVGSymbolElement;
+globalThis.SVGUseElement = SVGUseElement;
+globalThis.SVGMarkerElement = SVGMarkerElement;
+globalThis.SVGAElement = SVGAElement;
+globalThis.SVGSwitchElement = SVGSwitchElement;
+globalThis.SVGImageElement = SVGImageElement;
+globalThis.SVGForeignObjectElement = SVGForeignObjectElement;
+globalThis.SVGLinearGradientElement = SVGLinearGradientElement;
+globalThis.SVGRadialGradientElement = SVGRadialGradientElement;
+globalThis.SVGClipPathElement = SVGClipPathElement;
+globalThis.SVGMaskElement = SVGMaskElement;
+globalThis.SVGPatternElement = SVGPatternElement;
+globalThis.SVGFilterElement = SVGFilterElement;
+globalThis.SVGScriptElement = SVGScriptElement;
+globalThis.SVGStyleElement = SVGStyleElement;
+globalThis.SVGViewElement = SVGViewElement;
+globalThis.SVGTitleElement = SVGTitleElement;
+globalThis.SVGDescElement = SVGDescElement;
+globalThis.SVGMetadataElement = SVGMetadataElement;
+globalThis.SVGStopElement = SVGStopElement;
+globalThis.SVGAnimateElement = SVGAnimateElement;
+globalThis.SVGAnimateMotionElement = SVGAnimateMotionElement;
+globalThis.SVGAnimateTransformElement = SVGAnimateTransformElement;
+globalThis.SVGSetElement = SVGSetElement;
+globalThis.SVGFEFuncRElement = SVGFEFuncRElement;
+globalThis.SVGFEFuncGElement = SVGFEFuncGElement;
+globalThis.SVGFEFuncBElement = SVGFEFuncBElement;
+globalThis.SVGFEFuncAElement = SVGFEFuncAElement;
+// Element interfaces keyed by the case-sensitive SVG local name the tree
+// reports: the HTML parser uppercases HTML tagName but preserves foreign
+// casing, so `linearGradient` and `clipPath` match as written. `_elementClassFor`
+// and `_elementClassForKnownName` both read this, so a parsed or created element
+// gets its standard interface and `instanceof` agrees with the constructor.
+// The prototype is null because these keys come from page markup, and a bare
+// `<constructor>` element must not resolve to `Object.prototype.constructor`.
+const _svgElementClasses = Object.assign(Object.create(null), {
+  a: SVGAElement,
+  animate: SVGAnimateElement,
+  animateMotion: SVGAnimateMotionElement,
+  animateTransform: SVGAnimateTransformElement,
+  circle: SVGCircleElement,
+  clipPath: SVGClipPathElement,
+  defs: SVGDefsElement,
+  desc: SVGDescElement,
+  ellipse: SVGEllipseElement,
+  feBlend: _feClasses.Blend,
+  feColorMatrix: _feClasses.ColorMatrix,
+  feComponentTransfer: _feClasses.ComponentTransfer,
+  feComposite: _feClasses.Composite,
+  feConvolveMatrix: _feClasses.ConvolveMatrix,
+  feDiffuseLighting: _feClasses.DiffuseLighting,
+  feDisplacementMap: _feClasses.DisplacementMap,
+  feDistantLight: _feClasses.DistantLight,
+  feDropShadow: _feClasses.DropShadow,
+  feFlood: _feClasses.Flood,
+  feFuncA: SVGFEFuncAElement,
+  feFuncB: SVGFEFuncBElement,
+  feFuncG: SVGFEFuncGElement,
+  feFuncR: SVGFEFuncRElement,
+  feGaussianBlur: _feClasses.GaussianBlur,
+  feImage: _feClasses.Image,
+  feMerge: _feClasses.Merge,
+  feMergeNode: _feClasses.MergeNode,
+  feMorphology: _feClasses.Morphology,
+  feOffset: _feClasses.Offset,
+  fePointLight: _feClasses.PointLight,
+  feSpecularLighting: _feClasses.SpecularLighting,
+  feSpotLight: _feClasses.SpotLight,
+  feTile: _feClasses.Tile,
+  feTurbulence: _feClasses.Turbulence,
+  filter: SVGFilterElement,
+  foreignObject: SVGForeignObjectElement,
+  g: SVGGElement,
+  image: SVGImageElement,
+  line: SVGLineElement,
+  linearGradient: SVGLinearGradientElement,
+  marker: SVGMarkerElement,
+  mask: SVGMaskElement,
+  metadata: SVGMetadataElement,
+  path: SVGPathElement,
+  pattern: SVGPatternElement,
+  polygon: SVGPolygonElement,
+  polyline: SVGPolylineElement,
+  radialGradient: SVGRadialGradientElement,
+  rect: SVGRectElement,
+  script: SVGScriptElement,
+  set: SVGSetElement,
+  stop: SVGStopElement,
+  style: SVGStyleElement,
+  svg: SVGSVGElement,
+  switch: SVGSwitchElement,
+  symbol: SVGSymbolElement,
+  text: SVGTextElement,
+  textPath: SVGTextPathElement,
+  title: SVGTitleElement,
+  tspan: SVGTSpanElement,
+  use: SVGUseElement,
+  view: SVGViewElement,
+});
 globalThis.CharacterData = CharacterData;
 globalThis.Text = Text;
 globalThis.Comment = Comment;
