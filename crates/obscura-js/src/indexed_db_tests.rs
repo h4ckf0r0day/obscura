@@ -212,6 +212,33 @@ async fn indexeddb_rejects_dom_nodes_instead_of_storing_a_plain_object() {
 }
 
 #[tokio::test]
+async fn indexeddb_navigation_guard_includes_detached_frames_but_only_this_page() {
+    let storage = std::sync::Arc::new(crate::indexed_db::IndexedDbStorage::default());
+    let setup = || {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(obscura_dom::parse_html("<!doctype html><body></body>"));
+        rt.set_url("https://idb.test/");
+        rt.set_indexed_db(storage.clone());
+        rt.run_page_init();
+        rt
+    };
+    let mut parent = setup();
+    let mut other = setup();
+    let frame = crate::frame::FrameRealm::new(
+        &mut parent, 1, 0, "https://frame.test/", "<body></body>",
+    ).unwrap();
+    assert!(!parent.used_indexed_db());
+    frame.execute_script(&mut parent, "void indexedDB.databases()").unwrap();
+    assert!(parent.used_indexed_db());
+    drop(frame);
+    assert!(parent.used_indexed_db());
+    assert!(!other.used_indexed_db());
+    other.execute_script("top", "void indexedDB.databases()").unwrap();
+    assert!(other.used_indexed_db());
+    assert!(!setup().used_indexed_db());
+}
+
+#[tokio::test]
 async fn indexeddb_cross_document_versionchange_is_delivered_by_the_event_loop() {
     let storage = std::sync::Arc::new(crate::indexed_db::IndexedDbStorage::default());
     let setup = |storage| {

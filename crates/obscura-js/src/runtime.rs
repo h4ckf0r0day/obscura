@@ -406,6 +406,40 @@ enum PageHook {
     RefreshMedia,
 }
 
+/// A fresh, owner-thread-only isolate. No evaluation, frame or state access
+/// is exposed before binding. Drop on cancellation. Never recycle a used page.
+pub struct WaitingJsRuntime {
+    runtime: ObscuraJsRuntime,
+    binding: crate::module_loader::FirstDocument,
+}
+
+impl WaitingJsRuntime {
+    /// Restore on the eventual owner's thread and Tokio runtime.
+    pub fn prepare() -> Self {
+        let binding = crate::module_loader::FirstDocument::default();
+        let runtime = ObscuraJsRuntime::construct("", None, Some(binding.clone()));
+        Self { runtime, binding }
+    }
+
+    /// Consume the fresh runtime with the final response URL after redirects.
+    /// The page still installs its other settings before running any script.
+    /// HTML base and import-map URLs remain separate inputs to module APIs.
+    pub fn bind(
+        self,
+        document: &url::Url,
+        client: std::sync::Arc<obscura_net::ObscuraHttpClient>,
+        timing: crate::ops::NavigationTiming,
+    ) -> ObscuraJsRuntime {
+        let Self { runtime, binding } = self;
+        runtime.set_url(document.as_str());
+        runtime.set_navigation_timing(timing);
+        let proxy = client.proxy_url().is_some();
+        runtime.set_http_client(client);
+        assert!(binding.set((document.clone(), proxy)).is_ok());
+        runtime
+    }
+}
+
 pub struct ObscuraJsRuntime {
     state: Rc<RefCell<ObscuraState>>,
     // A contact stays in its starting document until release or cancellation.
@@ -822,6 +856,14 @@ impl ObscuraJsRuntime {
     /// through `proxy_url` (#139). `None` is equivalent to `with_base_url`
     /// (direct connection).
     pub fn with_base_url_and_proxy(base_url: &str, proxy_url: Option<String>) -> Self {
+        Self::construct(base_url, proxy_url, None)
+    }
+
+    fn construct(
+        base_url: &str,
+        proxy_url: Option<String>,
+        first_document: Option<crate::module_loader::FirstDocument>,
+    ) -> Self {
         // A runtime is about to initialize the V8 platform; from here on a
         // set_v8_flags call must be refused rather than aborting the process.
         crate::v8_flags::mark_platform_started();
@@ -830,7 +872,7 @@ impl ObscuraJsRuntime {
         let import_map = state.borrow().import_map.clone();
 
         let module_loader =
-            ObscuraModuleLoader::with_page_state(base_url, proxy_url, &state, import_map.clone());
+            ObscuraModuleLoader::with_page_state(base_url, proxy_url, &state, first_document, import_map.clone());
         let module_load_activity = module_loader.activity();
         let loaded_module_specifiers = module_loader.loaded_specifiers();
         let module_loader = Rc::new(module_loader);
@@ -1488,6 +1530,12 @@ impl ObscuraJsRuntime {
     /// the BrowserContext, so entries outlive the V8 realm that wrote them.
     pub fn set_local_storage(&self, storage: std::sync::Arc<OriginStorage>) {
         self.state.borrow_mut().local_storage = Some(storage);
+    }
+
+    /// Covers this runtime and its frames, independent of other pages
+    /// sharing the same BrowserContext's database storage.
+    pub fn used_indexed_db(&self) -> bool {
+        self.state.borrow().indexed_db_used
     }
 
     pub fn set_indexed_db(&self, storage: std::sync::Arc<crate::indexed_db::IndexedDbStorage>) {
@@ -22921,11 +22969,12 @@ mod tests {
             });
             return [!Reflect.set(globalThis, '__obscura_activateSummary', () => false),
              !Reflect.deleteProperty(globalThis, '__obscura_activateSummary'),
-             globalThis.__obscura_activateSummary === helper];
+             globalThis.__obscura_activateSummary === helper,
+             Object.getOwnPropertyDescriptor(globalThis, '__obscura_activateSummary').enumerable];
         "#,
             )
             .unwrap();
-        assert_eq!(protected, serde_json::json!([true, true, true]));
+        assert_eq!(protected, serde_json::json!([true, true, true, false]));
 
         rt.evaluate("document.getElementById('panel').open = true")
             .unwrap();
@@ -30076,6 +30125,15 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn cross_origin_module_descendant_does_not_gain_module_origin_cookies() {
+        check_cross_origin_module_document(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn waiting_runtime_cross_origin_module_descendant_does_not_gain_module_origin_cookies() {
+        check_cross_origin_module_document(true).await;
+    }
+
+    async fn check_cross_origin_module_document(waiting: bool) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let module_base = format!("http://{address}");
@@ -30122,8 +30180,14 @@ mod tests {
         let client = std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
             jar, None, true,
         ));
-        let mut rt = ObscuraJsRuntime::with_base_url(document_url);
-        rt.set_http_client(client);
+        let mut rt = if waiting {
+            let url = url::Url::parse(document_url).unwrap();
+            WaitingJsRuntime::prepare().bind(&url, client, Default::default())
+        } else {
+            let rt = ObscuraJsRuntime::with_base_url(document_url);
+            rt.set_http_client(client);
+            rt
+        };
         rt.load_module(&format!("{module_base}/entry.js"), 1_000)
             .await
             .unwrap();
@@ -30160,13 +30224,28 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn descendant_module_follows_page_client_redirects() {
+        check_descendant_redirect(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn waiting_runtime_descendant_module_follows_page_client_redirects() {
+        check_descendant_redirect(true).await;
+    }
+
+    async fn check_descendant_redirect(waiting: bool) {
         let (base, requests) = spawn_module_graph_server(ModuleGraphFixture::RedirectedChild);
         let jar = std::sync::Arc::new(obscura_net::CookieJar::new());
         let client = std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
             jar, None, true,
         ));
-        let mut rt = ObscuraJsRuntime::with_base_url(&format!("{}/", base));
-        rt.set_http_client(client);
+        let mut rt = if waiting {
+            let url = url::Url::parse(&format!("{}/", base)).unwrap();
+            WaitingJsRuntime::prepare().bind(&url, client, Default::default())
+        } else {
+            let rt = ObscuraJsRuntime::with_base_url(&format!("{}/", base));
+            rt.set_http_client(client);
+            rt
+        };
         rt.load_module(&format!("{}/entry.js", base), 1_000)
             .await
             .unwrap();
@@ -30314,6 +30393,83 @@ mod tests {
             paths.contains(&"/vendor/dynamic.js".to_string()),
             "{paths:?}"
         );
+    }
+
+    #[test]
+    fn waiting_runtime_uses_page_client_and_navigation_clock() {
+        let waiting = WaitingJsRuntime::prepare();
+        let document = url::Url::parse("https://final.test/app/").unwrap();
+        let client = std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_options(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), Some("http://proxy.test:8080"),
+        ));
+        let timing = crate::ops::NavigationTiming::default();
+        let origin = timing.time_origin;
+        let binding = waiting.binding.clone();
+        let rt = waiting.bind(&document, client.clone(), timing);
+        assert_eq!(rt.document_url(), document.as_str());
+        assert_eq!(rt.navigation_timing().time_origin, origin);
+        assert!(std::sync::Arc::ptr_eq(rt.state.borrow().http_client.as_ref().unwrap(), &client));
+        rt.set_url("https://final.test/history/new-path");
+        assert_eq!(binding.get(), Some(&(document, true)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn waiting_runtime_fetch_uses_committed_page_after_cancellation() {
+        let (base, requests) = spawn_root_module_import_map_server();
+        let client = std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+        ));
+        // Cancel before the document commits. The loader has no transport
+        // or document yet and its state must retire along with this owner.
+        let cancelled = WaitingJsRuntime::prepare();
+        let retired = Rc::downgrade(&cancelled.runtime.state);
+        assert!(cancelled.runtime.state.borrow().http_client.is_none());
+        assert!(cancelled.binding.get().is_none());
+        drop(cancelled);
+        assert!(retired.upgrade().is_none());
+        assert!(requests.try_recv().is_err());
+
+        let waiting = WaitingJsRuntime::prepare();
+        let document = url::Url::parse(&format!("{base}/committed/index.html")).unwrap();
+        let timing = crate::ops::NavigationTiming::default();
+        let origin = timing.time_origin;
+        let mut rt = waiting.bind(&document, client, timing);
+        rt.set_dom(parse_html("<!doctype html><body></body>"));
+        rt.initialize_main_document(false, Default::default());
+        let result = rt.call_function_on_for_cdp(
+            &format!("async () => [location.href, performance.timeOrigin === {origin}, (await fetch('./value')).ok]"),
+            None, &[], true, true,
+        ).await.unwrap();
+        assert_eq!(result.value.unwrap(), serde_json::json!([document.as_str(), true, true]));
+        assert_eq!(requests.recv_timeout(std::time::Duration::from_secs(1)).unwrap(), "/committed/value");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn waiting_runtime_uses_its_own_import_map_for_static_and_dynamic_graphs() {
+        let (base, requests) = spawn_import_map_server();
+        let client = std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+        ));
+        let document = url::Url::parse(&format!("{base}/committed/index.html")).unwrap();
+        let other = WaitingJsRuntime::prepare();
+        let mut rt = WaitingJsRuntime::prepare().bind(&document, client.clone(), Default::default());
+        rt.add_import_map(
+            r#"{"imports":{"pkg/":"../vendor/pkg/","dyn":"../vendor/dynamic.js"}}"#,
+            &format!("{base}/config/map.json"),
+        ).unwrap();
+        let html_base = format!("{base}/assets/");
+        rt.load_inline_module(
+            "import {value} from 'pkg/feature.js'; globalThis.answer = [value, (await import('dyn')).value, import.meta.url];",
+            &html_base, 1_000,
+        ).await.unwrap();
+        assert_eq!(rt.evaluate("globalThis.answer").unwrap(),
+            serde_json::json!(["prefix-static", "exact-dynamic", html_base]));
+        let mut paths = requests.try_iter().collect::<Vec<_>>();
+        paths.sort();
+        assert_eq!(paths, vec!["/vendor/dynamic.js", "/vendor/pkg/feature.js"]);
+        let mut second = other.bind(&document, client, Default::default());
+        assert_eq!(second.evaluate("typeof globalThis.answer").unwrap(), serde_json::json!("undefined"));
+        assert!(second.import_map.borrow_mut().resolve("dyn", &document).is_err());
     }
 
     #[tokio::test(flavor = "current_thread")]

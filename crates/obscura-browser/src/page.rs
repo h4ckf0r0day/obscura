@@ -4,7 +4,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use obscura_dom::{parse_html, DomTree};
 use obscura_js::frame::FrameRealm;
 use obscura_js::ops::{CachedNetworkResponseBody, OriginStorage, max_live_frames, NavigationTiming, StoredNetworkResponseBody};
-use obscura_js::runtime::{HistoryUpdate, InitialNavigator, ObscuraJsRuntime};
+use obscura_js::runtime::{HistoryUpdate, InitialNavigator, ObscuraJsRuntime, WaitingJsRuntime};
 use obscura_net::{
     CallbackRegistry, DocumentInterruption, DocumentProgress, DocumentRequest, InterruptedDocument,
     ObscuraHttpClient, ObscuraNetError, RequestCallback, ResourceRequest, ResourceType, Response, ResponseCallback,
@@ -253,6 +253,9 @@ pub enum PendingNavigationOutcome {
     SameDocument,
 }
 
+mod ownership;
+pub use ownership::{NavigationSeed, ParkedDocument};
+
 pub struct Page {
     pub id: String,
     pub frame_id: String,
@@ -263,6 +266,9 @@ pub struct Page {
     /// declaration order, so the frames must go first.
     pub frames: Vec<FrameRealm>,
     pub js: Option<ObscuraJsRuntime>,
+    // Owner-local, never included in a NavigationSeed. Consumed only at
+    // document installation, after the final URL is known.
+    navigation_standby: Option<Box<WaitingJsRuntime>>,
     pub lifecycle: LifecycleState,
     pub http_client: Arc<ObscuraHttpClient>,
     pub context: Arc<BrowserContext>,
@@ -1478,6 +1484,7 @@ impl Page {
             dom: None,
             frames: Vec::new(),
             js: None,
+            navigation_standby: None,
             lifecycle: LifecycleState::Idle,
             http_client,
             context,
@@ -2421,10 +2428,22 @@ impl Page {
         // and op_fetch_url so dynamic imports and JS fetch() honour the
         // configured upstream proxy (#139). When proxy_url is None this is
         // equivalent to with_base_url() (direct connection).
-        let url = self.url.as_ref().map_or("about:blank", Url::as_str);
-        let mut rt = ObscuraJsRuntime::with_base_url_and_proxy(url, self.context.proxy_url.clone());
+        let mut rt = match (self.navigation_standby.take(), self.url.as_ref()) {
+            (Some(standby), Some(url)) if !incomplete && self.dom.is_some()
+                && matches!(url.scheme(), "http" | "https") =>
+            {
+                standby.bind(url, self.http_client.clone(), self.navigation_timing.clone())
+            }
+            (_, url) => {
+                let url = url.map_or("about:blank", Url::as_str);
+                let rt = ObscuraJsRuntime::with_base_url_and_proxy(url, self.context.proxy_url.clone());
+                rt.set_url(url);
+                rt.set_http_client(self.http_client.clone());
+                rt.set_navigation_timing(self.navigation_timing.clone());
+                rt
+            }
+        };
         rt.set_watchdog_scope(&self.id);
-        rt.set_url(url);
         rt.set_encoding(&self.encoding);
         rt.set_content_type(&self.content_type);
         rt.set_title(&self.title);
@@ -2480,7 +2499,6 @@ impl Page {
         rt.set_local_storage(self.context.local_storage.clone());
         rt.set_indexed_db(self.context.indexed_db.clone());
         rt.set_session_storage(self.session_storage.clone());
-        rt.set_http_client(self.http_client.clone());
         rt.set_callbacks(self.callbacks.clone());
         rt.set_blocked_urls(self.blocked_url_patterns.clone());
         #[cfg(feature = "stealth")]
@@ -2507,7 +2525,6 @@ impl Page {
             rt.set_dom(dom);
         }
 
-        rt.set_navigation_timing(self.navigation_timing.clone());
         rt.set_frame_preload_scripts(&self.preload_scripts);
         self.device.scale = self.device_scale_factor;
         rt.initialize_main_document(incomplete, self.device);
@@ -4046,6 +4063,7 @@ impl Page {
     }
 
     fn retain_interrupted_document(&mut self, interrupted: InterruptedDocument) {
+        self.navigation_standby = None;
         let InterruptedDocument { response, method, referrer, body_complete, intercepted,
             intercepted_document_url, .. } = interrupted;
         let (text, encoding) = obscura_net::decode_response_with_name(&response.body, response.content_type());
@@ -5050,6 +5068,7 @@ impl Page {
     }
 
     pub fn navigate_blank(&mut self) {
+        self.navigation_standby = None;
         self.navigation_blocked = false;
         self.navigation_timing = NavigationTiming::default();
         self.pending_load_deadline = None;

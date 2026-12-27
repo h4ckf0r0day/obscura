@@ -951,6 +951,7 @@ async fn read_reqwest_body_into(
 
 pub struct ObscuraHttpClient {
     client: tokio::sync::OnceCell<Client>,
+    transport_driver: OnceLock<tokio::runtime::Handle>,
     proxy_url: Option<String>,
     pub cookie_jar: Arc<CookieJar>,
     pub user_agent: RwLock<String>,
@@ -1243,6 +1244,7 @@ impl ObscuraHttpClient {
     ) -> Self {
         ObscuraHttpClient {
             client: tokio::sync::OnceCell::new(),
+            transport_driver: OnceLock::new(),
             proxy_url: proxy_url.map(|s| s.to_string()),
             cookie_jar,
             user_agent: RwLock::new(
@@ -1266,6 +1268,18 @@ impl ObscuraHttpClient {
 
     pub fn set_allow_file_access(&self, allow: bool) {
         self.allow_file_access.store(allow, Ordering::Relaxed);
+    }
+
+    /// Install once, before this connection issues requests. The CDP I/O
+    /// runtime must outlive all pages that borrow its transport driver.
+    pub fn set_transport_driver(&self, driver: tokio::runtime::Handle) {
+        let _ = self.transport_driver.set(driver);
+    }
+
+    pub fn inherit_transport_driver(&self, source: &Self) {
+        if let Some(driver) = source.transport_driver.get() {
+            self.set_transport_driver(driver.clone());
+        }
     }
 
     async fn get_client(&self) -> Result<&Client, ObscuraNetError> {
@@ -1814,7 +1828,7 @@ impl ObscuraHttpClient {
 
             drop(extra_headers);
             let default_form_type = method == Method::POST && !headers.contains_key(reqwest::header::CONTENT_TYPE);
-            let mut req_builder = self.get_client().await?.request(method.clone(), current_url.as_str())
+            let mut req_builder = self.get_client().await?.request(method.clone(), current_url.clone())
                 .headers(headers);
 
             if let Some(ref b) = body {
@@ -1828,7 +1842,7 @@ impl ObscuraHttpClient {
             }
 
             let in_flight = InFlightGuard::new(&self.in_flight);
-            let resp = req_builder.send().await.map_err(|e| {
+            let resp = send_request(Some(self), req_builder).await.map_err(|e| {
                 request_error(&current_url, &e)
             })?;
 
@@ -1940,6 +1954,25 @@ impl ObscuraHttpClient {
     pub fn is_network_idle(&self) -> bool {
         self.active_requests() == 0
     }
+}
+
+/// Keep reqwest's pooled socket drivers responsive while either page owner
+/// is synchronously restoring V8. Enter the I/O runtime for just the send
+/// poll, including future construction. No Deno ops, callbacks or page state
+/// run in that context. Dropping the outer future still cancels this request.
+pub async fn send_request(
+    owner: Option<&ObscuraHttpClient>,
+    request: reqwest::RequestBuilder,
+) -> reqwest::Result<reqwest::Response> {
+    use std::future::Future;
+    let Some(driver) = owner.and_then(|owner| owner.transport_driver.get()) else {
+        return request.send().await;
+    };
+    let mut send = std::pin::pin!(async move { request.send().await });
+    std::future::poll_fn(|cx| {
+        let _scope = driver.enter();
+        send.as_mut().poll(cx)
+    }).await
 }
 
 impl Default for ObscuraHttpClient {
@@ -3127,6 +3160,61 @@ mod ssrf_tests {
             started_rx,
             requests,
         )
+    }
+
+    #[test]
+    fn pooled_socket_survives_parked_owner_and_cancelled_load() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let runtime = || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let io = runtime();
+        let first = runtime();
+        let second = runtime();
+        let client = ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
+        client.client.set(reqwest::Client::builder().no_proxy().build().unwrap()).unwrap();
+        client.set_transport_driver(io.handle().clone());
+        let listener = io.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let target = Url::parse(&format!("http://{}/doc", listener.local_addr().unwrap())).unwrap();
+        let (stalled, started) = tokio::sync::oneshot::channel();
+        let (stop, cancelled) = tokio::sync::oneshot::channel();
+        let wait = Duration::from_secs(5);
+        let driver = std::thread::spawn(move || io.block_on(async move {
+            tokio::time::timeout(wait, async move {
+                // Accept only once. A second TCP connection cannot satisfy the test.
+                let (mut socket, _) = listener.accept().await.unwrap();
+                for n in 0..3 {
+                    let mut received = Vec::new();
+                    while !received.ends_with(b"\r\n\r\n") {
+                        received.push(socket.read_u8().await.unwrap());
+                    }
+                    if n == 2 { break; }
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.unwrap();
+                }
+                stalled.send(()).unwrap();
+                let _ = cancelled.await;
+            }).await.unwrap();
+        }));
+        // Runtime::block_on returns after the first request. Its driver stays
+        // completely parked as the second owner tries the same pooled socket.
+        for owner in [&first, &second] {
+            let response = owner.block_on(async {
+                tokio::time::timeout(wait, client.fetch(&target)).await.unwrap().unwrap()
+            });
+            assert_eq!(response.body, b"ok");
+        }
+        second.block_on(async {
+            tokio::time::timeout(wait, async {
+                tokio::select! {
+                    result = client.fetch(&target) => panic!("unexpected response: {result:?}"),
+                    ready = started => ready.unwrap(),
+                }
+            }).await.unwrap();
+        });
+        assert_eq!(client.active_requests(), 0);
+        drop(first);
+        drop(second);
+        drop(client);
+        stop.send(()).unwrap();
+        driver.join().unwrap();
     }
 
     #[tokio::test]

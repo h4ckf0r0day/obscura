@@ -256,6 +256,8 @@ fn refuse_control_connection(mut stream: std::net::TcpStream, refusal: ControlRe
 }
 use crate::types::CdpRequest;
 
+mod owners;
+
 struct CdpMessage {
     text: String,
     reply_tx: mpsc::UnboundedSender<String>,
@@ -886,12 +888,10 @@ fn claim_connection_memory_trim(last_trim: &AtomicU64, now: u64, idle: bool) -> 
     }).is_ok()
 }
 
-/// Run each connection's `cdp_processor` (with its own `CdpContext` and pages)
-/// on a dedicated `current_thread` Tokio runtime and `LocalSet`. A second thread
-/// handles WebSocket I/O independently. Confining a connection's pages
-/// to one thread is what removes the #430 abort; the interception handshake and
-/// the nav `spawn_local` all stay on this one thread, so no cross-thread V8
-/// plumbing is needed.
+/// Each renderer owns a current-thread Tokio runtime and LocalSet. A connection
+/// may alternate between two renderers across navigations, but each document,
+/// its interception handshake and its V8 handles stay on their original owner.
+/// WebSocket I/O runs independently of both.
 fn run_connection(
     std_stream: std::net::TcpStream,
     context_template: Arc<obscura_browser::BrowserContext>,
@@ -933,6 +933,9 @@ fn run_connection(
             let initial_cookies = default_context.cookie_jar.get_all_cookies();
             let initial_local_storage = default_context.local_storage.isolated_snapshot();
             let persisted_context = default_context.clone();
+            let pair = owners::Permit::acquire();
+            // deno_unsync::spawn schedules non-Send async ops via tokio::spawn.
+            // LocalSet alone cannot keep those ops on the isolate's thread.
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -945,15 +948,17 @@ fn run_connection(
             };
             // Socket I/O must not share the renderer's LocalSet: a synchronous
             // V8/layout task otherwise delays even replies already queued by a
-            // completed navigation. Keep all page/isolate work on this thread,
-            // and move only Send protocol strings and the socket to an I/O thread.
+            // completed navigation. Only Send protocol strings and the socket
+            // go to the I/O thread.
             let (msg_tx, msg_rx) = mpsc::unbounded_channel::<ServerMessage>();
             let (io_stop_tx, io_stop_rx) = tokio::sync::oneshot::channel::<()>();
             let (io_done_tx, io_done_rx) = tokio::sync::oneshot::channel::<()>();
             let interrupt_routes = crate::dispatch::InterruptRoutes::default();
             let socket_routes = interrupt_routes.clone();
-            let connection_thread = std::thread::current().id();
+            let route = Arc::new(std::sync::Mutex::new(std::thread::current().id()));
+            let connection_thread = route.clone();
             let io_context = default_context.clone();
+            let drive_http = pair.is_some();
             let io_thread = match std::thread::Builder::new()
                 .name("obscura-cdp-io".into())
                 .spawn(move || {
@@ -969,6 +974,10 @@ fn run_connection(
                         }
                     };
                     let io_local = tokio::task::LocalSet::new();
+                    if drive_http {
+                        io_context.http_client.set_transport_driver(io_rt.handle().clone());
+                    }
+                    let mut io_stop_rx = io_stop_rx;
                     io_local.block_on(&io_rt, async move {
                         let stream = match TcpStream::from_std(std_stream) {
                             Ok(stream) => stream,
@@ -983,8 +992,14 @@ fn run_connection(
                                 if let Err(error) = result {
                                     error!("WebSocket connection error: {error}");
                                 }
+                                // Notify the processor before shutting down pooled sockets.
+                                // It drops both owners and cancels any pending load first.
+                                drop(_io_done);
+                                if drive_http {
+                                    let _ = io_stop_rx.await;
+                                }
                             }
-                            _ = io_stop_rx => {}
+                            _ = &mut io_stop_rx => {}
                         }
                     });
                 })
@@ -1000,9 +1015,15 @@ fn run_connection(
                 // Run the processor in the connection future. A self-waking
                 // LocalSet task can run 61 times before Tokio services I/O,
                 // starving fetch under a continuously ready page scheduler.
-                let processor = cdp_processor(
-                    msg_rx, default_context, shutdown_notify, interrupt_routes,
-                );
+                let processor = async move {
+                    let session = new_session(msg_rx, default_context, interrupt_routes);
+                    if pair.is_some() {
+                        owners::run_pair(session, shutdown_notify, route).await;
+                    } else {
+                        drive_session(session, shutdown_notify, None).await;
+                    }
+                    drop(pair);
+                };
                 tokio::pin!(processor);
                 tokio::select! {
                     _ = &mut processor => {}
@@ -1011,14 +1032,13 @@ fn run_connection(
                     _ = io_done_rx => {}
                 }
             });
-            let _ = io_stop_tx.send(());
-            let _ = io_thread.join();
-
             // `LocalSet` owns any detached local navigation tasks, and the
             // runtime owns their scheduler allocations. Drop both before the
             // idle trim so every page allocation is eligible to be returned.
             drop(local);
             drop(rt);
+            let _ = io_stop_tx.send(());
+            let _ = io_thread.join();
 
             // Apply only this connection's cookie changes to the persistence
             // template. Unchanged cookies cannot overwrite another connection's
@@ -1334,28 +1354,42 @@ fn websocket_authority(request_head: &str, port: u16) -> String {
 /// per-thread, so two connections' isolates can never collide. All processors
 /// own isolated `BrowserContext` (cookie jar and HTTP client). Cookie deltas are
 /// merged into the persistence template when the connection thread exits.
+#[cfg(test)]
 async fn cdp_processor(
-    mut rx: mpsc::UnboundedReceiver<ServerMessage>,
+    rx: mpsc::UnboundedReceiver<ServerMessage>,
     default_context: Arc<obscura_browser::BrowserContext>,
     shutdown_notify: Arc<Notify>,
     interrupt_routes: crate::dispatch::InterruptRoutes,
 ) {
+    drive_session(new_session(rx, default_context, interrupt_routes), shutdown_notify, None).await;
+}
+
+fn new_session(
+    rx: mpsc::UnboundedReceiver<ServerMessage>,
+    default_context: Arc<obscura_browser::BrowserContext>,
+    interrupt_routes: crate::dispatch::InterruptRoutes,
+) -> owners::Session {
     let mut ctx = CdpContext::new_with_shared_context(default_context);
     ctx.interrupt_routes = interrupt_routes;
-    let (itx, irx) = mpsc::unbounded_channel::<obscura_js::ops::InterceptedRequest>();
+    let (itx, irx) = mpsc::unbounded_channel();
     ctx.intercept_tx = Some(itx);
-    let mut intercept_rx: Option<mpsc::UnboundedReceiver<obscura_js::ops::InterceptedRequest>> = Some(irx);
-    let mut intercepted_paused: HashMap<String, PausedIntercept> = HashMap::new();
+    owners::Session {
+        ctx, rx, intercept_rx: Some(irx), intercepted_paused: HashMap::new(),
+        deferred: Default::default(), connection_reply_tx: None,
+    }
+}
 
-    // Issue #19 follow-up: messages deferred from inside
-    // `process_with_interception` because routing them through
-    // `process_cdp_message → dispatch` while a nav was in flight would have
-    // tripped V8's TryGetCurrent invariant. Drained at the top of each
-    // outer iteration so they get processed sequentially with no other nav
-    // in flight.
-    let mut deferred: std::collections::VecDeque<ServerMessage> =
-        std::collections::VecDeque::new();
-
+// The session is moved out only at a command boundary. Pending evaluations
+// own V8 handles and must finish on this LocalSet before any transfer.
+async fn drive_session(
+    session: owners::Session,
+    shutdown_notify: Arc<Notify>,
+    mut owner: Option<&mut owners::Owner>,
+) -> Option<(owners::Session, CdpMessage)> {
+    let owners::Session {
+        mut ctx, mut rx, mut intercept_rx, mut intercepted_paused,
+        mut deferred, mut connection_reply_tx,
+    } = session;
     // Graceful shutdown: one signal watcher on the accept side flips the flag
     // and calls `notify_waiters()`. Polled once here (via the select! below) it
     // registers and stays registered across iterations, so a later
@@ -1366,14 +1400,13 @@ async fn cdp_processor(
     // a bounded 30 Hz opportunity on this connection's owning LocalSet.
     let mut screencast_tick = tokio::time::interval(tokio::time::Duration::from_millis(33));
     screencast_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut connection_reply_tx: Option<mpsc::UnboundedSender<String>> = None;
     // A real browser renderer continues servicing timers, networking, posted
     // tasks, and animation callbacks while its DevTools client is silent. Keep
     // one wake-driven deno_core turn armed after work may have been scheduled;
     // the future parks on the runtime's own waker and is cancelled whenever a
     // higher-priority protocol command arrives. Full idle disarms it until the
     // next command/navigation, so static pages consume no polling budget.
-    let mut runtime_pump_armed = false;
+    let mut runtime_pump_armed = ctx.pages.iter().any(|page| page.has_js());
     let mut runtime_pump_error_streak = 0_u8;
     let mut idle_pages = HashSet::new();
     let mut pending_runtime = Vec::<PendingRuntimeReply>::new();
@@ -1539,6 +1572,18 @@ async fn cdp_processor(
                 let (is_navigation, is_fetch_resolution, capture_session) = {
                     let command = serde_json::from_str::<CdpRequest>(&cdp_msg.text).ok();
                     if let Some(command) = command.as_ref() {
+                        if command.method == "Page.navigate" && ctx.pages.len() == 1
+                            && pending_runtime.is_empty() && intercepted_paused.is_empty()
+                            && !ctx.fetch_intercept.enabled && !has_active_screencast(&ctx)
+                            && ctx.pending_load_sessions.is_empty()
+                            && ctx.pending_beforeunload_close.is_empty()
+                            && command.session_id.as_ref().and_then(|sid| ctx.sessions.get(sid)) == Some(&ctx.pages[0].id)
+                            && owner.as_deref_mut().is_some_and(|lane| lane.should_switch(&ctx.pages[0], command))
+                        {
+                            return Some((owners::Session {
+                                ctx, rx, intercept_rx, intercepted_paused, deferred, connection_reply_tx,
+                            }, cdp_msg));
+                        }
                         let removed = match command.method.as_str() {
                             "Fetch.disable" => Some(command.session_id.clone()),
                             "Target.detachFromTarget" => command.params.get("sessionId").and_then(|id| id.as_str()).map(|id| Some(id.to_string())),
@@ -1605,7 +1650,7 @@ async fn cdp_processor(
 
     // The connection thread merges this context's cookie delta into the
     // persistence template after the processor stops.
-    let _ = &ctx;
+    None
 }
 
 struct PausedIntercept {
@@ -2145,11 +2190,27 @@ async fn process_with_interception(
     deferred: &mut std::collections::VecDeque<ServerMessage>,
     send_command_response: bool,
 ) {
+    process_navigation(text, ctx, reply_tx, rx, intercept_rx, intercepted_paused, deferred,
+        send_command_response, None).await;
+}
+
+/// Returns true when a pre-commit stop must also be applied to a parked document.
+async fn process_navigation(
+    text: &str,
+    ctx: &mut CdpContext,
+    reply_tx: &mpsc::UnboundedSender<String>,
+    rx: &mut mpsc::UnboundedReceiver<ServerMessage>,
+    intercept_rx: &mut Option<mpsc::UnboundedReceiver<obscura_js::ops::InterceptedRequest>>,
+    intercepted_paused: &mut HashMap<String, PausedIntercept>,
+    deferred: &mut std::collections::VecDeque<ServerMessage>,
+    send_command_response: bool,
+    retire: Option<mpsc::UnboundedSender<owners::Transfer>>,
+) -> bool {
     let req: CdpRequest = match serde_json::from_str(text) {
         Ok(r) => r,
         Err(e) => {
             warn!("Invalid CDP: {}", e);
-            return;
+            return false;
         }
     };
 
@@ -2165,7 +2226,7 @@ async fn process_with_interception(
         Some(id) => id,
         None => {
             process_cdp_message(text, ctx, reply_tx).await;
-            return;
+            return false;
         }
     };
 
@@ -2174,7 +2235,7 @@ async fn process_with_interception(
         Some(idx) => ctx.pages.remove(idx),
         None => {
             process_cdp_message(text, ctx, reply_tx).await;
-            return;
+            return false;
         }
     };
 
@@ -2196,13 +2257,13 @@ async fn process_with_interception(
     };
     if !send_command_response && page.reject_page_initiated_file_navigation(&url_owned) {
         ctx.pages.push(page);
-        return;
+        return false;
     }
     // Preserve the regular handler's file-access gate on this async path.
     if crate::util::url_is_file_scheme(&url_owned) && !page.context.allow_file_access {
         ctx.pages.push(page);
         process_cdp_message(text, ctx, reply_tx).await;
-        return;
+        return false;
     }
     let wait_until = crate::domains::page::parse_wait_until(&req.params);
     let nav_method = req.params.get("__method").and_then(|v| v.as_str()).unwrap_or("GET").to_string();
@@ -2216,7 +2277,7 @@ async fn process_with_interception(
                 Err(error) => {
                     tracing::warn!("invalid pending navigation body: {error}");
                     ctx.pages.push(page);
-                    return;
+                    return false;
                 }
             },
             None => nav_body.as_bytes().to_vec(),
@@ -2242,7 +2303,6 @@ async fn process_with_interception(
     let navigation_method = nav_method.clone();
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
     let mut cancel_tx = Some(cancel_tx);
-    let (nav_done_tx, mut nav_done_rx) = mpsc::channel::<(obscura_browser::Page, Result<(), String>, bool)>(1);
     let nav_v8_lock = ctx.v8_lock.clone();
     // Issue #1515: answer Page.navigate at commit, as Chrome does, instead of
     // after the whole load. The observer runs from navigate_single once the new
@@ -2258,7 +2318,9 @@ async fn process_with_interception(
         let frame_id = frame_id.clone();
         let loader_id = commit_loader_id.clone();
         let reply_sent = commit_reply_sent.clone();
+        let retire = retire.clone();
         page.set_navigation_commit_notifier(move || {
+            if let Some(tx) = retire { let _ = tx.send(owners::Transfer::Commit); }
             let loader_id = loader_id.lock().map(|value| value.clone()).unwrap_or_default();
             let result = if is_reload {
                 json!({})
@@ -2273,7 +2335,7 @@ async fn process_with_interception(
         });
     }
 
-    tokio::task::spawn_local(async move {
+    let mut navigation = tokio::task::spawn_local(async move {
         // Issue #19: serialize this connection's V8 work across its pages. This
         // nav task runs while the connection's processor keeps pumping other CDP
         // messages via `dispatch` (which takes the same per-connection lock), so
@@ -2298,7 +2360,7 @@ async fn process_with_interception(
             _ = cancel_rx => (Err("net::ERR_ABORTED".into()), true),
         };
         drop(_v8_guard);
-        let _ = nav_done_tx.send((page, result, cancelled)).await;
+        (page, result, cancelled)
     });
 
     let navigate_result: Result<(), String>;
@@ -2330,7 +2392,14 @@ async fn process_with_interception(
         let has_irx = intercept_rx.is_some();
 
         tokio::select! {
-            Some((returned_page, result, was_cancelled)) = nav_done_rx.recv() => {
+            outcome = &mut navigation => {
+                // The task owns the removed Page. A panic leaves no page to
+                // restore, so unwind this owner instead of deferring forever.
+                let (returned_page, result, was_cancelled) = match outcome {
+                    Ok(completed) => completed,
+                    Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                    Err(error) => panic!("navigation task cancelled without returning its page: {error}"),
+                };
                 page_back = Some(returned_page);
                 navigate_result = result;
                 cancelled = was_cancelled;
@@ -2458,6 +2527,11 @@ async fn process_with_interception(
     }
     let committed = page.with_dom(|dom| previous_document.as_ref().is_none_or(|previous|
         !Arc::ptr_eq(previous, &dom.form_cache_generation_handle()))).unwrap_or(false);
+    // A body timeout can install a partial document without running the
+    // normal commit hook. Its replacement DOM still retires the old owner.
+    if committed && !commit_reply_sent.load(Ordering::SeqCst) {
+        if let Some(tx) = retire { let _ = tx.send(owners::Transfer::Commit); }
+    }
     if cancelled {
         page.stop_loading();
         if committed {
@@ -2548,6 +2622,7 @@ async fn process_with_interception(
             let _ = reply_tx.send(json);
         }
     }
+    cancelled && !committed
 }
 
 fn capture_needs_interception_pump(request: &CdpRequest, ctx: &CdpContext) -> bool {
@@ -2836,7 +2911,7 @@ async fn handle_connection_ws(
     stream: TcpStream,
     msg_tx: mpsc::UnboundedSender<ServerMessage>,
     interrupt_routes: crate::dispatch::InterruptRoutes,
-    connection_thread: std::thread::ThreadId,
+    connection_thread: owners::Route,
     user_agent: &str,
 ) -> anyhow::Result<()> {
     // Allow adjacent CDP events to share a socket write. The writer
@@ -2873,7 +2948,7 @@ async fn handle_connection_ws(
 
         match msg {
             Message::Text(text) => {
-                if let Some((resp, close)) = fast_path_response(&text, &interrupt_routes, connection_thread, user_agent) {
+                if let Some((resp, close)) = fast_path_response(&text, &interrupt_routes, *connection_thread.lock().unwrap(), user_agent) {
                     let _ = reply_tx.send(resp);
                     if close {
                         let _ = reply_tx.send(String::new());

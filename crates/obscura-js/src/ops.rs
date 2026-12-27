@@ -565,6 +565,8 @@ pub struct ObscuraState {
     pub session_storage: Option<Arc<OriginStorage>>,
     pub indexed_db: Arc<crate::indexed_db::IndexedDbStorage>,
     pub(crate) indexed_db_owner: Option<crate::indexed_db::IndexedDbOwner>,
+    /// Sticky on the main document, including operations in child realms.
+    pub(crate) indexed_db_used: bool,
     pub http_client: Option<Arc<ObscuraHttpClient>>,
     /// The owning page's passive on_request/on_response callbacks (issue
     /// #408). Page-scoped, so scripted fetch()/XHR observation stays local to
@@ -930,6 +932,7 @@ impl ObscuraState {
             session_storage: Some(Arc::new(OriginStorage::default())),
             indexed_db: Arc::new(crate::indexed_db::IndexedDbStorage::default()),
             indexed_db_owner: None,
+            indexed_db_used: false,
             http_client: None,
             callbacks: None,
             #[cfg(feature = "stealth")]
@@ -5791,7 +5794,8 @@ async fn fetch_url_inner(
                 unsafe_header_names.join(","),
             );
         }
-        let preflight = preflight_request.send().await.map_err(|e| {
+        let preflight = obscura_net::client::send_request(http_client.as_deref(), preflight_request)
+            .await.map_err(|e| {
                 deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", e))
             })?;
 
@@ -5985,7 +5989,8 @@ async fn fetch_url_inner(
                 counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 PageInFlightGuard(counter.clone())
             });
-            req.send().await.map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?
+            obscura_net::client::send_request(http_client.as_deref(), req)
+                .await.map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?
         };
 
         if credentials_allowed {
@@ -8211,6 +8216,10 @@ fn op_storage_access(scope: &mut v8::PinScope, state: &OpState) -> bool {
 #[string]
 fn op_indexed_db(scope: &mut v8::PinScope, state: &OpState, #[string] action: &str, #[string] payload: &str) -> String {
     if payload.len() > 24 * 1024 * 1024 { return "{\"error\":\"QuotaExceededError\"}".into(); }
+    // Frame realms share the page's OpState. Mark the root before borrowing
+    // the caller, which may be that same state. A detached frame's pending
+    // work can outlive its registry entry and keep a database owner alive.
+    state.borrow::<SharedState>().borrow_mut().indexed_db_used = true;
     let gs = realm_state(scope, state);
     let mut gs = gs.borrow_mut();
     if gs.indexed_db_owner.is_none() {

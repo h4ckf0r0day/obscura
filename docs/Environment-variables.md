@@ -30,6 +30,18 @@ OBSCURA_ALLOW_PRIVATE_NETWORK=1 obscura fetch http://localhost:8080
 
 Per-process equivalent: `--allow-private-network` on any subcommand.
 
+### `OBSCURA_PARALLEL_RUNTIME`
+
+Set an integer from 1 to 16 to let up to that many concurrent CDP connections prepare a fresh JavaScript runtime on a second thread. The default is off. A value of zero disables preparation. Larger integers are capped at 16.
+
+```bash
+OBSCURA_PARALLEL_RUNTIME=1 obscura serve
+```
+
+A connection holds its slot until it closes. The first eligible HTTP or HTTPS `Page.navigate` starts preparation. Subsequent cross-document navigations can use a prepared runtime while the previous document stays on its original thread until commit. The new runtime gets the final URL and the target's network client after redirects. A failed provisional request can return to the old document.
+
+The optimization targets repeated navigation of one tab. Multiple targets, intercepted requests, active screencasts, documents that have used IndexedDB and pending protocol evaluations use the ordinary path. Busy servers may see higher memory use and lower throughput from extra concurrent initialization. Measure with your expected number of clients.
+
 ### `OBSCURA_NAV_TIMEOUT_MS`
 
 Hard ceiling on a single navigation. Default 30000 (30 seconds). Applies to `Page.navigate` and the CLI `fetch` command.

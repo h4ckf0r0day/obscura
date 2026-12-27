@@ -54,8 +54,10 @@ pub(crate) struct ExecutionContextRecord {
 
 pub(crate) type InterruptRoutes = Arc<std::sync::Mutex<HashMap<String, String>>>;
 
-pub struct CdpContext {
-    pub pages: Vec<Page>,
+/// A live connection owns thread-local pages. During a navigation handoff,
+/// the same protocol state can instead carry transfer-safe page seeds.
+pub struct CdpContext<P = Page> {
+    pub pages: Vec<P>,
     pub sessions: HashMap<String, String>, // session_id -> page_id
     pub(crate) interrupt_routes: InterruptRoutes,
     /// Current document loader per page. Navigation events and later
@@ -142,6 +144,55 @@ pub struct CdpContext {
     /// process-wide lock, so connections run in parallel (measured ~2x at
     /// concurrency 2, ~3x at 4) instead of serializing all V8 on one mutex.
     pub v8_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl<P> CdpContext<P> {
+    /// Change only the page representation. Preserve session routing, pending
+    /// events, document identifiers and counters across owner changes.
+    pub(crate) fn map_pages<Q>(self, mut f: impl FnMut(P) -> Q) -> CdpContext<Q> {
+        CdpContext {
+            pages: self.pages.into_iter().map(&mut f).collect(),
+            sessions: self.sessions,
+            interrupt_routes: self.interrupt_routes,
+            current_loader_ids: self.current_loader_ids,
+            nav_events_emitted: self.nav_events_emitted,
+            announced_frames: self.announced_frames,
+            pending_events: self.pending_events,
+            dom_sessions: self.dom_sessions,
+            dom_documents: self.dom_documents,
+            pressed_mouse_frames: self.pressed_mouse_frames,
+            hovered_mouse_frames: self.hovered_mouse_frames,
+            pending_beforeunload_close: self.pending_beforeunload_close,
+            #[cfg(feature = "render")]
+            screencasts: self.screencasts,
+            #[cfg(feature = "render")]
+            next_screencast_session_id: self.next_screencast_session_id,
+            default_context: self.default_context,
+            browser_contexts: self.browser_contexts,
+            page_counter: self.page_counter,
+            browser_context_counter: self.browser_context_counter,
+            target_session_counter: self.target_session_counter,
+            preload_scripts: self.preload_scripts,
+            preload_script_pages: self.preload_script_pages,
+            preload_counter: self.preload_counter,
+            binding_sessions: self.binding_sessions,
+            runtime_enabled_sessions: self.runtime_enabled_sessions,
+            lifecycle_enabled_sessions: self.lifecycle_enabled_sessions,
+            lifecycle_timestamps: self.lifecycle_timestamps,
+            pending_load_sessions: self.pending_load_sessions,
+            isolated_worlds: self.isolated_worlds,
+            valid_context_ids: self.valid_context_ids,
+            next_isolated_context_id: self.next_isolated_context_id,
+            next_default_context_id: self.next_default_context_id,
+            execution_contexts: self.execution_contexts,
+            page_contexts: self.page_contexts,
+            page_isolated_worlds: self.page_isolated_worlds,
+            fetch_intercept: self.fetch_intercept,
+            intercept_tx: self.intercept_tx,
+            io_streams: self.io_streams,
+            v8_lock: self.v8_lock,
+        }
+    }
 }
 
 impl CdpContext {
@@ -304,6 +355,8 @@ impl CdpContext {
         self.browser_context_counter += 1;
         let id = format!("context-{}", self.browser_context_counter);
         let context = Arc::new(self.default_context.isolated_copy(id.clone(), false));
+        // Share only the connection's driver. Cookies and HTTP pools stay isolated.
+        context.http_client.inherit_transport_driver(&self.default_context.http_client);
         self.browser_contexts.insert(id.clone(), context);
         id
     }

@@ -4054,7 +4054,9 @@ for (const _name of ['__obscura_activateLabel', '__obscura_activateSummary', '__
                      '__obscura_labeledControl', '__obscura_interactiveHost',
                      '__obscura_inputChecked', '__obscura_setInputChecked',
                      '__obscura_inputIndeterminate', '__obscura_setInputIndeterminate']) {
-  Object.defineProperty(globalThis, _name, { writable: false, configurable: false });
+  // Set enumerability before locking the descriptor. Otherwise an assigned
+  // helper makes __obscura_init throw and catch a TypeError on every page.
+  Object.defineProperty(globalThis, _name, { writable: false, enumerable: false, configurable: false });
 }
 
 function _isSubmitButton(el) {
