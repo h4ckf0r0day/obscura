@@ -1,0 +1,1088 @@
+diff -ruN a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -719,8 +719,6 @@
+ [[package]]
+ name = "deno_core"
+ version = "0.412.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "580cb2e0d797d75ff3dfc4a8f2b14aa7470f0fa31654a09a83d4cbb42b5eb9b4"
+ dependencies = [
+  "anyhow",
+  "base64",
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -73,3 +73,6 @@
+ lto = "fat"
+ codegen-units = 1
+ strip = "symbols"
++
++[patch.crates-io]
++deno_core = { path = "../deno/deno_core" }
+diff -ruN a/crates/obscura-browser/src/page/ownership.rs b/crates/obscura-browser/src/page/ownership.rs
+--- a/crates/obscura-browser/src/page/ownership.rs
++++ b/crates/obscura-browser/src/page/ownership.rs
+@@ -15,6 +15,7 @@
+ /// Held by the previous owner. Drop on commit or restore on precommit failure.
+ /// As in Page, frame handles must be dropped before their isolate.
+ pub struct ParkedDocument {
++    reusable_url: Option<url::Url>,
+     frames: Vec<FrameRealm>,
+     js: Option<ObscuraJsRuntime>,
+     dom: Option<DomTree>,
+@@ -24,13 +25,42 @@
+     session_storage: Arc<OriginStorage>,
+ }
+
++impl ParkedDocument {
++    /// Only inspect the owner. The provisional navigation can still fail.
++    #[doc(hidden)]
++    pub fn prefer_pristine_standby(&self, stagger: bool) -> bool {
++        self.reusable_url.as_ref().is_none_or(|url| !matches!(url.scheme(), "http" | "https"))
++            || !self.frames.is_empty() || !self.pending_frame_work.is_empty()
++            || self.js.as_ref().is_none_or(|runtime| runtime.paired_rollover_is_due(stagger))
++    }
++
++    /// Restore all page state, with future isolate recycling disabled.
++    #[doc(hidden)]
++    pub fn exclude_rolled_back_isolate(&self) {
++        if let Some(runtime) = &self.js {
++            runtime.exclude_rolled_back_isolate();
++        }
++    }
++
++    /// Only used on the owner's Commit path after rollback is impossible.
++    #[doc(hidden)]
++    pub fn into_waiting(mut self) -> Option<WaitingJsRuntime> {
++        let url = self.reusable_url.take()?;
++        if !self.frames.is_empty() || !self.pending_frame_work.is_empty() { return None; }
++        WaitingJsRuntime::prepare_replacement(self.js.take()?, url, &self.session_storage)
++    }
++}
++
+ impl Page {
+     /// Only call for a validated cross-document navigation. No page script or
+     /// timer is run on the destination until the response has been accepted.
+     pub fn park_for_navigation(mut self) -> (NavigationSeed, ParkedDocument) {
+         self.sync_history_updates();
++        let reusable_url = (WaitingJsRuntime::paired_realm_mode() != 0 && self.may_retire_runtime())
++            .then(|| self.url.clone()).flatten();
+         self.retire_render_resources();
+         let parked = ParkedDocument {
++            reusable_url,
+             frames: take(&mut self.frames),
+             js: self.js.take(),
+             dom: self.dom.take(),
+diff -ruN a/crates/obscura-browser/src/page.rs b/crates/obscura-browser/src/page.rs
+--- a/crates/obscura-browser/src/page.rs
++++ b/crates/obscura-browser/src/page.rs
+@@ -2390,7 +2390,19 @@
+             .fetch_with_callbacks(url, Some(&self.callbacks))
+             .await
+     }
++    fn may_retire_runtime(&self) -> bool {
++        #[cfg(feature = "render")]
++        if self.has_pending_render_resources() { return false; }
++        matches!(self.lifecycle, LifecycleState::Loaded | LifecycleState::NetworkIdle)
++            && self.pending_load_deadline.is_none() && self.content_type == "text/html"
++            && !self.intercept_enabled && self.frames.is_empty() && self.pending_frame_work.is_empty()
++    }
++
+     fn init_js(&mut self) {
++        self.install_document_js(false, false);
++    }
++
++    fn install_document_js(&mut self, accepted_http: bool, may_retire: bool) {
+         let incomplete = self.dom.as_ref().is_some_and(DomTree::is_document_incomplete);
+         // shortcut: evaluate viewport metadata at document load. Dynamic meta edits
+         // and author zoom limits need a live visual viewport implementation.
+@@ -2416,23 +2428,38 @@
+         // page in place. That made it possible for a page to set
+         // attacker-controlled state, trigger a navigation, and then
+         // run code in the next document's context.
++        let eligible = accepted_http && !incomplete && self.dom.is_some() && !self.intercept_enabled;
++        let standby = self.navigation_standby.take().and_then(|standby| {
++            let url = self.url.as_ref()?;
++            if incomplete || self.dom.is_none() || !matches!(url.scheme(), "http" | "https") {
++                return None;
++            }
++            standby.bind_for_page(url, &self.session_storage, eligible, self.http_client.clone(),
++                self.navigation_timing.clone())
++        });
++        let recyclable = eligible && standby.is_none();
++        let can_replace = recyclable && may_retire && self.pending_frame_work.is_empty()
++            && self.frames.is_empty();
+         self.pending_frame_work.clear();
+         if self.js.is_some() {
+             // Every frame realm holds a V8 handle into this isolate, so the
+             // frames of the outgoing document must go before the runtime does.
+             self.frames.clear();
+-            let _ = self.js.take();
+         }
++        let prior = self.js.take().filter(|_| can_replace);
+
+         // Thread the BrowserContext's proxy through to the ES-module loader
+         // and op_fetch_url so dynamic imports and JS fetch() honour the
+         // configured upstream proxy (#139). When proxy_url is None this is
+         // equivalent to with_base_url() (direct connection).
+-        let mut rt = match (self.navigation_standby.take(), self.url.as_ref()) {
+-            (Some(standby), Some(url)) if !incomplete && self.dom.is_some()
+-                && matches!(url.scheme(), "http" | "https") =>
+-            {
+-                standby.bind(url, self.http_client.clone(), self.navigation_timing.clone())
++        let mut rt = match (standby, self.url.as_ref()) {
++            (Some(runtime), _) => runtime,
++            (_, Some(url)) if recyclable => {
++                let rt = ObscuraJsRuntime::for_document(url, self.context.proxy_url.clone(), prior);
++                rt.set_url(url.as_str());
++                rt.set_http_client(self.http_client.clone());
++                rt.set_navigation_timing(self.navigation_timing.clone());
++                rt
+             }
+             (_, url) => {
+                 let url = url.map_or("about:blank", Url::as_str);
+@@ -4567,6 +4594,9 @@
+         let url = Url::parse(url_str).map_err(|e| PageError::InvalidUrl(e.to_string()))?;
+         self.navigation_timing = NavigationTiming::default();
+
++        // A failed fetch must leave the old JS runtime available. Capture
++        // eligibility now and consume the runtime only after accepting HTML.
++        let completed = self.may_retire_runtime();
+         // The previous document's background loads end with the document.
+         self.retire_render_resources();
+         self.pending_load_deadline = None;
+@@ -4743,10 +4773,16 @@
+             .map(|title_id| dom.text_content(title_id))
+             .unwrap_or_default();
+
+-        self.url = Some(if response.redirected_from.is_empty() { url.clone() } else { response.url.clone() });
++        let destination = if response.redirected_from.is_empty() { url.clone() } else { response.url.clone() };
++        let accepted_http = !was_intercepted && response.redirected_from.is_empty()
++            && body_text.len() <= 512 * 1024 && dom.len() <= 2048
++            && matches!(destination.scheme(), "http" | "https")
++            && (200..300).contains(&response.status) && self.content_type == "text/html";
++        let replace = completed && self.url.as_ref().is_some_and(|old| old.origin() == destination.origin());
++        self.url = Some(destination);
+         self.referrer = referrer.to_string();
+         self.dom = Some(dom);
+-        self.init_js();
++        self.install_document_js(accepted_http, replace);
+         // The new document is installed: this is the commit point. Run any
+         // one-shot observer now, before parser-blocking scripts and
+         // subresources, so CDP can answer Page.navigate as Chrome does.
+@@ -7649,6 +7685,35 @@
+         }
+     }
+
++    #[tokio::test(flavor = "current_thread")]
++    async fn replaced_request_channel_closes_after_navigation() {
++        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let address = listener.local_addr().unwrap();
++        let server = std::thread::spawn(move || {
++            use std::io::{Read as _, Write as _};
++            for _ in 0..2 {
++                let (mut stream, _) = listener.accept().unwrap();
++                let mut request = [0u8; 2048];
++                assert!(stream.read(&mut request).unwrap() > 0);
++                let body = "<!doctype html><title>OK</title>";
++                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
++            }
++        });
++        let context = std::sync::Arc::new(crate::BrowserContext::with_storage_and_network(
++            "channel-lifetime".to_string(), None, false, None, None, true,
++        ));
++        let mut page = super::Page::new("channel-lifetime".to_string(), context);
++        page.navigate(&format!("http://{address}/a")).await.unwrap();
++        let old_rx = page.enable_interception();
++        page.enable_intercept(false);
++        page.navigate(&format!("http://{address}/b")).await.unwrap();
++        assert!(!old_rx.is_closed());
++        let current_rx = page.enable_interception();
++        assert!(old_rx.is_closed(), "retired runtime retained the old channel");
++        assert!(!current_rx.is_closed());
++        server.join().unwrap();
++    }
++
+     // A bare HTTP error (rate limiter, WAF) with no body must fail the
+     // navigation like Chrome's net::ERR_HTTP_RESPONSE_CODE_FAILURE instead of
+     // committing an empty document; an error status with a body still renders.
+diff -ruN a/crates/obscura-cdp/src/domains/dom.rs b/crates/obscura-cdp/src/domains/dom.rs
+--- a/crates/obscura-cdp/src/domains/dom.rs
++++ b/crates/obscura-cdp/src/domains/dom.rs
+@@ -985,15 +985,40 @@
+ fn node_value(dom: &DomTree, node_id: NodeId, expand: bool,
+     publication: &mut Option<(&Page, &mut DomDocument)>) -> Option<(Value, Vec<NodeId>)> {
+     let node = dom.borrow_node(node_id)?;
+-    let children_ids = if node.first_child.is_some() { dom.children(node_id) } else { Vec::new() };
+-    let child_count = children_ids.len();
++    // A depth boundary still reports childNodeCount, but does not
++    // need to retain a child list for a single unexpanded child.
++    let (children_ids, child_count) = match node.first_child {
++        None => (Vec::new(), 0),
++        Some(first) if !expand && dom.with_node(first, |child| child.next_sibling.is_none()) == Some(true) => {
++            (Vec::new(), 1)
++        }
++        Some(_) => {
++            let ids = dom.children(node_id);
++            let count = ids.len();
++            (ids, count)
++        }
++    };
+     let mut frontend = u64::from(node_id.raw());
+     if let Some((_, document)) = publication.as_mut() {
+         document.children_sent.insert(node_id, expand || child_count == 0);
+         frontend += document.offset;
+         document.highest_published = document.highest_published.max(frontend);
+     }
+-    let mut result = json!({ "nodeId": frontend, "backendNodeId": node_id.raw(), "childNodeCount": child_count });
++    // Reserve the final shape up front in preserve_order builds.
++    // Frame owners may have one extra field. Keep the existing wire order.
++    let fields = match &node.data {
++        NodeData::Document => 10,
++        NodeData::Doctype { .. } => 9,
++        NodeData::Element { name, .. } => {
++            8 + usize::from(matches!(name.local.as_ref(), "iframe" | "frame"))
++        }
++        _ => 7,
++    };
++    let mut object = serde_json::Map::with_capacity(fields + usize::from(expand && child_count != 0));
++    object.insert("nodeId".into(), Value::from(frontend));
++    object.insert("backendNodeId".into(), Value::from(node_id.raw()));
++    object.insert("childNodeCount".into(), Value::from(child_count));
++    let mut result = Value::Object(object);
+
+     match &node.data {
+         NodeData::Document => {
+@@ -1060,28 +1085,30 @@
+         next: usize,
+         built: Vec<Value>,
+         depth: u32,
+-        expand: bool,
+     }
+
+     let (root_value, root_children) = match node_value(dom, node_id, current_depth < max_depth, &mut publication) {
+         Some(v) => v,
+         None => return json!(null),
+     };
+-    let root_expand = current_depth < max_depth && !root_children.is_empty();
++    // node_value already recorded publication, even for a shallow root.
++    // Only ancestors with children left to serialize need a stack frame.
++    if current_depth >= max_depth || root_children.is_empty() {
++        return root_value;
++    }
+     let mut stack = vec![Frame {
+         value: root_value,
+-        built: Vec::with_capacity(if root_expand { root_children.len() } else { 0 }),
++        built: Vec::with_capacity(root_children.len()),
+         children: root_children,
+         next: 0,
+         depth: current_depth,
+-        expand: root_expand,
+     }];
+
+     loop {
+         // Decide the next step without holding a borrow across a push.
+         let next_child = {
+             let top = stack.last_mut().expect("stack is non-empty in loop");
+-            if top.expand && top.next < top.children.len() {
++            if top.next < top.children.len() {
+                 let cid = top.children[top.next];
+                 top.next += 1;
+                 Some(cid)
+@@ -1095,15 +1122,17 @@
+                 let child_depth = stack.last().unwrap().depth + 1;
+                 match node_value(dom, cid, child_depth < max_depth, &mut publication) {
+                     Some((cval, cchildren)) => {
+-                        let cexpand = child_depth < max_depth && !cchildren.is_empty();
+-                        stack.push(Frame {
+-                            value: cval,
+-                            built: Vec::with_capacity(if cexpand { cchildren.len() } else { 0 }),
+-                            children: cchildren,
+-                            next: 0,
+-                            depth: child_depth,
+-                            expand: cexpand,
+-                        });
++                        if child_depth >= max_depth || cchildren.is_empty() {
++                            stack.last_mut().unwrap().built.push(cval);
++                        } else {
++                            stack.push(Frame {
++                                value: cval,
++                                built: Vec::with_capacity(cchildren.len()),
++                                children: cchildren,
++                                next: 0,
++                                depth: child_depth,
++                            });
++                        }
+                     }
+                     // Missing child: match the old recursive behavior of emitting null.
+                     None => stack.last_mut().unwrap().built.push(json!(null)),
+@@ -1129,6 +1158,41 @@
+     use super::*;
+     use crate::dispatch::CdpContext;
+
++    #[test]
++    fn shallow_dom_publication_keeps_counts_and_wire_order() {
++        let dom = obscura_dom::parse_html(
++            r#"<main><a href="x" id="a">été</a><br><!--tail--></main>"#,
++        );
++        let root = dom.query_selector("main").unwrap().unwrap();
++        let ids = dom.children(root);
++        assert_eq!(ids.len(), 3);
++        let expected = json!({
++            "nodeId": root.raw(), "backendNodeId": root.raw(), "childNodeCount": 3,
++            "nodeType": 1, "nodeName": "MAIN", "localName": "main", "nodeValue": "",
++            "attributes": [],
++        });
++        let encode = |node: &Value| serde_json::to_string(node).unwrap();
++        assert_eq!(encode(&serialize_node(&dom, root, 0, 0)), encode(&expected));
++        let anchor = json!({
++            "nodeId": ids[0].raw(), "backendNodeId": ids[0].raw(), "childNodeCount": 1,
++            "nodeType": 1, "nodeName": "A", "localName": "a", "nodeValue": "",
++            "attributes": ["href", "x", "id", "a"],
++        });
++        assert_eq!(encode(&serialize_node(&dom, ids[0], 0, 0)), encode(&anchor));
++        let shallow = serialize_node(&dom, root, 1, 0);
++        let nodes = shallow["children"].as_array().unwrap();
++        assert_eq!(nodes.len(), 3);
++        assert_eq!(encode(&nodes[0]), encode(&anchor));
++        assert_eq!(nodes[1]["nodeName"], "BR");
++        assert_eq!(nodes[2]["nodeValue"], "tail");
++        assert!(nodes.iter().all(|node| node.get("children").is_none()));
++        let deep = serialize_node(&dom, root, 2, 0);
++        assert_eq!(deep["children"][0]["children"][0]["nodeValue"], "été");
++        assert_eq!(deep["children"][1], nodes[1]);
++        assert_eq!(deep["children"][2], nodes[2]);
++        assert_eq!(serialize_node(&dom, NodeId::new(u32::MAX), 0, 0), Value::Null);
++    }
++
+     #[tokio::test(flavor = "current_thread")]
+     async fn published_subtrees_match_full_document_after_navigation() {
+         let mut ctx = CdpContext::new();
+diff -ruN a/crates/obscura-cdp/src/server/owners.rs b/crates/obscura-cdp/src/server/owners.rs
+--- a/crates/obscura-cdp/src/server/owners.rs
++++ b/crates/obscura-cdp/src/server/owners.rs
+@@ -124,6 +124,14 @@
+         );
+         let mut parked: Option<ParkedDocument> = None;
+         let mut spare = None;
++        let mode = WaitingJsRuntime::paired_realm_mode();
++        // Only the initial main owner shortens its first group. All later
++        // lifetimes use the original cap. This separates two full disposals.
++        let mut stagger_first = mode == 3 && self.early_prepare && active.is_some()
++            && std::env::var("OBSCURA_ROLLOVER_STAGGER").as_deref() != Ok("0");
++        let trace_rollover = mode == 3
++            && std::env::var("OBSCURA_REALM_TRACE").as_deref() == Ok("1");
++        let mut retired: Option<ParkedDocument> = None;
+         loop {
+             if let Some(session) = active.take() {
+                 let Some((session, command)) = Box::pin(super::drive_session(
+@@ -150,9 +158,25 @@
+                 // The incoming owner is now requesting the next document.
+                 // Overlap its pre-commit work with a single pristine restore.
+                 // The old document remains intact until Commit or Restore.
+-                if self.early_prepare {
++                if self.early_prepare && mode == 3 {
++                    debug_assert!(spare.is_none() && retired.is_none());
++                    // Never consume the parked page before Commit. When a
++                    // fresh isolate is due, overlap only pristine preparation
++                    // with the peer's request, respecting the spare-slot cap.
++                    if spare.is_none() && parked.as_ref()
++                        .is_some_and(|page| page.prefer_pristine_standby(stagger_first))
++                    {
++                        spare = WaitingJsRuntime::try_prepare();
++                        if trace_rollover {
++                            eprintln!("OBSCURA_ROLLOVER prepared={} stagger={stagger_first}", spare.is_some());
++                        }
++                    }
++                } else if self.early_prepare && mode != 1 {
+                     debug_assert!(spare.is_none());
+-                    spare = WaitingJsRuntime::try_prepare();
++                    // Only a document whose navigation already committed can
++                    // be consumed early. The newly parked one can roll back.
++                    spare = retired.take().and_then(ParkedDocument::into_waiting)
++                        .or_else(WaitingJsRuntime::try_prepare);
+                     tracing::debug!(
+                         prepared = spare.is_some(),
+                         "parallel runtime early preparation"
+@@ -162,12 +186,34 @@
+
+             match self.inbox.recv().await {
+                 None => return,
++                Some(Transfer::Prepare) if mode == 3 => {
++                    // This is the initial peer startup, never an implicit commit.
++                    if parked.is_none() && spare.is_none() {
++                        spare = self.prepare_spare();
++                    }
++                }
++                Some(Transfer::Commit) if mode == 3 => {
++                    let Some(document) = parked.take() else { continue };
++                    debug_assert!(retired.is_none());
++                    if spare.is_some() {
++                        // This is a newly created isolate. Dispose the old one
++                        // on its owner now. Do not park it for another cycle.
++                        drop(document);
++                        stagger_first = false;
++                        if trace_rollover { eprintln!("OBSCURA_ROLLOVER committed"); }
++                    } else {
++                        // No slot was available or this was a normal replacement.
++                        // Use mode 1's full post-commit gate and fallback.
++                        spare = document.into_waiting().or_else(|| self.prepare_spare());
++                    }
++                }
+                 Some(Transfer::Prepare | Transfer::Commit) => {
+                     // Commit can arrive while the other owner is still loading
+                     // scripts. No retired V8 handle ever leaves this thread.
+-                    drop(parked.take());
++                    retired = parked.take().filter(|_| mode != 0);
+                     if spare.is_none() {
+-                        spare = self.prepare_spare();
++                        spare = retired.take().and_then(ParkedDocument::into_waiting)
++                            .or_else(|| self.prepare_spare());
+                     }
+                 }
+                 Some(Transfer::Restore {
+@@ -177,6 +223,17 @@
+                     self.activate();
+                     // A failed navigation leaves the other owner responsible
+                     // for the next standby. Discard this unbound speculation.
++                    if mode == 3 {
++                        if trace_rollover && spare.is_some() {
++                            eprintln!("OBSCURA_ROLLOVER discarded");
++                        }
++                        debug_assert!(retired.is_none());
++                        // Future retirement is forbidden, but the original
++                        // live document and every rollback handle stay intact.
++                        if let Some(previous) = parked.as_ref() {
++                            previous.exclude_rolled_back_isolate();
++                        }
++                    }
+                     drop(spare.take());
+                     active = Some(packet.map(|seed| {
+                         let mut page =
+diff -ruN a/crates/obscura-cdp/src/server.rs b/crates/obscura-cdp/src/server.rs
+--- a/crates/obscura-cdp/src/server.rs
++++ b/crates/obscura-cdp/src/server.rs
+@@ -2954,6 +2954,9 @@
+     // explicitly flushes each burst, including every single-frame reply.
+     use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+     let mut cfg = WebSocketConfig::default();
++    // tungstenite zero-fills the unused input buffer for each read.
++    // Start small for typical CDP commands. The codec grows it as needed.
++    cfg.read_buffer_size = 4096;
+     cfg.write_buffer_size = REPLY_BURST_BYTES;
+     cfg.max_write_buffer_size = 64 << 20;
+     let ws_stream = tokio_tungstenite::accept_async_with_config(stream, Some(cfg)).await?;
+diff -ruN a/crates/obscura-js/Cargo.toml b/crates/obscura-js/Cargo.toml
+--- a/crates/obscura-js/Cargo.toml
++++ b/crates/obscura-js/Cargo.toml
+@@ -19,12 +19,12 @@
+ native-webgl = ["render", "dep:obscura-webgl"]
+
+ [build-dependencies]
+-deno_core = "0.412"
++deno_core = { version = "0.412", features = ["obscura_retire_native"] }
+
+ [dependencies]
+ obscura-dom = { workspace = true }
+ obscura-net = { workspace = true }
+-deno_core = "0.412"
++deno_core = { version = "0.412", features = ["obscura_retire_native"] }
+ tokio = { workspace = true }
+ serde = { workspace = true }
+ serde_json = { workspace = true }
+diff -ruN a/crates/obscura-js/src/cdp_watchdog.rs b/crates/obscura-js/src/cdp_watchdog.rs
+--- a/crates/obscura-js/src/cdp_watchdog.rs
++++ b/crates/obscura-js/src/cdp_watchdog.rs
+@@ -38,6 +38,11 @@
+         Self { owner, page: Arc::from(page), activity: Arc::new(AtomicU8::new(IDLE)) }
+     }
+
++    pub(crate) fn can_retire(&self) -> bool {
++        self.owner == std::thread::current().id() && self.activity.load(Ordering::SeqCst) == IDLE
++            && Arc::strong_count(&self.activity) == 1
++    }
++
+     pub(crate) fn enter(&self) {
+         // The central runtime guards hold an exclusive JsRuntime borrow, so
+         // entries of this runtime cannot overlap or span an await.
+diff -ruN a/crates/obscura-js/src/ops.rs b/crates/obscura-js/src/ops.rs
+--- a/crates/obscura-js/src/ops.rs
++++ b/crates/obscura-js/src/ops.rs
+@@ -1484,7 +1484,7 @@
+ // Never recycle one onto another document or target.
+ fn next_cdp_frame_backend_id() -> Option<i32> {
+     static NEXT_ID: AtomicI32 = AtomicI32::new(-1);
+-    NEXT_ID.fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed,
++    NEXT_ID.try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed,
+         |id| id.checked_sub(1)).ok()
+ }
+
+@@ -8950,8 +8950,10 @@
+         page.borrow_mut().frame_id_counter = frame_id;
+         let Some(parent_context) = initialize.get_creation_context(scope) else { return 0 };
+         let main_context = scope.get_current_context();
+-        let Some(context) = v8::Context::from_snapshot(scope, 1, Default::default())
+-            .or_else(|| v8::Context::from_snapshot(scope, 0, Default::default()))
++        let microtask_queue = deno_core::runtime_microtask_queue(scope);
++        let options = || v8::ContextOptions { microtask_queue, ..Default::default() };
++        let Some(context) = v8::Context::from_snapshot(scope, 1, options())
++            .or_else(|| v8::Context::from_snapshot(scope, 0, options()))
+         else { return 0 };
+         // Same borrowed deno_core slots as fetched frame realms. Child contexts
+         // must not own or free these pointers.
+diff -ruN a/crates/obscura-js/src/runtime.rs b/crates/obscura-js/src/runtime.rs
+--- a/crates/obscura-js/src/runtime.rs
++++ b/crates/obscura-js/src/runtime.rs
+@@ -423,6 +423,8 @@
+ /// A fresh, owner-thread-only isolate. No evaluation, frame or state access
+ /// is exposed before binding. Drop on cancellation. Never recycle a used page.
+ pub struct WaitingJsRuntime {
++    // A replacement can return only to the target and origin it came from.
++    restricted: Option<(url::Origin, std::sync::Weak<OriginStorage>)>,
+     runtime: ObscuraJsRuntime,
+     binding: crate::module_loader::FirstDocument,
+ }
+@@ -442,8 +444,62 @@
+
+     fn prepare_with_slot(slot: Option<IsolateCreateSlot>) -> Self {
+         let binding = crate::module_loader::FirstDocument::default();
+-        let runtime = ObscuraJsRuntime::construct("", None, Some(binding.clone()), slot);
+-        Self { runtime, binding }
++        let runtime = ObscuraJsRuntime::construct_inner("", None, Some(binding.clone()), slot, None,
++            Self::paired_realm_mode() > 0);
++        Self { runtime, binding, restricted: None }
++    }
++
++    #[doc(hidden)]
++    pub fn paired_realm_mode() -> u8 {
++        if document_limit() <= 1 || !cfg!(obscura_external_bootstrap) || cfg!(feature = "native-webgl") {
++            return 0;
++        }
++        static VALUE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++        *VALUE.get_or_init(|| std::env::var("OBSCURA_PAIRED_REALMS").ok()
++            .and_then(|value| value.parse::<u8>().ok()).filter(|&v| v <= 3).unwrap_or(0))
++    }
++
++    /// Consume an irrevocably retired same-thread runtime, before further
++    /// page code executes. The target and URL are checked again at binding.
++    #[doc(hidden)]
++    pub fn prepare_replacement(
++        old: ObscuraJsRuntime,
++        previous: url::Url,
++        storage: &std::sync::Arc<OriginStorage>,
++    ) -> Option<Self> {
++        if Self::paired_realm_mode() == 0 || !matches!(previous.scheme(), "http" | "https") {
++            return None;
++        }
++        let slot = IsolateCreateSlot::try_spare()?;
++        let binding = crate::module_loader::FirstDocument::default();
++        let runtime = ObscuraJsRuntime::construct_inner(previous.as_str(), None, Some(binding.clone()),
++            Some(slot), Some(old), true);
++        let restricted = (runtime.generation > 1)
++            .then(|| (previous.origin(), std::sync::Arc::downgrade(storage)));
++        Some(Self { runtime, binding, restricted })
++    }
++
++    #[doc(hidden)]
++    pub fn bind_for_page(
++        mut self,
++        url: &url::Url,
++        storage: &std::sync::Arc<OriginStorage>,
++        eligible: bool,
++        client: std::sync::Arc<obscura_net::ObscuraHttpClient>,
++        timing: crate::ops::NavigationTiming,
++    ) -> Option<ObscuraJsRuntime> {
++        if let Some((origin, owner)) = &self.restricted {
++            if !eligible || *origin != url.origin()
++                || !std::sync::Weak::ptr_eq(owner, &std::sync::Arc::downgrade(storage)) {
++                if trace_realms() { eprintln!("OBSCURA_DISCARDED_REPLACEMENT"); }
++                return None;
++            }
++            if trace_realms() { eprintln!("OBSCURA_BOUND_REPLACEMENT generation={}", self.runtime.generation); }
++            self.restricted = None;
++        }
++        // Consume the validated URL immediately. Never hand a caller an
++        // unrestricted standby which could be bound to a different URL.
++        Some(self.bind(url, client, timing))
+     }
+
+     /// Consume the fresh runtime with the final response URL after redirects.
+@@ -455,7 +511,8 @@
+         client: std::sync::Arc<obscura_net::ObscuraHttpClient>,
+         timing: crate::ops::NavigationTiming,
+     ) -> ObscuraJsRuntime {
+-        let Self { runtime, binding } = self;
++        let Self { runtime, binding, restricted } = self;
++        assert!(restricted.is_none(), "replacement target must be checked before binding");
+         runtime.set_url(document.as_str());
+         runtime.set_navigation_timing(timing);
+         let proxy = client.proxy_url().is_some();
+@@ -509,7 +566,9 @@
+     // Keep the runtime last: custom `Drop` enters its isolate, then every
+     // V8-backed field above is released before `OwnedIsolate` performs the
+     // matching exit and disposes the isolate.
+-    js_runtime: JsRuntime,
++    generation: usize,
++    retire_blocked: std::cell::Cell<bool>,
++    js_runtime: Option<JsRuntime>,
+ }
+
+ /// Renders a caught V8 exception as a message for realm evaluation errors.
+@@ -783,8 +842,20 @@
+     }
+ }
+
++fn document_limit() -> usize {
++    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *LIMIT.get_or_init(|| std::env::var("OBSCURA_REALM_LIMIT").ok()
++        .and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 8))
++}
++
++fn trace_realms() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var("OBSCURA_REALM_TRACE").as_deref() == Ok("1"))
++}
++
+ impl Drop for ObscuraJsRuntime {
+     fn drop(&mut self) {
++        if self.js_runtime.is_none() { return; }
+         #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+         {
+             self.state.borrow_mut().discard_native_canvases();
+@@ -806,7 +877,7 @@
+         // SAFETY: `enter` only pushes this isolate onto the current thread's
+         // entry stack; the pop is guaranteed by the drop that follows.
+         unsafe {
+-            self.js_runtime.v8_isolate().enter();
++            self.js_runtime.as_mut().unwrap().v8_isolate().enter();
+         }
+     }
+ }
+@@ -820,9 +891,9 @@
+         // SAFETY: entering is always sound -- it pushes this isolate onto the
+         // current thread's entry stack -- and the guard's `Drop` pops it.
+         unsafe {
+-            self.js_runtime.v8_isolate().enter();
++            self.js_runtime.as_mut().unwrap().v8_isolate().enter();
+         }
+-        EnteredRuntime { runtime: &mut self.js_runtime, execution_scope: self.watchdog_scope.as_ref() }
++        EnteredRuntime { runtime: self.js_runtime.as_mut().unwrap(), execution_scope: self.watchdog_scope.as_ref() }
+     }
+
+     /// Read native isolate statistics without evaluating scripts or forcing GC.
+@@ -890,6 +961,125 @@
+         first_document: Option<crate::module_loader::FirstDocument>,
+         reserved_slot: Option<IsolateCreateSlot>,
+     ) -> Self {
++        Self::construct_inner(base_url, proxy_url, first_document, reserved_slot, None, false)
++    }
++
++    /// Experimental same-owner replacement. The old runtime is consumed only
++    /// on a committed replacement of a completed top-level document.
++    #[doc(hidden)]
++    pub fn for_document(url: &url::Url, proxy: Option<String>, prior: Option<Self>) -> Self {
++        let enabled = document_limit() > 1 && matches!(url.scheme(), "http" | "https")
++            && cfg!(obscura_external_bootstrap) && !cfg!(feature = "native-webgl");
++        Self::construct_inner(url.as_str(), proxy, None, None, prior, enabled)
++    }
++
++    /// A read-only prediction for choosing when to create a pristine spare.
++    /// A false result still requires every ordinary retirement gate at commit.
++    #[doc(hidden)]
++    pub fn paired_rollover_is_due(&self, stagger: bool) -> bool {
++        let limit = document_limit();
++        self.generation == 0 || self.generation >= limit
++            || self.retire_blocked.get()
++            || self.heap_limit_state.tripped.load(std::sync::atomic::Ordering::Acquire)
++            || (stagger && limit >= 4 && self.generation >= limit.div_ceil(2))
++    }
++
++    /// A rolled-back document stays usable but its isolate is ineligible for
++    /// any later replacement, including an ordinary same-owner navigation.
++    #[doc(hidden)]
++    pub fn exclude_rolled_back_isolate(&self) {
++        self.retire_blocked.set(true);
++    }
++
++    fn retire(mut self, destination: &str) -> Option<(JsRuntime, std::sync::Arc<HeapLimitState>, usize)> {
++        let denied = |why| {
++            if trace_realms() { eprintln!("OBSCURA_REALM_FALLBACK {why}"); }
++            None
++        };
++        if self.generation == 0 || self.generation >= document_limit() {
++            return denied("lifetime");
++        }
++        if self.retire_blocked.get() || self.heap_limit_state.tripped.load(std::sync::atomic::Ordering::Acquire)
++            || !self.watchdog_scope.as_ref().is_some_and(|scope| scope.can_retire()) {
++            return denied("watchdog");
++        }
++        if !self.can_park_for_navigation() || self.has_pending_frame_tasks()
++            || !self.loaded_module_specifiers.borrow().is_empty()
++            || !self.module_evaluations.is_empty() || !self.evaluated_module_specifiers.is_empty()
++            || !self.pending_cdp_evaluations.is_empty() || self.touch_frame.is_some() {
++            return denied("host-activity");
++        }
++        {
++            let state = self.state.borrow();
++            if state.frame_id_counter != 0 || state.sandbox_opaque_origin || state.intercept_enabled
++                || !state.pending_binding_calls.is_empty() || state.pending_navigation.is_some()
++                || state.pending_history_traversal.is_some() {
++                return denied("document-state");
++            }
++            let same_origin = url::Url::parse(&state.url).ok().zip(url::Url::parse(destination).ok())
++                .is_some_and(|(a,b)| matches!(a.scheme(), "http" | "https") && a.origin() == b.origin());
++            if !same_origin { return denied("origin"); }
++            if !state.pending_runtime_events.is_empty() || !state.pending_console_messages.is_empty()
++                || state.dom.as_ref().is_some_and(|dom| dom.len() > 2048) {
++                return denied("pending-events-or-large-document");
++            }
++            #[cfg(feature = "render")]
++            if !state.render_resource_tasks.is_empty() || !state.render_resource_in_flight.is_empty()
++                || !state.render_resource_backlog.is_empty() || !state.canvas_surfaces.is_empty()
++                || !state.dynamic_fonts.is_empty() {
++                return denied("renders");
++            }
++        }
++        {
++            let mut entered = self.runtime();
++            if !entered.can_retire_main_realm() { return denied("deno"); }
++            let isolate = entered.v8_isolate();
++            let stats = isolate.get_heap_statistics();
++            // Retired contexts remain rooted. Small heaps need the full
++            // budget on every navigation, including the first JS allocation.
++            if stats.heap_size_limit() < 512 * 1024 * 1024 {
++                return denied("heap-budget");
++            }
++            if isolate.is_execution_terminating() || stats.used_heap_size() > 24 * 1024 * 1024
++                || stats.external_memory() > 4 * 1024 * 1024
++                || stats.total_physical_size().saturating_add(stats.external_memory())
++                    .saturating_add(stats.malloced_memory()) > 32 * 1024 * 1024 {
++                return denied("isolate");
++            }
++        }
++        // This document can no longer be restored. The successor has
++        // independent page state. Release the retired DOM and body cache
++        // without disturbing the OpState, callbacks or UV loop.
++        // The Page owns the current sender. A retired OpState must not
++        // keep a receiver alive when the Page replaces its channel.
++        self.state.borrow_mut().intercept_tx.take();
++        drop(self.take_dom());
++        self.clear_network_response_bodies();
++        let mut runtime = self.js_runtime.take().unwrap();
++        // SAFETY: No scope or outstanding borrow survives this move. Reenter on
++        // this same thread before dropping V8 globals. OwnedIsolate::drop pops
++        // on failure, otherwise construct_inner exits the replacement below.
++        unsafe { runtime.v8_isolate().enter() };
++        let next = self.generation + 1;
++        let heap_limit_state = self.heap_limit_state.clone();
++        drop(self);
++        Some((runtime, heap_limit_state, next))
++    }
++
++    fn construct_inner(
++        base_url: &str,
++        proxy_url: Option<String>,
++        first_document: Option<crate::module_loader::FirstDocument>,
++        reserved_slot: Option<IsolateCreateSlot>,
++        prior: Option<Self>,
++        enabled: bool,
++    ) -> Self {
++        let shell = if enabled {
++            prior.and_then(|runtime| runtime.retire(base_url))
++        } else {
++            drop(prior);
++            None
++        };
+         // A runtime is about to initialize the V8 platform; from here on a
+         // set_v8_flags call must be refused rather than aborting the process.
+         crate::v8_flags::mark_platform_started();
+@@ -903,7 +1093,7 @@
+         let loaded_module_specifiers = module_loader.loaded_specifiers();
+         let module_loader = Rc::new(module_loader);
+
+-        let (runtime, isolate_handle, heap_limit_state) = {
++        let (runtime, isolate_handle, heap_limit_state, generation) = {
+             // Keep the guard alive for the whole construction: deno_core
+             // captures the current tokio handle at `JsRuntime::new` time and
+             // aborts if a V8 delayed task is posted without one.
+@@ -935,7 +1125,7 @@
+                 deno_core::v8::icu::set_default_locale("en-US");
+             }
+
+-            let mut runtime = JsRuntime::new(RuntimeOptions {
++            let options = || RuntimeOptions {
+                 extensions: if cfg!(obscura_external_bootstrap) {
+                     vec![deno_core::Extension {
+                         name: "obscura_bootstrap",
+@@ -944,10 +1134,23 @@
+                 } else {
+                     vec![build_extension()]
+                 },
+-                module_loader: Some(module_loader),
++                module_loader: Some(module_loader.clone()),
+                 startup_snapshot: Some(SNAPSHOT),
+                 ..Default::default()
++            };
++            let replacement = shell.and_then(|(runtime, guard, generation)| {
++                // SAFETY: dedicated runtime with identical extensions, snapshot,
++                // and thread. No live Obscura handle or job survived retirement.
++                unsafe { runtime.try_replace_main_realm(options()) }
++                    .map(|runtime| (runtime, Some(guard), generation))
+             });
++            let (mut runtime, retained, generation) = replacement.unwrap_or_else(|| {
++                if enabled { (JsRuntime::new_recyclable(options()), None, 1) }
++                else { (JsRuntime::new(options()), None, 0) }
++            });
++            if trace_realms() && generation > 1 {
++                eprintln!("OBSCURA_REALM_RESTORED generation={generation}");
++            }
+
+             {
+                 let op_state = runtime.op_state();
+@@ -959,15 +1162,14 @@
+             }
+
+             let isolate_handle = runtime.v8_isolate().thread_safe_handle();
+-            let heap_limit_state = std::sync::Arc::new(HeapLimitState::default());
+-            install_heap_limit_guard(
+-                &mut runtime,
+-                isolate_handle.clone(),
+-                heap_limit_state.clone(),
+-            );
++            let heap_limit_state = retained.unwrap_or_else(|| {
++                let guard = std::sync::Arc::new(HeapLimitState::default());
++                install_heap_limit_guard(&mut runtime, isolate_handle.clone(), guard.clone());
++                guard
++            });
+
+             ISOLATE_INITIALIZED.store(true, std::sync::atomic::Ordering::Release);
+-            (runtime, isolate_handle, heap_limit_state)
++            (runtime, isolate_handle, heap_limit_state, generation)
+         };
+
+         let mut instance = ObscuraJsRuntime {
+@@ -988,7 +1190,9 @@
+             evaluated_module_specifiers: HashMap::new(),
+             ops_handoff: None,
+             pending_cdp_evaluations: HashMap::new(),
+-            js_runtime: runtime,
++            generation,
++            retire_blocked: std::cell::Cell::new(false),
++            js_runtime: Some(runtime),
+         };
+         // Take the op table before any page script can run, and drop the global
+         // that exposed it in the same step.
+@@ -1003,7 +1207,7 @@
+         // SAFETY: this isolate is the current one -- it was entered above and
+         // nothing on this thread has entered another since.
+         unsafe {
+-            instance.js_runtime.v8_isolate().exit();
++            instance.js_runtime.as_mut().unwrap().v8_isolate().exit();
+         }
+
+         instance
+@@ -1027,16 +1231,17 @@
+             let mut entered = self.runtime();
+             let isolate = entered.v8_isolate();
+             deno_core::v8::scope!(let scope, isolate);
++            let microtask_queue = deno_core::runtime_microtask_queue(scope);
+             let context = deno_core::v8::Context::from_snapshot(
+                 scope,
+                 1,
+-                deno_core::v8::ContextOptions::default(),
++                deno_core::v8::ContextOptions { microtask_queue, ..Default::default() },
+             )
+             .or_else(|| {
+                 deno_core::v8::Context::from_snapshot(
+                     scope,
+                     0,
+-                    deno_core::v8::ContextOptions::default(),
++                    deno_core::v8::ContextOptions { microtask_queue, ..Default::default() },
+                 )
+             })?;
+             deno_core::v8::Global::new(scope, context)
+@@ -1457,7 +1662,7 @@
+     /// The table ops consult to find the calling realm's document.
+     pub(crate) fn realm_states(&self) -> Rc<RefCell<crate::ops::RealmStates>> {
+         // `op_state` is a plain Rust-side table; no V8 access, no guard.
+-        self.js_runtime
++        self.js_runtime.as_ref().unwrap()
+             .op_state()
+             .borrow()
+             .borrow::<Rc<RefCell<crate::ops::RealmStates>>>()
+@@ -1505,6 +1710,7 @@
+         }
+
+         self.runtime().v8_isolate().cancel_terminate_execution();
++        self.retire_blocked.set(true);
+         let restore_limit = self
+             .heap_limit_state
+             .restore_limit
+@@ -3331,7 +3537,7 @@
+             // used execute_runtime_script, without a checkpoint or CDP event.
+             if invoked.is_some() {
+                 if initializing {
+-                    scope.perform_microtask_checkpoint();
++                    deno_core::run_microtasks(scope);
+                 }
+                 None
+             } else if scope.is_execution_terminating() {
+@@ -3955,7 +4161,7 @@
+         // the first import edge.
+         // The caller sizes the budget: short for enhancement modules on an
+         // already-rendered page, full for an unmounted SPA shell (#205).
+-        let load = entered_runtime_future(&mut self.js_runtime, self.watchdog_scope.clone(), |runtime| {
++        let load = entered_runtime_future(self.js_runtime.as_mut().unwrap(), self.watchdog_scope.clone(), |runtime| {
+             runtime.load_side_es_module(&specifier)
+         });
+         let module_id = match tokio::time::timeout(budget, load).await {
+@@ -4099,7 +4305,7 @@
+             .unwrap_or_else(|_| deno_core::ModuleSpecifier::parse("about:blank").unwrap());
+         let loaded_start = self.loaded_module_specifiers.borrow().len();
+
+-        let load = entered_runtime_future(&mut self.js_runtime, self.watchdog_scope.clone(), |runtime| {
++        let load = entered_runtime_future(self.js_runtime.as_mut().unwrap(), self.watchdog_scope.clone(), |runtime| {
+             runtime.load_side_es_module_from_code(
+                 &specifier,
+                 deno_core::ModuleCodeString::from(code.to_string()),
+@@ -4291,7 +4497,7 @@
+             // A browser runs the microtask checkpoint at the end of each task.
+             // queueMicrotask/observer delivery from this script is observable
+             // to the caller (canvas damage, resize/intersection bookkeeping).
+-            tc_scope.perform_microtask_checkpoint();
++            deno_core::run_microtasks(tc_scope);
+             if !cache_accepted && (!small || eager || cached.is_some()) {
+                 if let Some(cache_origin) = cache_origin.as_deref() {
+                     if let Some(data) = script.get_unbound_script(tc_scope).create_code_cache() {
+@@ -4369,14 +4575,14 @@
+         // pending, leaving an already-resolved Promise continuation stranded
+         // (document.fonts.load(...).then(...), framework post-render hooks,
+         // and hydration follow-ups all rely on this boundary).
+-        self.runtime().v8_isolate().perform_microtask_checkpoint();
+-        let event_loop = entered_runtime_future(&mut self.js_runtime, self.watchdog_scope.clone(), |runtime| {
++        deno_core::run_microtasks(self.runtime().v8_isolate());
++        let event_loop = entered_runtime_future(self.js_runtime.as_mut().unwrap(), self.watchdog_scope.clone(), |runtime| {
+             runtime.run_event_loop(deno_core::PollEventLoopOptions::default())
+         });
+         let result = event_loop
+             .await
+             .map_err(|e| format!("Event loop error: {}", e));
+-        self.runtime().v8_isolate().perform_microtask_checkpoint();
++        deno_core::run_microtasks(self.runtime().v8_isolate());
+         self.finish_heap_checked(result)
+     }
+
+@@ -4388,7 +4594,7 @@
+     #[doc(hidden)]
+     pub async fn wait_for_event_loop_activity(&mut self) -> Result<(), String> {
+         self.begin_javascript_task();
+-        self.runtime().v8_isolate().perform_microtask_checkpoint();
++        deno_core::run_microtasks(self.runtime().v8_isolate());
+         let mut waiting_for_wake = false;
+         let result = std::future::poll_fn(|cx| {
+             let tick = self
+@@ -4409,7 +4615,7 @@
+             }
+         })
+         .await;
+-        self.runtime().v8_isolate().perform_microtask_checkpoint();
++        deno_core::run_microtasks(self.runtime().v8_isolate());
+         self.finish_heap_checked(result)
+     }
+
+@@ -4504,6 +4710,7 @@
+     pub fn disarm_watchdog(&mut self, token: WatchdogToken) -> bool {
+         let fired = token.stop();
+         if fired {
++            self.retire_blocked.set(true);
+             self.runtime().v8_isolate().cancel_terminate_execution();
+             tracing::warn!("V8 execution terminated; cleared the isolate for subsequent work");
+         }
+@@ -4512,6 +4719,7 @@
+
+     /// Identify the owning page before any parser or user script executes.
+     pub fn set_watchdog_scope(&mut self, page_id: &str) {
++        if self.watchdog_scope.is_some() { self.retire_blocked.set(true); }
+         self.watchdog_scope = Some(crate::cdp_watchdog::ExecutionScope::new(
+             std::thread::current().id(), page_id,
+         ));
+@@ -4521,7 +4729,7 @@
+     /// explicit interruption (and no automatic deadline) is requested.
+     pub fn arm_execution_watchdog(&self, budget: Option<std::time::Duration>) -> WatchdogToken {
+         WatchdogToken { armed: Some(crate::cdp_watchdog::arm_scoped(
+-            self.isolate_handle(), budget, self.watchdog_scope.clone(),
++            self.isolate_handle.clone(), budget, self.watchdog_scope.clone(),
+         )) }
+     }
+
+@@ -4529,6 +4737,7 @@
+     /// the isolate's life). Lets the CDP dispatcher arm a per-command watchdog
+     /// from `&self`.
+     pub fn isolate_handle(&self) -> IsolateHandle {
++        self.retire_blocked.set(true);
+         self.isolate_handle.clone()
+     }
+
+@@ -4536,6 +4745,7 @@
+     /// isolate handle) fired, so the isolate is usable for the next command.
+     /// No-op when the isolate is not terminating.
+     pub fn cancel_termination(&mut self) {
++        self.retire_blocked.set(true);
+         self.runtime().v8_isolate().cancel_terminate_execution();
+     }
+
+@@ -4584,7 +4794,7 @@
+                     // queued from them belongs to a subsequent cooperative
+                     // turn. The cooperative helper yields to Tokio even when
+                     // every turn immediately schedules another one.
+-                    self.runtime().v8_isolate().perform_microtask_checkpoint();
++                    deno_core::run_microtasks(self.runtime().v8_isolate());
+                 }
+                 Ok(Err(error)) => {
+                     if is_fatal_event_loop_error(&error) {
+@@ -4639,7 +4849,7 @@
+     /// adaptive settle loop does not poll at a fixed frequency.
+     async fn run_cooperative_event_loop_tick(&mut self) -> Result<bool, String> {
+         self.begin_javascript_task();
+-        self.runtime().v8_isolate().perform_microtask_checkpoint();
++        deno_core::run_microtasks(self.runtime().v8_isolate());
+         let mut waiting_for_wake = false;
+         let result = std::future::poll_fn(|cx| {
+             let task_generation = self.state.borrow().animation_task_generation;
+@@ -4692,7 +4902,7 @@
+         let checkpoint_watchdog = self.arm_execution_watchdog(Some(
+             std::time::Duration::from_millis(AUTONOMOUS_TASK_WATCHDOG_MS),
+         ));
+-        self.runtime().v8_isolate().perform_microtask_checkpoint();
++        deno_core::run_microtasks(self.runtime().v8_isolate());
+         if checkpoint_watchdog.stop() {
+             self.cancel_termination();
+             return Err("autonomous microtask checkpoint was terminated".into());
+@@ -4875,7 +5085,7 @@
+             if tick_fired {
+                 break Ok(());
+             }
+-            self.runtime().v8_isolate().perform_microtask_checkpoint();
++            deno_core::run_microtasks(self.runtime().v8_isolate());
+             match tick {
+                 Ok(Ok(true)) => break Ok(()),
+                 Ok(Ok(false)) | Err(_) => {}
+@@ -4931,7 +5141,7 @@
+     pub async fn resolve_promises(&mut self) {
+         self.begin_javascript_task();
+         // Default settle: just pump until idle or 5s.
+-        let event_loop = entered_runtime_future(&mut self.js_runtime, self.watchdog_scope.clone(), |runtime| {
++        let event_loop = entered_runtime_future(self.js_runtime.as_mut().unwrap(), self.watchdog_scope.clone(), |runtime| {
+             runtime.run_event_loop(deno_core::PollEventLoopOptions::default())
+         });
+         let _ = tokio::time::timeout(tokio::time::Duration::from_secs(5), event_loop).await;
+@@ -4965,7 +5175,7 @@
+             // Polling the whole event loop first also executes unrelated ready
+             // timers/rendering callbacks, which can delay a trivial CDP read by
+             // seconds. Keep those tasks for the autonomous browser pump.
+-            self.runtime().v8_isolate().perform_microtask_checkpoint();
++            deno_core::run_microtasks(self.runtime().v8_isolate());
+             if self.recover_heap_limit() {
+                 return false;
+             }
