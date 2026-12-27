@@ -7039,6 +7039,27 @@ mod tests {
     }
 
     #[test]
+    fn packed_anchor_setter_can_read_the_node_during_construction() {
+        let mut rt = setup_runtime("<!doctype html><body>");
+        let result = rt.evaluate_script(r#"(() => {
+            const reads = [];
+            Object.defineProperty(HTMLAnchorElement.prototype, '_tagName', {
+                configurable: true,
+                set(value) {
+                    reads.push(this.getAttribute('href'));
+                    Object.defineProperty(this, '_tagName', {value, writable: true});
+                    this.setAttribute('href', 'nested');
+                    document.createElement('span');
+                }
+            });
+            const a = document.createElement('a');
+            document.body.appendChild(a);
+            return [reads, a.getAttribute('href'), document.body.lastChild === a];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([[null], "nested", true]));
+    }
+
+    #[test]
     fn packed_anchors_keep_live_url_reflection_and_observer_order() {
         let mut rt = setup_runtime("<!doctype html><base href='https://links.test/old/'><body>");
         let result = rt.evaluate_script(r#"(() => {
@@ -21726,6 +21747,24 @@ mod tests {
             rt.run_event_loop_bounded(200).await.unwrap();
         });
         assert_eq!(rt.evaluate("seen").unwrap(), serde_json::json!(["load:31"]));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn image_tasks_discard_waiters_on_document_replacement() {
+        let mut rt = parser_image_runtime("<body></body>", |_: &str| None);
+        rt.execute_script("old-image", r#"
+            globalThis.seen = [];
+            globalThis.oldImage = document.createElement("img");
+            oldImage.src = "pending.png";
+            oldImage.decode().then(() => seen.push("load"), () => seen.push("error"));
+        "#).unwrap();
+        rt.set_dom(parse_html("<html><body></body></html>"));
+        rt.run_event_loop_bounded(200).await.unwrap();
+        assert_eq!(
+            rt.evaluate("[oldImage._imageQueued, oldImage._imageDecodeWaiters.length, seen]").unwrap(),
+            serde_json::json!([false, 0, []])
+        );
     }
 
     #[cfg(feature = "render")]

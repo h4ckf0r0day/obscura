@@ -7248,7 +7248,7 @@ class Document extends Node {
     }
     if (entry && entry.code && this === _document && !_foreignDocumentCount &&
         !_hasMutationObservers() && !globalThis.customElements?._registry?.size) {
-      return _queueElement(entry);
+      return new entry();
     }
     const nid = __obscuraCore.ops.op_dom_create_node(localName, false, _realmFrameId);
     if (entry) {
@@ -8124,9 +8124,9 @@ class HTMLImageElement extends Element {
         ? Promise.resolve()
         : Promise.reject(_imageEncodingError());
     }
-    this._queueImageRequest();
     return new Promise((resolve, reject) => {
       this._imageDecodeWaiters.push({ resolve, reject, request: this._imageRequest });
+      this._queueImageRequest();
     });
   }
 
@@ -8168,7 +8168,13 @@ class HTMLImageElement extends Element {
       } else if (request === this._imageRequest) {
         this._imageQueued = false;
       }
-    }, 2); // user-visible task
+    }, 2, _browserPostedTaskGeneration(), () => {
+      // A discarded document must not run the old decode reactions in
+      // its replacement. Leave newer requests on the same wrapper alone.
+      if (request !== this._imageRequest) return;
+      this._imageQueued = false;
+      this._imageDecodeWaiters = [];
+    });
   }
 
   _runImageRequest(request) {
@@ -8484,15 +8490,11 @@ function _publishElements(joinLast) {
   _batchSize = _batchTags = 0;
   _batchText = _batchName = _batchValue = "";
 }
-function _queueElement(entry) {
-  // Complete wrapper construction before inspecting the packet. A property
-  // setter on a modified HTML prototype can itself construct more elements.
-  const el = new entry();
+function _queueElement(el, code) {
   if (_batchSize === 8 || _batchText || _batchName) _publishElements(false);
   _batchSlots[_batchSize] = el[_elementSlot];
-  _batchTags |= (entry.code & 15) << (_batchSize * 4);
+  _batchTags |= (code & 15) << (_batchSize * 4);
   _pendingElements[_batchSize++] = el;
-  return el;
 }
 
 const _elementClassFor = (function _elementClassFor(nid) {
@@ -15943,6 +15945,9 @@ for (const [name, tags] of Object.entries({
       // uses its lazy WeakMap path.
       function HTMLWrapper(nid) {
         this[_elementSlot] = _allocateElementSlot(nid);
+        // Inherited setters can read the native ID or construct more
+        // wrappers. Make this slot publishable before the first setter.
+        if (nid === undefined) _queueElement(this, HTMLWrapper.code);
         this._tagName = tagName;
         this._lname = tag;
         this._ns = "http://www.w3.org/1999/xhtml";
