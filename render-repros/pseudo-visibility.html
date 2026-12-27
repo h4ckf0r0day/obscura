@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin: 0 }
+  div { width: 200px; height: 40px; margin-bottom: 20px }
+  .positioned { position: relative; background: #1971c2 }
+  .positioned::before { content: ""; position: absolute; inset: 0; background: #e03131; visibility: hidden }
+  .in-flow { background: #087f5b }
+  .in-flow::before { content: ""; display: block; height: 10px; background: #e03131; visibility: hidden }
+</style>
+<div class="positioned"></div>
+<div class="in-flow"></div>
