@@ -82,12 +82,22 @@ Archive suffixes identify the feature set: no suffix includes rendering,
 
 ## Smoke test
 
+From the directory where you extracted the archive, check that the browser
+can load a page and evaluate JavaScript. This works with every build.
+
 ```bash
 ./obscura fetch https://example.com --eval "document.title"
-./obscura fetch https://example.com --screenshot smoke.png
 ```
 
-Expected output: `"Example Domain"`, followed by a nonempty PNG at `smoke.png`.
+The command should print `"Example Domain"`. If you downloaded a
+`-no-render` or `-no-render-stealth` archive, the smoke test ends here.
+
+For a render-enabled build, also check that the following command creates
+a nonempty PNG at `smoke.png`.
+
+```bash
+./obscura fetch https://example.com --screenshot smoke.png
+```
 
 ## Troubleshooting
 
