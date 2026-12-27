@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin: 0 }
+  .row { display: flex; width: 800px }
+  .main { flex: 1 1 0; min-width: 0 }
+  .side { flex: none; width: 200px }
+  table { table-layout: fixed; width: 100%; border-spacing: 0; margin-bottom: 10px }
+  .definite { width: 300px }
+  td { height: 30px; padding: 0; border: 0 }
+  .percent { width: 40% }
+  .length { width: 100px }
+</style>
+<div class="row">
+  <div class="main">
+    <table><tr>
+      <td class="percent" style="background:#e03131"></td><td style="background:#1971c2"></td><td class="length" style="background:#2f9e44"></td>
+    </tr></table>
+    <table class="definite"><tr>
+      <td class="percent" style="background:#862e9c"></td><td style="background:#f08c00"></td>
+    </tr></table>
+  </div>
+  <div class="side"></div>
+</div>
