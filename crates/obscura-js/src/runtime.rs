@@ -105,6 +105,20 @@ impl IsolateCreateSlot {
         *free -= 1;
         Self
     }
+
+    /// Leave one slot for foreground work. Never queue a speculative
+    /// constructor ahead of a pending navigation or its rollback.
+    fn try_spare() -> Option<Self> {
+        if !ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let mut free = Self::pool().0.try_lock().ok()?;
+        if *free < 2 {
+            return None;
+        }
+        *free -= 1;
+        Some(Self)
+    }
 }
 
 impl Drop for IsolateCreateSlot {
@@ -416,8 +430,19 @@ pub struct WaitingJsRuntime {
 impl WaitingJsRuntime {
     /// Restore on the eventual owner's thread and Tokio runtime.
     pub fn prepare() -> Self {
+        Self::prepare_with_slot(None)
+    }
+
+    /// Skip speculative work when restoration capacity is scarce.
+    /// An empty result leaves the ordinary on-demand startup path available.
+    pub fn try_prepare() -> Option<Self> {
+        let slot = IsolateCreateSlot::try_spare()?;
+        Some(Self::prepare_with_slot(Some(slot)))
+    }
+
+    fn prepare_with_slot(slot: Option<IsolateCreateSlot>) -> Self {
         let binding = crate::module_loader::FirstDocument::default();
-        let runtime = ObscuraJsRuntime::construct("", None, Some(binding.clone()));
+        let runtime = ObscuraJsRuntime::construct("", None, Some(binding.clone()), slot);
         Self { runtime, binding }
     }
 
@@ -856,13 +881,14 @@ impl ObscuraJsRuntime {
     /// through `proxy_url` (#139). `None` is equivalent to `with_base_url`
     /// (direct connection).
     pub fn with_base_url_and_proxy(base_url: &str, proxy_url: Option<String>) -> Self {
-        Self::construct(base_url, proxy_url, None)
+        Self::construct(base_url, proxy_url, None, None)
     }
 
     fn construct(
         base_url: &str,
         proxy_url: Option<String>,
         first_document: Option<crate::module_loader::FirstDocument>,
+        reserved_slot: Option<IsolateCreateSlot>,
     ) -> Self {
         // A runtime is about to initialize the V8 platform; from here on a
         // set_v8_flags call must be refused rather than aborting the process.
@@ -895,7 +921,9 @@ impl ObscuraJsRuntime {
             } else {
                 None
             };
-            let _create_slot = _first_guard.is_none().then(IsolateCreateSlot::acquire);
+            let _create_slot = reserved_slot.or_else(|| {
+                _first_guard.is_none().then(IsolateCreateSlot::acquire)
+            });
 
             // ICU falls back to the host OS locale when no default is set,
             // so Intl.* formats and resolvedOptions().locale leaked the
@@ -7215,6 +7243,28 @@ mod tests {
         assert!(ISOLATE_CREATE_SLOTS.get().is_none());
         let _runtime = ObscuraJsRuntime::new();
         assert!(ISOLATE_CREATE_SLOTS.get().is_none());
+    }
+
+    #[test]
+    fn waiting_runtime_reserves_capacity_for_foreground_work() {
+        assert!(WaitingJsRuntime::try_prepare().is_none());
+        let mut active = ObscuraJsRuntime::new();
+        active.execute_script("park", "globalThis.marker = 123;").unwrap();
+        let free = || *IsolateCreateSlot::pool().0.lock().unwrap();
+        let slots = free();
+        let mut held: Vec<_> = (1..slots).map(|_| IsolateCreateSlot::acquire()).collect();
+        assert_eq!(free(), 1);
+        assert!(WaitingJsRuntime::try_prepare().is_none());
+        assert_eq!(free(), 1);
+        if slots > 1 {
+            drop(held.pop());
+            let spare = WaitingJsRuntime::try_prepare().expect("two slots free");
+            assert_eq!(free(), 2);
+            drop(spare);
+        }
+        drop(held);
+        assert_eq!(free(), slots);
+        assert_eq!(active.evaluate("marker").unwrap(), serde_json::json!(123));
     }
 
     // The bound is real: with every slot held, a constructor waits, and it

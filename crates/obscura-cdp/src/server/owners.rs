@@ -69,6 +69,7 @@ pub(super) struct Owner {
     inbox: mpsc::UnboundedReceiver<Transfer>,
     route: Route,
     started: bool,
+    early_prepare: bool,
 }
 
 impl Owner {
@@ -107,6 +108,14 @@ impl Owner {
         *self.route.lock().unwrap() = thread::current().id();
     }
 
+    fn prepare_spare(&self) -> Option<WaitingJsRuntime> {
+        if self.early_prepare {
+            WaitingJsRuntime::try_prepare()
+        } else {
+            Some(WaitingJsRuntime::prepare())
+        }
+    }
+
     async fn run(mut self, mut active: Option<Session>, shutdown: Arc<Notify>) {
         // deno_unsync expects every task spawned by a page to stay on this thread.
         assert_eq!(
@@ -138,6 +147,17 @@ impl Owner {
                 {
                     return;
                 }
+                // The incoming owner is now requesting the next document.
+                // Overlap its pre-commit work with a single pristine restore.
+                // The old document remains intact until Commit or Restore.
+                if self.early_prepare {
+                    debug_assert!(spare.is_none());
+                    spare = WaitingJsRuntime::try_prepare();
+                    tracing::debug!(
+                        prepared = spare.is_some(),
+                        "parallel runtime early preparation"
+                    );
+                }
             }
 
             match self.inbox.recv().await {
@@ -146,14 +166,18 @@ impl Owner {
                     // Commit can arrive while the other owner is still loading
                     // scripts. No retired V8 handle ever leaves this thread.
                     drop(parked.take());
-                    debug_assert!(spare.is_none());
-                    spare = Some(WaitingJsRuntime::prepare());
+                    if spare.is_none() {
+                        spare = self.prepare_spare();
+                    }
                 }
                 Some(Transfer::Restore {
                     session: packet,
                     stopped,
                 }) => {
                     self.activate();
+                    // A failed navigation leaves the other owner responsible
+                    // for the next standby. Discard this unbound speculation.
+                    drop(spare.take());
                     active = Some(packet.map(|seed| {
                         let mut page =
                             Page::restore_parked(seed, parked.take().expect("one parked document"));
@@ -166,7 +190,10 @@ impl Owner {
                 }
                 Some(Transfer::Navigate(packet, command)) => {
                     self.activate();
-                    debug_assert!(parked.is_none() && spare.is_some());
+                    // At capacity, Page::init_js constructs on demand after
+                    // receiving the response, without delaying the request.
+                    let standby = spare.is_some();
+                    debug_assert!(parked.is_none() && (standby || self.early_prepare));
                     let mut session =
                         packet.map(|seed| Page::from_navigation_seed(seed, spare.take()));
                     let stopped = super::process_navigation(
@@ -196,9 +223,9 @@ impl Owner {
                         {
                             return;
                         }
-                        spare = Some(WaitingJsRuntime::prepare());
+                        spare = self.prepare_spare();
                     } else {
-                        tracing::debug!("parallel runtime accepted navigation");
+                        tracing::debug!(standby = standby, "parallel runtime accepted navigation");
                         active = Some(session);
                     }
                 }
@@ -222,6 +249,16 @@ impl Drop for PeerGuard {
 }
 
 pub(super) async fn run_pair(session: Session, shutdown: Arc<Notify>, route: Route) {
+    let early = std::env::var("OBSCURA_EARLY_PREPARE").as_deref() == Ok("1");
+    run_pair_with_policy(session, shutdown, route, early).await;
+}
+
+async fn run_pair_with_policy(
+    session: Session,
+    shutdown: Arc<Notify>,
+    route: Route,
+    early_prepare: bool,
+) {
     let (to_peer, peer_inbox) = mpsc::unbounded_channel();
     let (to_main, main_inbox) = mpsc::unbounded_channel();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -230,6 +267,7 @@ pub(super) async fn run_pair(session: Session, shutdown: Arc<Notify>, route: Rou
         inbox: peer_inbox,
         route: route.clone(),
         started: true,
+        early_prepare,
     };
     let peer_shutdown = shutdown.clone();
     let (ready, started) = tokio::sync::oneshot::channel::<()>();
@@ -277,6 +315,7 @@ pub(super) async fn run_pair(session: Session, shutdown: Arc<Notify>, route: Rou
         inbox: main_inbox,
         route,
         started: false,
+        early_prepare,
     };
     tokio::select! {
         _ = shutdown.notified() => {}
@@ -293,6 +332,15 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn parallel_owner_handoff_restores_failed_request_and_keeps_session() {
+        check_handoff(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn parallel_owner_early_prepare_preserves_rollback_and_session() {
+        check_handoff(true).await;
+    }
+
+    async fn check_handoff(early_prepare: bool) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let http = tokio::spawn(async move {
@@ -328,7 +376,9 @@ mod tests {
             session.ctx.attach_session("driver".into(), target);
             let initial = thread::current().id();
             let route = Arc::new(Mutex::new(initial));
-            let task = tokio::task::spawn_local(run_pair(session, Arc::new(Notify::new()), route.clone()));
+            let task = tokio::task::spawn_local(run_pair_with_policy(
+                session, Arc::new(Notify::new()), route.clone(), early_prepare,
+            ));
             tx.send(ServerMessage::NewConnection { reply_tx: reply_tx.clone() }).unwrap();
             replies.recv().await.unwrap();
             let send = |id, method: &str, params: Value| {

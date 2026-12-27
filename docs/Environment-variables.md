@@ -42,6 +42,12 @@ A connection holds its slot until it closes. The first eligible HTTP or HTTPS `P
 
 The optimization targets repeated navigation of one tab. Multiple targets, intercepted requests, active screencasts, outstanding page requests, documents that have used IndexedDB and pending protocol evaluations use the ordinary path. Busy servers may see higher memory use and lower throughput from extra concurrent initialization. Measure with your expected number of clients.
 
+### `OBSCURA_EARLY_PREPARE`
+
+Set to `1` alongside `OBSCURA_PARALLEL_RUNTIME` to start building the spare while the next request is in flight. Off by default. Speculation skips a busy startup pool and leaves at least one slot for foreground work. With one startup slot, preparation falls back to on-demand construction.
+
+The previous document remains available for rollback. This mode can temporarily hold three runtimes per paired connection, and cancellation can wait for an in-progress restore to finish.
+
 ### `OBSCURA_NAV_TIMEOUT_MS`
 
 Hard ceiling on a single navigation. Default 30000 (30 seconds). Applies to `Page.navigate` and the CLI `fetch` command.
