@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <a href="assets/benchmark.svg"><img src="assets/benchmark.svg" width="100%" alt="Time to crawl 997 pages. Obscura 4.67 s, Blood Browser 5.94 s, Lightpanda 7.40 s, Chrome 35.70 s." /></a>
+  <a href="assets/benchmark.svg"><img src="assets/benchmark.svg" width="76.92%" alt="Time to crawl 997 pages. Obscura 4.67 s, Blood Browser 5.94 s, Lightpanda 7.40 s, Chrome 35.70 s." /></a>
 </p>
 
 ---
