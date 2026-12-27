@@ -611,7 +611,7 @@ Optional flags (both transports):
 | `browser_click` | Click by current snapshot reference or CSS selector |
 | `browser_fill` | Set an input value by reference or selector (triggers `input` + `change`) |
 | `browser_type` | Append text to an input |
-| `browser_press_key` | Dispatch a keyboard event (`key`, optional `selector`) |
+| `browser_press_key` | Dispatch a keyboard event (`key`, optional `selector`); fills in Chromium's `code`, `keyCode` and `which` |
 | `browser_select_option` | Select an `<option>` by value or text |
 | `browser_evaluate` | Evaluate a JavaScript expression and return the result |
 | `browser_wait_for` | Wait for a CSS selector to appear (`selector`, optional `timeout` in seconds) |

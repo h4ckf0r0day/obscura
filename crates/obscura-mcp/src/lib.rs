@@ -1210,16 +1210,27 @@ async fn tool_press_key(args: &Value, state: &mut BrowserState) -> Result<String
         None => "document".to_string(),
     };
 
+    // Fill in code/keyCode/which (#2089): with only the `key` set, handlers
+    // that test e.code, e.keyCode or e.which never matched, and preventDefault()
+    // did nothing because the event was not cancelable. Values mirror what the
+    // CDP Input.dispatchKeyEvent path forwards from real clients
+    // (obscura-cdp/src/domains/input.rs); keydown is cancelable, keyup is not,
+    // as in Chromium.
+    let (code, virtual_key) = keyboard_event_fields(key);
+    let key_json = serde_json::to_string(key).unwrap();
+    let code_json = serde_json::to_string(&code).unwrap();
     let js = format!(
         r#"(function(){{
             var t = {target};
             if (!t) return "error:element not found";
-            t.dispatchEvent(new KeyboardEvent("keydown", {{key:{key},bubbles:true}}));
-            t.dispatchEvent(new KeyboardEvent("keyup", {{key:{key},bubbles:true}}));
+            t.dispatchEvent(new KeyboardEvent("keydown", {{key:{key_json},code:{code_json},keyCode:{virtual_key},which:{virtual_key},bubbles:true,cancelable:true}}));
+            t.dispatchEvent(new KeyboardEvent("keyup", {{key:{key_json},code:{code_json},keyCode:{virtual_key},which:{virtual_key},bubbles:true,cancelable:false}}));
             return "ok";
         }})()"#,
         target = target,
-        key = serde_json::to_string(key).unwrap()
+        key_json = key_json,
+        code_json = code_json,
+        virtual_key = virtual_key,
     );
 
     let result = evaluate_tool_script(state.page_mut(), &js)?;
@@ -1228,6 +1239,57 @@ async fn tool_press_key(args: &Value, state: &mut BrowserState) -> Result<String
     }
     state.settle_synthetic_navigation().await?;
     Ok(format!("Pressed key '{key}'"))
+}
+
+/// `code` and `keyCode`/`which` for a key name, matching Chromium's defaults
+/// for the keys agents press (named keys, single ASCII letters/digits,
+/// F1-F12). Unknown values report ("", 0) and stay matchable on ``e.key``.
+fn keyboard_event_fields(key: &str) -> (String, u32) {
+    let (code, virtual_key): (&str, u32) = match key {
+        "Enter" => ("Enter", 13),
+        "Tab" => ("Tab", 9),
+        "Escape" | "Esc" => ("Escape", 27),
+        "Backspace" => ("Backspace", 8),
+        "Delete" | "Del" => ("Delete", 46),
+        " " | "Spacebar" | "Space" => ("Space", 32),
+        "ArrowLeft" | "Left" => ("ArrowLeft", 37),
+        "ArrowUp" | "Up" => ("ArrowUp", 38),
+        "ArrowRight" | "Right" => ("ArrowRight", 39),
+        "ArrowDown" | "Down" => ("ArrowDown", 40),
+        "Home" => ("Home", 36),
+        "End" => ("End", 35),
+        "PageUp" => ("PageUp", 33),
+        "PageDown" => ("PageDown", 34),
+        "F1" => ("F1", 112),
+        "F2" => ("F2", 113),
+        "F3" => ("F3", 114),
+        "F4" => ("F4", 115),
+        "F5" => ("F5", 116),
+        "F6" => ("F6", 117),
+        "F7" => ("F7", 118),
+        "F8" => ("F8", 119),
+        "F9" => ("F9", 120),
+        "F10" => ("F10", 121),
+        "F11" => ("F11", 122),
+        "F12" => ("F12", 123),
+        "Shift" => ("ShiftLeft", 16),
+        "Control" => ("ControlLeft", 17),
+        "Alt" => ("AltLeft", 18),
+        "Meta" => ("MetaLeft", 91),
+        _ => {
+            let mut chars = key.chars();
+            if let (Some(c), None) = (chars.next(), chars.next()) {
+                if c.is_ascii_alphabetic() {
+                    return (format!("Key{}", c.to_ascii_uppercase()), c.to_ascii_uppercase() as u32);
+                }
+                if c.is_ascii_digit() {
+                    return (format!("Digit{c}"), c as u32);
+                }
+            }
+            ("", 0)
+        }
+    };
+    (code.to_string(), virtual_key)
 }
 
 fn tool_select_option(args: &Value, state: &mut BrowserState) -> Result<String, String> {
@@ -2716,6 +2778,24 @@ mod tests {
         for (tool, result) in results {
             assert_eq!(result["isError"], json!(true), "throwing action must not report success: {tool}: {result}");
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn press_key_sends_chromium_legacy_event_fields() {
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate("data:text/html,<input id=q>").await.unwrap();
+        assert_eq!(state.page_mut().evaluate(r#"(function(){
+            globalThis.seen = [];
+            document.addEventListener("keydown", e => globalThis.seen.push({phase: "keydown", key: e.key, code: e.code, keyCode: e.keyCode, which: e.which, cancelable: e.cancelable}));
+            document.addEventListener("keyup", e => globalThis.seen.push({phase: "keyup", key: e.key, code: e.code, keyCode: e.keyCode, which: e.which, cancelable: e.cancelable}));
+            return true;
+        })()"#), json!(true));
+        tool_press_key(&json!({"selector": "#q", "key": "Enter"}), &mut state).await.unwrap();
+        tool_press_key(&json!({"selector": "#q", "key": "a"}), &mut state).await.unwrap();
+        assert_eq!(state.page_mut().evaluate(r#"(function(){
+            var e = globalThis.seen;
+            return JSON.stringify([e.length, e[0].key, e[0].code, e[0].keyCode, e[0].which, e[0].cancelable, e[1].cancelable, e[2].code, e[2].keyCode, e[2].cancelable]);
+        })()"#), json!(r#"[4,"Enter","Enter",13,13,true,false,"KeyA",65,true]"#));
     }
 
     #[tokio::test(flavor = "current_thread")]
