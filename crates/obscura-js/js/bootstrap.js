@@ -8155,13 +8155,16 @@ class HTMLImageElement extends Element {
     if (this._imageQueued || (this._imageComplete && !reportCachedCompletion)) return;
     this._imageQueued = true;
     const request = this._imageRequest;
-    setTimeout(() => {
+    // Start selection on a subsequent browser task. A page may replace
+    // setTimeout, and image loading has no minimum timer delay. The task
+    // queue checks the document generation before entering the callback.
+    _browserPostedTaskEnqueue(() => {
       if (request === this._imageRequest && (!this._imageComplete || reportCachedCompletion)) {
         this._runImageRequest(request);
       } else if (request === this._imageRequest) {
         this._imageQueued = false;
       }
-    }, 1);
+    }, 2); // user-visible task
   }
 
   _runImageRequest(request) {
@@ -22736,6 +22739,8 @@ if (typeof globalThis.__obscura_snapshot_compile === 'function') {
   const compile = globalThis.__obscura_snapshot_compile;
   delete globalThis.__obscura_snapshot_compile;
   compile([
+    _browserPostedTaskEnqueue, _browserPostedTaskScheduleWake,
+    _browserPostedTaskRunOne, _browserPostedTaskGeneration,
     _fpRand, _browserPostedTaskDiscardQueue, _eventTargetDispatch, _domEventDispatch,
     _runPostConnectionSteps, __prepareInsertedSubtree, _relevantNodeList,
     _ensureInsertionValidity, _preInsertConverted, _attributeOldValuesWanted,
@@ -22768,6 +22773,8 @@ if (typeof globalThis.__obscura_snapshot_compile === 'function') {
     // page work. Compile their bodies without executing a request or timer.
     _replaceNodeText, _treeParentOf, _nodeDocumentOf, _documentBase, _urlParseOp,
     _filterRequestHeaders, _decodeBodyWithCharset, Response.prototype._consumeBody,
+    _createTextNodeId, _stampNodeDocument, CharacterData, HTMLLIElement,
+    _createInternalResponse, globalThis.fetch, TextEncoder,
     globalThis.setTimeout, _runTimerTask, Text,
     // Keep the first timer and event-loop turn off the lazy compiler path.
     // Passing function references schedules no tasks in the snapshot.

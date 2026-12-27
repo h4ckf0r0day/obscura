@@ -21637,6 +21637,28 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
+    async fn image_tasks_ignore_page_timers_and_coalesce_source_changes() {
+        let png = two_by_three_png();
+        let mut rt = parser_image_runtime("<body></body>", move |url: &str| {
+            url.ends_with("/current.png").then(|| png.clone())
+        });
+        rt.execute_script("image-tasks", r#"
+            globalThis.seen = [];
+            const image = document.createElement("img");
+            document.body.appendChild(image);
+            image.onload = () => seen.push(image.naturalWidth);
+            image.onerror = () => seen.push("error");
+            globalThis.setTimeout = () => { throw Error("page timer used"); };
+            image.src = "previous.png";
+            Promise.resolve().then(() => { image.src = "current.png"; seen.push("microtask"); });
+            seen.push("sync");
+        "#).unwrap();
+        rt.run_event_loop_bounded(200).await.unwrap();
+        assert_eq!(rt.evaluate("seen").unwrap(), serde_json::json!(["sync", "microtask", 2]));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
     async fn parser_images_load_concurrently_without_blocking_the_event_loop() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
