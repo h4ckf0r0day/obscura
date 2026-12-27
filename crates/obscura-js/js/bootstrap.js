@@ -1857,7 +1857,8 @@ const _cssKebabToCamel = (s) => s.replace(/-([a-z])/g, (_, c) => c.toUpperCase()
 // property as an enumerable accessor, so feature-detection code (`'gap' in
 // el.style`) and enumeration (`Object.keys(el.style)`) see the whole set, not
 // just the ones that happen to be assigned (issue #356).
-const _CSS_PROPERTY_NAMES = [
+function _cssPropertyNames() {
+  return [
   "accentColor","alignContent","alignItems","alignSelf","all","animation","animationDelay",
   "animationDirection","animationDuration","animationFillMode","animationIterationCount",
   "animationName","animationPlayState","animationTimingFunction","appearance","aspectRatio",
@@ -1910,7 +1911,22 @@ const _CSS_PROPERTY_NAMES = [
   "transitionTimingFunction","translate","unicodeBidi","userSelect","verticalAlign","visibility",
   "whiteSpace","width","willChange","wordBreak","wordSpacing","wordWrap","writingMode","zIndex","zoom",
 ];
-const _CSS_PROP_SET = new Set(_CSS_PROPERTY_NAMES);
+}
+
+// Private string keys only. Index on first use, without calling author code
+// through Set, its add method, or an array iterator during initialization.
+function _nameIndex(names) {
+  const index = { __proto__: null };
+  for (let i = 0; i < names.length; ++i) index[names[i]] = true;
+  return index;
+}
+let _cssPropertyIndex;
+function _isCssProperty(name) {
+  const index = _cssPropertyIndex ??= _nameIndex(_cssPropertyNames());
+  if (index[name] === true) return true;
+  const camel = _cssKebabToCamel(name);
+  return typeof camel === 'string' && index[camel] === true;
+}
 
 // Parse a `style` attribute string (`"color: red; margin: 5px"`) into the given
 // dashed-key store, replacing its contents in place.
@@ -2067,7 +2083,7 @@ const _styleProxyHandler = {
     if (p in Object.getPrototypeOf(t)) return true;
     t._pull();
     if (_cssCamelToKebab(p) in t._props) return true;
-    if (_CSS_PROP_SET.has(p) || _CSS_PROP_SET.has(_cssKebabToCamel(p))) return true;
+    if (_isCssProperty(p)) return true;
     return /^\d+$/.test(p) && +p < t.length;
   },
   ownKeys(t) {
@@ -2075,7 +2091,7 @@ const _styleProxyHandler = {
     const keys = [];
     const n = t.length;
     for (let i = 0; i < n; i++) keys.push(String(i));
-    const names = new Set(_CSS_PROPERTY_NAMES);
+    const names = new Set(_cssPropertyNames());
     for (const k of Object.keys(t._props)) names.add(_cssKebabToCamel(k));
     for (const name of names) keys.push(name);
     return keys;
@@ -2084,7 +2100,7 @@ const _styleProxyHandler = {
     if (typeof p !== "string") return Reflect.getOwnPropertyDescriptor(t, p);
     t._pull();
     if (/^\d+$/.test(p) && +p < t.length) return { value: t.item(+p), writable: false, enumerable: true, configurable: true };
-    if (_cssCamelToKebab(p) in t._props || _CSS_PROP_SET.has(p) || _CSS_PROP_SET.has(_cssKebabToCamel(p))) {
+    if (_cssCamelToKebab(p) in t._props || _isCssProperty(p)) {
       return { value: t.getPropertyValue(p), writable: true, enumerable: true, configurable: true };
     }
     return undefined;
@@ -5819,12 +5835,12 @@ class Element extends Node {
         el._frameId = __obscuraCore.ops.op_frame_document_ready(
           loadedUrl, html, Math.round(box.width) || 300, Math.round(box.height) || 150, el._nid);
         if (el._frameId) globalThis.__obscura_frameElements[el._frameId] = el;
-        el._iframeDoc = el._iframeOpaque ? null : new _IframeDocument(html, loadedUrl, el);
+        el._iframeDoc = el._iframeOpaque ? null : _newIframeDocument(html, loadedUrl, el);
         if (el._iframeOpaque) {
           const contextId = _connectFrameContext(el);
           el._iframeWin = contextId < 0 ? null : _remoteContextWindow(contextId);
         } else {
-          el._iframeWin = new _IframeWindow(el._iframeDoc, loadedUrl);
+          el._iframeWin = _newIframeWindow(el._iframeDoc, loadedUrl);
         }
         // Bind the window to the realm the host just queued. This is what makes
         // posting into the frame reach the frame's own listeners, and makes a
@@ -5837,8 +5853,8 @@ class Element extends Node {
         }
       } else {
         el._iframeLoadedUrl = fullUrl;
-        el._iframeDoc = new _IframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', fullUrl, el);
-        el._iframeWin = new _IframeWindow(el._iframeDoc, fullUrl);
+        el._iframeDoc = _newIframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', fullUrl, el);
+        el._iframeWin = _newIframeWindow(el._iframeDoc, fullUrl);
       }
 
       // Dispatch through the element so the onload property/attribute and any
@@ -5848,8 +5864,8 @@ class Element extends Node {
     }).catch(() => {
       if (el._iframeRequest !== request) return;
       el._iframeLoadedUrl = fullUrl;
-      el._iframeDoc = new _IframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', fullUrl, el);
-      el._iframeWin = new _IframeWindow(el._iframeDoc, fullUrl);
+      el._iframeDoc = _newIframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', fullUrl, el);
+      el._iframeWin = _newIframeWindow(el._iframeDoc, fullUrl);
 
       el.dispatchEvent(new Event('load'));
     });
@@ -5896,8 +5912,8 @@ class Element extends Node {
       return null; // Cross-origin: blocked
     }
     if (!this._iframeDoc) {
-      this._iframeDoc = new _IframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', 'about:blank', this);
-      this._iframeWin = new _IframeWindow(this._iframeDoc, 'about:blank');
+      this._iframeDoc = _newIframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', 'about:blank', this);
+      this._iframeWin = _newIframeWindow(this._iframeDoc, 'about:blank');
     }
     return this._iframeDoc;
   }
@@ -11079,9 +11095,7 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
       // returned the empty inline declaration for e.g. computed.display and
       // prevented every computed/default fallback below from running.
       if (typeof prop === 'string'
-          && (_CSS_PROP_SET.has(prop)
-              || _CSS_PROP_SET.has(_cssKebabToCamel(prop))
-              || prop.includes('-'))) {
+          && (_isCssProperty(prop) || prop.includes('-'))) {
         return detachedLookup(prop);
       }
       if (prop in target) return target[prop];
@@ -14979,52 +14993,75 @@ globalThis.scrollX = 0; globalThis.scrollY = 0;
 // renderer actually implements. Reporting an unknown declaration as supported
 // is not harmless: Tailwind and other framework sheets use negative probes to
 // select legacy-browser fallbacks, which can replace their modern cascade.
-const _CSS_SUPPORTED_DECLARATIONS = new Set((
-  "display width height min-width min-height max-width max-height box-sizing aspect-ratio content " +
-  "margin margin-top margin-right margin-bottom margin-left margin-inline margin-inline-start " +
-  "margin-inline-end margin-block margin-block-start margin-block-end padding padding-top " +
-  "padding-right padding-bottom padding-left padding-inline padding-inline-start padding-inline-end " +
-  "padding-block padding-block-start padding-block-end border-radius border border-width " +
-  "border-top-width border-right-width border-bottom-width border-left-width border-top border-right " +
-  "border-bottom border-left background background-color background-image background-size " +
-  "background-position background-clip -webkit-background-clip mask-image -webkit-mask-image " +
-  "mask-size -webkit-mask-size mask-repeat -webkit-mask-repeat color -webkit-text-fill-color fill " +
-  "stroke stroke-width border-color font-size font font-weight font-family font-style text-align " +
-  "text-transform text-decoration text-decoration-line line-height white-space overflow-wrap word-wrap word-break text-wrap text-wrap-style align-items justify-items " +
-  "place-items align-self justify-self place-self align-content justify-content place-content " +
-  "flex-flow flex-direction flex-wrap flex-grow flex-shrink flex-basis flex order position float object-fit " +
-  "top right bottom left inset overflow overflow-x overflow-y scrollbar-gutter visibility opacity animation " +
-  "animation-name animation-fill-mode animation-iteration-count z-index clear vertical-align " +
-  "list-style list-style-type gap grid-gap row-gap grid-row-gap column-gap grid-column-gap " +
-  "border-spacing border-collapse grid-template-columns grid-template-rows grid-template-areas " +
-  "grid-template grid grid-auto-flow grid-area grid-column grid-row grid-column-start " +
-  "grid-column-end grid-row-start grid-row-end transform filter backdrop-filter " +
-  "-webkit-backdrop-filter perspective contain will-change content-visibility box-shadow " +
-  "-webkit-box-shadow"
-).split(/\s+/));
+// The condition parser and declaration fallback are cold on pages using
+// only the native two-argument path. Keep their closures out of the snapshot.
+let _cssParser;
+function _createCssParser() {
+let _cssSupportedDeclarations;
+function _isSupportedDeclaration(name) {
+  const index = _cssSupportedDeclarations ??= _nameIndex([
+    "display", "width", "height", "min-width", "min-height", "max-width", "max-height",
+    "box-sizing", "aspect-ratio", "content", "margin", "margin-top", "margin-right",
+    "margin-bottom", "margin-left", "margin-inline", "margin-inline-start", "margin-inline-end",
+    "margin-block", "margin-block-start", "margin-block-end", "padding", "padding-top",
+    "padding-right", "padding-bottom", "padding-left", "padding-inline", "padding-inline-start",
+    "padding-inline-end", "padding-block", "padding-block-start", "padding-block-end",
+    "border-radius", "border", "border-width", "border-top-width", "border-right-width",
+    "border-bottom-width", "border-left-width", "border-top", "border-right", "border-bottom",
+    "border-left", "background", "background-color", "background-image", "background-size",
+    "background-position", "background-clip", "-webkit-background-clip", "mask-image",
+    "-webkit-mask-image", "mask-size", "-webkit-mask-size", "mask-repeat", "-webkit-mask-repeat",
+    "color", "-webkit-text-fill-color", "fill", "stroke", "stroke-width", "border-color",
+    "font-size", "font", "font-weight", "font-family", "font-style", "text-align",
+    "text-transform", "text-decoration", "text-decoration-line", "line-height", "white-space",
+    "overflow-wrap", "word-wrap", "word-break", "text-wrap", "text-wrap-style", "align-items",
+    "justify-items", "place-items", "align-self", "justify-self", "place-self", "align-content",
+    "justify-content", "place-content", "flex-flow", "flex-direction", "flex-wrap", "flex-grow",
+    "flex-shrink", "flex-basis", "flex", "order", "position", "float", "object-fit", "top",
+    "right", "bottom", "left", "inset", "overflow", "overflow-x", "overflow-y", "scrollbar-gutter",
+    "visibility", "opacity", "animation", "animation-name", "animation-fill-mode",
+    "animation-iteration-count", "z-index", "clear", "vertical-align", "list-style",
+    "list-style-type", "gap", "grid-gap", "row-gap", "grid-row-gap", "column-gap",
+    "grid-column-gap", "border-spacing", "border-collapse", "grid-template-columns",
+    "grid-template-rows", "grid-template-areas", "grid-template", "grid", "grid-auto-flow",
+    "grid-area", "grid-column", "grid-row", "grid-column-start", "grid-column-end",
+    "grid-row-start", "grid-row-end", "transform", "filter", "backdrop-filter",
+    "-webkit-backdrop-filter", "perspective", "contain", "will-change", "content-visibility",
+    "box-shadow", "-webkit-box-shadow",
+  ]);
+  return typeof name === "string" && index[name] === true;
+}
 
-const _CSS_SUPPORTED_COLOR_NAMES = new Set((
-  "transparent white black gray grey silver lightgray lightgrey darkgray darkgrey whitesmoke " +
-  "gainsboro red green lime blue navy yellow orange purple maroon teal aqua cyan fuchsia magenta " +
-  "olive darkblue mediumblue royalblue dodgerblue cornflowerblue steelblue deepskyblue skyblue " +
-  "lightskyblue lightblue powderblue cadetblue slateblue darkslateblue midnightblue indigo " +
-  "darkgreen forestgreen seagreen mediumseagreen limegreen yellowgreen olivedrab darkolivegreen " +
-  "greenyellow lightgreen palegreen springgreen mediumaquamarine aquamarine turquoise " +
-  "mediumturquoise darkcyan crimson firebrick darkred indianred tomato orangered coral salmon " +
-  "lightsalmon darksalmon hotpink deeppink pink lightpink palevioletred mediumvioletred violet " +
-  "orchid plum mediumpurple blueviolet darkviolet darkorchid darkmagenta lavender thistle gold " +
-  "goldenrod darkgoldenrod khaki darkkhaki peachpuff moccasin papayawhip wheat tan burlywood " +
-  "sandybrown peru chocolate sienna saddlebrown brown rosybrown darkorange lightyellow " +
-  "lightgoldenrodyellow lemonchiffon beige ivory azure mintcream honeydew snow seashell linen " +
-  "oldlace floralwhite ghostwhite aliceblue lavenderblush mistyrose cornsilk antiquewhite bisque " +
-  "blanchedalmond navajowhite dimgray dimgrey slategray slategrey lightslategray lightslategrey " +
-  "darkslategray darkslategrey"
-).split(/\s+/));
+let _cssSupportedColorNames;
+function _isSupportedColorName(name) {
+  const index = _cssSupportedColorNames ??= _nameIndex([
+    "transparent", "white", "black", "gray", "grey", "silver", "lightgray", "lightgrey",
+    "darkgray", "darkgrey", "whitesmoke", "gainsboro", "red", "green", "lime", "blue", "navy",
+    "yellow", "orange", "purple", "maroon", "teal", "aqua", "cyan", "fuchsia", "magenta", "olive",
+    "darkblue", "mediumblue", "royalblue", "dodgerblue", "cornflowerblue", "steelblue",
+    "deepskyblue", "skyblue", "lightskyblue", "lightblue", "powderblue", "cadetblue", "slateblue",
+    "darkslateblue", "midnightblue", "indigo", "darkgreen", "forestgreen", "seagreen",
+    "mediumseagreen", "limegreen", "yellowgreen", "olivedrab", "darkolivegreen", "greenyellow",
+    "lightgreen", "palegreen", "springgreen", "mediumaquamarine", "aquamarine", "turquoise",
+    "mediumturquoise", "darkcyan", "crimson", "firebrick", "darkred", "indianred", "tomato",
+    "orangered", "coral", "salmon", "lightsalmon", "darksalmon", "hotpink", "deeppink", "pink",
+    "lightpink", "palevioletred", "mediumvioletred", "violet", "orchid", "plum", "mediumpurple",
+    "blueviolet", "darkviolet", "darkorchid", "darkmagenta", "lavender", "thistle", "gold",
+    "goldenrod", "darkgoldenrod", "khaki", "darkkhaki", "peachpuff", "moccasin", "papayawhip",
+    "wheat", "tan", "burlywood", "sandybrown", "peru", "chocolate", "sienna", "saddlebrown",
+    "brown", "rosybrown", "darkorange", "lightyellow", "lightgoldenrodyellow", "lemonchiffon",
+    "beige", "ivory", "azure", "mintcream", "honeydew", "snow", "seashell", "linen", "oldlace",
+    "floralwhite", "ghostwhite", "aliceblue", "lavenderblush", "mistyrose", "cornsilk",
+    "antiquewhite", "bisque", "blanchedalmond", "navajowhite", "dimgray", "dimgrey", "slategray",
+    "slategrey", "lightslategray", "lightslategrey", "darkslategray", "darkslategrey",
+  ]);
+  return typeof name === "string" && index[name] === true;
+}
 
 function _cssSupportsColor(value) {
   const raw = value.trim();
   const lower = raw.toLowerCase();
-  if (_CSS_SUPPORTED_COLOR_NAMES.has(lower)) return true;
+  if (_isSupportedColorName(lower)) return true;
   if (/^#[0-9a-f]{3,4}(?:[0-9a-f]{2}){0,2}$/i.test(lower)) {
     return [4, 5, 7, 9].includes(lower.length);
   }
@@ -15091,16 +15128,10 @@ function _cssTopLevelComma(text) {
   return -1;
 }
 
-function _cssSupportsDeclaration(name, value) {
-  name = name.trim().toLowerCase();
-  value = value.trim();
-  if (typeof __obscuraCore.ops.op_css_supports === "function") {
-    try { return !!__obscuraCore.ops.op_css_supports(name, value); }
-    catch (_) { return false; }
-  }
+function _cssFallbackDeclaration(name, value) {
   if (!value || _cssHasInvalidSupportsValueSyntax(value)) return false;
   if (name.startsWith("--")) return name.length > 2;
-  if (!_CSS_SUPPORTED_DECLARATIONS.has(name)) return false;
+  if (!_isSupportedDeclaration(name)) return false;
   const lower = value.toLowerCase();
   if (["initial", "inherit", "unset", "revert", "revert-layer"].includes(lower)) return true;
   if (name === "display") {
@@ -15417,14 +15448,23 @@ function _cssHasTopLevelComma(text) {
   return false;
 }
 
-const _CSS_SUPPORTED_SIMPLE_PSEUDOS = new Set((
-  "hover active focus focus-visible focus-within enabled disabled checked link any-link visited " +
-  "first-child last-child only-child root empty scope first-of-type last-of-type only-of-type " +
-  "before after"
-).split(/\s+/));
-const _CSS_SUPPORTED_FUNCTIONAL_PSEUDOS = new Set((
-  "nth-child nth-of-type nth-last-child nth-last-of-type is where has host not"
-).split(/\s+/));
+let _cssSupportedSimplePseudos;
+function _isSupportedSimplePseudo(name) {
+  const index = _cssSupportedSimplePseudos ??= _nameIndex([
+    "hover", "active", "focus", "focus-visible", "focus-within", "enabled", "disabled", "checked",
+    "link", "any-link", "visited", "first-child", "last-child", "only-child", "root", "empty",
+    "scope", "first-of-type", "last-of-type", "only-of-type", "before", "after",
+  ]);
+  return typeof name === "string" && index[name] === true;
+}
+let _cssSupportedFunctionalPseudos;
+function _isSupportedFunctionalPseudo(name) {
+  const index = _cssSupportedFunctionalPseudos ??= _nameIndex([
+    "nth-child", "nth-of-type", "nth-last-child", "nth-last-of-type", "is", "where", "has", "host",
+    "not",
+  ]);
+  return typeof name === "string" && index[name] === true;
+}
 
 function _cssSupportsSelector(selector) {
   selector = selector.trim();
@@ -15460,8 +15500,8 @@ function _cssSupportsSelector(selector) {
         if (doubleColon) {
           if (functional || !["before", "after"].includes(name)) return false;
         } else if (functional) {
-          if (!_CSS_SUPPORTED_FUNCTIONAL_PSEUDOS.has(name)) return false;
-        } else if (!_CSS_SUPPORTED_SIMPLE_PSEUDOS.has(name)) {
+          if (!_isSupportedFunctionalPseudo(name)) return false;
+        } else if (!_isSupportedSimplePseudo(name)) {
           return false;
         }
         i = end - 1;
@@ -15523,8 +15563,17 @@ function _cssSupportsConditionResult(condition) {
   return _cssSupportsDeclaration(condition.slice(0, colon), condition.slice(colon + 1));
 }
 
-function _cssSupportsCondition(condition) {
-  return _cssSupportsConditionResult(condition) === true;
+return { declaration: _cssFallbackDeclaration, condition: _cssSupportsConditionResult };
+}
+
+function _cssSupportsDeclaration(name, value) {
+  name = name.trim().toLowerCase();
+  value = value.trim();
+  if (typeof __obscuraCore.ops.op_css_supports === "function") {
+    try { return !!__obscuraCore.ops.op_css_supports(name, value); }
+    catch (_) { return false; }
+  }
+  return (_cssParser ??= _createCssParser()).declaration(name, value);
 }
 
 globalThis.CSS = {
@@ -15533,7 +15582,7 @@ globalThis.CSS = {
       if (arguments.length >= 2) {
         return _cssSupportsDeclaration(String(prop), String(value));
       }
-      return _cssSupportsCondition(String(prop));
+      return (_cssParser ??= _createCssParser()).condition(String(prop)) === true;
     } catch (e) { return false; }
   },
   escape(s){ return s; }
@@ -17564,7 +17613,14 @@ _markNative(globalThis.Selection);
   XMLSerializer, XMLSerializer.prototype.serializeToString,
 ].forEach(fn => { if (typeof fn === 'function') _markNative(fn); });
 
-class _IframeDocument {
+// Parent-side shims are private. Cache the class before construction so
+// even reentrant frame creation uses the same prototype in this realm.
+let _iframeDocumentClass;
+function _newIframeDocument(html, url, iframeEl) {
+  const Ctor = _iframeDocumentClass ??= _makeIframeDocumentClass();
+  return new Ctor(html, url, iframeEl);
+}
+const _makeIframeDocumentClass = () => class _IframeDocument {
   get _documentShim() { return true; }
   constructor(html, url, iframeEl) {
     this._url = url;
@@ -17680,11 +17736,14 @@ class _IframeDocument {
   writeln(html) { this.write(html + '\n'); }
   open() { if (this._body) this._body.innerHTML = ''; }
   close() {}
-}
+};
 
 const _iframeRealmGlobalCache = new WeakMap();
 let _iframeRealmGlobalNames = [];
-let _iframeRealmGlobalNameSet = new Set();
+let _iframeRealmGlobalIndex;
+function _isIframeRealmGlobal(key) {
+  return (_iframeRealmGlobalIndex ??= _nameIndex(_iframeRealmGlobalNames))[key] === true;
+}
 
 function _iframeSourceIsConstructor(value) {
   try {
@@ -17748,7 +17807,7 @@ const _iframeWindowProxyHandler = {
   get(target, key, receiver) {
     if (key === 'globalThis') return receiver;
     if (Reflect.has(target, key)) return Reflect.get(target, key, receiver);
-    if (typeof key === 'string' && _iframeRealmGlobalNameSet.has(key)) {
+    if (typeof key === 'string' && _isIframeRealmGlobal(key)) {
       return _iframeRealmGlobal(target, key);
     }
     return undefined;
@@ -17756,7 +17815,7 @@ const _iframeWindowProxyHandler = {
   has(target, key) {
     return key === 'globalThis'
       || Reflect.has(target, key)
-      || (typeof key === 'string' && _iframeRealmGlobalNameSet.has(key));
+      || (typeof key === 'string' && _isIframeRealmGlobal(key));
   },
   ownKeys(target) {
     const keys = Reflect.ownKeys(target);
@@ -17773,7 +17832,7 @@ const _iframeWindowProxyHandler = {
     if (key === 'globalThis') {
       return { value: target.self, writable: true, enumerable: false, configurable: true };
     }
-    if (typeof key === 'string' && _iframeRealmGlobalNameSet.has(key)) {
+    if (typeof key === 'string' && _isIframeRealmGlobal(key)) {
       return {
         value: _iframeRealmGlobal(target, key),
         writable: true,
@@ -18096,9 +18155,9 @@ function _resetIframeElement(element) {
   element._iframeLoadingUrl = null;
   element._iframeRequest = null;
   element._iframeLoadedUrl = 'about:blank';
-  element._iframeDoc = new _IframeDocument(
+  element._iframeDoc = _newIframeDocument(
     '<!DOCTYPE html><html><head></head><body></body></html>', 'about:blank', element);
-  element._iframeWin = new _IframeWindow(element._iframeDoc, 'about:blank');
+  element._iframeWin = _newIframeWindow(element._iframeDoc, 'about:blank');
 }
 
 // The window object this realm uses to stand for frame `frameId`, built once
@@ -18333,7 +18392,12 @@ function _installFramingRelationships() {
   }
 }
 
-class _IframeWindow {
+let _iframeWindowClass;
+function _newIframeWindow(doc, url) {
+  const Ctor = _iframeWindowClass ??= _makeIframeWindowClass();
+  return new Ctor(doc, url);
+}
+const _makeIframeWindowClass = () => class _IframeWindow {
   constructor(doc, url) {
     this.document = doc;
     this._url = url;
@@ -18421,7 +18485,7 @@ class _IframeWindow {
   close() { this.closed = true; }
   focus() {}
   blur() {}
-}
+};
 
 // Encode an RGBA pixel buffer into a valid PNG data URL.
 // Uses stored-block DEFLATE (no compression) wrapped in zlib.
@@ -18498,6 +18562,38 @@ globalThis.__ariaQuerySelector = function(root, selector) { return null; };
 globalThis.__ariaQuerySelectorAll = async function*(root, selector) { /* yields nothing */ };
 const _MAX_CANVAS_DIMENSION = 32767;
 const _MAX_CANVAS_PIXELS = 67108864;
+// Postmultiply in canvas order. Replace the tuple on each change so saved
+// drawing states can share it. Paths store coordinates in bitmap space.
+const _canvasIdentity = Object.freeze([1, 0, 0, 1, 0, 0]);
+function _canvasMultiply([a,b,c,d,e,f], [x,y,u,v,s,t]) {
+  return [a*x+c*y, b*x+d*y, a*u+c*v, b*u+d*v, a*s+c*t+e, b*s+d*t+f];
+}
+function _canvasInverse([a,b,c,d,e,f]) {
+  const det = a*d - b*c;
+  if (!det || !Number.isFinite(det)) return null;
+  return [d/det, -b/det, -c/det, a/det, (c*f-d*e)/det, (b*e-a*f)/det];
+}
+function _canvasMatrixInit(value) {
+  if (value == null) return _canvasIdentity;
+  if (typeof value !== 'object' && typeof value !== 'function') throw new TypeError('Expected a matrix');
+  const component = (key, alias, fallback) => {
+    const x = value[key], y = value[alias];
+    if (x === undefined) return y === undefined ? fallback : +y;
+    const n = +x;
+    const other = y === undefined ? n : +y;
+    if (n !== other && !(Number.isNaN(n) && Number.isNaN(other))) {
+      throw new TypeError('Conflicting matrix components');
+    }
+    return n;
+  };
+  return [component('a','m11',1), component('b','m12',0), component('c','m21',0),
+          component('d','m22',1), component('e','m41',0), component('f','m42',0)];
+}
+
+// Only getContext needs the private drawing implementation. Keep the
+// public HTMLCanvasElement and its operations eagerly installed as before.
+let _canvas2DClass;
+function _createCanvas2DClass() {
 const _canvasBlendPixel = (buf, idx, r, g, b, alpha, multiply) => {
   if (alpha === 0) return;
   if (alpha === 1 && !multiply) {
@@ -18609,33 +18705,6 @@ function _canvasIntersectSpans(a, b) {
     else j += 2;
   }
   return result;
-}
-// Postmultiply in canvas order. Replace the tuple on each change so saved
-// drawing states can share it. Paths store coordinates in bitmap space.
-const _canvasIdentity = Object.freeze([1, 0, 0, 1, 0, 0]);
-function _canvasMultiply([a,b,c,d,e,f], [x,y,u,v,s,t]) {
-  return [a*x+c*y, b*x+d*y, a*u+c*v, b*u+d*v, a*s+c*t+e, b*s+d*t+f];
-}
-function _canvasInverse([a,b,c,d,e,f]) {
-  const det = a*d - b*c;
-  if (!det || !Number.isFinite(det)) return null;
-  return [d/det, -b/det, -c/det, a/det, (c*f-d*e)/det, (b*e-a*f)/det];
-}
-function _canvasMatrixInit(value) {
-  if (value == null) return _canvasIdentity;
-  if (typeof value !== 'object' && typeof value !== 'function') throw new TypeError('Expected a matrix');
-  const component = (key, alias, fallback) => {
-    const x = value[key], y = value[alias];
-    if (x === undefined) return y === undefined ? fallback : +y;
-    const n = +x;
-    const other = y === undefined ? n : +y;
-    if (n !== other && !(Number.isNaN(n) && Number.isNaN(other))) {
-      throw new TypeError('Conflicting matrix components');
-    }
-    return n;
-  };
-  return [component('a','m11',1), component('b','m12',0), component('c','m21',0),
-          component('d','m22',1), component('e','m41',0), component('f','m42',0)];
 }
 function _canvasPathPoint(path, [a,b,c,d,e,f], t, x, y) {
   const px = a*x + c*y + e, py = b*x + d*y + f;
@@ -19197,6 +19266,8 @@ class _Canvas2D {
   createConicGradient() { return { addColorStop(){} }; }
   getContextAttributes() { return { alpha: true, desynchronized: false, colorSpace: "srgb", willReadFrequently: false }; }
 }
+return _Canvas2D;
+}
 
 const _canvasInstances = new WeakSet();
 const _canvasHas = WeakSet.prototype.has.bind(_canvasInstances);
@@ -19298,15 +19369,19 @@ const _canvasOperations = {
     type = `${type}`;
     if (options === null || typeof options !== 'object' && typeof options !== 'function') options = null;
     if (type === '2d') {
-      if (this._ctx && !(this._ctx instanceof _Canvas2D)) return null;
+      const Context2D = _canvas2DClass ??= _createCanvas2DClass();
+      if (this._ctx && !(this._ctx instanceof Context2D)) return null;
       if (!this._ctx) {
-        try { this._ctx = new _Canvas2D(this); }
+        try { this._ctx = new Context2D(this); }
         catch (_error) { return null; }
       }
       return this._ctx;
     }
     if (type === 'webgl' || type === 'experimental-webgl') {
-      if (this._ctx) return this._ctx instanceof _Canvas2D ? null : this._ctx;
+      if (this._ctx) {
+        const Context2D = _canvas2DClass ??= _createCanvas2DClass();
+        return this._ctx instanceof Context2D ? null : this._ctx;
+      }
       if (typeof __obscuraCreateWebGL === 'function') {
         const context = __obscuraCreateWebGL(this, options);
         if (context) this._ctx = context;
@@ -22677,7 +22752,6 @@ if (typeof Response !== 'undefined' && Response.prototype && !Response.prototype
   });
   _iframeRealmGlobalNames = Array.from(new Set(constructors.concat(standardGlobals)))
     .filter(name => name in globalThis);
-  _iframeRealmGlobalNameSet = new Set(_iframeRealmGlobalNames);
 })();
 
 // WebIDL creates interface operations on the interface prototype object with
@@ -22800,6 +22874,11 @@ if (typeof globalThis.__obscura_snapshot_compile === 'function') {
     _replaceNodeText, _treeParentOf, _nodeDocumentOf, _documentBase, _urlParseOp,
     _filterRequestHeaders, _decodeBodyWithCharset, Response.prototype._consumeBody,
     globalThis.setTimeout, _runTimerTask, Text,
+    // Keep the first timer and event-loop turn off the lazy compiler path.
+    // Passing function references schedules no tasks in the snapshot.
+    _scheduleAfter, _coerceTimerFn, _timerDelayForNesting,
+    _isWindowReflectingBodyElement, _nodeDocumentForInsertion,
+    __obscuraCore.createTimer, __obscuraCore.__eventLoopTick, __obscuraCore.__processTimers,
     TextEncoder.prototype.encode, TextDecoder, TextDecoder.prototype.decode,
     HTMLImageElement.prototype.setAttribute, HTMLImageElement.prototype._imageSourceChanged,
     HTMLImageElement.prototype._adoptImageCandidate, HTMLImageElement.prototype._queueImageRequest,
