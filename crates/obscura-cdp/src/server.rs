@@ -2954,9 +2954,6 @@ async fn handle_connection_ws(
     // explicitly flushes each burst, including every single-frame reply.
     use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
     let mut cfg = WebSocketConfig::default();
-    // tungstenite zero-fills the unused input buffer for each read.
-    // Start small for typical CDP commands. The codec grows it as needed.
-    cfg.read_buffer_size = 4096;
     cfg.write_buffer_size = REPLY_BURST_BYTES;
     cfg.max_write_buffer_size = 64 << 20;
     let ws_stream = tokio_tungstenite::accept_async_with_config(stream, Some(cfg)).await?;
