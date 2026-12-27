@@ -1437,35 +1437,48 @@ fn tool_links(args: &Value, state: &mut BrowserState) -> Result<String, String> 
     let page = state.page_mut();
     let base_origin = url::Url::parse(&page.url_string())
         .ok()
-        .map(|u| u.origin())
-        .unwrap_or_else(|| url::Url::parse("about:blank").unwrap().origin());
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_else(|| url::Url::parse("about:blank").unwrap().origin().ascii_serialization());
 
-    let js = r#"(function(){
-        var out = [];
-        var seen = new Set();
-        var as = document.querySelectorAll('a[href]');
-        for (var i = 0; i < as.length; i++) {
-            var a = as[i];
-            var href = a.href || '';
-            if (!href || href === '#' || href.startsWith('javascript:')) continue;
-            if (seen.has(href)) continue;
-            seen.add(href);
-            var t = (a.innerText || a.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 200);
-            out.push({text: t, href: href});
-        }
-        return out;
-    })()"#;
-    let val = evaluate_tool_script(page, js)?;
+    // Stop after the accepted links (#2072): building the full list first
+    // read every <a> label even for limit 1, which on link-heavy pages costs
+    // one innerText read (layout + paint) per anchor. The origin check runs
+    // before a label is read so internal_only never inflates the count.
+    let js = format!(
+        r#"(function(){{
+            var opts = {opts};
+            var limit = opts.limit, internalOnly = opts.internalOnly, baseOrigin = opts.baseOrigin;
+            var out = [];
+            var seen = new Set();
+            var accepted = 0;
+            if (limit === 0) return out;
+            var as = document.querySelectorAll('a[href]');
+            for (var i = 0; i < as.length && accepted < limit; i++) {{
+                var a = as[i];
+                var href = a.href || '';
+                if (!href || href === '#' || href.startsWith('javascript:')) continue;
+                if (seen.has(href)) continue;
+                seen.add(href);
+                if (internalOnly) {{
+                    var origin = null;
+                    try {{ origin = new URL(href).origin; }} catch (e) {{}}
+                    if (origin !== baseOrigin) continue;
+                }}
+                var t = (a.innerText || a.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 200);
+                out.push({{text: t, href: href}});
+                accepted++;
+            }}
+            return out;
+        }})()"#,
+        opts = serde_json::json!({
+            "limit": limit,
+            "internalOnly": internal_only,
+            "baseOrigin": base_origin,
+        }).to_string(),
+    );
+    let val = evaluate_tool_script(page, &js)?;
     let arr = val.as_array().cloned().unwrap_or_default();
     let lines: Vec<String> = arr.into_iter()
-        .filter(|item| {
-            if !internal_only { return true; }
-            item.get("href").and_then(|v| v.as_str())
-                .and_then(|h| url::Url::parse(h).ok())
-                .map(|u| u.origin() == base_origin)
-                .unwrap_or(false)
-        })
-        .take(limit)
         .map(|item| item.to_string())
         .collect();
     if lines.is_empty() {
@@ -2716,6 +2729,34 @@ mod tests {
         for (tool, result) in results {
             assert_eq!(result["isError"], json!(true), "throwing action must not report success: {tool}: {result}");
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn links_limit_stops_reading_labels_and_filters_before_counting() {
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate("data:text/html,<p>links</p>").await.unwrap();
+        assert_eq!(state.page_mut().evaluate(r#"(function(){
+            globalThis.reads = 0;
+            var add = function (href) {
+                var a = document.createElement('a');
+                a.href = href;
+                a.textContent = 'link ' + href;
+                Object.defineProperty(a, 'innerText', { get: function () { globalThis.reads++; return this.textContent; } });
+                document.body.appendChild(a);
+            };
+            add('https://external.example/page');
+            for (var i = 0; i < 300; i++) add('https://page.example/p/' + i);
+            add('data:text/html,<b>internal</b>');
+            return true;
+        })()"#), json!(true));
+        assert_eq!(tool_links(&json!({"limit": 2}), &mut state).unwrap().lines().count(), 2);
+        assert_eq!(state.page_mut().evaluate("globalThis.reads").as_f64(), Some(2.0), "labels are read only for accepted links (#2072)");
+        assert_eq!(tool_links(&json!({"limit": 0}), &mut state).unwrap(), "No links found.");
+        assert_eq!(state.page_mut().evaluate("globalThis.reads").as_f64(), Some(2.0), "a zero limit reads no label");
+        state.page_mut().evaluate("globalThis.reads = 0");
+        let output = tool_links(&json!({"limit": 1, "internal_only": true}), &mut state).unwrap();
+        assert!(output.contains("data:text/html,<b>internal</b>"), "the origin check runs before counting, so the external link listed first does not win: {output}");
+        assert_eq!(state.page_mut().evaluate("globalThis.reads").as_f64(), Some(1.0));
     }
 
     #[tokio::test(flavor = "current_thread")]
