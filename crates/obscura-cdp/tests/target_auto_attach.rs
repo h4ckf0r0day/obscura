@@ -134,7 +134,7 @@ async fn set_auto_attach_on_browser_root_attaches_existing_and_future_pages() {
         .expect("Target.attachedToTarget");
     assert!(created_pos < attached_pos);
 
-    // Disabling auto-attach stops future auto-attaches while keeping existing sessions.
+    // Disabling auto-attach detaches this subscriber’s existing automatic sessions.
     ctx.pending_events.clear();
     cdp(
         &mut ctx,
@@ -144,7 +144,9 @@ async fn set_auto_attach_on_browser_root_attaches_existing_and_future_pages() {
         None,
     )
     .await;
-    assert!(ctx.sessions.contains_key(&first_session));
+    assert!(!ctx.sessions.contains_key(&first_session));
+    assert_eq!(ctx.pending_events.iter().filter(|e| e.method == "Target.detachedFromTarget").count(), 2);
+    assert!(ctx.sessions.is_empty());
 
     let third = cdp(&mut ctx, 6, "Target.createTarget", json!({"url": "about:blank"}), None).await;
     let third_id = third["targetId"].as_str().unwrap();
@@ -182,7 +184,20 @@ async fn set_auto_attach_on_browser_session_scopes_events_and_cleans_up_on_detac
     assert_eq!(attached.session_id.as_deref(), Some(browser_sid.as_str()));
     assert_eq!(attached.params["targetInfo"]["targetId"], page_id);
 
+    let child = attached.params["sessionId"].as_str().unwrap().to_owned();
+    let manual = cdp(&mut ctx, 30, "Target.attachToTarget",
+        json!({"targetId": page_id, "flatten": true}), None).await;
+    ctx.pending_events.clear();
     cdp(&mut ctx, 4, "Target.detachFromTarget", json!({"sessionId": browser_sid}), None).await;
+    assert!(!ctx.sessions.contains_key(&child));
+    assert!(ctx.sessions.contains_key(manual["sessionId"].as_str().unwrap()));
+    let events: Vec<_> = ctx.pending_events.iter()
+        .filter(|event| event.method == "Target.detachedFromTarget").collect();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].session_id.as_deref(), Some(browser_sid.as_str()));
+    assert_eq!(events[0].params["sessionId"], child);
+    assert!(events[1].session_id.is_none());
+    assert_eq!(events[1].params["sessionId"], browser_sid);
     ctx.pending_events.clear();
 
     let second = cdp(&mut ctx, 5, "Target.createTarget", json!({"url": "about:blank"}), None).await;
@@ -492,4 +507,49 @@ async fn websocket_wire_respects_set_auto_attach_and_event_ordering() {
             server.abort();
         })
         .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn auto_attach_reconfiguration_preserves_manual_and_other_parent_sessions() {
+    let mut ctx = CdpContext::new();
+    let page = cdp(&mut ctx, 1, "Target.createTarget", json!({"url":"about:blank"}), None).await;
+    let tid = page["targetId"].as_str().unwrap();
+    let manual = cdp(&mut ctx, 2, "Target.attachToTarget", json!({"targetId":tid,"flatten":true}), None).await;
+    let manual = manual["sessionId"].as_str().unwrap();
+    let parent = cdp(&mut ctx, 3, "Target.attachToBrowserTarget", json!({}), None).await;
+    let parent = parent["sessionId"].as_str().unwrap();
+    let enable = json!({"autoAttach":true,"flatten":true,"waitForDebuggerOnStart":false});
+    cdp(&mut ctx, 4, "Target.setAutoAttach", enable.clone(), None).await;
+    let root_child = ctx.sessions.iter().find(|(sid, owner)| sid.as_str()!=manual && owner.as_str()==tid)
+        .unwrap().0.clone();
+    for update in [
+        json!({"autoAttach":false,"waitForDebuggerOnStart":false}),
+        json!({"autoAttach":true,"flatten":true,"waitForDebuggerOnStart":false,"filter":[]}),
+    ] {
+        ctx.pending_events.clear();
+        cdp(&mut ctx, 5, "Target.setAutoAttach", enable.clone(), Some(parent)).await;
+        let auto = ctx.pending_events.iter().find(|e| e.method=="Target.attachedToTarget").unwrap()
+            .params["sessionId"].as_str().unwrap().to_owned();
+        assert_eq!(ctx.sessions.values().filter(|owner| owner.as_str()==tid).count(), 3);
+        ctx.pending_events.clear();
+        cdp(&mut ctx, 6, "Target.setAutoAttach", enable.clone(), Some(parent)).await;
+        assert!(ctx.pending_events.is_empty());
+        cdp(&mut ctx, 7, "Target.setAutoAttach", update.clone(), Some(parent)).await;
+        cdp(&mut ctx, 8, "Target.setAutoAttach", update, Some(parent)).await;
+        assert_eq!(ctx.pending_events.len(), 1);
+        let event = &ctx.pending_events[0];
+        assert_eq!(event.method, "Target.detachedFromTarget");
+        assert_eq!(event.session_id.as_deref(), Some(parent));
+        assert_eq!(event.params["sessionId"], auto);
+        assert!(!ctx.sessions.contains_key(&auto));
+        assert!(ctx.sessions.contains_key(manual));
+        assert!(ctx.sessions.contains_key(&root_child));
+        assert!(ctx.get_page(tid).is_some());
+    }
+    cdp(&mut ctx, 9, "Target.setAutoAttach", enable, Some(parent)).await;
+    ctx.pending_events.clear();
+    cdp(&mut ctx, 10, "Target.closeTarget", json!({"targetId":tid}), None).await;
+    assert_eq!(ctx.pending_events.iter().filter(|e| e.method=="Target.detachedFromTarget").count(), 3);
+    assert_eq!(ctx.pending_events.iter().filter(|e| e.method=="Target.detachedFromTarget" &&
+        e.session_id.as_deref()==Some(parent)).count(), 1);
 }

@@ -1584,6 +1584,11 @@ async fn drive_session(
                                 ctx, rx, intercept_rx, intercepted_paused, deferred, connection_reply_tx,
                             }, cdp_msg));
                         }
+                        if !intercepted_paused.is_empty() {
+                            for child in crate::domains::target::retiring_auto_sessions(&ctx.auto_attach, command) {
+                                release_fetch_session(&Some(child), &cdp_msg.reply_tx, &mut intercepted_paused);
+                            }
+                        }
                         let removed = match command.method.as_str() {
                             "Fetch.disable" => Some(command.session_id.clone()),
                             "Target.detachFromTarget" => command.params.get("sessionId").and_then(|id| id.as_str()).map(|id| Some(id.to_string())),
@@ -2451,6 +2456,14 @@ async fn process_navigation(
                                 if let Ok(json) = serde_json::to_string(&response) { let _ = msg.reply_tx.send(json); }
                                 continue;
                             }
+                            if deferred.len() < MAX_DEFERRED_MESSAGES {
+                                for child in crate::domains::target::retiring_auto_sessions(&ctx.auto_attach, &command) {
+                                    if let Some(page) = ctx.sessions.get(&child) { fetch_changed_pages.insert(page.clone()); }
+                                    let session = Some(child);
+                                    ctx.fetch_intercept.remove_session(&session);
+                                    release_fetch_session(&session, &msg.reply_tx, intercepted_paused);
+                                }
+                            }
                             if command.method == "Target.detachFromTarget" {
                                 if let Some(session) = command.params.get("sessionId").and_then(|id| id.as_str()) {
                                     if let Some(page) = ctx.sessions.get(session) { fetch_changed_pages.insert(page.clone()); }
@@ -2658,6 +2671,7 @@ async fn process_capture_with_interception(
         (page.id.clone(), (page.frame_id.clone(), session, observers))
     }).collect();
     let sessions = ctx.sessions.clone();
+    let auto_attach = ctx.auto_attach.clone();
     let mut subscriptions = ctx.fetch_intercept.subscription_snapshot();
     let mut disabled = HashSet::new();
     let mut changed_pages = HashSet::new();
@@ -2684,6 +2698,15 @@ async fn process_capture_with_interception(
                     if let ServerMessage::Cdp(message) = &message {
                         if handle_fetch_resolution(&message.text, &message.reply_tx, intercepted_paused) { continue; }
                         if let Ok(request) = serde_json::from_str::<CdpRequest>(&message.text) {
+                            if deferred.len() < MAX_DEFERRED_MESSAGES {
+                                for child in crate::domains::target::retiring_auto_sessions(&auto_attach, &request) {
+                                    if let Some(page) = sessions.get(&child) { changed_pages.insert(page.clone()); }
+                                    let session = Some(child);
+                                    subscriptions.remove_session(&session);
+                                    release_fetch_session(&session, &message.reply_tx, intercepted_paused);
+                                    disabled.insert(session);
+                                }
+                            }
                             let removed = match request.method.as_str() {
                                 "Fetch.disable" => Some(request.session_id.clone()),
                                 "Target.detachFromTarget" => request.params.get("sessionId").and_then(|id| id.as_str()).map(|id| Some(id.to_string())),
@@ -3318,6 +3341,15 @@ mod tests {
     }
 
     async fn assert_fetch_subscriber_removed_during_navigation(detach: bool, other_page: bool) {
+        assert_navigation_pause_cleanup(detach, other_page, false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn auto_attach_parent_detach_advances_paused_navigation_to_manual_guard() {
+        assert_navigation_pause_cleanup(true, false, true).await;
+    }
+
+    async fn assert_navigation_pause_cleanup(detach: bool, other_page: bool, auto_child: bool) {
         tokio::task::LocalSet::new().run_until(async {
             let mut ctx = crate::dispatch::CdpContext::new();
             let page = ctx.create_page();
@@ -3334,6 +3366,13 @@ mod tests {
                 Some(other)
             } else { None };
             let removed_session = if other_page { "other-guard" } else { "guard" };
+            if auto_child {
+                ctx.attach_session("parent".into(), "browser".into());
+                ctx.auto_attach.insert(Some("parent".into()), crate::dispatch::AutoAttachSubscription {
+                    filter: None,
+                    attached_pages: HashMap::from([(page.clone(), "guard".into())]),
+                });
+            }
             let (server_tx, mut server_rx) = tokio::sync::mpsc::unbounded_channel();
             let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
             let navigation_reply = reply_tx.clone();
@@ -3356,7 +3395,10 @@ mod tests {
                 if event["method"] == "Fetch.requestPaused" { break event; }
             };
             assert_eq!(first["sessionId"], "guard");
-            let removal = if detach { json!({"id": 2, "method": "Target.detachFromTarget", "params": {"sessionId": removed_session}}) }
+            let removal = if detach {
+                let detached = if auto_child { "parent" } else { removed_session };
+                json!({"id": 2, "method": "Target.detachFromTarget", "params": {"sessionId": detached}})
+            }
                 else { json!({"id": 2, "method": "Fetch.disable", "sessionId": removed_session, "params": {}}) };
             server_tx.send(super::ServerMessage::Cdp(super::CdpMessage {
                 text: removal.to_string(), reply_tx: reply_tx.clone(),
@@ -3448,8 +3490,24 @@ mod tests {
             let target = capture_test_reply(&mut reply_rx, 1).await["result"]["targetId"].as_str().unwrap().to_string();
             send(json!({"id": 2, "method": "Target.attachToTarget", "params": {"targetId": target, "flatten": true}}));
             let driver = capture_test_reply(&mut reply_rx, 2).await["result"]["sessionId"].as_str().unwrap().to_string();
-            send(json!({"id": 3, "method": "Target.attachToTarget", "params": {"targetId": target, "flatten": true}}));
-            let guard = capture_test_reply(&mut reply_rx, 3).await["result"]["sessionId"].as_str().unwrap().to_string();
+            let guard = if removal == Some("Target.setAutoAttach") {
+                send(json!({"id": 3, "method": "Target.setAutoAttach",
+                    "params": {"autoAttach": true, "flatten": true, "waitForDebuggerOnStart": false}}));
+                let guard = loop {
+                    let text = tokio::time::timeout(std::time::Duration::from_secs(5), reply_rx.recv())
+                        .await.expect("auto attachment").unwrap();
+                    let event: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    assert_ne!(event["id"], 3, "missing attachment before response");
+                    if event["method"] == "Target.attachedToTarget" && event["params"]["targetInfo"]["targetId"] == target {
+                        break event["params"]["sessionId"].as_str().unwrap().to_owned();
+                    }
+                };
+                capture_test_reply(&mut reply_rx, 3).await;
+                guard
+            } else {
+                send(json!({"id": 3, "method": "Target.attachToTarget", "params": {"targetId": target, "flatten": true}}));
+                capture_test_reply(&mut reply_rx, 3).await["result"]["sessionId"].as_str().unwrap().to_string()
+            };
             send(json!({"id": 4, "method": "Target.createTarget", "params": {"url": "about:blank"}}));
             let other = capture_test_reply(&mut reply_rx, 4).await["result"]["targetId"].as_str().unwrap().to_string();
             send(json!({"id": 5, "method": "Target.attachToTarget", "params": {"targetId": other, "flatten": true}}));
@@ -3482,7 +3540,9 @@ mod tests {
                             if let Some(removal) = removal {
                                 send(json!({"id": 400, "method": removal,
                                     "sessionId": if removal == "Fetch.disable" { Some(&guard) } else { None },
-                                    "params": {"sessionId": guard}}));
+                                    "params": if removal == "Target.setAutoAttach" {
+                                        json!({"autoAttach": false, "waitForDebuggerOnStart": false})
+                                    } else { json!({"sessionId": guard}) }}));
                                 continue;
                             }
                         }
@@ -3547,6 +3607,12 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn capture_disable_advances_to_the_remaining_guard() {
         assert_capture_services_intercepted_resources("captureScreenshot", Some("Fetch.disable")).await;
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn capture_auto_attach_disable_advances_to_the_manual_guard() {
+        assert_capture_services_intercepted_resources("captureScreenshot", Some("Target.setAutoAttach")).await;
     }
 
     #[cfg(feature = "render")]

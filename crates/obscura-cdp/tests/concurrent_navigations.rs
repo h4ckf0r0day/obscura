@@ -16,8 +16,8 @@
 //! that here would require standing up a local server with JS subresources;
 //! out of scope for this PR.
 //!
-//! Run with `cargo test -p obscura-cdp --test concurrent_navigations
-//! -- --nocapture --ignored` (the `ignored` gate keeps it out of the default
+//! Run with `cargo nextest run --release --features render -p obscura-cdp
+//! --run-ignored only concurrent_navigations::` (the `ignored` gate keeps it out of the default
 //! suite — it boots a real CDP server, which is heavier than a unit test).
 
 use std::time::Duration;
@@ -48,33 +48,31 @@ async fn one_client(port: u16, id_base: u64) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
 
-    let mut session_id: Option<String> = None;
-    let mut target_id: Option<String> = None;
-    while session_id.is_none() {
+    let sid = loop {
         let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
             .await
-            .map_err(|_| "timeout waiting for createTarget".to_string())?
+            .map_err(|_| "timeout waiting for target attachment".to_string())?
             .ok_or("ws closed")?
             .map_err(|e| e.to_string())?;
-        let text = match msg {
-            Message::Text(t) => t.to_string(),
-            _ => continue,
-        };
+        let Message::Text(text) = msg else { continue };
         let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-        if let Some(t) = v.get("result").and_then(|r| r.get("targetId")).and_then(|s| s.as_str()) {
-            target_id = Some(t.to_string());
+        if let Some(error) = v.get("error") {
+            return Err(error.to_string());
         }
-        if let Some(s) = v
-            .get("params")
-            .and_then(|p| p.get("sessionId"))
-            .and_then(|s| s.as_str())
-        {
-            session_id = Some(s.to_string());
+        if v["id"] == id_base {
+            let target = v["result"]["targetId"].as_str().ok_or("missing target ID")?;
+            let attach = json!({
+                "id": id_base + 2,
+                "method": "Target.attachToTarget",
+                "params": {"targetId": target, "flatten": true},
+            });
+            ws.send(Message::Text(attach.to_string().into()))
+                .await
+                .map_err(|e| e.to_string())?;
+        } else if v["id"] == id_base + 2 {
+            break v["result"]["sessionId"].as_str().ok_or("missing session ID")?.to_string();
         }
-    }
-
-    let sid = session_id.unwrap();
-    let _ = target_id; // kept for debugging — unused by the assertion path
+    };
 
     // Page.navigate to a data URL — exercises init_js + execute_scripts
     // without touching the network, which is what the V8 race needs.

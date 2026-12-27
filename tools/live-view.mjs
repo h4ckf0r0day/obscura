@@ -152,9 +152,7 @@ function broadcast(base64) {
   }
 }
 
-// make sure sessionId points at targetId, attaching if needed. a
-// freshly created target is auto-attached under "{targetId}-session",
-// anything else needs an explicit flatten attach.
+// Use the session returned by CDP. The caller retries if the target closes.
 async function ensureAttached(call) {
   if (sessionId && targetId) return;
   if (!targetId) {
@@ -162,15 +160,12 @@ async function ensureAttached(call) {
     if (!wanted) throw new Error("no page target yet");
     targetId = wanted.id;
   }
-  try {
-    const attached = await call("Target.attachToTarget", {
-      targetId,
-      flatten: true,
-    });
-    sessionId = attached.sessionId;
-  } catch {
-    sessionId = `${targetId}-session`;
-  }
+  const attached = await call("Target.attachToTarget", {
+    targetId,
+    flatten: true,
+  });
+  if (!attached.sessionId) throw new Error("no session ID returned for target");
+  sessionId = attached.sessionId;
   await call("Page.enable", {}, sessionId);
 }
 
