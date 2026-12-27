@@ -647,6 +647,11 @@ async fn get_frame_tree_reports_nested_child_frames() {
     let mut ctx = CdpContext::new();
     let session = &attached_session(&mut ctx).await;
 
+    let target = ctx.sessions[session.as_str()].clone();
+    let second = cdp(&mut ctx, 902, "Target.attachToTarget",
+        json!({"targetId": target, "flatten": true}), session).await;
+    assert_ne!(second["sessionId"].as_str().unwrap(), session.as_str());
+
     // Deliberately no `waitUntil`: that is what Puppeteer and Playwright send,
     // and it resolves to DomContentLoaded rather than to load. Passing
     // "load" here hid the frame build behind a readiness level no real client
@@ -684,7 +689,7 @@ async fn get_frame_tree_reports_nested_child_frames() {
     // A client builds its frame list from the events, so the tree alone is not
     // enough. They have to carry the session the client attached with, because
     // a client discards anything addressed to a session it does not hold, and
-    // Target.createTarget leaves a second session on the same page.
+    // we attached two independent sessions to the same page.
     let child_id = child["frame"]["id"].as_str().unwrap().to_string();
     let page_id = ctx.sessions.get(session.as_str()).cloned().unwrap();
     // Announcing to one arbitrary session of the page is what the ordering of a

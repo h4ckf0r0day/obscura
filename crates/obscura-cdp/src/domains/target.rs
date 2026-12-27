@@ -54,6 +54,12 @@ fn detach_one(ctx: &mut CdpContext, session: &str, parent: Option<String>) {
     let key = Some(session.to_owned());
     ctx.dom_sessions.remove(&key);
     ctx.dom_documents.remove(&key);
+    if ctx.pending_load_sessions.get(&page) == Some(&key) {
+        ctx.pending_load_sessions.remove(&page);
+    }
+    if ctx.pending_beforeunload_close.get(&page) == Some(&key) {
+        ctx.pending_beforeunload_close.remove(&page);
+    }
     ctx.runtime_enabled_sessions.remove(session);
     ctx.lifecycle_enabled_sessions.remove(session);
     ctx.refresh_runtime_event_collection(&page);
@@ -357,6 +363,9 @@ pub async fn handle(
                 .get("targetId")
                 .and_then(|v| v.as_str())
                 .ok_or("targetId required")?;
+            if ctx.get_page(target_id).is_none() {
+                return Err("Target not found".to_string());
+            }
             close_target(ctx, target_id);
             Ok(json!({ "success": true }))
         }

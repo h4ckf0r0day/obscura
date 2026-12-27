@@ -1586,7 +1586,7 @@ async fn drive_session(
                         }
                         if !intercepted_paused.is_empty() {
                             for child in crate::domains::target::retiring_auto_sessions(&ctx.auto_attach, command) {
-                                release_fetch_session(&Some(child), &cdp_msg.reply_tx, &mut intercepted_paused);
+                                release_fetch_session(true, &Some(child), &cdp_msg.reply_tx, &mut intercepted_paused);
                             }
                         }
                         let removed = match command.method.as_str() {
@@ -1594,7 +1594,7 @@ async fn drive_session(
                             "Target.detachFromTarget" => command.params.get("sessionId").and_then(|id| id.as_str()).map(|id| Some(id.to_string())),
                             _ => None,
                         };
-                        if let Some(session) = removed { release_fetch_session(&session, &cdp_msg.reply_tx, &mut intercepted_paused); }
+                        if let Some(session) = removed { release_fetch_session(command.method == "Target.detachFromTarget", &session, &cdp_msg.reply_tx, &mut intercepted_paused); }
                         (is_navigate_method(command),
                             matches!(command.method.as_str(), "Fetch.continueRequest" | "Fetch.fulfillRequest" | "Fetch.failRequest"),
                             capture_needs_interception_pump(command, &ctx).then(|| command.session_id.clone()))
@@ -1673,6 +1673,7 @@ struct FetchRoute {
     session_id: Option<String>,
     remaining: std::collections::VecDeque<Option<String>>,
     network_session: Option<String>,
+    network_recipient_retired: bool,
     observers: Vec<String>,
     url: Option<String>,
     method: Option<String>,
@@ -1705,6 +1706,7 @@ fn advance_fetch_intercept(
 }
 
 fn release_fetch_session(
+    detached: bool,
     session_id: &Option<String>,
     reply_tx: &mpsc::UnboundedSender<String>,
     intercepted_paused: &mut HashMap<String, PausedIntercept>,
@@ -1712,6 +1714,15 @@ fn release_fetch_session(
     let mut advance = Vec::new();
     for (id, paused) in intercepted_paused.iter_mut() {
         if let Some(route) = &mut paused.route {
+            // Fetch.disable keeps the Network subscription. A detached session
+            // cannot receive a later failure signalled by another responder.
+            if let (true, Some(id)) = (detached, session_id) {
+                route.observers.retain(|observer| observer != id);
+                if &route.network_session == session_id {
+                    route.network_session = route.observers.pop();
+                    route.network_recipient_retired = route.network_session.is_none();
+                }
+            }
             route.remaining.retain(|session| session != session_id);
             if &route.session_id == session_id { advance.push(id.clone()); }
         }
@@ -1816,6 +1827,7 @@ fn emit_routed_intercepted_request(
                 page_id: intercepted.page_id, network_id: intercepted.request_id,
                 frame_id: frame_id.to_string(), resource_type: intercepted.resource_type, request,
                 session_id: None, remaining: subscribers.into(), network_session: session_id,
+                network_recipient_retired: false,
                 observers: observers.to_vec(), url: None, method: None, headers: None, body: None,
             }),
         };
@@ -2119,6 +2131,7 @@ fn handle_fetch_resolution(
                     let main_document = resolver.main_document;
                     let mut network_id = request_id.to_string();
                     let mut network_session = req.session_id.clone();
+                    let mut network_recipient_retired = false;
                     let mut observers = Vec::new();
                     let mut resource_type = "Fetch".to_string();
                     let mut native_completion = request_id.starts_with("parser-");
@@ -2128,6 +2141,7 @@ fn handle_fetch_resolution(
                         // Native parser scripts record their own terminal event.
                         native_completion = route.network_id.starts_with("parser-");
                         network_session = route.network_session.clone();
+                        network_recipient_retired = route.network_recipient_retired;
                         observers = route.observers.clone();
                         if let obscura_js::ops::InterceptResolution::Continue { url, method, headers, body } = resolution {
                             if let Some(url) = url { route.request["url"] = json!(url); route.url = Some(url); }
@@ -2146,7 +2160,7 @@ fn handle_fetch_resolution(
                             return true;
                         }
                     }
-                    if resolver.resolver.send(resolution).is_ok() && method == "Fetch.failRequest" && !main_document && !native_completion {
+                    if resolver.resolver.send(resolution).is_ok() && method == "Fetch.failRequest" && !main_document && !native_completion && !network_recipient_retired {
                         let reason = req.params.get("errorReason").and_then(|v| v.as_str()).unwrap_or("Failed");
                         let mut error_text = String::from("net::ERR_");
                         for (index, ch) in reason.chars().enumerate() {
@@ -2451,7 +2465,7 @@ async fn process_navigation(
                                     fetch_changed_pages.insert(page.clone());
                                 }
                                 ctx.fetch_intercept.remove_session(&command.session_id);
-                                release_fetch_session(&command.session_id, &msg.reply_tx, intercepted_paused);
+                                release_fetch_session(false, &command.session_id, &msg.reply_tx, intercepted_paused);
                                 let response = crate::types::CdpResponse::success(command.id, json!({}), command.session_id);
                                 if let Ok(json) = serde_json::to_string(&response) { let _ = msg.reply_tx.send(json); }
                                 continue;
@@ -2461,15 +2475,15 @@ async fn process_navigation(
                                     if let Some(page) = ctx.sessions.get(&child) { fetch_changed_pages.insert(page.clone()); }
                                     let session = Some(child);
                                     ctx.fetch_intercept.remove_session(&session);
-                                    release_fetch_session(&session, &msg.reply_tx, intercepted_paused);
+                                    release_fetch_session(true, &session, &msg.reply_tx, intercepted_paused);
                                 }
                             }
-                            if command.method == "Target.detachFromTarget" {
+                            if command.method == "Target.detachFromTarget" && deferred.len() < MAX_DEFERRED_MESSAGES {
                                 if let Some(session) = command.params.get("sessionId").and_then(|id| id.as_str()) {
                                     if let Some(page) = ctx.sessions.get(session) { fetch_changed_pages.insert(page.clone()); }
                                     let session = Some(session.to_string());
                                     ctx.fetch_intercept.remove_session(&session);
-                                    release_fetch_session(&session, &msg.reply_tx, intercepted_paused);
+                                    release_fetch_session(true, &session, &msg.reply_tx, intercepted_paused);
                                 }
                             }
                             let same_page = command.session_id.as_ref()
@@ -2703,18 +2717,18 @@ async fn process_capture_with_interception(
                                     if let Some(page) = sessions.get(&child) { changed_pages.insert(page.clone()); }
                                     let session = Some(child);
                                     subscriptions.remove_session(&session);
-                                    release_fetch_session(&session, &message.reply_tx, intercepted_paused);
+                                    release_fetch_session(true, &session, &message.reply_tx, intercepted_paused);
                                     disabled.insert(session);
                                 }
                             }
                             let removed = match request.method.as_str() {
                                 "Fetch.disable" => Some(request.session_id.clone()),
-                                "Target.detachFromTarget" => request.params.get("sessionId").and_then(|id| id.as_str()).map(|id| Some(id.to_string())),
+                                "Target.detachFromTarget" if deferred.len() < MAX_DEFERRED_MESSAGES => request.params.get("sessionId").and_then(|id| id.as_str()).map(|id| Some(id.to_string())),
                                 _ => None,
                             };
                             if let Some(session) = removed {
                                 subscriptions.remove_session(&session);
-                                release_fetch_session(&session, &message.reply_tx, intercepted_paused);
+                                release_fetch_session(request.method == "Target.detachFromTarget", &session, &message.reply_tx, intercepted_paused);
                                 if let Some(page) = session.as_ref().and_then(|session| sessions.get(session)) { changed_pages.insert(page.clone()); }
                                 disabled.insert(session);
                                 if request.method == "Fetch.disable" {

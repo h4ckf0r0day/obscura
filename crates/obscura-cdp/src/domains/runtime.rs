@@ -580,12 +580,8 @@ pub async fn handle(
                 let key = format!("__obscura_binding__{}", name);
                 ctx.preload_scripts.retain(|(k, _)| k != &key);
                 ctx.preload_scripts.push((key, shim.clone()));
-                // Remember who subscribed, so the call goes back to this
-                // session rather than to whichever session of the page a
-                // HashMap happens to yield first. A client discards an event
-                // addressed to a session it does not hold, and the session
-                // Target.createTarget leaves behind is not the one a client
-                // ends up using.
+                // Multiple sessions can attach to this page. Route callbacks
+                // to the subscribers even when a different session attached first.
                 if let Some(session_id) = session_id {
                     let owners = ctx.binding_sessions.entry(name.to_string()).or_default();
                     if !owners.contains(session_id) {

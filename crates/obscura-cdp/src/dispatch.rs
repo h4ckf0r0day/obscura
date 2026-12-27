@@ -765,7 +765,11 @@ mod context_ownership_tests {
         let mut ctx = ctx.map_pages(Some).map_pages(Option::unwrap);
         assert!(network_observer_sessions(&ctx, page, &driver).is_empty());
         ctx.pending_events.clear();
+        ctx.pending_load_sessions.insert(page.into(), driver.clone());
+        ctx.pending_beforeunload_close.insert(page.into(), driver.clone());
         handle("detachFromTarget", &json!({"sessionId":driver}), &mut ctx, &None).await.unwrap();
+        assert!(!ctx.pending_load_sessions.contains_key(page));
+        assert!(!ctx.pending_beforeunload_close.contains_key(page));
         handle("closeTarget", &json!({"targetId":page}), &mut ctx, &None).await.unwrap();
         let detached: Vec<_> = ctx.pending_events.iter()
             .filter(|event| event.method == "Target.detachedFromTarget")
