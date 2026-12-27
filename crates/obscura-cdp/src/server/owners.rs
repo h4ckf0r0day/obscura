@@ -55,7 +55,7 @@ impl<P> Session<P> {
     }
 }
 pub(super) enum Transfer {
-    Prepare,
+    Prepare(Option<tokio::sync::oneshot::Sender<bool>>),
     Navigate(Box<Session<NavigationSeed>>, CdpMessage),
     Commit,
     Restore {
@@ -64,15 +64,57 @@ pub(super) enum Transfer {
     },
 }
 
+struct FirstSpare {
+    target: Option<String>,
+    ready: tokio::sync::oneshot::Receiver<bool>,
+}
+
 pub(super) struct Owner {
     peer: mpsc::UnboundedSender<Transfer>,
     inbox: mpsc::UnboundedReceiver<Transfer>,
     route: Route,
     started: bool,
     early_prepare: bool,
+    first_target: Option<FirstSpare>,
 }
 
 impl Owner {
+    // Only paired, opted-in clients may start restoring before requesting
+    // a target. The peer receives no page, context or network state here.
+    pub(super) fn prepare_connection(&mut self) {
+        if self.early_prepare && !self.started
+            && std::env::var("OBSCURA_PREPARE_ON_CONNECT").as_deref() == Ok("1")
+        {
+            self.request_first_spare();
+        }
+    }
+
+    fn request_first_spare(&mut self) {
+        if !self.early_prepare || self.started {
+            return;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.peer.send(Transfer::Prepare(Some(tx))).is_ok() {
+            self.started = true;
+            self.first_target = Some(FirstSpare { target: None, ready: rx });
+        }
+    }
+
+    pub(super) fn prepare_blank_target(&mut self, page: &Page) {
+        if !Self::is_blank_document(page) {
+            return;
+        }
+        self.request_first_spare();
+        if let Some(first) = &mut self.first_target {
+            first.target.get_or_insert_with(|| page.id.clone());
+        }
+    }
+
+    fn is_blank_document(page: &Page) -> bool {
+        page.js.is_none() && page.dom.is_some()
+            && page.url.as_ref().is_some_and(|url| url.as_str() == "about:blank")
+    }
+
     pub(super) fn should_switch(&mut self, page: &Page, request: &CdpRequest) -> bool {
         if request.method != "Page.navigate" || page.intercept_enabled {
             return false;
@@ -93,15 +135,28 @@ impl Owner {
         {
             return false;
         }
-        // The first request uses the ordinary path. Build the first spare
-        // concurrently with that request, never ahead of client demand.
+        // Without a blank target hint, start the first spare on demand.
         if !self.started {
-            self.started = self.peer.send(Transfer::Prepare).is_ok();
+            self.started = self.peer.send(Transfer::Prepare(None)).is_ok();
             return false;
         }
-        !self.peer.is_closed()
-            && page.http_client.active_requests() == 0
-            && page.js.as_ref().is_some_and(|js| js.can_park_for_navigation())
+        let initial = self.first_target.take();
+        if self.peer.is_closed() || page.http_client.active_requests() != 0 {
+            return false;
+        }
+        if let Some(mut first) = initial {
+            // Never delay the first HTTP request behind a pending restore.
+            // Setup commands may have initialized JS on the blank target.
+            // Park that realm under the same rules as a later navigation.
+            let can_park = match page.js.as_ref() {
+                Some(js) => js.can_park_for_navigation(),
+                None => page.dom.is_some(),
+            };
+            return first.target.as_ref() == Some(&page.id) && can_park
+                && page.url.as_ref().is_some_and(|url| url.as_str() == "about:blank")
+                && matches!(first.ready.try_recv(), Ok(true));
+        }
+        page.js.as_ref().is_some_and(|js| js.can_park_for_navigation())
     }
 
     fn activate(&self) {
@@ -162,7 +217,14 @@ impl Owner {
 
             match self.inbox.recv().await {
                 None => return,
-                Some(Transfer::Prepare | Transfer::Commit) => {
+                Some(Transfer::Prepare(ready)) => {
+                    debug_assert!(parked.is_none() && spare.is_none());
+                    spare = self.prepare_spare();
+                    if let Some(ready) = ready {
+                        let _ = ready.send(spare.is_some());
+                    }
+                }
+                Some(Transfer::Commit) => {
                     // Commit can arrive while the other owner is still loading
                     // scripts. No retired V8 handle ever leaves this thread.
                     drop(parked.take());
@@ -268,6 +330,7 @@ async fn run_pair_with_policy(
         route: route.clone(),
         started: true,
         early_prepare,
+        first_target: None,
     };
     let peer_shutdown = shutdown.clone();
     let (ready, started) = tokio::sync::oneshot::channel::<()>();
@@ -316,6 +379,7 @@ async fn run_pair_with_policy(
         route,
         started: false,
         early_prepare,
+        first_target: None,
     };
     tokio::select! {
         _ = shutdown.notified() => {}
@@ -329,6 +393,75 @@ mod tests {
     use serde_json::Value;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blank_target_handoff_requires_a_ready_spare_and_preserves_rollback() {
+        let context = obscura_browser::BrowserContext::with_storage_and_network(
+            "blank-test".into(), None, false, None, None, true,
+        );
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut session = new_session(rx, Arc::new(context), Default::default());
+        session.ctx.create_page();
+        let page = session.ctx.pages.pop().unwrap();
+        let request: CdpRequest = serde_json::from_value(json!({
+            "id":1, "method":"Page.navigate", "params":{"url":"https://example.org/"}
+        })).unwrap();
+        let make_owner = || {
+            let (peer, transfers) = mpsc::unbounded_channel();
+            (Owner {
+                peer, inbox: mpsc::unbounded_channel().1,
+                route: Arc::new(Mutex::new(thread::current().id())),
+                started: false, early_prepare: true, first_target: None,
+            }, transfers)
+        };
+        for (at_connect, status) in [
+            (false, None), (false, Some(false)), (false, Some(true)),
+            (true, None), (true, Some(false)), (true, Some(true)),
+        ] {
+            let (mut owner, mut transfers) = make_owner();
+            if at_connect {
+                owner.request_first_spare();
+                assert!(owner.first_target.as_ref().unwrap().target.is_none());
+            }
+            owner.prepare_blank_target(&page);
+            owner.prepare_blank_target(&page);
+            let Transfer::Prepare(Some(ready)) = transfers.try_recv().unwrap() else {
+                panic!("expected one preparation hint");
+            };
+            if let Some(ok) = status { ready.send(ok).unwrap(); }
+            assert_eq!(owner.should_switch(&page, &request), status == Some(true));
+            assert!(transfers.try_recv().is_err());
+        }
+        let (mut owner, mut transfers) = make_owner();
+        owner.prepare_blank_target(&page);
+        let Transfer::Prepare(Some(ready)) = transfers.try_recv().unwrap() else {
+            panic!("expected a preparation hint");
+        };
+        ready.send(true).unwrap();
+        session.ctx.create_page();
+        assert!(!owner.should_switch(&session.ctx.pages[0], &request));
+
+        let old_dom = page.dom.as_ref().unwrap().form_cache_generation_handle();
+        let (seed, parked) = page.park_for_navigation();
+        let provisional = Page::from_navigation_seed(seed, None);
+        let mut restored = Page::restore_parked(provisional.return_uncommitted(), parked);
+        assert!(Owner::is_blank_document(&restored));
+        assert!(Arc::ptr_eq(&old_dom, &restored.dom.as_ref().unwrap().form_cache_generation_handle()));
+
+        let (mut owner, mut transfers) = make_owner();
+        owner.prepare_blank_target(&restored);
+        let Transfer::Prepare(Some(ready)) = transfers.try_recv().unwrap() else {
+            panic!("expected a preparation hint");
+        };
+        restored.resume_js();
+        assert_eq!(restored.evaluate("return window.previous = 42;").as_f64(), Some(42.0));
+        ready.send(true).unwrap();
+        assert!(owner.should_switch(&restored, &request));
+        let (seed, parked) = restored.park_for_navigation();
+        let provisional = Page::from_navigation_seed(seed, None);
+        let mut restored = Page::restore_parked(provisional.return_uncommitted(), parked);
+        assert_eq!(restored.evaluate("return window.previous;").as_f64(), Some(42.0));
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn parallel_owner_handoff_restores_failed_request_and_keeps_session() {

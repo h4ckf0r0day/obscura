@@ -183,7 +183,7 @@ const _dom = (cmd, a1, a2) => {
     }
   }
   if (_DOM_MUTATION_COMMANDS.has(cmd)) {
-    _noteDomMutation(result === "true" && _DOM_TREE_MUTATION_COMMANDS.has(cmd));
+    _noteDomMutation((result === "true" || result === "plain") && _DOM_TREE_MUTATION_COMMANDS.has(cmd));
   }
   return result;
 };
@@ -851,8 +851,10 @@ const _domLink = (nid, link) => _isNodeIndex(nid)
   : +_dom(_LINK_COMMANDS[link], nid);
 function _elementChildFromEdge(parent, last) {
   const nid = parent._nid;
-  if (_isNodeIndex(nid) && _nodeCacheGet(nid) === parent)
-    return _wrapEl(+_dom(last ? "last_element_child" : "first_element_child", nid));
+  if (_isNodeIndex(nid) && _nodeCacheGet(nid) === parent) {
+    const edge = __obscuraCore.ops.op_dom_element_edge(nid, last, _realmFrameId);
+    return edge < 0 ? null : _wrapElementWithClass(edge >>> 0, (edge / 4294967296) >>> 0);
+  }
   // Borrowed getters must resolve children in the receiver's realm.
   const children = parent.children;
   return children[last ? children.length - 1 : 0] || null;
@@ -4729,12 +4731,18 @@ class Element extends Node {
     // `dangerouslySetInnerHTML`, vue-style content swaps) silently bypass
     // every MutationObserver subscriber and downstream hydration / polling
     // logic stalls.
-    const previousWindowNames = _windowNamedNamesInTree(this);
-    // Native fragment replacement bypasses Node.removeChild. Disassociate
-    // descendant style sheets before the backing nodes leave the document so
-    // retained CSSStyleSheet wrappers cannot keep stale owner/source nodes.
-    for (const style of this.querySelectorAll("style")) _detachStyleSheet(style);
-    _releaseLinkedStylesheetsIn(this);
+    // Fresh containers have no descendants to unregister. A link can still
+    // own a sheet of its own, independently of any children.
+    const hadChildren = _domLink(this._nid, 1) >= 0;
+    const previousWindowNames = hadChildren ? _windowNamedNamesInTree(this) : null;
+    if (hadChildren) {
+      // Native fragment replacement bypasses Node.removeChild. Disassociate
+      // sheets while their owner/source nodes are still in the document.
+      for (const style of this.querySelectorAll("style")) _detachStyleSheet(style);
+      _releaseLinkedStylesheetsIn(this);
+    } else if (this.localName === "link") {
+      _releaseLinkedStylesheet(this);
+    }
     const leavingCustomElements = _connectedCustomElementsIn(this, false);
     let oldChildren = [];
     let newChildren = [];
@@ -4742,13 +4750,12 @@ class Element extends Node {
       oldChildren = _domParse("child_nodes", this._nid) || [];
     }
     const html = String(v ?? "");
-    _dom("set_inner_html", this._nid, html);
-    // HTML fragment parsing can introduce IDs without calling the JS
-    // setAttribute path. Register those elements for Window named access
-    // before script can synchronously read `window.someId`.
-    _registerWindowNamedTree(this);
+    const plain = _dom("set_inner_html", this._nid, html) === "plain";
+    // The native parser only reports plain for trees without attributes or
+    // resource elements. Removed names and observers still need their hooks.
+    if (!plain) _registerWindowNamedTree(this);
     _reconcileWindowNamedProperties(previousWindowNames);
-    _connectInsertedResources(this, html);
+    if (!plain) _connectInsertedResources(this, html);
     if (globalThis.__mutationObservers?.length) {
       newChildren = _domParse("child_nodes", this._nid) || [];
       globalThis.__notifyMutation('childList', this._nid, newChildren, oldChildren);
@@ -4764,10 +4771,7 @@ class Element extends Node {
     return _renderedInnerText(this);
   }
   set innerText(v) { this.textContent = v; }
-  get children() {
-    const ids = _domParse("element_children", this._nid) || [];
-    return HTMLCollection._from(ids.map(_wrapEl).filter(Boolean));
-  }
+  get children() { return _elementChildren(this); }
   get content() {
     // <template>.content is a DocumentFragment; <meta>.content reflects
     // the content attribute (read/write per spec). Next.js' next/head
@@ -7816,10 +7820,7 @@ class DocumentFragment extends Node {
     const ids = _domParse("query_selector_all_scoped", this._nid, s) || [];
     return _relevantNodeList(this, _elementNodeList(ids));
   }
-  get children() {
-    const ids = _domParse("element_children", this._nid) || [];
-    return HTMLCollection._from(ids.map(_wrapEl).filter(Boolean));
-  }
+  get children() { return _elementChildren(this); }
   get firstElementChild() { return _elementChildFromEdge(this, false); }
   get lastElementChild() { return _elementChildFromEdge(this, true); }
   getElementById(id) {
@@ -8497,6 +8498,29 @@ function _queueElement(el, code) {
   _pendingElements[_batchSize++] = el;
 }
 
+const _newParsedElement = (function _newParsedElement(nid, code) {
+  // op_dom_html_class recognizes only canonical, unprefixed HTML names.
+  // Separate construction sites keep V8's feedback specific to each
+  // interface on mixed trees. Always invoke the same intrinsic constructors.
+  if (_isNodeIndex(nid)) {
+    switch (code === undefined ? __obscuraCore.ops.op_dom_html_class(nid, _realmFrameId) : code) {
+      case 1: return new Element(nid, _htmlInterfaceToken);
+      case 2: return new HTMLLIElement(nid, _htmlInterfaceToken);
+      case 3: return new HTMLOListElement(nid, _htmlInterfaceToken);
+      case 4: return new _additionalHtmlElementClasses.span(nid, _htmlInterfaceToken);
+      case 5: return new _additionalHtmlElementClasses.div(nid, _htmlInterfaceToken);
+      case 6: return new _additionalHtmlElementClasses.p(nid, _htmlInterfaceToken);
+      case 7: return new _additionalHtmlElementClasses.a(nid, _htmlInterfaceToken);
+      case 8: return new _additionalHtmlElementClasses.ul(nid, _htmlInterfaceToken);
+      case 9: return new _additionalHtmlElementClasses.td(nid, _htmlInterfaceToken);
+      case 10: return new _additionalHtmlElementClasses.th(nid, _htmlInterfaceToken);
+      case 11: return new _additionalHtmlElementClasses.tr(nid, _htmlInterfaceToken);
+      case 12: return new _additionalHtmlElementClasses.tbody(nid, _htmlInterfaceToken);
+    }
+  }
+  const C = _elementClassFor(nid);
+  return new C(nid, _htmlInterfaceToken);
+});
 const _elementClassFor = (function _elementClassFor(nid) {
   // Canonical HTML names keep the scalar fast path. Other names carry their
   // namespace/local name in the same native read rather than two more ops.
@@ -8590,7 +8614,7 @@ const _wrap = (function _wrap(nid) {
   }
   const t = +_dom("node_type", nid);
   let n;
-  if (t === 1) { const C = _elementClassFor(nid); n = new C(nid, _htmlInterfaceToken); }
+  if (t === 1) n = _newParsedElement(nid);
   else if (t === 3) n = new Text(nid, _textNodeKey);
   else if (t === 8) n = new Comment(nid);
   else if (t === 9) n = new Document(nid);
@@ -8603,14 +8627,16 @@ const _wrap = (function _wrap(nid) {
 });
 // Keep the common cached-node path small enough for V8 to inline.
 const _wrapEl = (function _wrapEl(nid) {
+  return _wrapElementWithClass(nid, undefined);
+});
+function _wrapElementWithClass(nid, code) {
   if (nid < 0 || nid === null || nid === undefined || isNaN(nid)) return null;
   const cached = _cache.get(nid);
   if (cached !== undefined) return cached;
-  const C = _elementClassFor(nid);
-  const n = new C(nid, _htmlInterfaceToken);
+  const n = _newParsedElement(nid, code);
   _cache.set(nid, n);
   return n;
-});
+}
 
 globalThis._wrap = _wrap;
 Object.defineProperty(globalThis, '__obscura_wrapNode', {
@@ -10651,19 +10677,19 @@ globalThis.ResizeObserver = class ResizeObserver {
 };
 
 if (typeof TextEncoder === 'undefined') {
+  const Bytes = Uint8Array;
+  const prototypeOf = Object.getPrototypeOf;
   globalThis.TextEncoder = class TextEncoder {
     get encoding() { return 'utf-8'; }
-    encode(str) {
-      str = String(str);
-      const buf = [];
-      for (let i = 0; i < str.length; i++) {
-        let c = str.charCodeAt(i);
-        if (c < 0x80) buf.push(c);
-        else if (c < 0x800) { buf.push(0xC0|(c>>6), 0x80|(c&0x3F)); }
-        else if (c < 0xD800 || c >= 0xE000) { buf.push(0xE0|(c>>12), 0x80|((c>>6)&0x3F), 0x80|(c&0x3F)); }
-        else { c = 0x10000 + (((c & 0x3FF) << 10) | (str.charCodeAt(++i) & 0x3FF)); buf.push(0xF0|(c>>18), 0x80|((c>>12)&0x3F), 0x80|((c>>6)&0x3F), 0x80|(c&0x3F)); }
-      }
-      return new Uint8Array(buf);
+    encode(str = '') {
+      const text = typeof str === 'string' ? str : `${str}`;
+      if (!text.length) return new Bytes();
+      // V8 converts once with replacement for unmatched UTF-16 surrogates.
+      // The native op transfers ownership of its bytes to the output buffer.
+      const encoded = __obscuraCore.ops.op_encode(text);
+      // Frame globals can share the parent's ops, but encode() must return
+      // the typed array and backing buffer of the encoder's realm.
+      return prototypeOf(encoded) === Bytes.prototype ? encoded : new Bytes(encoded);
     }
     encodeInto(str, dest) { const enc = this.encode(str); dest.set(enc.slice(0, dest.length)); return { read: str.length, written: Math.min(enc.length, dest.length) }; }
   };
@@ -16637,6 +16663,35 @@ globalThis.HTMLCollection = class HTMLCollection extends Array {
 Object.defineProperty(HTMLCollection.prototype, Symbol.toStringTag, {value: 'HTMLCollection', configurable: true});
 _markNative(HTMLCollection.prototype.item);
 _markNative(HTMLCollection.prototype.namedItem);
+const _nativeHTMLCollection = HTMLCollection;
+const _nativeCollectionProxy = Proxy;
+// Only numeric IDs are retained. A nested read while wrapping the outer
+// collection borrows a separate buffer so its snapshot cannot be overwritten.
+const _ChildIdBuffer = Uint32Array;
+let _childIdScratch = null;
+function _elementChildren(parent) {
+  const nid = parent._nid;
+  if (_isNodeIndex(nid) && _nodeCacheGet(nid) === parent) {
+    const ids = _childIdScratch || new _ChildIdBuffer(16);
+    _childIdScratch = null;
+    try {
+      const count = __obscuraCore.ops.op_dom_element_children(nid, _realmFrameId, ids);
+      if (count >= 0) return _collectionFromIds(ids, count, true);
+    } finally {
+      _childIdScratch = ids;
+    }
+  }
+  const ids = _domParse("element_children", nid) || [];
+  return _collectionFromIds(ids, ids.length, false);
+}
+function _collectionFromIds(ids, count, withClasses) {
+  const collection = new _nativeHTMLCollection();
+  for (let i = 0; i < count; ++i) {
+    const child = _wrapElementWithClass(ids[i], withClasses ? ids[i + 8] : undefined);
+    if (child) collection[collection.length] = child;
+  }
+  return new _nativeCollectionProxy(collection, _htmlCollectionProxy);
+}
 // Shared (allocated once) Proxy traps for HTMLCollection named access. Indices,
 // length, and inherited methods resolve normally via Reflect; only an unknown
 // non-numeric string key falls back to namedItem(), so item/namedItem and the
@@ -22881,6 +22936,10 @@ if (typeof globalThis.__obscura_snapshot_compile === 'function') {
     _eventHandlerValue, _nativeResolveInlineHandler, _scheduleResizeRenderCheckpoint,
     _shadowRootForHost, _wrapEl, _domLink, _isNodeIndex, _elementNodeList, _htmlAttrName, _noteDomMutation,
     _preInsertNode, _requireNodeArgument, _isDomNode, _hasMutationObservers,
+    _elementClassFor, _newParsedElement, _elementChildFromEdge, _elementChildren,
+    _collectionFromIds, _wrapElementWithClass, _htmlCollectionProxy.get, _nativeHTMLCollection, _domTextContent,
+    Object.getOwnPropertyDescriptor(Element.prototype, "children").get,
+    Object.getOwnPropertyDescriptor(Element.prototype, "firstElementChild").get,
     _allocateElementSlot, _queueElement, _publishElements, ...Object.values(_htmlCreationInfo),
     Object.getOwnPropertyDescriptor(Element.prototype, "_nid").get,
     Object.getOwnPropertyDescriptor(Element.prototype, "_treeDetachedExact").get,

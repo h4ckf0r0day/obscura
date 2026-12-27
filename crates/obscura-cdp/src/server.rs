@@ -489,10 +489,10 @@ pub async fn start_with_serve_options_and_platform(
         info!("CDP bearer authentication enabled");
     }
 
-    // Initialize V8 before announcing readiness. The accept thread starts
-    // afterwards, so a publication error can still terminate startup cleanly.
-    drop(obscura_js::runtime::ObscuraJsRuntime::new());
+    // Warm the process-wide read-only heap while the independent HTTP
+    // transport and storage are initialized. This isolate never owns a page.
     cap_malloc_arenas();
+    obscura_js::runtime::retain_read_only_heap();
     let (ws_tx, mut ws_rx) = mpsc::channel::<std::net::TcpStream>(MAX_PENDING_WS_HANDOFFS);
 
     // This context is a configuration and persistence template. Every connection
@@ -504,6 +504,19 @@ pub async fn start_with_serve_options_and_platform(
     bctx.stealth_platform = platform;
     let shared_ctx = Arc::new(bctx);
     let accept_user_agent = crate::domains::browser::user_agent(&shared_ctx).to_string();
+
+    // Persistence is deliberately separate from the connection template.
+    // Cookie and localStorage deltas are merged here, but new connections clone the
+    // immutable startup snapshot and can never inherit another live client's
+    // session state.
+    let mut persistence = shared_ctx.connection_copy("persistence".to_string());
+    persistence.storage_dir = shared_ctx.storage_dir.clone();
+    let persistence_ctx = Arc::new(persistence);
+    let persistence_lock = Arc::new(std::sync::Mutex::new(()));
+
+    // Neither the ready file nor the accept thread may precede the
+    // complete V8 startup check, even on launches with no ready file.
+    obscura_js::runtime::ensure_v8_initialized().map_err(anyhow::Error::msg)?;
     if let Some(path) = ready_file {
         publish_ready_file(path, bound_addr)?;
     }
@@ -539,7 +552,8 @@ pub async fn start_with_serve_options_and_platform(
     std::thread::Builder::new()
         .name("obscura-cdp-accept".into())
         .spawn(move || {
-            let mut pending: Vec<(std::net::TcpStream, std::time::Instant)> = Vec::new();
+            let mut pending = Vec::new();
+            let mut sweep = Vec::new();
             while !accept_flag.load(Ordering::Relaxed) {
                 if pending.is_empty() {
                     // Fast path: nothing parked, block until a connection
@@ -548,7 +562,7 @@ pub async fn start_with_serve_options_and_platform(
                     match std_listener.accept() {
                         Ok((stream, _)) => {
                             let _ = stream.set_nonblocking(true);
-                            pending.push((stream, std::time::Instant::now()));
+                            pending.push(PendingHead::new(stream));
                         }
                         Err(e) => {
                             error!("Accept error: {}", e);
@@ -565,7 +579,7 @@ pub async fn start_with_serve_options_and_platform(
                             Ok((stream, _)) => {
                                 let _ = stream.set_nonblocking(true);
                                 if pending.len() < MAX_SILENT_PENDING {
-                                    pending.push((stream, std::time::Instant::now()));
+                                    pending.push(PendingHead::new(stream));
                                 } else {
                                     warn!(
                                         "dropping connection: {} connections parked without a request head",
@@ -576,6 +590,8 @@ pub async fn start_with_serve_options_and_platform(
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                             Err(e) => {
                                 error!("Accept error: {}", e);
+                                // EMFILE leaves the listener readable.
+                                std::thread::sleep(ACCEPT_POLL_INTERVAL);
                                 break;
                             }
                         }
@@ -584,12 +600,13 @@ pub async fn start_with_serve_options_and_platform(
                 // Give every parked connection a chance to speak; keep the
                 // ones still silent and inside the TTL, dispatch the ones
                 // with a request head. Dropping a stream closes its socket.
-                for (stream, since) in std::mem::take(&mut pending) {
+                std::mem::swap(&mut pending, &mut sweep);
+                for PendingHead { stream, since, .. } in sweep.drain(..) {
                     if since.elapsed() >= SILENT_CONNECTION_TTL {
                         continue;
                     }
                     match peek_request_head(&stream) {
-                        PeekStatus::NotReady => pending.push((stream, since)),
+                        PeekStatus::NotReady { partial } => pending.push(PendingHead { stream, since, partial }),
                         PeekStatus::Closed => {}
                         PeekStatus::Oversized => {
                             refuse_control_connection(stream, ControlRefusal::OversizedHead);
@@ -614,19 +631,10 @@ pub async fn start_with_serve_options_and_platform(
                     }
                 }
                 if !pending.is_empty() {
-                    std::thread::sleep(ACCEPT_POLL_INTERVAL);
+                    wait_for_request_heads(&std_listener, &pending);
                 }
             }
         })?;
-
-    // Persistence is deliberately separate from the connection template.
-    // Cookie and localStorage deltas are merged here, but new connections clone the
-    // immutable startup snapshot and can never inherit another live client's
-    // session state.
-    let mut persistence = shared_ctx.connection_copy("persistence".to_string());
-    persistence.storage_dir = shared_ctx.storage_dir.clone();
-    let persistence_ctx = Arc::new(persistence);
-    let persistence_lock = Arc::new(std::sync::Mutex::new(()));
 
     // One graceful-shutdown watcher for the whole server. It flips the accept
     // flag (stopping the accept thread) and wakes every connection processor via
@@ -843,7 +851,7 @@ fn cap_malloc_arenas() {
     }
 }
 
-/// Return free glibc heap pages after the last CDP connection tears down.
+/// Return free glibc heap pages after teardown or a large temporary allocation.
 ///
 /// A connection owns its pages, DOMs, render buffers, and V8 isolates. Dropping
 /// those objects releases the allocations, but glibc normally keeps the freed
@@ -854,12 +862,51 @@ fn cap_malloc_arenas() {
 fn release_idle_connection_memory() {
     #[cfg(target_env = "gnu")]
     {
-        // SAFETY: malloc_trim is process-wide and thread-safe. The caller has
-        // already dropped this connection's LocalSet and Tokio runtime.
+        // SAFETY: malloc_trim is process-wide and thread-safe, including
+        // while another thread still has live allocations.
         unsafe {
             libc::malloc_trim(0);
         }
     }
+}
+
+/// A by-value read can leave both a large graph of temporary JS objects and
+/// a native JSON tree resident for an otherwise idle, long-lived connection.
+/// Memory-sensitive servers can trade a bounded frequency of GC pauses for
+/// returning that storage immediately. Never resume a suspended page here.
+fn send_runtime_response(
+    ctx: &mut CdpContext,
+    response: crate::types::CdpResponse,
+    reply_tx: &mpsc::UnboundedSender<String>,
+) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LAST_COMPACT_MS: AtomicU64 = AtomicU64::new(0);
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let Ok(json) = serde_json::to_string(&response) else { return };
+    let compact = large_value_reply(&response, json.len()) && *ENABLED.get_or_init(|| {
+        std::env::var_os("OBSCURA_COMPACT_CDP").as_deref() == Some(std::ffi::OsStr::new("1"))
+    });
+    if compact {
+        let session = response.session_id;
+        drop(response.result);
+        if let Some(js) = ctx.get_session_page_mut_without_js(&session)
+            .and_then(|page| page.js.as_mut())
+        {
+            let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+            if claim_connection_memory_trim(&LAST_COMPACT_MS, now, false) {
+                js.collect_garbage();
+                release_connection_memory(false);
+            }
+        }
+    }
+    let _ = reply_tx.send(json);
+}
+
+fn large_value_reply(response: &crate::types::CdpResponse, bytes: usize) -> bool {
+    bytes >= 256 * 1024 && response.result.as_ref().is_some_and(|result| {
+        result.get("exceptionDetails").is_none()
+            && result.get("result").and_then(|object| object.get("value")).is_some()
+    })
 }
 
 /// Trim after a connection closes: always when it was the last one, otherwise
@@ -923,9 +970,6 @@ fn run_connection(
         .name("obscura-cdp-conn".into())
         .stack_size(CDP_CONN_STACK_BYTES)
         .spawn(move || {
-            // A connection is about to create page runtimes: from here on
-            // V8's shared read-only heap is worth keeping between them.
-            obscura_js::runtime::retain_read_only_heap();
             let mut slot_guard = SlotGuard(Some(slot));
             let default_context = Arc::new(
                 context_template.connection_copy("default".to_string()),
@@ -1174,10 +1218,54 @@ const ACCEPT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mill
 /// thread's polling work and the server's fd usage under probe floods.
 const MAX_SILENT_PENDING: usize = 256;
 
+struct PendingHead {
+    stream: std::net::TcpStream,
+    since: std::time::Instant,
+    #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
+    partial: bool,
+}
+
+impl PendingHead {
+    fn new(stream: std::net::TcpStream) -> Self {
+        Self { stream, since: std::time::Instant::now(), partial: false }
+    }
+}
+
+// A short fixed sleep can cost a full tick at each discovery and WebSocket
+// upgrade. Wake immediately for new connections or first bytes. Exclude
+// incomplete heads: peek leaves those bytes readable, so polling them would
+// spin. The original deadline still bounds their retry and the silent TTL.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn wait_for_request_heads(listener: &std::net::TcpListener, pending: &[PendingHead]) {
+    use std::os::fd::AsRawFd;
+    let mut fds = [libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 }; MAX_SILENT_PENDING + 1];
+    fds[0].fd = listener.as_raw_fd();
+    let mut count = 1;
+    for head in pending {
+        if !head.partial {
+            fds[count].fd = head.stream.as_raw_fd();
+            count += 1;
+        }
+    }
+    // SAFETY: pending is capped at MAX_SILENT_PENDING. The initialized
+    // array and borrowed sockets stay live for this synchronous poll.
+    let result = unsafe {
+        libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, ACCEPT_POLL_INTERVAL.as_millis() as i32)
+    };
+    if result < 0 {
+        std::thread::sleep(ACCEPT_POLL_INTERVAL);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn wait_for_request_heads(_: &std::net::TcpListener, _: &[PendingHead]) {
+    std::thread::sleep(ACCEPT_POLL_INTERVAL);
+}
+
 /// Result of polling a freshly accepted connection for its request head.
 enum PeekStatus {
     /// No classifiable request head yet; poll again next accept round.
-    NotReady,
+    NotReady { partial: bool },
     /// Peer went away without sending a full head.
     Closed,
     /// The header terminator did not fit in the bounded peek buffer. Refuse it;
@@ -1198,7 +1286,7 @@ fn peek_request_head(stream: &std::net::TcpStream) -> PeekStatus {
     let n = match stream.peek(&mut buf) {
         Ok(0) => return PeekStatus::Closed,
         Ok(n) => n,
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return PeekStatus::NotReady,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return PeekStatus::NotReady { partial: false },
         Err(_) => return PeekStatus::Closed,
     };
     let head = &buf[..n];
@@ -1210,7 +1298,7 @@ fn peek_request_head(stream: &std::net::TcpStream) -> PeekStatus {
         return if n == HTTP_PEEK_BUF {
             PeekStatus::Oversized
         } else {
-            PeekStatus::NotReady
+            PeekStatus::NotReady { partial: true }
         };
     }
     PeekStatus::Head(String::from_utf8_lossy(head).into_owned())
@@ -1428,7 +1516,7 @@ async fn drive_session(
                 Ok(value) => crate::types::CdpResponse::success(pending.id, value, pending.session_id),
                 Err(error) => crate::types::CdpResponse::error(pending.id, -32000, error, pending.session_id),
             };
-            if let Ok(json) = serde_json::to_string(&response) { let _ = pending.reply_tx.send(json); }
+            send_runtime_response(&mut ctx, response, &pending.reply_tx);
         }
         // Drain any deferred messages from the previous interception window
         // before pulling new ones off the wire. Each is processed with no
@@ -1555,6 +1643,13 @@ async fn drive_session(
         match msg {
             ServerMessage::NewConnection { reply_tx } => {
                 connection_reply_tx = Some(reply_tx.clone());
+                // Upgrade succeeded. Overlap optional standby restoration
+                // with browser discovery and target creation, without waiting.
+                if ctx.pages.is_empty() {
+                    if let Some(lane) = owner.as_deref_mut() {
+                        lane.prepare_connection();
+                    }
+                }
                 let _ = reply_tx.send(
                     json!({"__init": true})
                         .to_string(),
@@ -1569,7 +1664,7 @@ async fn drive_session(
                 // messages via the `process_with_interception` select loop;
                 // unrelated requests get deferred only briefly and are drained
                 // as soon as the nav settles.
-                let (is_navigation, is_fetch_resolution, capture_session) = {
+                let (is_navigation, is_fetch_resolution, capture_session, first_target) = {
                     let command = serde_json::from_str::<CdpRequest>(&cdp_msg.text).ok();
                     if let Some(command) = command.as_ref() {
                         if command.method == "Page.navigate" && ctx.pages.len() == 1
@@ -1597,8 +1692,9 @@ async fn drive_session(
                         if let Some(session) = removed { release_fetch_session(command.method == "Target.detachFromTarget", &session, &cdp_msg.reply_tx, &mut intercepted_paused); }
                         (is_navigate_method(command),
                             matches!(command.method.as_str(), "Fetch.continueRequest" | "Fetch.fulfillRequest" | "Fetch.failRequest"),
-                            capture_needs_interception_pump(command, &ctx).then(|| command.session_id.clone()))
-                    } else { (false, false, None) }
+                            capture_needs_interception_pump(command, &ctx).then(|| command.session_id.clone()),
+                            owner.is_some() && ctx.pages.is_empty() && command.method == "Target.createTarget")
+                    } else { (false, false, None, false) }
                 };
 
                 if is_navigation {
@@ -1620,6 +1716,11 @@ async fn drive_session(
                                 &mut intercept_rx, &mut intercepted_paused, &mut deferred, &mut pending_runtime).await;
                         } else {
                             process_cdp_message_with_pending(&cdp_msg.text, &mut ctx, &cdp_msg.reply_tx, Some(&mut pending_runtime)).await;
+                            if first_target {
+                                if let (Some(lane), [page]) = (owner.as_deref_mut(), ctx.pages.as_slice()) {
+                                    lane.prepare_blank_target(page);
+                                }
+                            }
                         }
                     }
                 }
@@ -2810,6 +2911,8 @@ async fn process_cdp_message_with_pending(
         pending.push(PendingRuntimeReply {
             id: req.id, session_id: req.session_id, reply_tx: reply_tx.clone(), evaluation,
         });
+    } else if matches!(req.method.as_str(), "Runtime.evaluate" | "Runtime.callFunctionOn") {
+        send_runtime_response(ctx, response, reply_tx);
     } else {
         if let Ok(json) = serde_json::to_string(&response) { let _ = reply_tx.send(json); }
     }
@@ -3012,6 +3115,44 @@ async fn handle_connection_ws(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn discovery_wait_distinguishes_silent_and_partial_headers_without_consuming() {
+        use super::{peek_request_head, wait_for_request_heads, PeekStatus, PendingHead};
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        assert!(matches!(peek_request_head(&stream), PeekStatus::NotReady { partial: false }));
+        client.write_all(b"GET /json/version HTTP/1.1\r\n").unwrap();
+        let mut pending = PendingHead::new(stream);
+        let start = Instant::now();
+        loop {
+            wait_for_request_heads(&listener, std::slice::from_ref(&pending));
+            assert!(start.elapsed() < Duration::from_secs(2));
+            if matches!(peek_request_head(&pending.stream), PeekStatus::NotReady { partial: true }) {
+                pending.partial = true;
+                break;
+            }
+        }
+        client.write_all(b"Host: localhost\r\n\r\n").unwrap();
+        let expected = "GET /json/version HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        loop {
+            wait_for_request_heads(&listener, std::slice::from_ref(&pending));
+            assert!(start.elapsed() < Duration::from_secs(2));
+            if let PeekStatus::Head(head) = peek_request_head(&pending.stream) {
+                assert_eq!(head, expected);
+                break;
+            }
+        }
+        let mut bytes = vec![0; expected.len()];
+        pending.stream.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, expected.as_bytes());
+    }
+
     #[tokio::test]
     async fn cdp_reply_bursts_preserve_frames_and_flush_before_close() {
         use std::pin::Pin;
@@ -3110,6 +3251,19 @@ mod tests {
 
     fn is_navigate_method(text: &str) -> bool {
         serde_json::from_str::<super::CdpRequest>(text).as_ref().is_ok_and(super::is_navigate_method)
+    }
+
+    #[test]
+    fn large_value_reply_excludes_handles_and_thrown_objects() {
+        let qualifies = |result, len| super::large_value_reply(
+            &crate::types::CdpResponse::success(1, result, Some("session".into())), len,
+        );
+        let threshold = 256 * 1024;
+        let value = json!({"result":{"type":"object","value":[1,2]}});
+        assert!(!qualifies(value.clone(), threshold - 1));
+        assert!(qualifies(value, threshold));
+        assert!(!qualifies(json!({"result":{"objectId":"1"}}), threshold));
+        assert!(!qualifies(json!({"result":{"value":1},"exceptionDetails":{}}), threshold));
     }
 
     #[test]

@@ -2718,6 +2718,10 @@ impl PreparedRender {
         ))
     }
 
+    fn into_recycled_text(self) -> crate::inline::RecycledText {
+        self.layout.text_engine.into_recycled()
+    }
+
     /// Cascaded custom properties exposed by CSSOM alongside the compact
     /// fixed-property snapshot above. These maps are shared across unchanged
     /// inherited subtrees by `DomLayout`, so reading one does not require a
@@ -3444,6 +3448,7 @@ pub fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_for_media_with_animat
         stylesheet_cache,
         None,
         None,
+        None,
         media_type,
         animation_sample,
         animation_timeline,
@@ -3707,7 +3712,7 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
         styles: std::mem::take(&mut previous.layout.styles),
         custom_properties: std::mem::take(&mut previous.layout.custom_properties),
     };
-    drop(previous);
+    let recycled_text = previous.into_recycled_text();
     prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         tree,
         viewport,
@@ -3716,6 +3721,7 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
         dynamic_fonts,
         stylesheet_cache,
         Some((retained, mutations)),
+        Some(recycled_text),
         query_seed,
         crate::CssMediaType::Screen,
         animation_sample,
@@ -3761,6 +3767,7 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
     dynamic_fonts: &[DynamicFontFace],
     stylesheet_cache: &mut crate::css::StylesheetCache,
     retained: Option<(RetainedStyleMaps, &[crate::dom::RetainedStyleMutation])>,
+    mut recycled_text: Option<crate::inline::RecycledText>,
     mut query_seed: Option<RetainedStyleMaps>,
     media_type: crate::CssMediaType,
     animation_sample: crate::AnimationSample,
@@ -3808,7 +3815,9 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
                 if fonts.is_none() || sources.over_font_limit() {
                     fonts = Some(load_font_sources(&sources, base_url, resources, Some(styles)));
                 }
-                crate::inline::TextEngine::new_with_web_fonts_and_emoji(fonts.as_deref().unwrap_or(&[]), emoji)
+                crate::inline::TextEngine::new_with_recycled_text(
+                    fonts.as_deref().unwrap_or(&[]), emoji, recycled_text.take(),
+                )
             },
             stylesheet_cache, retained, mutations, media_type, animation_sample, animation_timeline, query_seed,
         )
@@ -7609,16 +7618,43 @@ pub fn pixmap_into_rgba(pixmap: tiny_skia::Pixmap) -> (u32, u32, Vec<u8>) {
     (width, height, pixels)
 }
 
-/// Consume the capture surface so encoding never needs a second full-size
-/// pixmap. Use the same fast, lossless encoder and adaptive filtering as
-/// regular CDP screenshots so repeated rows and solid fills compress well.
+/// Skip PNG filtering when most sampled blocks match the previous row.
+fn screenshot_encoding(
+    pixels: &[u8],
+    width: u32,
+) -> (image::codecs::png::CompressionType, image::codecs::png::FilterType) {
+    use image::codecs::png::{CompressionType, FilterType};
+    let adaptive = (CompressionType::Fast, FilterType::Adaptive);
+    let stride = width as usize * 4;
+    if stride < 64 || pixels.len() < 65536 || pixels.len() <= stride {
+        return adaptive;
+    }
+    let available = pixels.len() - stride;
+    let step = (available / 512).max(64);
+    let mut same = 0;
+    let mut total = 0;
+    for offset in (0..available.saturating_sub(63)).step_by(step) {
+        let above = &pixels[offset..offset + 64];
+        let below = &pixels[offset + stride..offset + stride + 64];
+        same += usize::from(above == below);
+        total += 1;
+    }
+    if total > 0 && same * 4 >= total * 3 {
+        (CompressionType::Level(1), FilterType::NoFilter)
+    } else {
+        adaptive
+    }
+}
+
+/// Consume the capture surface so encoding never needs a second full-size pixmap.
 pub fn pixmap_into_png(pixmap: tiny_skia::Pixmap) -> Result<Vec<u8>, CaptureError> {
     use image::codecs::png::PngEncoder;
     use image::ImageEncoder as _;
 
     let (width, height, pixels) = pixmap_into_rgba(pixmap);
     let mut png = Vec::new();
-    PngEncoder::new(&mut png)
+    let (compression, filter) = screenshot_encoding(&pixels, width);
+    PngEncoder::new_with_quality(&mut png, compression, filter)
         .write_image(&pixels, width, height, image::ExtendedColorType::Rgba8)
         .map_err(|_| CaptureError::EncodeFailed)?;
     Ok(png)
@@ -12891,6 +12927,30 @@ fn paint_mask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_filter_preserves_pixels_for_flat_and_busy_surfaces() {
+        use image::codecs::png::{CompressionType, FilterType};
+        let adaptive = (CompressionType::Fast, FilterType::Adaptive);
+        let repeated = (CompressionType::Level(1), FilterType::NoFilter);
+        for (width, height, flat, expected) in [
+            (4, 3, true, adaptive),
+            (321, 184, true, repeated),
+            (317, 195, false, adaptive),
+        ] {
+            let mut surface = tiny_skia::Pixmap::new(width, height).unwrap();
+            for (i, px) in surface.data_mut().chunks_exact_mut(4).enumerate() {
+                let v = if flat { (i % width as usize) as u8 } else { i as u8 };
+                px.copy_from_slice(&[v / 2, v / 3, v / 4, 128]);
+            }
+            let (_, _, pixels) = pixmap_into_rgba(surface.clone());
+            assert_eq!(screenshot_encoding(&pixels, width), expected);
+            let data = pixmap_into_png(surface).unwrap();
+            let decoded = image::load_from_memory(&data).unwrap().into_rgba8();
+            assert_eq!(decoded.dimensions(), (width, height));
+            assert_eq!(decoded.as_raw(), &pixels);
+        }
+    }
     use crate::dom::layout_dom_with_web_fonts;
     use obscura_dom::tree::ShadowRootMode;
     use obscura_dom::tree_sink::parse_html;
@@ -14570,6 +14630,51 @@ mod tests {
             self.flush(tree, &[crate::dom::AttributeStyleMutation {
                 node, name: name.into(), old_value, new_value: Some(value.into()),
             }.into()], sample);
+        }
+    }
+
+    #[test]
+    fn recycled_text_matches_a_fresh_layout() {
+        let tree = parse_html(r#"<style>
+            body {margin:0;font-size:12px}
+            #box {width:300px;background:#eee}
+            .c {text-align:center}
+            </style><div id=box>
+            <p id=a>alpha beta gamma delta epsilon</p>
+            <p id=b>alpha beta gamma delta epsilon</p>
+            <p id=c class=c>centered words that can wrap onto lines</p>
+            <p id=d>before <b>bold</b> after</p>
+            <p id=e style="text-indent:9px">indented words that can wrap onto lines</p>
+            <p id=f style="overflow:hidden;white-space:nowrap;text-overflow:ellipsis">clipped words clipped words clipped words</p>
+            <div id=g style="width:20px;height:40px"></div>
+            <p id=h>text that may have to flow around a floated box in several lines</p></div>"#);
+        let id = |name| tree.get_element_by_id(name).unwrap();
+        let mut case = QuerySeedCase::new(Default::default(), Default::default());
+        let hits = |case: &QuerySeedCase| {
+            case.previous.as_ref().unwrap().layout.text_engine.recycled_hits
+        };
+        case.flush(&tree, &[], 0.0);
+        assert_eq!(hits(&case), 0);
+        let mut sample = 0.0;
+        for (node, value) in [
+            ("box", "width:120px"),
+            ("box", "width:60px"),
+            ("a", "color:red"),
+            ("a", "font-size:20px"),
+            ("b", "font-weight:bold;letter-spacing:2px"),
+            ("c", "text-align:right"),
+            ("h", "overflow-wrap:anywhere;width:15px"),
+            ("g", "float:left;width:20px;height:40px"),
+            ("g", "width:20px;height:40px"),
+            ("box", "width:300px;line-height:30px"),
+            ("box", "width:300px"),
+        ] {
+            sample += 1.0;
+            // `flush` compares geometry and pixels with a layout from scratch.
+            case.set_attribute(&tree, id(node), "style", value, sample);
+            if value != "width:300px;line-height:30px" && value != "width:300px" {
+                assert!(hits(&case) >= 2, "{node} {value}");
+            }
         }
     }
 

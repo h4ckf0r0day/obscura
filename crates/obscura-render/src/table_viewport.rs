@@ -51,7 +51,7 @@ fn prefix_stable_selector(selector: &str) -> bool {
 // Fractional spacing or padding could round differently in each row. Keep
 // the row pitch integral, and small enough that the total grid height
 // stays exactly representable in f32 even at the row limit.
-fn pixel_lengths(value: &str, max_count: usize) -> bool {
+pub(super) fn pixel_lengths(value: &str, max_count: usize) -> bool {
     let mut count = 0;
     for token in value.split_ascii_whitespace() {
         count += 1;
@@ -424,6 +424,29 @@ pub struct TableGeometry {
 }
 
 impl TableGeometry {
+    // A repeated block suffix can share the viewport paint and root scroll
+    // metrics. Individual node geometry and scrolled paint use full layout.
+    pub(super) fn blocks(
+        tree: DomTree,
+        prepared: PreparedRender,
+        resources: RenderResourceCache,
+        step: f32,
+        omitted: usize,
+    ) -> Self {
+        let (width, height) = prepared.content_size();
+        Self {
+            size: (width, height + step * omitted as f32),
+            step,
+            positions: Vec::new(),
+            boxes: Vec::new(),
+            rows: Vec::new(),
+            retained: 0,
+            tree,
+            prepared,
+            resources,
+        }
+    }
+
     pub fn document_size(&self) -> (f32, f32) {
         self.size
     }
@@ -534,7 +557,9 @@ fn uniform_boxes(prefix: &Prefix, prepared: &PreparedRender, step: f32) -> Optio
 /// Validate all rows and measure the document plus optional row/cell boxes.
 /// Callers must exclude author animation overrides, dynamic fonts and print.
 pub fn try_table_geometry(tree: &DomTree, viewport: (f32, f32)) -> Option<TableGeometry> {
-    let (mut prefix, prepared, resources) = prepare_table(tree, viewport, true)?;
+    let Some((mut prefix, prepared, resources)) = prepare_table(tree, viewport, true) else {
+        return crate::block_viewport::geometry(tree, viewport);
+    };
     let mut cells = prefix.first_cells.iter().copied();
     let first = prepared.document_rect(cells.next()?)?;
     let step = prepared.document_rect(cells.next()?)?.y - first.y;
@@ -593,11 +618,13 @@ pub fn try_paint_table_viewport(
     viewport: (f32, f32),
     surface_color: [u8; 4],
 ) -> Option<Pixmap> {
-    let (prefix, mut prepared, mut resources) = prepare_table(tree, viewport, false)?;
+    let Some((prefix, mut prepared, mut resources)) = prepare_table(tree, viewport, false) else {
+        return crate::block_viewport::paint(tree, viewport, surface_color);
+    };
     paint_viewport(&prefix.tree, &mut prepared, &mut resources, surface_color)
 }
 
-fn paint_viewport(
+pub(super) fn paint_viewport(
     tree: &DomTree,
     prepared: &mut PreparedRender,
     resources: &mut RenderResourceCache,

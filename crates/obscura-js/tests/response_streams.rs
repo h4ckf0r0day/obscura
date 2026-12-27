@@ -9,6 +9,29 @@ async fn evaluate(source: &str) -> Value {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn text_encoder_returns_fresh_utf8_bytes_and_replaces_unpaired_surrogates() {
+    let value = evaluate(r#"(async () => {
+        const encoder = new TextEncoder();
+        const text = "a\0\u00e9\u96ea\ud83d\ude80\ud800z\udfff";
+        let calls = 0;
+        const bytes = encoder.encode({ toString() { ++calls; return text; } });
+        const copy = encoder.encode(text);
+        copy[0] = 0;
+        const response = new Response(text);
+        let symbolError = false;
+        try { encoder.encode(Symbol('x')); } catch (e) { symbolError = e instanceof TypeError; }
+        return [calls, bytes instanceof Uint8Array, bytes.buffer !== copy.buffer,
+            encoder.encode().byteLength, encoder.encode(undefined).byteLength, symbolError,
+            Array.from(bytes), await response.text()];
+    })()"#).await;
+    assert_eq!(value, json!([
+        1, true, true, 0, 0, true,
+        [97, 0, 195, 169, 233, 155, 170, 240, 159, 154, 128, 239, 191, 189, 122, 239, 191, 189],
+        "a\0é雪🚀�z�"
+    ]));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn queuing_strategies_measure_chunks_and_require_a_high_water_mark() {
     let value = evaluate(r#"(() => {
         const bytes = new ByteLengthQueuingStrategy({highWaterMark: '16'});

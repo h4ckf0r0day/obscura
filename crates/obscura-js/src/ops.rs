@@ -2979,25 +2979,121 @@ fn op_dom_next_element(state: &OpState, root: u32, current: u32, frame_id: u32) 
     })
 }
 
-/// `op_dom`'s "parent_node", "first_child", "last_child", "next_sibling" and
-/// "prev_sibling", in that order, for a caller that holds a node index. Tree
-/// walks read these links per node; the generic command path converts three
-/// strings in and one out for each. Returns -1 where that path does.
+/// A small set of common HTML wrapper types, mirrored in bootstrap.js.
+/// A zero always uses the full namespace-aware interface lookup.
+#[op2(fast)]
+fn op_dom_html_class(state: &OpState, nid: u32, frame_id: u32) -> u32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let Ok(gs) = shared.try_borrow() else { return 0 };
+        let Some(dom) = gs.dom.as_ref() else { return 0 };
+        dom.with_node(NodeId::new(nid), html_wrapper_class).unwrap_or(0)
+    })).unwrap_or(0)
+}
+
+fn html_wrapper_class(node: &obscura_dom::tree::Node) -> u32 {
+    let Some(name) = node.as_element() else { return 0 };
+    if name.ns != html5ever::ns!(html) || name.prefix.is_some() {
+        return 0;
+    }
+    match name.local.as_ref() {
+        "b" | "i" | "strong" | "em" | "small" | "u" | "code" | "s" | "mark"
+        | "article" | "header" | "footer" | "main" | "section" | "nav" | "aside" => 1,
+        "li" => 2,
+        "ol" => 3,
+        "span" => 4,
+        "div" => 5,
+        "p" => 6,
+        "a" => 7,
+        "ul" => 8,
+        "td" => 9,
+        "th" => 10,
+        "tr" => 11,
+        "tbody" => 12,
+        _ => 0,
+    }
+}
+
+/// One edge read returns the full u32 ID and a four-bit interface code.
+/// All 36 bits are exact in a JS number. Missing children use -1.
+#[op2(fast)]
+fn op_dom_element_edge(state: &OpState, nid: u32, last: bool, frame_id: u32) -> f64 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let Ok(gs) = shared.try_borrow() else { return -1.0 };
+        let Some(dom) = gs.dom.as_ref() else { return -1.0 };
+        let Some(id) = dom.element_child_from_edge(NodeId::new(nid), last) else { return -1.0 };
+        let code = dom.with_node(id, html_wrapper_class).unwrap_or(0);
+        ((u64::from(code) << 32) | u64::from(id.raw())) as f64
+    })).unwrap_or(-1.0)
+}
+
+/// Snapshot up to eight element children and their immutable interface codes
+/// in one crossing. A negative result discards the entire partial snapshot.
+#[op2(fast)]
+fn op_dom_element_children(
+    state: &OpState,
+    nid: u32,
+    frame_id: u32,
+    #[buffer] out: &mut [u32],
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if out.len() < 16 { return -1; }
+        let shared = frame_state(state, frame_id);
+        let Ok(gs) = shared.try_borrow() else { return -1 };
+        let Some(dom) = gs.dom.as_ref() else { return -1 };
+        let mut next = dom.with_node(NodeId::new(nid), |node| node.first_child).flatten();
+        let mut count = 0;
+        for _ in 0..dom.len() {
+            let Some(id) = next else { return count as i32 };
+            let Some((class, sibling)) = dom.with_node(id, |node| {
+                (node.is_element().then(|| html_wrapper_class(node)), node.next_sibling)
+            }) else { return -1 };
+            if let Some(code) = class {
+                if count == 8 { return -1; }
+                out[count] = id.raw();
+                out[count + 8] = code;
+                count += 1;
+            }
+            next = sibling;
+        }
+        -1
+    })).unwrap_or(-1)
+}
+
+/// Read live links without serializing command arguments or allocating a list.
 #[op2(fast)]
 fn op_dom_link(state: &OpState, nid: u32, link: u32, frame_id: u32) -> i32 {
-    let shared = frame_state(state, frame_id);
-    let gs = shared.borrow();
-    let Some(dom) = gs.dom.as_ref() else { return -1 };
-    dom.with_node(NodeId::new(nid), |node| match link {
-        0 => node.parent,
-        1 => node.first_child,
-        2 => node.last_child,
-        3 => node.next_sibling,
-        4 => node.prev_sibling,
-        _ => None,
-    })
-    .flatten()
-    .map_or(-1, |id| id.index() as i32)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let Ok(gs) = shared.try_borrow() else { return -1 };
+        let Some(dom) = gs.dom.as_ref() else { return -1 };
+        let id = NodeId::new(nid);
+        let result = match link {
+            5 | 6 => dom.element_child_from_edge(id, link == 6),
+            7 => {
+                let mut next = dom.with_node(id, |n| n.next_sibling).flatten();
+                for _ in 0..dom.len() {
+                    let Some(sibling) = next else { break };
+                    let Some((element, after)) = dom.with_node(sibling, |n| {
+                        (n.is_element(), n.next_sibling)
+                    }) else { return -1 };
+                    if element { return sibling.raw() as i32; }
+                    next = after;
+                }
+                None
+            }
+            _ => dom.with_node(id, |node| match link {
+                0 => node.parent,
+                1 => node.first_child,
+                2 => node.last_child,
+                3 => node.next_sibling,
+                4 => node.prev_sibling,
+                _ => None,
+            }).flatten(),
+        };
+        result.map_or(-1, |id| id.raw() as i32)
+    })).unwrap_or(-1)
 }
 
 /// A fresh detached HTML element or text node cannot invalidate layout or
@@ -3307,7 +3403,7 @@ fn op_dom(
         }
         let removed = registry.borrow().frames_removed_by(&shared, &cmd, &arg1, &arg2);
         let result = op_dom_inner(shared, cmd, arg1, arg2);
-        if result == "true" && !removed.is_empty() {
+        if matches!(result.as_str(), "true" | "plain") && !removed.is_empty() {
             let mut registry = registry.borrow_mut();
             registry.retire_frame_contexts(&removed.iter().map(|(id, _, _)| *id).collect());
             registry.cancel_inactive_frame_timers();
@@ -3379,48 +3475,27 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         #[cfg(feature = "render")]
         let reset_nodes = {
             let state = shared.borrow();
-            let mut roots = Vec::new();
-            if let Some(dom) = state.dom.as_ref() {
-                match cmd.as_str() {
-                    "remove_child" => {
-                        if let Ok(node) = arg1.parse::<u32>() {
-                            roots.push(NodeId::new(node));
-                        }
-                    }
-                    "append_child" => {
-                        if let Ok(node) = arg2.parse::<u32>() {
-                            let node = NodeId::new(node);
-                            if dom.with_node(node, |node| node.parent).flatten().is_some() {
-                                roots.push(node);
-                            }
-                        }
-                    }
-                    "insert_before" => {
-                        if let Ok(node) = arg1.parse::<u32>() {
-                            let node = NodeId::new(node);
-                            if dom.with_node(node, |node| node.parent).flatten().is_some() {
-                                roots.push(node);
-                            }
-                        }
-                    }
+            // A replacement removes the descendants of one receiver. A
+            // removal or move also resets its root. Gather the affected
+            // light tree once, including the root only for the latter case.
+            state.dom.as_ref().and_then(|dom| {
+                let (argument, include_root, needs_parent) = match cmd.as_str() {
+                    "remove_child" => (&arg1, true, false),
+                    "append_child" => (&arg2, true, true),
+                    "insert_before" => (&arg1, true, true),
                     "set_inner_html" | "set_inner_html_context" | "set_text_content" => {
-                        if let Ok(node) = arg1.parse::<u32>() {
-                            roots.extend(dom.children(NodeId::new(node)));
-                        }
+                        (&arg1, false, false)
                     }
-                    _ => {}
+                    _ => return None,
+                };
+                let root = NodeId::new(argument.parse().ok()?);
+                if needs_parent {
+                    dom.with_node(root, |node| node.parent).flatten()?;
                 }
-                roots
-                    .into_iter()
-                    .flat_map(|root| {
-                        let mut nodes = vec![root];
-                        nodes.extend(dom.descendants(root));
-                        nodes
-                    })
-                    .collect::<HashSet<_>>()
-            } else {
-                HashSet::new()
-            }
+                let mut nodes = dom.descendants(root);
+                if include_root { nodes.push(root); }
+                Some(nodes)
+            }).unwrap_or_default()
         };
         // Any changed attribute on a connected node can participate in an
         // author selector. Detached subtree construction, failed operations,
@@ -3456,9 +3531,10 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         };
         #[cfg(feature = "render")]
         if !reset_nodes.is_empty() {
-            state
-                .element_scroll_offsets
-                .retain(|node, _| !reset_nodes.contains(node));
+            for node in &reset_nodes {
+                if state.element_scroll_offsets.is_empty() { break; }
+                state.element_scroll_offsets.remove(node);
+            }
             state.scroll_generation = state.scroll_generation.wrapping_add(1);
             if invalidate {
                 state.animation_timeline.remove_subtree(reset_nodes.iter());
@@ -4156,20 +4232,21 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 dom.detach(child);
             }
             if !arg2.is_empty() {
+                // An accepted fragment contains no scripts, resource elements,
+                // custom elements or attributes (including Window names).
+                if dom.try_init_simple_fragment(target, &arg2) {
+                    return "plain".into();
+                }
                 let context_name = dom
                     .with_node(target, |node| match &node.data {
                         NodeData::Element { name, .. } => Some(name.clone()),
                         _ => None,
                     })
                     .flatten();
-                let fragment = match context_name {
-                    Some(name) => obscura_dom::parse_fragment_with_context(&arg2, name),
-                    None => obscura_dom::parse_fragment(&arg2),
-                };
-                let import_root = fragment.fragment_root();
-                dom.import_children_from(target, &fragment, import_root);
-                for child in dom.children(target) {
-                    mark_script_subtree_started(&gs, child);
+                if dom.import_html_fragment(target, &arg2, context_name) {
+                    for child in dom.children(target) {
+                        mark_script_subtree_started(&gs, child);
+                    }
                 }
             }
             "true".into()
@@ -4185,11 +4262,10 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 dom.detach(child);
             }
             if !html.is_empty() {
-                let fragment = obscura_dom::parse_fragment_with_context(html, context_name);
-                let import_root = fragment.fragment_root();
-                dom.import_children_from(target, &fragment, import_root);
-                for child in dom.children(target) {
-                    mark_script_subtree_started(&gs, child);
+                if dom.import_html_fragment(target, html, Some(context_name)) {
+                    for child in dom.children(target) {
+                        mark_script_subtree_started(&gs, child);
+                    }
                 }
             }
             "true".into()
@@ -10359,6 +10435,9 @@ pub fn build_extension() -> Extension {
         op_dom(),
         op_dom_mutation_generation(),
         op_dom_link(),
+        op_dom_html_class(),
+        op_dom_element_edge(),
+        op_dom_element_children(),
         op_dom_next_element(),
         op_dom_create_node(),
         op_dom_build_batch(),

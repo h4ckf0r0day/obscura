@@ -417,6 +417,15 @@ impl TreeSink for DomTree {
 }
 
 pub fn parse_html(html: &str) -> DomTree {
+    if html.len() >= 1024 {
+        if let Some(tree) = DomTree::try_parse_simple_document(html) {
+            return tree;
+        }
+    }
+    parse_html_standard(html)
+}
+
+pub(crate) fn parse_html_standard(html: &str) -> DomTree {
     use html5ever::tendril::TendrilSink;
     use html5ever::{parse_document, ParseOpts};
 

@@ -129,8 +129,15 @@ impl Drop for IsolateCreateSlot {
     }
 }
 
-static READ_ONLY_HEAP_RETAINED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+enum HeapStartup {
+    Retained,
+    NoThread,
+    Failed,
+}
+
+// Publish the result only after constructing the entire runtime. The platform
+// flag alone is too early to establish that snapshot restoration succeeded.
+static HEAP_STARTUP: std::sync::OnceLock<HeapStartup> = std::sync::OnceLock::new();
 
 /// Keep V8's read-only heap alive for the rest of the process.
 ///
@@ -144,18 +151,46 @@ static READ_ONLY_HEAP_RETAINED: std::sync::atomic::AtomicBool =
 pub fn retain_read_only_heap() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let spawned = std::thread::Builder::new().name("obscura-v8-keepalive".into()).spawn(|| {
-            let _runtime = ObscuraJsRuntime::new();
-            READ_ONLY_HEAP_RETAINED.store(true, std::sync::atomic::Ordering::Release);
-            // Never dropped: the thread parks until the process exits.
-            loop {
-                std::thread::park();
-            }
-        });
+        let spawned = std::thread::Builder::new()
+            .name("obscura-v8-keepalive".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let _runtime = match std::panic::catch_unwind(ObscuraJsRuntime::new) {
+                    Ok(runtime) => runtime,
+                    Err(panic) => {
+                        // The waiter must not hang or announce a broken server.
+                        let _ = HEAP_STARTUP.set(HeapStartup::Failed);
+                        std::panic::resume_unwind(panic);
+                    }
+                };
+                let _ = HEAP_STARTUP.set(HeapStartup::Retained);
+                // Never dropped: the thread parks until the process exits.
+                loop {
+                    std::thread::park();
+                }
+            });
         if let Err(error) = spawned {
+            let _ = HEAP_STARTUP.set(HeapStartup::NoThread);
             tracing::debug!("read-only heap keepalive thread did not start: {error}");
         }
     });
+}
+
+/// Wait for a fully initialized, process-wide V8 anchor before publishing
+/// server readiness. Call retain_read_only_heap first to overlap other setup.
+/// No runtime, realm, DOM or client state ever crosses thread boundaries.
+pub fn ensure_v8_initialized() -> Result<(), &'static str> {
+    retain_read_only_heap();
+    match HEAP_STARTUP.wait() {
+        HeapStartup::Retained => Ok(()),
+        HeapStartup::Failed => Err("V8 startup runtime initialization panicked"),
+        HeapStartup::NoThread => {
+            // Thread limits must not make the optional retention policy a
+            // requirement. Preserve the original synchronous startup check.
+            drop(ObscuraJsRuntime::new());
+            Ok(())
+        }
+    }
 }
 
 static ISOLATE_INITIALIZED: std::sync::atomic::AtomicBool =
@@ -7287,11 +7322,15 @@ mod tests {
     fn retained_read_only_heap_coexists_with_page_runtimes() {
         retain_read_only_heap();
         retain_read_only_heap();
-        for _ in 0..500 {
-            if READ_ONLY_HEAP_RETAINED.load(std::sync::atomic::Ordering::Acquire) { break; }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        // Multiple server instances must all observe the same startup
+        // barrier. No polling, sleeps, or isolate transfer between callers.
+        let waiters: Vec<_> = (0..4)
+            .map(|_| std::thread::spawn(ensure_v8_initialized))
+            .collect();
+        for waiter in waiters {
+            waiter.join().unwrap().unwrap();
         }
-        assert!(READ_ONLY_HEAP_RETAINED.load(std::sync::atomic::Ordering::Acquire));
+        assert!(matches!(HEAP_STARTUP.get(), Some(HeapStartup::Retained)));
         // Create and dispose runtimes one after another, as a navigating page
         // does, on this thread and on others at once.
         let workers = (0..4).map(|id| std::thread::spawn(move || {

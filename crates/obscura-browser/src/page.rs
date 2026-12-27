@@ -340,7 +340,9 @@ pub struct Page {
     /// to the entry instead of appending a new one.
     pending_history_traversal: std::sync::Mutex<Option<usize>>,
     pub network_events: Vec<NetworkEvent>,
-    response_bodies: std::collections::HashMap<String, CachedNetworkResponseBody>,
+    // CDP loader IDs and internal request IDs can name the same payload.
+    // Share bytes but retain a separate lifetime for each cache entry.
+    response_bodies: std::collections::HashMap<String, Arc<CachedNetworkResponseBody>>,
     response_body_order: std::collections::VecDeque<String>,
     network_event_counter: u32,
     pub intercept_enabled: bool,
@@ -6129,7 +6131,7 @@ impl Page {
         if max_entries == 0 || max_bytes == 0 || source_len > max_bytes {
             return;
         }
-        self.response_bodies.insert(request_id.clone(), make_stored());
+        self.response_bodies.insert(request_id.clone(), Arc::new(make_stored()));
         self.response_body_order.push_back(request_id);
         while self.response_body_order.len() > max_entries {
             if let Some(oldest) = self.response_body_order.pop_front() {
@@ -6148,7 +6150,7 @@ impl Page {
     }
 
     pub fn get_response_body_for_cdp(&self, request_id: &str) -> Option<StoredNetworkResponseBody> {
-        self.response_bodies.get(request_id).map(CachedNetworkResponseBody::decoded).or_else(|| {
+        self.response_bodies.get(request_id).map(|body| body.decoded()).or_else(|| {
             self.js.as_ref()?.get_network_response_body(request_id)
         })
     }
@@ -6159,7 +6161,7 @@ impl Page {
     pub fn take_response_body_raw(&mut self, request_id: &str) -> Option<Vec<u8>> {
         if let Some(body) = self.response_bodies.remove(request_id) {
             self.response_body_order.retain(|id| id != request_id);
-            return body.into_bytes();
+            return Arc::unwrap_or_clone(body).into_bytes();
         }
         self.js.as_ref()?.take_network_response_body_raw(request_id)
     }
@@ -6205,7 +6207,7 @@ impl Page {
         self.sync_js_network_events();
         let max_entries = response_body_entry_limit();
         for (id, body) in self.js.as_ref().unwrap().take_cached_network_response_bodies() {
-            self.response_bodies.insert(id.clone(), body);
+            self.response_bodies.insert(id.clone(), Arc::new(body));
             self.response_body_order.push_back(id);
         }
         while self.response_body_order.len() > max_entries {
@@ -6555,6 +6557,26 @@ mod tests {
         assert_eq!(page.evaluate_script("navigator.userAgent").unwrap(),serde_json::json!("TestingUA/1.0"));
     }
 
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn taking_a_response_alias_keeps_the_other_id_readable() {
+        let context = Arc::new(BrowserContext::new("body-alias".into()));
+        let mut page = Page::new("body-alias".into(), context);
+        let bytes = b"\x00\x80\xff";
+        page.store_response_body("request".into(), bytes, true);
+        page.alias_response_body("request", "loader");
+        assert!(Arc::ptr_eq(
+            &page.response_bodies["request"],
+            &page.response_bodies["loader"],
+        ));
+        assert_eq!(page.take_response_body_raw("loader").unwrap(), bytes);
+        assert!(page.get_response_body_for_cdp("loader").is_none());
+        let original = page.get_response_body_for_cdp("request").unwrap();
+        assert!(original.base64_encoded);
+        assert_eq!(original.body, BASE64.encode(bytes));
+        assert_eq!(page.take_response_body_raw("request").unwrap(), bytes);
+        assert!(page.get_response_body("request").is_none());
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn navigation_interception_fulfills_before_transport_and_preserves_bytes() {
