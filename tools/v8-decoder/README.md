@@ -1,0 +1,23 @@
+# Experimental V8 snapshot decoding
+
+These two optional patches apply to the source in the v8 150.4.0 crate locked by Obscura. Standard Cargo builds continue to use the upstream archive. Use a dedicated, fully provisioned rusty_v8 checkout with its matching Chromium dependencies and a release GN output directory. The published Cargo package omits the common ICU data and Chromium vendored Rust sources, so a copy of the package alone is incomplete.
+
+* `loop` puts the heap-slot dispatcher inside the object loop in release Clang builds. The object loop stays out of line at its two callers. Root and handle paths, snapshot tags, barriers and validation are unchanged.
+* `load` uses the V8 unaligned little-endian read on little-endian host and target pairs. The existing four-byte padding requirement, cursor advancement, mask and other byte orders remain unchanged.
+* `both` enables the two changes together. `stock` restores the original files. The selector accepts only the exact original and patched file digests.
+
+From the Obscura root, with Python 3.11 or later, GNU patch, Clang and Ninja installed, set `V8_SOURCE` to the absolute path of that private checkout. Use the same GN options for every variant. Match the Linux x86-64 Cargo configuration with custom libc++, SIMDUTF and the shared-library TLS model enabled. This configuration uses the standard uncompressed V8 build.
+
+```sh
+set -eu
+mode=both
+python3 tools/v8-decoder/variant.py "$V8_SOURCE" "$mode"
+ninja -C "$V8_SOURCE/out" -j4 rusty_v8
+python3 tools/v8-decoder/check.py "$V8_SOURCE/out" --compiler "$(command -v clang++)"
+mkdir -p target/native-v8
+cp "$V8_SOURCE/out/obj/librusty_v8.a" "target/native-v8/$mode.a"
+export RUSTY_V8_ARCHIVE="$PWD/target/native-v8/$mode.a"
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo build --release -p obscura-cli --bins --features render
+```
+
+Keep the archive variable for tests and change its path when switching variants so Cargo relinks the engine. Use a separate source directory per concurrent experiment or run them sequentially. Never switch while Ninja is running. The native check covers all four encoded lengths, varied alignment, cursor state and the following byte. Use release nextest and the browser obstacle course to check snapshot restore and integrated behavior.
