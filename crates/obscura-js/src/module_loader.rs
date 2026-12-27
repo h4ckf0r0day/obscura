@@ -19,7 +19,7 @@ use deno_core::ModuleSpecifier;
 use deno_error::JsErrorBox;
 
 use crate::import_map::ImportMap;
-use crate::ops::{ObscuraState, JsNetworkEvent, CachedNetworkResponseBody, StoredNetworkResponseBody, FetchNetworkGuard, record_network_completion};
+use crate::ops::{BlobModule, ObscuraState, JsNetworkEvent, CachedNetworkResponseBody, StoredNetworkResponseBody, FetchNetworkGuard, record_network_completion};
 
 /// Observable network activity for ES-module graphs.
 ///
@@ -197,6 +197,19 @@ impl ObscuraModuleLoader {
         self.loaded_specifiers.clone()
     }
 
+    /// The registered source of a `blob:` module. Read when the load starts, so
+    /// revoking the URL while the graph is in flight does not affect it.
+    fn blob_module(&self, specifier: &ModuleSpecifier) -> Option<BlobModule> {
+        if specifier.scheme() != "blob" {
+            return None;
+        }
+        let state = self.page_state.as_ref()?.upgrade()?;
+        let state = state.try_borrow().ok()?;
+        // Object URLs are looked up without their fragment.
+        let url = specifier.as_str().split('#').next()?;
+        state.blob_modules.get(url).cloned()
+    }
+
     /// The page's network context for a new module fetch.
     fn page_network(&self) -> PageNetwork {
         match self.page_state.as_ref() {
@@ -323,8 +336,9 @@ impl ModuleLoader for ObscuraModuleLoader {
                 Some(fetch) => fetch,
                 None => {
                     let page_network = self.page_network();
+                    let blob = self.blob_module(module_specifier);
                     let fetch = fetch_module(
-                        url.clone(), proxy_configured, document_url, referrer, page_state, page_network,
+                        url.clone(), proxy_configured, document_url, referrer, page_state, page_network, blob,
                     )
                     .map(|result| result.map_err(|error| error.to_string()))
                     .boxed_local()
@@ -371,6 +385,19 @@ type PageNetwork = Result<
     String,
 >;
 
+/// Whether a MIME type, ignoring its parameters, is a JavaScript MIME type.
+pub(crate) fn is_javascript_mime(content_type: &str) -> bool {
+    let mime = content_type.split(';').next().unwrap_or("").trim();
+    matches!(mime,
+        "application/ecmascript" | "application/javascript"
+        | "application/x-ecmascript" | "application/x-javascript"
+        | "text/ecmascript" | "text/javascript" | "text/javascript1.0"
+        | "text/javascript1.1" | "text/javascript1.2" | "text/javascript1.3"
+        | "text/javascript1.4" | "text/javascript1.5" | "text/jscript"
+        | "text/livescript" | "text/x-ecmascript" | "text/x-javascript"
+    )
+}
+
 async fn fetch_module(
     url: String,
     proxy_configured: bool,
@@ -378,6 +405,7 @@ async fn fetch_module(
     referrer: ModuleSpecifier,
     page_state: Option<Weak<RefCell<ObscuraState>>>,
     page_network: PageNetwork,
+    blob: Option<BlobModule>,
 ) -> Result<FetchedModule, ModuleLoaderError> {
     tracing::debug!(
         "Loading ES module: {} (proxy configured: {})",
@@ -405,6 +433,7 @@ async fn fetch_module(
         }),
     });
     let is_data = requested.scheme() == "data";
+    let is_blob = requested.scheme() == "blob";
     let resp = if is_data {
         let data = data_url::DataUrl::process(&url)
             .map_err(|error| io_err(format!("Invalid module data URL: {error}")))?;
@@ -425,6 +454,21 @@ async fn fetch_module(
             url: requested.clone(), status: 200,
             headers: HashMap::from([("content-type".to_string(), content_type)]),
             body, redirected_from: Vec::new(),
+        }
+    } else if is_blob {
+        let blob = blob.ok_or_else(|| io_err(format!(
+            "Module blob URL {url} is revoked or is not a JavaScript blob"
+        )))?;
+        let max_body_bytes = obscura_net::ResourceRequest::module_script(
+            &document_url, &referrer,
+        ).max_response_bytes;
+        if blob.body.len() > max_body_bytes {
+            return Err(io_err("Invalid module blob: maximum module body size exceeded".to_string()));
+        }
+        obscura_net::Response {
+            url: requested.clone(), status: 200,
+            headers: HashMap::from([("content-type".to_string(), blob.content_type)]),
+            body: blob.body.to_vec(), redirected_from: Vec::new(),
         }
     } else {
         let (client, stealth, callbacks) = page_network.map_err(io_err)?;
@@ -503,18 +547,11 @@ async fn fetch_module(
     let found = ModuleSpecifier::parse(resp.url.as_str()).map_err(|e| {
         io_err(format!("Invalid final module URL {}: {}", resp.url, e))
     })?;
-    let code = if is_data {
-        let mime = resp.content_type().unwrap_or("").split(';').next().unwrap_or("");
+    let code = if is_data || is_blob {
+        let mime = resp.content_type().unwrap_or("");
         // Module scripts require a JavaScript MIME type and always decode as UTF-8.
-        if !matches!(mime,
-            "application/ecmascript" | "application/javascript"
-            | "application/x-ecmascript" | "application/x-javascript"
-            | "text/ecmascript" | "text/javascript" | "text/javascript1.0"
-            | "text/javascript1.1" | "text/javascript1.2" | "text/javascript1.3"
-            | "text/javascript1.4" | "text/javascript1.5" | "text/jscript"
-            | "text/livescript" | "text/x-ecmascript" | "text/x-javascript"
-        ) {
-            return Err(io_err(format!("Module data URL has non-JavaScript MIME type {mime}")));
+        if !is_javascript_mime(mime) {
+            return Err(io_err(format!("Module {} URL has non-JavaScript MIME type {mime}", requested.scheme())));
         }
         let source = resp.body.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&resp.body);
         String::from_utf8_lossy(source).into_owned()
