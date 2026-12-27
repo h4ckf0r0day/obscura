@@ -2719,6 +2719,21 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn window_event_methods_are_inherited_through_window_prototype() {
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate("data:text/html,<p>x</p>").await.unwrap();
+        assert_eq!(state.page_mut().evaluate(r#"(function(){
+            var wrapped = 0;
+            var original = window.addEventListener;
+            Window.prototype.addEventListener = function (...args) { wrapped++; return original.apply(this, args); };
+            window.addEventListener('probe', function () {});
+            globalThis.check = {own: Object.hasOwn(window, 'addEventListener'), proto: Object.getPrototypeOf(window) === Window.prototype, wrapped: wrapped};
+            return true;
+        })()"#), json!(true));
+        assert_eq!(state.page_mut().evaluate("JSON.stringify(globalThis.check)"), json!(r#"{"own":false,"proto":true,"wrapped":1}"#));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn form_errors_prevent_submission() {
         let mut state = BrowserState::new(None, None, false);
         state.page_mut().navigate("data:text/html,<input id=q><button id=go onclick='window.submits++'>Submit</button><script>window.submits=0</script>").await.unwrap();
