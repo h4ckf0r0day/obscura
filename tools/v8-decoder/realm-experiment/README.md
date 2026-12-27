@@ -1,5 +1,7 @@
 # Experimental context replacement for Obscura
 
+For the optional two-pass Linux build, see [static DOM bindings](BINDINGS.md).
+
 This experiment is for controlled local fixtures. It changes the native embedder, the pinned deno_core crate and the Obscura host. A fresh V8 context and per-document queue replace the previous ones on eligible committed visits. An isolate keeps native callback tables and prior realms alive for at most eight documents. The experimental launch settings change memory behavior. See the lifetime assumptions below. No general isolation guarantee has been established.
 
 ## Reproduce the source

@@ -22,7 +22,7 @@ def deno_crate(path):
     return path.resolve()
 
 
-def prepare(repo, crate, root):
+def prepare(repo, crate, root, bindings=False):
     project = root / "project"
     deno = root / "deno" / "deno_core"
     project.mkdir()
@@ -41,12 +41,18 @@ def prepare(repo, crate, root):
     guards.mkdir()
     for source in (KIT / "retire").glob("*.rs"):
         shutil.copyfile(source, guards / source.name)
-    for name, target in [("obscura", project), ("deno", deno)]:
+    patches = [("obscura", project), ("deno", deno)]
+    if bindings:
+        patches.extend([("bindings-obscura", project), ("bindings-deno", deno)])
+    for name, target in patches:
         subprocess.run(
             ["patch", "--batch", "-F", "0", "-s", "-p1", "-i", KIT / f"{name}.patch"],
             cwd=target,
             check=True,
         )
+    if bindings:
+        from handlers import install
+        install(project)
 
 
 def main():
@@ -54,6 +60,7 @@ def main():
     parser.add_argument("dest", type=Path, help="new directory to create")
     parser.add_argument("--repo", type=Path, default=Path.cwd())
     parser.add_argument("--deno", type=Path, help="cached deno_core 0.412.0 crate")
+    parser.add_argument("--bindings", action="store_true", help="prepare the opt-in static op snapshot experiment")
     args = parser.parse_args()
     crate = deno_crate(args.deno)
     target = args.dest.absolute()
@@ -62,7 +69,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=target.parent) as temporary:
         root = Path(temporary) / "source"
         root.mkdir()
-        prepare(args.repo, crate, root)
+        prepare(args.repo, crate, root, args.bindings)
         root.rename(target)
     print(target / "project")
     print("Build with the matching rusty_v8 archive including native.patch.")

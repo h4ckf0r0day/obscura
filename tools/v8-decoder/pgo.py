@@ -14,9 +14,11 @@ import subprocess as sp
 import threading
 import tomllib
 
+from variant import pinned_hash
+
 PINS = {
-    "deserializer.cc": "5b265d50b1bfb3d9a40894d7aa3a37b9090311d7cd56e8774f9b617f577949bb",
-    "snapshot-source-sink.h": "e326fa992de7033001a5e74bb555aedaf1374321d3b518587efb2f74a58b266e",
+    "deserializer.cc": (pinned_hash("loop", 2), pinned_hash("loop", 3)),
+    "snapshot-source-sink.h": (pinned_hash("load", 2),),
 }
 BASE = "obj/v8/v8_base_without_compiler/"
 DECODER = BASE + "deserializer.o"
@@ -250,21 +252,22 @@ def main():
     package = tomllib.loads((source / "Cargo.toml").read_text())["package"]
     require((package["name"], package["version"]) == ("v8", "150.4.0"), "Wrong source version")
     snapshot = source / "v8/src/snapshot"
-    extended = all(digest(snapshot / file) == pin for file, pin in PINS.items())
+    extended = all(digest(snapshot / file) in pins for file, pins in PINS.items())
+    dispatch = extended and digest(snapshot / "deserializer.cc") == pinned_hash("loop", 3)
     objects, commands = plan(args.out)
     require((args.out / commands[DECODER][-3]).resolve() == snapshot / "deserializer.cc",
             "GN output points to a different checkout")
     if args.phase == "plan":
-        print(json.dumps({"extended": extended, "members": len(objects), "selected": len(HOT),
+        print(json.dumps({"extended": extended, "dispatch": dispatch, "members": len(objects), "selected": len(HOT),
                           **{mode: compile_commands(commands, work / mode)
                              for mode in ("instrument", "use")}}, indent=2))
         return
 
-    require(extended, "Select extended with variant.py before building the GN archive")
+    require(extended, "Select extended or dispatch with variant.py before building the GN archive")
     require(args.phase != "train" or (args.cli and args.cli.is_file()), "Specify --cli for training")
     archive = args.out / "obj/librusty_v8.a"
     require((args.out / DECODER).stat().st_mtime_ns >= max((snapshot / f).stat().st_mtime_ns for f in PINS),
-            "Rebuild rusty_v8 after selecting extended")
+            "Rebuild rusty_v8 after selecting extended or dispatch")
     require(list(members(archive)) == [(Path(obj).name, digest(args.out / obj)) for obj in objects],
             "GN archive and object files disagree")
     record = {"base": digest(archive),

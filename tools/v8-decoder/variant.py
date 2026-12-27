@@ -9,13 +9,14 @@ import tomllib
 
 HERE = Path(__file__).resolve().parent
 # Reject local edits and changes to the pinned upstream implementation before
-# applying or reversing any hunk. Each file has two ordered changes.
+# applying or reversing any hunk. The hashes are ordered by patch level.
 CHANGES = {
     "loop": (
-        "deserializer.cc", ("heap-loop.patch", "map-read.patch"),
+        "deserializer.cc", ("heap-loop.patch", "map-read.patch", "dispatch.patch"),
         "091e48fbcbd1fd3aafe177e75ccaf4919887b423a3a6fead0950b5355ea015f9",
         "84060e0f779f9c350f5731af263e9b432290c28b188e56576303b4c71d1aa6f3",
         "5b265d50b1bfb3d9a40894d7aa3a37b9090311d7cd56e8774f9b617f577949bb",
+        "bf67f4a2b21817143fe0d7b507d36f54a80f9905dfd99cbaa153cfa867d76c92",
     ),
     "load": (
         "snapshot-source-sink.h", ("getuint30.patch", "copy-slots.patch"),
@@ -24,6 +25,12 @@ CHANGES = {
         "e326fa992de7033001a5e74bb555aedaf1374321d3b518587efb2f74a58b266e",
     ),
 }
+
+
+# Each tuple begins with a filename and an ordered list of patches.
+# Level zero is the original file.
+def pinned_hash(key, level):
+    return CHANGES[key][2 + level]
 
 
 def select(root, mode):
@@ -42,7 +49,12 @@ def select(root, mode):
         if digest not in hashes:
             raise SystemExit(f"Unrecognized file {path}")
         current = hashes.index(digest)
-        target = 2 if mode == "extended" else int(mode in ("both", key))
+        if mode == "dispatch":
+            target = len(patches)
+        elif mode == "extended":
+            target = 2
+        else:
+            target = int(mode in ("both", key))
         if current == target:
             continue
         step = 1 if current < target else -1
@@ -70,6 +82,6 @@ def select(root, mode):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("mode", choices=("stock", "loop", "load", "both", "extended"))
+    parser.add_argument("mode", choices=("stock", "loop", "load", "both", "extended", "dispatch"))
     args = parser.parse_args()
     select(args.source.resolve(), args.mode)

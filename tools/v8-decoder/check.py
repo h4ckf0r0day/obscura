@@ -3,7 +3,7 @@
 from pathlib import Path
 import argparse
 import hashlib
-from variant import CHANGES
+from variant import pinned_hash
 import shlex
 import subprocess
 import tempfile
@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory(dir=out) as directory:
     sources = [here / "native-check.cc", here / "slots-check.cc"]
     snapshot = out.parent / "v8/src/snapshot"
     decoder = (snapshot / "deserializer.cc").read_bytes()
-    if hashlib.sha256(decoder).hexdigest() == CHANGES["loop"][-1]:
+    if hashlib.sha256(decoder).hexdigest() in (pinned_hash("loop", 2), pinned_hash("loop", 3)):
         # The template checks all 256 opcodes with spies for the native helpers.
         table = (snapshot / "serializer-deserializer.h").read_bytes()
         if hashlib.sha256(table).hexdigest() != "166ac7a34951ae7ec2586366e5953c81efd43dd7fe5fcda9721187b760b2c34c":
