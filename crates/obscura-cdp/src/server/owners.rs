@@ -98,9 +98,9 @@ impl Owner {
             self.started = self.peer.send(Transfer::Prepare).is_ok();
             return false;
         }
-        // Release old IndexedDB connections synchronously before the next
-        // document can open an upgrade and observe a spurious blocked event.
-        !self.peer.is_closed() && page.js.as_ref().is_some_and(|js| !js.used_indexed_db())
+        !self.peer.is_closed()
+            && page.http_client.active_requests() == 0
+            && page.js.as_ref().is_some_and(|js| js.can_park_for_navigation())
     }
 
     fn activate(&self) {

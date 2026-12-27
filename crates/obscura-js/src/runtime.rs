@@ -1532,10 +1532,14 @@ impl ObscuraJsRuntime {
         self.state.borrow_mut().local_storage = Some(storage);
     }
 
-    /// Covers this runtime and its frames, independent of other pages
-    /// sharing the same BrowserContext's database storage.
-    pub fn used_indexed_db(&self) -> bool {
-        self.state.borrow().indexed_db_used
+    /// An old document with outstanding requests could still update cookies
+    /// while its owner retires it. Keep those navigations on this thread.
+    /// Also close any IndexedDB connections before a new realm can upgrade.
+    /// The flags cover child realms, independently of other tabs.
+    pub fn can_park_for_navigation(&self) -> bool {
+        !self.state.borrow().indexed_db_used
+            && !self.has_pending_network_requests()
+            && !self.module_load_activity.is_pending_or_recent(std::time::Duration::ZERO)
     }
 
     pub fn set_indexed_db(&self, storage: std::sync::Arc<crate::indexed_db::IndexedDbStorage>) {

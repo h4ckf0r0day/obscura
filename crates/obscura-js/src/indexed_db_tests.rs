@@ -227,15 +227,15 @@ async fn indexeddb_navigation_guard_includes_detached_frames_but_only_this_page(
     let frame = crate::frame::FrameRealm::new(
         &mut parent, 1, 0, "https://frame.test/", "<body></body>",
     ).unwrap();
-    assert!(!parent.used_indexed_db());
+    assert!(parent.can_park_for_navigation());
     frame.execute_script(&mut parent, "void indexedDB.databases()").unwrap();
-    assert!(parent.used_indexed_db());
+    assert!(!parent.can_park_for_navigation());
     drop(frame);
-    assert!(parent.used_indexed_db());
-    assert!(!other.used_indexed_db());
+    assert!(!parent.can_park_for_navigation());
+    assert!(other.can_park_for_navigation());
     other.execute_script("top", "void indexedDB.databases()").unwrap();
-    assert!(other.used_indexed_db());
-    assert!(!setup().used_indexed_db());
+    assert!(!other.can_park_for_navigation());
+    assert!(setup().can_park_for_navigation());
 }
 
 #[tokio::test]

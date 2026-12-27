@@ -40,7 +40,7 @@ OBSCURA_PARALLEL_RUNTIME=1 obscura serve
 
 A connection holds its slot until it closes. The first eligible HTTP or HTTPS `Page.navigate` starts preparation. Subsequent cross-document navigations can use a prepared runtime while the previous document stays on its original thread until commit. The new runtime gets the final URL and the target's network client after redirects. A failed provisional request can return to the old document.
 
-The optimization targets repeated navigation of one tab. Multiple targets, intercepted requests, active screencasts, documents that have used IndexedDB and pending protocol evaluations use the ordinary path. Busy servers may see higher memory use and lower throughput from extra concurrent initialization. Measure with your expected number of clients.
+The optimization targets repeated navigation of one tab. Multiple targets, intercepted requests, active screencasts, outstanding page requests, documents that have used IndexedDB and pending protocol evaluations use the ordinary path. Busy servers may see higher memory use and lower throughput from extra concurrent initialization. Measure with your expected number of clients.
 
 ### `OBSCURA_NAV_TIMEOUT_MS`
 
