@@ -361,7 +361,7 @@ impl ObscuraState {
 const WEBGL_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) const fn declarations() -> &'static [deno_core::OpDecl] {
-    &[
+    const OPS: &[deno_core::OpDecl] = &[
         op_native_webgl_create(),
         op_native_webgl_execute(),
         op_native_webgl_present(),
@@ -374,7 +374,8 @@ pub(crate) const fn declarations() -> &'static [deno_core::OpDecl] {
         op_native_webgl_release_buffer(),
         op_native_webgl_bind_function(),
         op_native_webgl_metadata(),
-    ]
+    ];
+    OPS
 }
 
 fn webgl_metadata_key<'s, 'i>(
