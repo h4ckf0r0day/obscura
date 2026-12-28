@@ -288,6 +288,8 @@ struct QueryApi {
     booleans: unsafe extern "C" fn(u32, *mut u8),
     string: unsafe extern "C" fn(u32) -> *const u8,
     attrib_location: unsafe extern "C" fn(u32, *const c_char) -> i32,
+    get_uniform_fv: unsafe extern "C" fn(u32, i32, *mut f32),
+    get_uniform_iv: unsafe extern "C" fn(u32, i32, *mut i32),
     active_uniform: unsafe extern "C" fn(u32, u32, i32, *mut i32, *mut i32, *mut u32, *mut c_char),
     active_attrib: unsafe extern "C" fn(u32, u32, i32, *mut i32, *mut i32, *mut u32, *mut c_char),
     precision: unsafe extern "C" fn(u32, u32, *mut i32, *mut i32),
@@ -981,6 +983,8 @@ impl Context {
                     "glGetAttribLocation",
                     unsafe extern "C" fn(u32, *const c_char) -> i32
                 ),
+                get_uniform_fv: proc!("glGetUniformfv", unsafe extern "C" fn(u32, i32, *mut f32)),
+                get_uniform_iv: proc!("glGetUniformiv", unsafe extern "C" fn(u32, i32, *mut i32)),
                 active_uniform: proc!(
                     "glGetActiveUniform",
                     unsafe extern "C" fn(u32, u32, i32, *mut i32, *mut i32, *mut u32, *mut c_char)
@@ -4293,11 +4297,24 @@ mod tests {
         }
         assert!(context.uniform4f(1, "tint", [1.; 4]).is_err());
         context.use_program(1).unwrap();
+        // An ES2 helper must reject ES3 uploads even for inactive uniforms.
+        assert!(context.uniform_uint(1, "absent", 1, &[1]).is_err());
+        assert!(context.uniform_matrix_webgl2(1, "absent", 2, 3, false, &[1.; 6]).is_err());
         assert!(context.uniform4f(2, "tint", [1.; 4]).is_err());
         assert!(context.uniform1i(1, "tint", 1).is_err());
         context.uniform4f(1, "tint", [1.; 4]).unwrap();
         context.uniform1i(1, "absent", -1).unwrap();
+        context.use_program(2).unwrap();
+        let read = |context: &Context| {
+            let reply = context.uniform_value(1, "tint").unwrap();
+            assert_eq!(&reply[..8], &[2, 0, 0, 0, 4, 0, 0, 0]);
+            f32::from_le_bytes(reply[8..12].try_into().unwrap())
+        };
+        assert_eq!(read(&context), 1.);
+        assert!(context.uniform_value(1, "absent").is_err());
+        context.use_program(1).unwrap();
         context.link_program(1).unwrap();
+        assert_eq!(read(&context), 0.);
         context.uniform4f(1, "tint", [0.; 4]).unwrap();
         context.delete_program(1).unwrap();
         context.uniform4f(1, "tint", [1.; 4]).unwrap();
