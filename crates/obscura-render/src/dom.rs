@@ -1258,13 +1258,28 @@ impl DomLayout {
         // space without making geometry and pixels disagree. A transformed
         // *descendant* is safe: its visual overflow is measured below and the
         // scrolling translation applies to the already transformed subtree.
-        let mut affine_coordinate_space = vec![false; node_capacity];
-        for &id in &nodes {
-            if let Some(slot) = affine_coordinate_space.get_mut(id.index()) {
-                *slot = self
-                    .transforms
-                    .get(&id)
-                    .is_some_and(|transform| !transform.is_translation());
+        // Mark the sparse owners once. The reverse walk can skip absent maps
+        // without changing the order in which individual line boxes are united.
+        const TRANSFORM: u8 = 1;
+        const AFFINE: u8 = 2;
+        const WORDS: u8 = 4;
+        #[cfg(feature = "paint")]
+        const WHOLE: u8 = 8;
+        #[cfg(feature = "paint")]
+        const RUNS: u8 = 16;
+        let mut sources = vec![0u8; node_capacity];
+        for (&id, transform) in &self.transforms {
+            if let Some(slot) = sources.get_mut(id.index()) {
+                *slot = if transform.is_translation() { TRANSFORM } else { TRANSFORM | AFFINE };
+            }
+        }
+        #[cfg(feature = "paint")]
+        for (&id, flag) in self.ifc_items.keys().map(|id| (id, WHOLE))
+            .chain(self.run_ifc_items.keys().map(|id| (id, RUNS)))
+            .chain(self.word_ifc_items.keys().map(|id| (id, WORDS)))
+        {
+            if let Some(slot) = sources.get_mut(id.index()) {
+                *slot |= flag;
             }
         }
 
@@ -1278,7 +1293,7 @@ impl DomLayout {
             id: NodeId,
             inherited_owner: Option<ScrollId>,
             viewport_fixed: &HashSet<NodeId>,
-            affine_coordinate_space: &[bool],
+            sources: &[u8],
             containers: &mut Vec<ScrollContainer>,
             node_container: &mut [Option<ScrollId>],
             movement_owner: &mut [Option<ScrollId>],
@@ -1306,10 +1321,7 @@ impl DomLayout {
                     && !style.overflow_propagated_to_viewport
                     && !style.display_contents
             }) && rect.is_some()
-                && !affine_coordinate_space
-                    .get(id.index())
-                    .copied()
-                    .unwrap_or(false);
+                && !sources.get(id.index()).is_some_and(|flags| flags & AFFINE != 0);
             let child_owner = if establishes {
                 let style = style.expect("scroll container style");
                 let rect = rect.expect("scroll container rect");
@@ -1340,7 +1352,7 @@ impl DomLayout {
                     child,
                     child_owner,
                     viewport_fixed,
-                    affine_coordinate_space,
+                    sources,
                     containers,
                     node_container,
                     movement_owner,
@@ -1354,7 +1366,7 @@ impl DomLayout {
                 root,
                 Some(ScrollId::ROOT),
                 viewport_fixed,
-                &affine_coordinate_space,
+                &sources,
                 &mut containers,
                 &mut node_container,
                 &mut movement_owner,
@@ -1375,18 +1387,15 @@ impl DomLayout {
             }) {
                 has_overflow_clips = true;
             }
-            if rect.is_none() && !style.is_some_and(|style| {
+            // Anonymous word leaves are keyed by a text node without a CSS box.
+            let flags = sources[id.index()];
+            if rect.is_none() && flags & WORDS == 0 && !style.is_some_and(|style| {
                 style.display_contents && style.display != crate::Display::None
             }) {
                 continue;
             }
-            let visual = |rect: Rect| {
-                self.transforms
-                    .get(&id)
-                    .copied()
-                    .map(|transform| transform.map_rect(rect))
-                    .unwrap_or(rect)
-            };
+            let transform = (flags & TRANSFORM != 0).then(|| self.transforms[&id]);
+            let visual = |rect: Rect| transform.map_or(rect, |m| m.map_rect(rect));
             let padding_rect = rect.map(|rect| style.map_or(rect, |style| Rect {
                 x: rect.x + style.border.left,
                 y: rect.y + style.border.top,
@@ -1395,6 +1404,30 @@ impl DomLayout {
             }));
             let visual_padding = padding_rect.map(visual);
             let mut local = visual_padding;
+            // Adapted from PR #1596 by @lisa0314. Include shaped line boxes
+            // before this owner's clipping is applied to its ancestor contribution.
+            #[cfg(feature = "paint")]
+            if flags & (WHOLE | RUNS | WORDS) != 0 {
+                let mut include = |item| {
+                    if let Some(bounds) = self.text_engine.scrolling_bounds(item) {
+                        let bounds = visual(bounds);
+                        local = Some(local.map_or(bounds, |local| local.union(&bounds)));
+                    }
+                };
+                if flags & WHOLE != 0 {
+                    include(self.ifc_items[&id]);
+                }
+                if flags & RUNS != 0 {
+                    for &item in &self.run_ifc_items[&id] {
+                        include(item);
+                    }
+                }
+                if flags & WORDS != 0 {
+                    for &item in &self.word_ifc_items[&id] {
+                        include(item);
+                    }
+                }
+            }
             if style.is_some_and(|style| {
                 style.overflow_scroll_container && !style.overflow_propagated_to_viewport
             }) {
@@ -1468,8 +1501,7 @@ impl DomLayout {
             // scrollHeight are measured in this box's own CSS coordinates.
             // Inverting an AABB is exact only when the transform preserves
             // or swaps the axes (scales, reflections and quarter turns).
-            let (local, padding) = if affine_coordinate_space[id.index()] {
-                let m = self.transforms[&id];
+            let (local, padding) = if let Some(m) = transform.filter(|_| flags & AFFINE != 0) {
                 let aligned = (m.b.abs() <= f32::EPSILON && m.c.abs() <= f32::EPSILON)
                     || (m.a.abs() <= f32::EPSILON && m.d.abs() <= f32::EPSILON);
                 match m.inverse() {
