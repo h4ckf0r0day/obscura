@@ -2667,6 +2667,52 @@ fn op_execute_classic_script<'s, 'i>(
     Ok(())
 }
 
+/// A worker script that fails to parse never starts. Runtime throws, including
+/// SyntaxErrors from eval or JSON.parse, instead reach the worker's error event.
+/// Keep V8's throw location here, before JS catches the value. Primitives have
+/// no stack and an Error's public stack can be overwritten by the script.
+#[op2(reentrant)]
+fn op_worker_invoke<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    receiver: v8::Local<'s, v8::Object>,
+    callback: v8::Local<'s, v8::Function>,
+    input: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    // The initial invocation takes source text, later invocations a MessageEvent.
+    // Return null for a load failure, undefined for success, or the exception
+    // and its one-based coordinates for a runtime failure.
+    let failed = v8::null(scope).into();
+    let done = v8::undefined(scope).into();
+    let Some(context) = receiver.get_creation_context(scope) else { return failed; };
+    let scope = &mut v8::ContextScope::new(scope, context);
+    v8::tc_scope!(let scope, scope);
+    if let Ok(source) = v8::Local::<v8::String>::try_from(input) {
+        // Compile without running the script in the enclosing page. Direct
+        // eval in the callback retains the worker's own scope and directives.
+        if v8::Script::compile(scope, source, None).is_none() {
+            if scope.has_terminated() { let _ = scope.rethrow(); }
+            return failed;
+        }
+    }
+    if callback.call(scope, receiver.into(), &[input]).is_some() {
+        return done;
+    }
+    if scope.has_terminated() {
+        let _ = scope.rethrow();
+        return done;
+    }
+    let Some(error) = scope.exception() else { return done; };
+    let (line, column) = scope.message().and_then(|message| {
+        let line = message.get_line_number(scope)?;
+        let column = message.get_start_column().checked_add(1)?;
+        Some((line as u32, column as u32))
+    }).unwrap_or_default();
+    scope.reset();
+    let line = v8::Integer::new_from_unsigned(scope, line);
+    let column = v8::Integer::new_from_unsigned(scope, column);
+    v8::Array::new_with_elements(scope, &[error, line.into(), column.into()]).into()
+}
+
 /// Atomically claim an executable script.  A false result means the node was
 /// created inert by an HTML-string API or has already been prepared once.
 #[op2(fast)]
@@ -10769,6 +10815,7 @@ pub fn build_extension() -> Extension {
         op_create_select_allocator(),
         op_script_mark_started(),
         op_execute_classic_script(),
+        op_worker_invoke(),
         op_script_try_start(),
         op_shadow_attach(),
         op_shadow_root_info(),
