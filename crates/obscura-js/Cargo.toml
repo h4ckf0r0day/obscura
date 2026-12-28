@@ -57,5 +57,5 @@ hkdf = "0.12"
 getrandom = "0.2"
 obscura-render = { workspace = true, optional = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 obscura-webgl = { path = "../obscura-webgl", optional = true }

@@ -849,8 +849,20 @@ fn op_native_webgl_create(
         };
         let require_hardware = flag("failIfMajorPerformanceCaveat", false);
         if require_hardware {
+            #[cfg(target_os = "macos")]
             ensure!(
-                matches!(std::env::var("OBSCURA_WEBGL_BACKEND").as_deref(), Ok("auto" | "radv")),
+                !matches!(
+                    std::env::var("OBSCURA_WEBGL_BACKEND").as_deref(),
+                    Ok("software")
+                ),
+                "software graphics backend"
+            );
+            #[cfg(not(target_os = "macos"))]
+            ensure!(
+                matches!(
+                    std::env::var("OBSCURA_WEBGL_BACKEND").as_deref(),
+                    Ok("auto" | "radv")
+                ),
                 "software graphics backend"
             );
         }

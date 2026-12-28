@@ -68,11 +68,12 @@ pub(crate) struct Context {
     _session: Session,
     _gles: Library,
     _egl: Library,
-    _vulkan: Library,
+    _vulkan: Option<Library>,
     _lease: Lease,
     pub(crate) get_proc: unsafe extern "C" fn(*const c_char) -> *const c_void,
     pub(crate) version: String,
     pub(crate) renderer: String,
+    pub(crate) software: bool,
     config: Handle,
     create_surface: unsafe extern "C" fn(Handle, Handle, *const i32) -> Handle,
     query_api: QueryApi,
@@ -347,33 +348,43 @@ impl Context {
             "this helper already owns a graphics context"
         );
         let lease = Lease;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         crate::limits::apply()?;
         let directory = directory
             .canonicalize()
             .context("resolve runtime directory")?;
-        for name in [
-            "libEGL.so",
-            "libGLESv2.so",
-            "libvulkan.so.1",
-            "libvk_swiftshader.so",
-            "vk_swiftshader_icd.json",
-        ] {
-            ensure!(directory.join(name).is_file(), "runtime is missing {name}");
+        #[cfg(target_os = "macos")]
+        {
+            ensure!(!radv, "RADV backend is only supported on Linux");
+            for name in ["libEGL.dylib", "libGLESv2.dylib"] {
+                ensure!(directory.join(name).is_file(), "runtime is missing {name}");
+            }
         }
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(directory.join("vk_swiftshader_icd.json"))?)
-                .context("parse software driver manifest")?;
-        ensure!(
-            manifest["ICD"]["library_path"] == "./libvk_swiftshader.so",
-            "unexpected software driver path"
-        );
-        // Set both loader generations before creating any thread or loading a driver.
-        let driver = directory.join(if radv { "radv.json" } else { "vk_swiftshader_icd.json" });
-        std::env::set_var("VK_DRIVER_FILES", &driver);
-        std::env::set_var("VK_ICD_FILENAMES", &driver);
-        std::env::remove_var("VK_INSTANCE_LAYERS");
-        std::env::set_var("VK_LOADER_LAYERS_DISABLE", "~all~");
+        #[cfg(not(target_os = "macos"))]
+        {
+            for name in [
+                "libEGL.so",
+                "libGLESv2.so",
+                "libvulkan.so.1",
+                "libvk_swiftshader.so",
+                "vk_swiftshader_icd.json",
+            ] {
+                ensure!(directory.join(name).is_file(), "runtime is missing {name}");
+            }
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(directory.join("vk_swiftshader_icd.json"))?)
+                    .context("parse software driver manifest")?;
+            ensure!(
+                manifest["ICD"]["library_path"] == "./libvk_swiftshader.so",
+                "unexpected software driver path"
+            );
+            // Set both loader generations before creating any thread or loading a driver.
+            let driver = directory.join(if radv { "radv.json" } else { "vk_swiftshader_icd.json" });
+            std::env::set_var("VK_DRIVER_FILES", &driver);
+            std::env::set_var("VK_ICD_FILENAMES", &driver);
+            std::env::remove_var("VK_INSTANCE_LAYERS");
+            std::env::set_var("VK_LOADER_LAYERS_DISABLE", "~all~");
+        }
 
         unsafe { Self::initialize(&directory, width, height, byte_len, lease, obscura_webgl::WebGlAttributes { alpha, depth, stencil }, webgl2, radv) }
     }
@@ -391,10 +402,23 @@ impl Context {
         let obscura_webgl::WebGlAttributes { alpha, depth, stencil } = attributes;
         let stencil_only = stencil && !depth;
         let surface_stencil = stencil && depth;
-        let _vulkan =
-            Library::new(directory.join("libvulkan.so.1")).context("load bundled Vulkan loader")?;
-        let egl = Library::new(directory.join("libEGL.so")).context("load libEGL.so")?;
-        let _gles = Library::new(directory.join("libGLESv2.so")).context("load libGLESv2.so")?;
+        #[cfg(target_os = "macos")]
+        let (_vulkan, _gles, egl) = {
+            // Load libGLESv2.dylib first by explicit absolute path so libEGL.dylib
+            // resolves against it without needing DYLD_LIBRARY_PATH.
+            let gles =
+                Library::new(directory.join("libGLESv2.dylib")).context("load libGLESv2.dylib")?;
+            let egl = Library::new(directory.join("libEGL.dylib")).context("load libEGL.dylib")?;
+            (None, gles, egl)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (_vulkan, _gles, egl) = {
+            let vulkan = Library::new(directory.join("libvulkan.so.1"))
+                .context("load bundled Vulkan loader")?;
+            let egl = Library::new(directory.join("libEGL.so")).context("load libEGL.so")?;
+            let gles = Library::new(directory.join("libGLESv2.so")).context("load libGLESv2.so")?;
+            (Some(vulkan), gles, egl)
+        };
         let get_proc = *egl
             .get::<unsafe extern "C" fn(*const c_char) -> *const c_void>(b"eglGetProcAddress\0")?;
         // Each signature below follows the EGL/GLES C ABI. All handles remain on
@@ -433,8 +457,10 @@ impl Context {
             unsafe extern "C" fn(Handle, Handle) -> u32
         );
         let terminate = proc!("eglTerminate", unsafe extern "C" fn(Handle) -> u32);
-        // Headless ANGLE Vulkan. Only request the SwiftShader device for
-        // software sessions. RADV sees one render node and one system ICD.
+        // ANGLE platform: Metal on macOS, headless Vulkan (SwiftShader or RADV) on Linux.
+        #[cfg(target_os = "macos")]
+        let attributes: &[i32] = &[0x3203, 0x3489, NONE];
+        #[cfg(not(target_os = "macos"))]
         let attributes: &[i32] = if radv {
             &[0x3203, 0x3450, 0x348f, 0x34a5, NONE]
         } else {
@@ -466,19 +492,25 @@ impl Context {
         let extensions = query_string(display, 0x3055);
         ensure!(!extensions.is_null(), "missing EGL extensions");
         let extensions = CStr::from_ptr(extensions).to_str()?;
+        let has_extension = |name: &str| {
+            extensions
+                .split_ascii_whitespace()
+                .any(|extension| extension == name)
+        };
         for required in [
             "EGL_ANGLE_create_context_webgl_compatibility",
             "EGL_ANGLE_robust_resource_initialization",
-            "EGL_ANGLE_create_context_client_arrays",
             "EGL_EXT_create_context_robustness",
         ] {
-            ensure!(
-                extensions
-                    .split_ascii_whitespace()
-                    .any(|extension| extension == required),
-                "missing {required}"
-            );
+            ensure!(has_extension(required), "missing {required}");
         }
+        let has_client_arrays = has_extension("EGL_ANGLE_create_context_client_arrays");
+        #[cfg(not(target_os = "macos"))]
+        ensure!(
+            has_client_arrays,
+            "missing EGL_ANGLE_create_context_client_arrays"
+        );
+        let has_backwards_compat = has_extension("EGL_ANGLE_create_context_backwards_compatible");
         let bind_api = proc!("eglBindAPI", unsafe extern "C" fn(u32) -> u32);
         egl_ok!(bind_api(0x30a0), "bind GLES API");
         let choose_config = proc!(
@@ -572,21 +604,23 @@ impl Context {
             unsafe extern "C" fn(Handle, Handle, Handle, *const i32) -> Handle
         );
         // Exact ES version, WebGL validation, initialized resources, no client arrays or version upgrade, robust access.
-        let context_attributes = [
+        let mut context_attributes = vec![
             0x3098,
             if webgl2 { 3 } else { 2 },
             0x33ac,
             1,
             ROBUST_INIT,
             1,
-            0x3452,
-            0,
-            0x3483,
-            0,
             0x30bf,
             1,
-            NONE,
         ];
+        if has_client_arrays {
+            context_attributes.extend_from_slice(&[0x3452, 0]);
+        }
+        if has_backwards_compat || cfg!(not(target_os = "macos")) {
+            context_attributes.extend_from_slice(&[0x3483, 0]);
+        }
+        context_attributes.push(NONE);
         session.context = create_context(
             display,
             config,
@@ -602,20 +636,30 @@ impl Context {
             "eglCreatePbufferSurface",
             unsafe extern "C" fn(Handle, Handle, *const i32) -> Handle
         );
-        session.surface = create_surface(
-            display,
-            config,
-            [
-                0x3057,
-                if stencil_only { 1 } else { width as i32 },
-                0x3056,
-                if stencil_only { 1 } else { height as i32 },
-                ROBUST_INIT,
-                1,
-                NONE,
-            ]
-            .as_ptr(),
-        );
+        // On macOS ANGLE Metal, passing EGL_ROBUST_RESOURCE_INITIALIZATION_ANGLE
+        // directly to eglCreatePbufferSurface triggers a SIGSEGV inside
+        // libGLESv2.dylib during glClear on default framebuffer 0; keep
+        // ROBUST_INIT=1 on the context (protecting textures/buffers/RBOs) and
+        // zero-initialize the macOS pbuffer explicitly via reset_drawing_buffer().
+        #[cfg(target_os = "macos")]
+        let surface_attributes = [
+            0x3057,
+            if stencil_only { 1 } else { width as i32 },
+            0x3056,
+            if stencil_only { 1 } else { height as i32 },
+            NONE,
+        ];
+        #[cfg(not(target_os = "macos"))]
+        let surface_attributes = [
+            0x3057,
+            if stencil_only { 1 } else { width as i32 },
+            0x3056,
+            if stencil_only { 1 } else { height as i32 },
+            ROBUST_INIT,
+            1,
+            NONE,
+        ];
+        session.surface = create_surface(display, config, surface_attributes.as_ptr());
         ensure!(
             !session.surface.is_null(),
             "create initialized surface failed: EGL {:#x}",
@@ -629,21 +673,24 @@ impl Context {
             "eglQueryContext",
             unsafe extern "C" fn(Handle, Handle, i32, *mut i32) -> u32
         );
-        let query_surface = proc!(
-            "eglQuerySurface",
-            unsafe extern "C" fn(Handle, Handle, i32, *mut i32) -> u32
-        );
         let mut initialized = 0;
         egl_ok!(
             query_context(display, session.context, ROBUST_INIT, &mut initialized),
             "query context initialization"
         );
         ensure!(initialized == 1, "context initialization was not enabled");
-        egl_ok!(
-            query_surface(display, session.surface, ROBUST_INIT, &mut initialized),
-            "query surface initialization"
-        );
-        ensure!(initialized == 1, "surface initialization was not enabled");
+        #[cfg(not(target_os = "macos"))]
+        {
+            let query_surface = proc!(
+                "eglQuerySurface",
+                unsafe extern "C" fn(Handle, Handle, i32, *mut i32) -> u32
+            );
+            egl_ok!(
+                query_surface(display, session.surface, ROBUST_INIT, &mut initialized),
+                "query surface initialization"
+            );
+            ensure!(initialized == 1, "surface initialization was not enabled");
+        }
         let get_string = proc!("glGetString", unsafe extern "C" fn(u32) -> *const c_char);
         let version = get_string(0x1f02);
         let renderer = get_string(0x1f01);
@@ -657,6 +704,14 @@ impl Context {
             version.starts_with(if webgl2 { "OpenGL ES 3.0 " } else { "OpenGL ES 2.0 " }),
             "unexpected GL version: {version}"
         );
+        #[cfg(target_os = "macos")]
+        ensure!(
+            renderer.contains("ANGLE")
+                || renderer.contains("Metal")
+                || renderer.contains("SwiftShader"),
+            "unexpected renderer: {renderer}"
+        );
+        #[cfg(not(target_os = "macos"))]
         ensure!(
             if radv {
                 renderer.contains("RADV") && renderer.contains("Vulkan")
@@ -665,6 +720,7 @@ impl Context {
             },
             "unexpected renderer: {renderer}"
         );
+        let software = renderer.contains("SwiftShader") || renderer.contains("Software");
         #[cfg(target_os = "linux")]
         if radv {
             crate::sandbox::restrict_radv_syscalls()?;
@@ -879,6 +935,7 @@ impl Context {
             get_proc,
             version: version.to_owned(),
             renderer: renderer.to_owned(),
+            software,
             width,
             height,
             byte_len,
@@ -1024,6 +1081,8 @@ impl Context {
             context.check_error()?;
             context.scissor(0, 0, width, height)?;
         }
+        #[cfg(target_os = "macos")]
+        context.reset_drawing_buffer()?;
         Ok(context)
     }
 

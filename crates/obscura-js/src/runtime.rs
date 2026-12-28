@@ -17,7 +17,7 @@ pub use deno_core::v8::IsolateHandle;
 
 use crate::import_map::ImportMap;
 use crate::module_loader::{ModuleLoadActivity, ObscuraModuleLoader};
-#[cfg(all(feature = "native-webgl", target_os = "linux"))]
+#[cfg(all(feature = "native-webgl", unix))]
 #[path = "native_canvas.rs"]
 pub(crate) mod native_canvas;
 #[cfg(all(test, feature = "render"))]
@@ -38,7 +38,7 @@ struct RuntimeCanvasSurfaceSource<'a>(&'a HashMap<NodeId, crate::ops::CanvasBack
 impl obscura_render::CanvasSurfaceSource for RuntimeCanvasSurfaceSource<'_> {
     fn surface(&self, node: NodeId) -> Option<obscura_render::CanvasSurface<'_>> {
         let surface = self.0.get(&node)?;
-        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        #[cfg(all(feature = "native-webgl", unix))]
         if let crate::ops::CanvasPixels::Native { composited, presentation, .. } = &surface.pixels {
             composited.set(true);
             if matches!(presentation, Some((true, _, _))) {
@@ -875,7 +875,7 @@ impl Drop for EnteredRuntime<'_> {
 
 impl Drop for ObscuraJsRuntime {
     fn drop(&mut self) {
-        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        #[cfg(all(feature = "native-webgl", unix))]
         {
             self.state.borrow_mut().discard_native_canvases();
             self.realm_states().borrow().discard_native_canvases();
@@ -2505,7 +2505,7 @@ impl ObscuraJsRuntime {
         base_url: Option<&str>,
         surface_color: [u8; 4],
     ) -> Option<obscura_render::Pixmap> {
-        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        #[cfg(all(feature = "native-webgl", unix))]
         native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
         let effective_base = document_base_url(&state);
@@ -2597,7 +2597,7 @@ impl ObscuraJsRuntime {
         region: obscura_render::CaptureRegion,
         surface_color: [u8; 4],
     ) -> Result<obscura_render::Pixmap, obscura_render::CaptureError> {
-        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        #[cfg(all(feature = "native-webgl", unix))]
         native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
@@ -2651,7 +2651,7 @@ impl ObscuraJsRuntime {
         region: obscura_render::CaptureRegion,
         paint_backgrounds: bool,
     ) -> Result<Vec<u8>, obscura_render::CaptureError> {
-        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        #[cfg(all(feature = "native-webgl", unix))]
         native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
@@ -2694,7 +2694,7 @@ impl ObscuraJsRuntime {
         root_scroll: (f32, f32),
         paint_backgrounds: bool,
     ) -> Result<Vec<u8>, obscura_render::CaptureError> {
-        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        #[cfg(all(feature = "native-webgl", unix))]
         native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
@@ -7071,9 +7071,9 @@ mod tests {
 
     #[test]
     fn bootstrap_source_uses_ascii_snapshot_storage() {
-        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        #[cfg(all(feature = "native-webgl", unix))]
         let native_webgl = include_str!("../js/webgl.js");
-        #[cfg(not(all(feature = "native-webgl", target_os = "linux")))]
+        #[cfg(not(all(feature = "native-webgl", unix)))]
         let native_webgl = "";
         let native_webgl = native_webgl.replace("/* NATIVE_FUNCTION_INTRINSIC */", "");
         let source = include_str!("../js/bootstrap.js")

@@ -129,17 +129,27 @@ impl Session {
         require_hardware: bool,
     ) -> Result<Self> {
         let request = std::env::var("OBSCURA_WEBGL_BACKEND").ok();
+        let flags = u32::from(attributes.alpha)
+            | (u32::from(attributes.depth) << 1)
+            | (u32::from(attributes.stencil) << 2);
+        #[cfg(target_os = "macos")]
+        if matches!(request.as_deref(), None | Some("auto") | Some("metal")) {
+            let mut session = Self::start_profile(
+                helper,
+                runtime,
+                size,
+                timeout,
+                Some(flags),
+                webgl2,
+                Backend::Software,
+            )?;
+            // On macOS, the direct helper runs ANGLE Metal on the system GPU
+            // rather than SwiftShader unless software rendering is requested.
+            session.hardware = true;
+            return Ok(session);
+        }
         let backend = Backend::select(request.as_deref(), require_hardware)?;
-        Self::start_profile(
-            helper,
-            runtime,
-            size,
-            timeout,
-            Some(u32::from(attributes.alpha) | (u32::from(attributes.depth) << 1)
-                | (u32::from(attributes.stencil) << 2)),
-            webgl2,
-            backend,
-        )
+        Self::start_profile(helper, runtime, size, timeout, Some(flags), webgl2, backend)
     }
     fn start_profile(
         helper: &Path,
@@ -157,17 +167,17 @@ impl Session {
             commands: vec![],
         }
         .pixel_bytes()?;
-        let helper = helper.canonicalize()?;
-        let runtime = runtime.canonicalize()?;
+        let helper = helper.canonicalize().context("resolve graphics helper")?;
+        let runtime = runtime
+            .canonicalize()
+            .context("resolve graphics runtime")?;
+        validate_runtime_dir(&runtime)?;
         let started = Instant::now();
         let launch = |gpu: Option<&radv::Device>| -> Result<Self> {
             let budget = if gpu.is_some() { backend.gpu_budget(timeout) } else { timeout };
             ensure!(started.elapsed() < budget, "graphics startup deadline elapsed");
-            let mut command = sandbox_for(&helper, &runtime, gpu);
             let mode = if gpu.is_some() { "--session-radv" } else { "--session" };
-            let child = command
-                .args([mode, "--runtime-dir", "/runtime"])
-                .env_clear()
+            let child = helper_command(&helper, &runtime, mode, gpu)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -489,9 +499,8 @@ pub fn probe(helper: &Path, runtime: &Path, timeout: Duration) -> Result<serde_j
     ensure!(!timeout.is_zero(), "helper deadline must be positive");
     let helper = helper.canonicalize().context("resolve graphics helper")?;
     let runtime = runtime.canonicalize().context("resolve graphics runtime")?;
-    let child = sandbox_command(&helper, &runtime)
-        .args(["--self-test", "--runtime-dir", "/runtime"])
-        .env_clear()
+    validate_runtime_dir(&runtime)?;
+    let child = helper_command(&helper, &runtime, "--self-test", None)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -512,18 +521,37 @@ pub fn probe(helper: &Path, runtime: &Path, timeout: Duration) -> Result<serde_j
 }
 
 fn validate_probe(result: &serde_json::Value) -> Result<()> {
+    let renderer_ok = result["renderer"].as_str().is_some_and(|renderer| {
+        #[cfg(target_os = "macos")]
+        {
+            renderer.contains("ANGLE")
+                || renderer.contains("Metal")
+                || renderer.contains("SwiftShader")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            renderer.contains("SwiftShader")
+        }
+    });
     ensure!(
         result["api"] == "OpenGL ES 2.0"
             && result["version"]
                 .as_str()
                 .is_some_and(|version| version.starts_with("OpenGL ES 2.0 (ANGLE "))
-            && result["renderer"]
-                .as_str()
-                .is_some_and(|renderer| renderer.contains("SwiftShader")),
+            && renderer_ok,
         "unexpected graphics backend identity"
     );
+    #[cfg(target_os = "macos")]
+    ensure!(
+        result["software"].as_bool().is_some(),
+        "graphics probe failed software"
+    );
+    #[cfg(not(target_os = "macos"))]
+    ensure!(
+        result["software"].as_bool() == Some(true),
+        "graphics probe failed software"
+    );
     for property in [
-        "software",
         "webgl_compatibility",
         "robust_initialization",
         "robust_access",
@@ -566,6 +594,51 @@ fn validate_probe(result: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+fn validate_runtime_dir(runtime: &Path) -> Result<()> {
+    ensure!(runtime.is_dir(), "graphics runtime is not a directory");
+    #[cfg(target_os = "macos")]
+    let required: &[&str] = &["libEGL.dylib", "libGLESv2.dylib"];
+    #[cfg(not(target_os = "macos"))]
+    let required: &[&str] = &[
+        "libEGL.so",
+        "libGLESv2.so",
+        "libvulkan.so.1",
+        "libvk_swiftshader.so",
+        "vk_swiftshader_icd.json",
+    ];
+    for name in required {
+        ensure!(
+            runtime.join(name).is_file(),
+            "graphics runtime is missing {name}"
+        );
+    }
+    Ok(())
+}
+
+fn use_direct_helper() -> bool {
+    cfg!(target_os = "macos")
+        || std::env::var("OBSCURA_WEBGL_DIRECT_HELPER").as_deref() == Ok("1")
+}
+
+fn helper_command(helper: &Path, runtime: &Path, mode: &str, gpu: Option<&radv::Device>) -> Command {
+    if gpu.is_none() && use_direct_helper() {
+        let mut command = Command::new(helper);
+        command
+            .arg(mode)
+            .arg("--runtime-dir")
+            .arg(runtime)
+            .env_clear();
+        command
+    } else {
+        let mut command = sandbox_for(helper, runtime, gpu);
+        command
+            .args([mode, "--runtime-dir", "/runtime"])
+            .env_clear();
+        command
+    }
+}
+
+#[cfg(test)]
 fn sandbox_command(helper: &Path, runtime: &Path) -> Command {
     sandbox_for(helper, runtime, None)
 }
@@ -741,7 +814,13 @@ fn collect_io(
                 if error.kind() != ErrorKind::Interrupted {
                     return Err(error.into());
                 }
-            } else if unsafe { info.si_pid() } != 0 {
+            } else if {
+                #[cfg(target_os = "linux")]
+                let pid = unsafe { info.si_pid() };
+                #[cfg(not(target_os = "linux"))]
+                let pid = info.si_pid;
+                pid != 0
+            } {
                 child.kill_group();
                 status = Some(child.child.wait()?);
                 child.reaped = true;
@@ -1168,5 +1247,55 @@ mod tests {
         let mut wrong_pixel = valid;
         wrong_pixel["rgba_bottom_up"][0] = serde_json::json!(0);
         assert!(validate_probe(&wrong_pixel).is_err());
+    }
+
+    #[test]
+    fn missing_runtime_dir_fails_closed() {
+        let missing = Path::new("/nonexistent-obscura-webgl-runtime-dir");
+        assert!(validate_runtime_dir(missing).is_err());
+        let empty = std::env::temp_dir().join(format!(
+            "obscura-webgl-empty-rt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&empty);
+        std::fs::create_dir_all(&empty).unwrap();
+        let err = validate_runtime_dir(&empty).unwrap_err();
+        let _ = std::fs::remove_dir_all(&empty);
+        assert!(
+            err.to_string().contains("missing"),
+            "expected missing library error, got: {err:#}"
+        );
+        let session_err = Session::start_webgl(
+            Path::new("/bin/false"),
+            missing,
+            4,
+            4,
+            Duration::from_secs(2),
+        )
+        .err()
+        .expect("missing runtime must fail closed");
+        assert!(!session_err.to_string().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn validate_probe_accepts_macos_angle_metal_identity() {
+        let valid = serde_json::json!({
+            "api": "OpenGL ES 2.0",
+            "version": "OpenGL ES 2.0 (ANGLE 2.1.0)",
+            "renderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version)",
+            "software": false,
+            "webgl_compatibility": true,
+            "robust_initialization": true,
+            "robust_access": true,
+            "client_arrays_disabled": true,
+            "invalid_shader_rejected": true,
+            "gl_error": 0,
+            "width": 3,
+            "height": 2,
+            "rgba_bottom_up": [255,0,0,255,17,34,51,255,17,34,51,255,17,34,51,255,17,34,51,255,17,34,51,255],
+            "textured_rgba_bottom_up": [63,127,191,255,63,127,191,255,63,127,191,255,63,127,191,255,63,127,191,255,63,127,191,255]
+        });
+        validate_probe(&valid).unwrap();
     }
 }

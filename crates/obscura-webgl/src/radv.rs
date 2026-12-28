@@ -1,16 +1,25 @@
 //! Optional Linux Mesa RADV discovery. Only the operator can request a GPU.
 //! Never forward host Vulkan environment variables or expose the primary node.
-use anyhow::{ensure, Context, Result};
+use anyhow::Result;
+#[cfg(target_os = "linux")]
+use anyhow::{ensure, Context};
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
 pub(super) struct Device {
     node: PathBuf,
     sys: PathBuf,
     manifest: &'static str,
 }
 
+#[cfg(not(target_os = "linux"))]
+pub(super) struct Device;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn system_driver(path: &str) -> bool {
     matches!(
         path,
@@ -22,6 +31,7 @@ fn system_driver(path: &str) -> bool {
     )
 }
 
+#[cfg(target_os = "linux")]
 impl Device {
     pub(super) fn discover() -> Result<Self> {
         let manifest = [
@@ -91,6 +101,15 @@ impl Device {
             command.arg("--ro-bind").arg(&path).arg(&path);
         }
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Device {
+    pub(super) fn discover() -> Result<Self> {
+        anyhow::bail!("RADV is only supported on Linux")
+    }
+
+    pub(super) fn bind(&self, _command: &mut Command) {}
 }
 
 #[cfg(test)]
