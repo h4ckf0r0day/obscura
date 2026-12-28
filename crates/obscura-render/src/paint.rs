@@ -1433,6 +1433,25 @@ impl ResolvedScrollState {
             .unwrap_or((0.0, 0.0))
     }
 
+    // An inline formatting context is stored on the box that owns its
+    // line layout. Its glyphs move with the content, while its border and
+    // overflow clip move only with ancestors.
+    fn content_offset(
+        &self,
+        tree: &crate::dom::ScrollTree,
+        id: NodeId,
+    ) -> (f32, f32) {
+        tree.node_container.get(id.index()).copied().flatten()
+            .and_then(|sid| self.container_offsets.get(sid.index()).copied())
+            .unwrap_or_default()
+    }
+
+    fn content_movement(&self, tree: &crate::dom::ScrollTree, id: NodeId) -> (f32, f32) {
+        let (x, y) = self.movement_for(id);
+        let (dx, dy) = self.content_offset(tree, id);
+        (x - dx, y - dy)
+    }
+
     fn inherited_clip_for(
         &self,
         id: obscura_dom::tree::NodeId,
@@ -2180,7 +2199,7 @@ impl PreparedRender {
         for parent in std::iter::successors(Some(hit), |id| crate::dom::rendered_parent(tree, *id))
             .take(tree.len() + 1)
         {
-            let movement = scroll.movement_for(parent);
+            let movement = scroll.content_movement(&self.scroll_tree, parent);
             let transform = self.layout.transforms.get(&parent).copied().unwrap_or_default();
             let Some(inverse) = transform.inverse() else { continue; };
             let (local_x, local_y) = inverse.map_point(x - movement.0, y - movement.1);
@@ -2192,9 +2211,232 @@ impl PreparedRender {
                 .min_by(|a, b| a.2.total_cmp(&b.2));
             if let Some((node, offset, _)) = best { return Some((node, offset)); }
         }
+        // A paragraph containing atomic inline boxes can have text laid
+        // out as individual words and no paragraph buffer. Only search the
+        // hit box's own text and flattened inline descendants.
+        if !self.layout.word_ifc_items.is_empty() {
+            let mut pending = crate::dom::rendered_children(tree, hit);
+            // Back-to-front traversal. Do not extend a word's hit area
+            // across a later text node or atomic inline.
+            let mut final_leaf = true;
+            let mut remaining = tree.len();
+            while let Some(id) = pending.pop() {
+                if remaining == 0 { break; }
+                remaining -= 1;
+                let Some(items) = self.layout.word_ifc_items.get(&id) else {
+                    if self.layout.styles.get(&id).is_some_and(|style|
+                        (style.display == crate::Display::Inline || style.display_contents)
+                        && !style.visibility_hidden.unwrap_or(false)
+                        && !style.pointer_events_none.unwrap_or(false))
+                    {
+                        pending.extend(crate::dom::rendered_children(tree, id));
+                    } else if self.layout.styles.get(&id).is_some_and(|style| style.is_inline_block) {
+                        final_leaf = false;
+                    }
+                    continue;
+                };
+                let Some(parent) = crate::dom::rendered_parent(tree, id) else { continue; };
+                let Some(style) = self.layout.styles.get(&parent) else { continue; };
+                let movement = scroll.movement_for(id);
+                let transform = self.layout.transforms.get(&id).copied().unwrap_or_default();
+                let Some(inverse) = transform.inverse() else { continue; };
+                let (local_x, local_y) = inverse.map_point(x - movement.0, y - movement.1);
+                if let Some(offset) = tree.with_node(id, |node| {
+                    self.layout.text_engine.word_caret(items, node.text_content_of_text_node()?,
+                        style, local_x, local_y, final_leaf)
+                }).flatten() {
+                    return Some((id, offset));
+                }
+                final_leaf = false;
+            }
+        }
         // Empty rendered line boxes have an element boundary, not a fabricated
         // text node. This also preserves the caret of an empty editable block.
         Some((hit, 0))
+    }
+
+    /// Measure shape geometry in the nearest SVG viewport's user units.
+    /// Only geometry attributes enter the parser, excluding stroke and transforms.
+    pub fn svg_shape_bounds(&self, tree: &DomTree, id: NodeId) -> Option<crate::Rect> {
+        if !tree.is_connected(id) { return None; }
+        let node = tree.get_node(id)?;
+        let tag = node.as_element()?.local.as_ref();
+        let attrs: &[&str] = match tag {
+            "rect" | "image" | "foreignObject" => &["x", "y", "width", "height"],
+            "circle" => &["cx", "cy", "r"],
+            "ellipse" => &["cx", "cy", "rx", "ry"],
+            "line" => &["x1", "y1", "x2", "y2"],
+            "polygon" | "polyline" => &["points"],
+            "path" => &["d"],
+            _ => return None,
+        };
+        let viewport = tree.ancestors(id).into_iter().find(|&ancestor| {
+            tree.with_node(ancestor, |n| n.as_element().is_some_and(|q| q.local.as_ref() == "svg"))
+                .unwrap_or(false)
+        })?;
+        let root = tree.get_node(viewport)?;
+        let (width, height) = self.client_size(viewport).unwrap_or((300.0, 150.0));
+        let mut svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}""#);
+        if let Some(view_box) = root.get_attribute("viewBox") {
+            svg.push_str(" viewBox=\"");
+            svg_escape_attr(view_box, &mut svg);
+            svg.push('"');
+        }
+        svg.push_str("><");
+        svg.push_str(if matches!(tag, "image" | "foreignObject") { "rect" } else { tag });
+        svg.push_str(" id=\"shape\"");
+        for &name in attrs {
+            if let Some(value) = node.get_attribute(name) {
+                svg.push(' ');
+                svg.push_str(name);
+                svg.push_str("=\"");
+                svg_escape_attr(value, &mut svg);
+                svg.push('"');
+            }
+        }
+        svg.push_str("/></svg>");
+        let mut options = usvg::Options::default();
+        options.image_href_resolver = usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| None),
+        };
+        let parsed = usvg::Tree::from_str(&svg, &options).ok()?;
+        let bounds = parsed.node_by_id("shape")?.bounding_box();
+        Some(crate::Rect {
+            x: bounds.x(), y: bounds.y(), width: bounds.width(), height: bounds.height(),
+        })
+    }
+
+    fn word_rects(
+        &self,
+        tree: &DomTree,
+        scroll: &ResolvedScrollState,
+        id: NodeId,
+        from: usize,
+        to: usize,
+    ) -> Option<Vec<crate::Rect>> {
+        let items = self.layout.word_ifc_items.get(&id)?;
+        let parent = crate::dom::rendered_parent(tree, id)?;
+        let style = self.layout.styles.get(&parent)?;
+        let movement = scroll.movement_for(id);
+        let transform = self.layout.transforms.get(&id).copied().unwrap_or_default();
+        let rects: Vec<crate::Rect> = tree.with_node(id, |node| {
+            Some(self.layout.text_engine.word_range(items, node.text_content_of_text_node()?, style, from, to)
+                .into_iter().map(|rect| {
+                    let mut rect = transform.map_rect(rect);
+                    rect.x += movement.0;
+                    rect.y += movement.1;
+                    rect
+                }).collect::<Vec<_>>())
+        })??;
+        Some(rects)
+    }
+
+    /// CSSOM View includes the outermost contained elements and every
+    /// selected text fragment, ordered by the DOM even for bidi content.
+    pub fn range_rects(
+        &self,
+        tree: &DomTree,
+        scroll: &ResolvedScrollState,
+        start: (NodeId, usize),
+        end: (NodeId, usize),
+    ) -> Vec<crate::Rect> {
+        if !tree.is_connected(start.0) || !tree.is_connected(end.0) { return Vec::new(); }
+        if start == end {
+            return self.caret_rect(tree, scroll, start.0, start.1).into_iter().collect();
+        }
+        let path = |node| {
+            let mut ancestors = tree.ancestors(node);
+            ancestors.reverse();
+            ancestors.push(node);
+            ancestors
+        };
+        let left = path(start.0);
+        let right = path(end.0);
+        let shared = left.iter().zip(&right).take_while(|(a, b)| a == b).count();
+        if shared == 0 { return Vec::new(); }
+        let mut stack = vec![(left[shared - 1], shared, false)];
+        let mut boxes = Vec::new();
+        let mut selected = HashMap::new();
+        let mut parents = HashSet::new();
+        let mut remaining = tree.len();
+        while let Some((node, depth, parent_contained)) = stack.pop() {
+            if remaining == 0 { break; }
+            remaining -= 1;
+            let on_left = left.get(depth - 1) == Some(&node);
+            let on_right = right.get(depth - 1) == Some(&node);
+            let contained = !on_left && !on_right;
+            let Some((text, element)) = tree.with_node(node, |n| (n.is_text(), n.is_element())) else { continue; };
+            if text {
+                let from = if on_left { start.1 } else { 0 };
+                let to = if on_right { end.1 } else { usize::MAX };
+                // A partial text boundary still contributes its caret box
+                // when the range selects no code units in that node.
+                let at_end = on_left && !on_right && tree.with_node(node, |n| {
+                    n.text_content_of_text_node().is_some_and(|s|
+                        s.encode_utf16().take(from.saturating_add(1)).count() == from)
+                }).unwrap_or(false);
+                if at_end || (on_right && to == 0) {
+                    boxes.push(self.caret_rect(tree, scroll, node, from).into_iter().collect());
+                    continue;
+                }
+                if let Some(rects) = self.word_rects(tree, scroll, node, from, to) {
+                    boxes.push(rects);
+                    continue;
+                }
+                let ancestors = std::iter::successors(crate::dom::rendered_parent(tree, node),
+                    |id| crate::dom::rendered_parent(tree, *id));
+                if let Some(parent) = ancestors.take(tree.len() + 1).find(|id|
+                    self.layout.ifc_items.contains_key(id) || self.layout.run_ifc_items.contains_key(id))
+                {
+                    parents.insert(parent);
+                    selected.insert(node, (boxes.len(), from, to));
+                    boxes.push(Vec::new());
+                }
+                continue;
+            }
+            if element && contained && !parent_contained {
+                if let Some(rects) = self.viewport_client_rects_with_scroll(node, scroll) {
+                    boxes.push(rects);
+                } else if self.layout.styles.get(&node).is_some_and(|s|
+                    s.display == crate::Display::Inline && !s.display_contents)
+                {
+                    // A flattened inline has no Taffy box. Its own fragments
+                    // precede the separately selected text in tree order.
+                    boxes.push(tree.descendants_iter(node)
+                        .filter_map(|child| self.word_rects(tree, scroll, child, 0, usize::MAX)).flatten().collect());
+                }
+            }
+            let children = tree.children(node);
+            let first = if !on_left { 0 } else if node == start.0 { start.1 } else {
+                children.iter().position(|id| Some(id) == left.get(depth)).unwrap_or(children.len())
+            };
+            let last = if !on_right { children.len() } else if node == end.0 { end.1 } else {
+                children.iter().position(|id| Some(id) == right.get(depth)).map_or(0, |i| i + 1)
+            };
+            // A display:contents ancestor contributes no box of its own.
+            let covered = parent_contained || (contained
+                && !self.layout.styles.get(&node).is_some_and(|s| s.display_contents));
+            for &child in children.get(first..last).unwrap_or_default().iter().rev() {
+                stack.push((child, depth + 1, covered));
+            }
+        }
+        for parent in parents {
+            let transform = self.layout.transforms.get(&parent).copied().unwrap_or_default();
+            let movement = scroll.content_movement(&self.scroll_tree, parent);
+            let indices = self.layout.ifc_items.get(&parent).into_iter().copied()
+                .chain(self.layout.run_ifc_items.get(&parent).into_iter().flatten().copied());
+            for index in indices {
+                self.layout.text_engine.range_fragments(index, parent, tree, &self.layout.styles,
+                    &selected, |slot, rect| {
+                        let mut rect = transform.map_rect(rect);
+                        rect.x += movement.0;
+                        rect.y += movement.1;
+                        boxes[slot].push(rect);
+                    });
+            }
+        }
+        boxes.into_iter().flatten().collect()
     }
 
     /// Geometry for a previously obtained DOM caret, using current layout and
@@ -2206,6 +2448,9 @@ impl PreparedRender {
         node: obscura_dom::tree::NodeId,
         offset: usize,
     ) -> Option<crate::Rect> {
+        if let Some(rects) = self.word_rects(tree, scroll, node, offset, offset) {
+            return rects.into_iter().next();
+        }
         for parent in std::iter::successors(crate::dom::rendered_parent(tree, node),
             |id| crate::dom::rendered_parent(tree, *id)).take(tree.len() + 1)
         {
@@ -2216,7 +2461,7 @@ impl PreparedRender {
                     tree, &self.layout.styles, node, offset) else { continue; };
                 let mut rect = self.layout.transforms.get(&parent).copied()
                     .unwrap_or_default().map_rect(rect);
-                let movement = scroll.movement_for(parent);
+                let movement = scroll.content_movement(&self.scroll_tree, parent);
                 rect.x += movement.0;
                 rect.y += movement.1;
                 return Some(rect);
@@ -5089,25 +5334,29 @@ fn paint_laid_dom_scrolled(
                 let clip = overflow_clip.as_ref().map(|clip| {
                     clip.viewport_rect(scroll_state.surface_extent.unwrap_or(viewport))
                 });
-                let clip_mask = overflow_clip.as_ref().and_then(|clip| {
-                    cached_overflow_clip_mask(
-                        &mut overflow_mask_cache,
-                        pixmap.width(),
-                        pixmap.height(),
-                        clip,
-                        scroll_state.surface_extent.unwrap_or(viewport),
-                    )
-                });
-                for &item in items {
-                    laid.text_engine.paint_item_with_clip_mask_scaled_for_print(
-                        item,
-                        &mut pixmap,
-                        offset,
-                        clip,
-                        clip_mask.as_deref(),
-                        raster_scale,
-                        print_economy,
-                    );
+                if !clip.is_some_and(|rect| {
+                    crate::inline::text_clip_outside_surface(rect, pixmap.height(), raster_scale)
+                }) {
+                    let clip_mask = overflow_clip.as_ref().and_then(|clip| {
+                        cached_overflow_clip_mask(
+                            &mut overflow_mask_cache,
+                            pixmap.width(),
+                            pixmap.height(),
+                            clip,
+                            scroll_state.surface_extent.unwrap_or(viewport),
+                        )
+                    });
+                    for &item in items {
+                        laid.text_engine.paint_item_with_clip_mask_scaled_for_print(
+                            item,
+                            &mut pixmap,
+                            offset,
+                            clip,
+                            clip_mask.as_deref(),
+                            raster_scale,
+                            print_economy,
+                        );
+                    }
                 }
             } else {
                 paint_text_node(tree, nid, laid, &scroll_state, &mut pixmap, raster_scale);
@@ -6346,11 +6595,22 @@ fn paint_laid_dom_scrolled(
         // Shift the shaped glyphs by the same accumulated translate as the
         // container's box so text under a transformed ancestor moves with
         // it. Computed before the mutable `paint_item` borrow.
-        let off = scroll_state.translation_for(laid, nid);
+        let mut off = scroll_state.translation_for(laid, nid);
+        if let Some(resolved) = resolved_scroll {
+            let (dx, dy) = resolved.content_offset(scroll_tree, nid);
+            off.0 -= dx;
+            off.1 -= dy;
+        }
         let overflow_clip = scroll_state.shaped_text_overflow_clip_for(laid, nid);
         let clip = overflow_clip
             .as_ref()
             .map(|clip| clip.viewport_rect(scroll_state.surface_extent.unwrap_or(viewport)));
+        // Reject the clip before building a mask the glyph painter cannot use.
+        if clip.is_some_and(|rect| {
+            crate::inline::text_clip_outside_surface(rect, pixmap.height(), raster_scale)
+        }) {
+            continue;
+        }
         let clip_mask = overflow_clip.as_ref().and_then(|clip| {
             cached_overflow_clip_mask(
                 &mut overflow_mask_cache,
@@ -8281,6 +8541,10 @@ fn paint_text_node(
     pixmap: &mut Pixmap,
     raster_scale: f32,
 ) -> Option<()> {
+    let runs = laid.text_runs.get(&nid)?;
+    if runs.is_empty() {
+        return Some(());
+    }
     let parent = crate::dom::rendered_parent(tree, nid)?;
     if laid.styles.get(&parent)?.effectively_invisible {
         return Some(());
@@ -8299,7 +8563,6 @@ fn paint_text_node(
         )
     });
 
-    let runs = laid.text_runs.get(&nid)?;
     let style = laid.styles.get(&parent)?;
     let color =
         clip_text_fill_color(style).unwrap_or_else(|| style.color.unwrap_or([0, 0, 0, 255]));
@@ -20530,6 +20793,118 @@ mod tests {
         assert_eq!(selected_font_face_groups(&tree, &prepared, &[face("400"), face("400")]), vec![vec![0, 1]]);
         assert!(selected_font_face_groups(&tree, &prepared,
             &[face("300 700"), face("400 900")]).is_empty());
+    }
+
+    #[test]
+    fn range_keeps_the_second_nonbreaking_space_in_paragraphs_and_word_leaves() {
+        for prefix in ["", "<i style='display:inline-block;width:20px'></i>"] {
+            let tree = parse_html(&format!(
+                "<main style='font:16px/20px monospace'>{prefix}<span id='t'>a  b\u{a0}\u{a0}c</span></main>"
+            ));
+            let text = tree.children(tree.get_element_by_id("t").unwrap())[0];
+            let mut resources = RenderResourceCache::with_loader(|_url: &str| None);
+            let prepared = prepare_dom(&tree, (360.0, 240.0), None, &mut resources).unwrap();
+            let scroll = prepared.resolve_scroll_state(&tree, (0.0, 0.0), &HashMap::new());
+            let advance = |offset| prepared.range_rects(&tree, &scroll,
+                (text, offset), (text, offset + 1)).iter().map(|r| r.width).sum::<f32>();
+            assert_eq!(advance(2), 0.0);
+            assert!(advance(4) > 0.0 && advance(5) > 0.0);
+        }
+    }
+
+    #[test]
+    fn cross_node_ranges_include_zero_width_boundary_text_boxes() {
+        for prefix in ["", "<i style='display:inline-block;width:20px'></i>"] {
+            let tree = parse_html(&format!(
+                "<main>{prefix}<b id='a'>ab</b><em id='b'>cd</em></main>"
+            ));
+            let text = |id| tree.children(tree.get_element_by_id(id).unwrap())[0];
+            let (a, b) = (text("a"), text("b"));
+            let mut resources = RenderResourceCache::with_loader(|_url: &str| None);
+            let prepared = prepare_dom(&tree, (360.0, 240.0), None, &mut resources).unwrap();
+            let scroll = prepared.resolve_scroll_state(&tree, (0.0, 0.0), &HashMap::new());
+            for (from, to) in [(2, 0), (1, 0), (2, 1), (0, 2)] {
+                let boxes = prepared.range_rects(&tree, &scroll, (a, from), (b, to));
+                assert_eq!(boxes.len(), 2);
+                assert!(boxes.iter().all(|r| r.height > 0.0));
+                assert_eq!(boxes[0].width > 0.0, from < 2);
+                assert_eq!(boxes[1].width > 0.0, to > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn transformed_word_caret_round_trips_through_range_geometry() {
+        let tree = parse_html(
+            r#"<body style="margin:0"><main style="font:16px/20px monospace;width:240px;height:40px;
+                 transform:translate(20px,33px)"><i style="display:inline-block;width:20px;
+                 height:12px"></i><span id="words">office north</span></main></body>"#,
+        );
+        let text = tree.children(tree.get_element_by_id("words").unwrap())[0];
+        let mut resources = RenderResourceCache::with_loader(|_url: &str| None);
+        let prepared = prepare_dom(&tree, (360.0, 240.0), None, &mut resources).unwrap();
+        let scroll = prepared.resolve_scroll_state(&tree, (0.0, 0.0), &HashMap::new());
+        for offset in [1, 5, 8, 11, 12] {
+            let point = (text, offset);
+            let caret = prepared.caret_rect(&tree, &scroll, text, offset).unwrap();
+            assert!(caret.height > 0.0);
+            assert_eq!(prepared.range_rects(&tree, &scroll, point, point), vec![caret]);
+            assert_eq!(prepared.caret_from_point(&tree, &scroll,
+                caret.x + 0.1, caret.y + caret.height * 0.5), Some(point));
+        }
+    }
+
+    #[test]
+    fn trailing_space_after_the_last_word_hits_the_utf16_end() {
+        let tree = parse_html(
+            r#"<main style="font:16px/20px monospace;width:240px;height:40px">
+                 <i style="display:inline-block;width:20px"></i><span id="word">àπ🐼β north</span></main>"#,
+        );
+        let node = tree.children(tree.get_element_by_id("word").unwrap())[0];
+        let mut resources = RenderResourceCache::with_loader(|_url: &str| None);
+        let prepared = prepare_dom(&tree, (360.0, 240.0), None, &mut resources).unwrap();
+        let scroll = prepared.resolve_scroll_state(&tree, (0.0, 0.0), &HashMap::new());
+        let end = prepared.caret_rect(&tree, &scroll, node, 11).unwrap();
+        for dx in [0.1, 16.0] {
+            assert_eq!(prepared.caret_from_point(&tree, &scroll, end.x + dx, end.y + end.height * 0.5),
+                Some((node, 11)));
+        }
+    }
+
+    #[test]
+    fn inline_selection_caret_and_paint_follow_the_scroll_owners_content() {
+        let tree = parse_html(
+            r#"<body style="margin:0"><section id="box"
+                 style="font:16px/20px monospace;width:100px;height:40px;overflow:hidden">
+                 <span id="line">abcdefghij klmnopqrst uvwxyzabcd efghijklmn opqrstuvwx</span>
+               </section></body>"#,
+        );
+        let owner = tree.get_element_by_id("box").unwrap();
+        let line = tree.get_element_by_id("line").unwrap();
+        let text = tree.children(line)[0];
+        let mut resources = RenderResourceCache::with_loader(|_url: &str| None);
+        let mut prepared = prepare_dom(&tree, (300.0, 200.0), None, &mut resources).unwrap();
+        let rest = prepared.resolve_scroll_state(&tree, (0.0, 0.0), &HashMap::new());
+        let shifted = prepared.resolve_scroll_state(
+            &tree, (0.0, 0.0), &HashMap::from([(owner, (0.0, 13.0))]),
+        );
+        assert_eq!(prepared.element_scroll_metrics(owner, &shifted).unwrap().offset.1, 13.0);
+        assert_eq!(
+            prepared.viewport_rect_with_scroll(owner, &rest),
+            prepared.viewport_rect_with_scroll(owner, &shifted),
+        );
+        for end in [2, 6, 24] {
+            let a = prepared.range_rects(&tree, &rest, (text, 2), (text, end));
+            let b = prepared.range_rects(&tree, &shifted, (text, 2), (text, end));
+            assert!(!a.is_empty());
+            assert_eq!(a.len(), b.len());
+            for (a, b) in a.iter().zip(b) {
+                assert_eq!((a.x, a.y - 13.0, a.width, a.height), (b.x, b.y, b.width, b.height));
+            }
+        }
+        let before = paint_prepared_with_scroll(&tree, &mut prepared, &mut resources, &rest).unwrap();
+        let after = paint_prepared_with_scroll(&tree, &mut prepared, &mut resources, &shifted).unwrap();
+        assert_ne!(before.data(), after.data());
     }
 
     #[test]

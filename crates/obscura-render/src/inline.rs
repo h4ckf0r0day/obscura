@@ -2724,6 +2724,184 @@ impl TextEngine {
         Some((boundary.node, boundary.offset, distance))
     }
 
+    /// Word leaves retain a separate shaped buffer per token. Hit-test the
+    /// actual glyph span, then project its cursor through the same collapsed
+    /// and transformed source used for range geometry.
+    pub(crate) fn word_caret(
+        &self,
+        indices: &[usize],
+        text: &str,
+        style: &LayoutStyle,
+        x: f32,
+        y: f32,
+        final_leaf: bool,
+    ) -> Option<usize> {
+        let mut start = 0;
+        for &index in indices {
+            let Some(item) = self.items.get(index) else { continue; };
+            let Some(run) = item.buffer.layout_runs().next() else { continue; };
+            let (x, y) = (x - item.origin.0, y - item.origin.1);
+            if y >= run.line_top && y < run.line_top + run.line_height
+                && (run.glyphs.iter().any(|g| x >= g.x && x < g.x + g.w)
+                    // The unused line area after the last LTR word resolves
+                    // to its end. Buffer::hit maps this to the final cluster.
+                    || (final_leaf && !run.rtl && indices.last() == Some(&index)
+                        && run.glyphs.last().is_some_and(|g| x >= g.x + g.w)))
+            {
+                let cursor = item.buffer.hit(x, y)?;
+                let byte = start + cursor.index;
+                let mut nearest = (usize::MAX, 0);
+                let mut space = true;
+                normalize_text(text, style.text_transform.unwrap_or(crate::TextTransform::None),
+                    crate::WhiteSpace::Normal, &mut space, |at, offset| {
+                        let delta = at.abs_diff(byte);
+                        if delta < nearest.0 || (delta == nearest.0 && cursor.affinity != cosmic_text::Affinity::Before) {
+                            nearest = (delta, offset);
+                        }
+                    });
+                return Some(nearest.1);
+            }
+            start += run.text.len();
+        }
+        None
+    }
+
+    /// In a paragraph with atomic inline boxes, the layout fallback retains
+    /// one shaped item per word. Map the collapsed spaces back to DOM offsets.
+    pub(crate) fn word_range(
+        &self,
+        indices: &[usize],
+        text: &str,
+        style: &LayoutStyle,
+        from: usize,
+        to: usize,
+    ) -> Vec<Rect> {
+        let (ascent, descent) = self.inline_font_box_metrics(style);
+        let mut lo = 0;
+        let mut hi = usize::MAX;
+        let mut space = true;
+        normalize_text(text, style.text_transform.unwrap_or(crate::TextTransform::None), crate::WhiteSpace::Normal,
+            &mut space, |byte, offset| {
+                if offset <= from { lo = byte; }
+                if offset >= to { hi = hi.min(byte); }
+            });
+        let mut boxes: Vec<Rect> = Vec::new();
+        let mut cursor = 0;
+        for &index in indices {
+            let Some(item) = self.items.get(index) else { continue; };
+            let Some(run) = item.buffer.layout_runs().next() else { continue; };
+            let start = cursor;
+            cursor += run.text.len();
+            if from == to && (start..=cursor).contains(&lo) {
+                boxes.push(Rect {
+                    x: item.origin.0 + run_cursor_x(&run, lo - start),
+                    y: item.origin.1 + run.line_y - ascent,
+                    width: 0.0, height: ascent + descent,
+                });
+                break;
+            }
+            let first = lo.saturating_sub(start);
+            let last = hi.saturating_sub(start).min(run.text.len());
+            if last <= first { continue; }
+            let mut left = f32::INFINITY;
+            let mut right = f32::NEG_INFINITY;
+            for glyph in run.glyphs {
+                if glyph.start < last && glyph.end > first {
+                    left = left.min(glyph.x);
+                    right = right.max(glyph.x + glyph.w);
+                }
+            }
+            if right < left { continue; }
+            let x = item.origin.0 + left;
+            let y = item.origin.1 + run.line_y - ascent;
+            if let Some(prev) = boxes.last_mut() {
+                if prev.y == y && (prev.x + prev.width - x).abs() <= 1.0 {
+                    prev.width = item.origin.0 + right - prev.x;
+                    continue;
+                }
+            }
+            boxes.push(Rect { x, y, width: right - left, height: ascent + descent });
+        }
+        boxes
+    }
+
+    /// Project selected UTF-16 offsets onto the same glyph runs used by paint.
+    /// Collect provenance once per paragraph, even across many inline children.
+    pub(crate) fn range_fragments(
+        &self,
+        index: usize,
+        parent: NodeId,
+        tree: &DomTree,
+        styles: &HashMap<NodeId, LayoutStyle>,
+        selected: &HashMap<NodeId, (usize, usize, usize)>,
+        mut emit: impl FnMut(usize, Rect),
+    ) {
+        let Some(item) = self.items.get(index) else { return; };
+        let Some((source, boundaries)) = self.caret_source(index, parent, tree, styles) else { return; };
+        let mut spans = Vec::new();
+        for group in boundaries.chunk_by(|a, b| a.node == b.node) {
+            let node = group[0].node;
+            let Some(&(slot, from, to)) = selected.get(&node) else { continue; };
+            let start = group.partition_point(|b| b.offset <= from).saturating_sub(1);
+            let end = group.partition_point(|b| b.offset < to).min(group.len() - 1);
+            let (lo, hi) = (group[start].byte, group[end].byte);
+            if hi <= lo { continue; }
+            let Some(style) = tree.with_node(node, |n| n.parent).flatten()
+                .and_then(|id| styles.get(&id)).or_else(|| styles.get(&parent)) else { continue; };
+            spans.push((lo, hi, slot, self.inline_font_box_metrics(style)));
+        }
+        if spans.is_empty() { return; }
+        let starts = source_line_starts(&item.buffer, &source);
+        for (line_index, run) in item.buffer.layout_runs().enumerate() {
+            if item.line_clamp.is_some_and(|limit| line_index >= limit) { break; }
+            let Some(&start) = starts.get(run.line_i) else { continue; };
+            let (line_start, line_end) = visual_line_source_bounds(item, &run, start);
+            let indent = if line_index == 0 { item.first_line_offset } else { 0.0 };
+            let origin = item.origin.0 + indent + line_edge_alignment_shift(item, line_start, line_end);
+            let mut pending: Option<(usize, Rect)> = None;
+            for glyph in run.glyphs {
+                let lo = start + glyph.start;
+                let hi = start + glyph.end;
+                let first = spans.partition_point(|s| s.1 <= lo);
+                for &(_, _, slot, (ascent, descent)) in spans[first..].iter().take_while(|s| s.0 < hi) {
+                    let relative = glyph_relative_offset(&item.relative_owner_ranges, start, glyph.start, glyph.end);
+                    let x = origin + glyph.x + relative.0
+                        + line_advance_before_text(item, lo, line_start, line_end);
+                    let y = item.origin.1 + run.line_y + relative.1 - ascent;
+                    if let Some((prev, rect)) = pending.as_mut() {
+                        if *prev == slot && rect.y == y && x <= rect.x + rect.width + 0.001
+                            && x + glyph.w >= rect.x - 0.001
+                        {
+                            let right = (rect.x + rect.width).max(x + glyph.w);
+                            rect.x = rect.x.min(x);
+                            rect.width = right - rect.x;
+                            continue;
+                        }
+                        emit(*prev, *rect);
+                    }
+                    pending = Some((slot, Rect { x, y, width: glyph.w, height: ascent + descent }));
+                }
+            }
+            if let Some((slot, rect)) = pending { emit(slot, rect); }
+            let newline = start + run.text.len();
+            if source.as_bytes().get(newline) == Some(&b'\n')
+                && run.glyphs.iter().any(|g| g.end == run.text.len())
+            {
+                let i = spans.partition_point(|s| s.1 <= newline);
+                if let Some(&(lo, _, slot, (ascent, descent))) = spans.get(i) {
+                    if lo <= newline {
+                        emit(slot, Rect {
+                            x: origin + run_cursor_x(&run, run.text.len())
+                                + line_advance_before_text(item, newline, line_start, line_end),
+                            y: item.origin.1 + run.line_y - ascent,
+                            width: 0.0, height: ascent + descent,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn caret_rect(
         &self,
         index: usize,
@@ -4088,6 +4266,10 @@ fn sample_gradient(
     ]
 }
 
+pub(crate) fn text_clip_outside_surface(clip: Rect, surface_height: u32, scale: f32) -> bool {
+    clip.y >= surface_height as f32 / scale || clip.y + clip.height <= 0.0
+}
+
 /// Whether one shaped inline item can contribute ink to the destination
 /// surface. `SwashCache::with_pixels` rasterizes a glyph before its callback
 /// can reject out-of-bounds pixels, so letting a long document reach that
@@ -4109,7 +4291,7 @@ fn inline_item_may_intersect_surface(
     }
     let surface_bottom = surface_height as f32 / raster_scale;
     if let Some(clip) = clip {
-        if clip.y >= surface_bottom || clip.y + clip.height <= 0.0 {
+        if text_clip_outside_surface(clip, surface_height, raster_scale) {
             return false;
         }
     }
