@@ -1272,6 +1272,38 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn overlapping_search_ranges_publish_only_missing_paths() {
+        let mut ctx = CdpContext::new();
+        let page = ctx.create_page();
+        let session = Some(format!("{page}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), page);
+        let url = "data:text/html,<ul><li><a href='one'>first</a></li><li><a href='two'>second</a></li></ul>";
+        crate::domains::page::handle("navigate", &json!({"url":url}), &mut ctx, &session).await.unwrap();
+        handle("getDocument", &json!({"depth":3}), &mut ctx, &session).await.unwrap();
+        ctx.pending_events.clear();
+        let search = handle("performSearch", &json!({"query":"a[href]"}), &mut ctx, &session).await.unwrap();
+        let range = |end: u32| json!({"searchId":search["searchId"],"fromIndex":0,"toIndex":end});
+        let first = handle("getSearchResults", &range(1), &mut ctx, &session).await.unwrap();
+        assert_eq!(ctx.pending_events.len(), 2);
+        let second_parent = ctx.pending_events[0].params["nodes"][1]["nodeId"].clone();
+        ctx.pending_events.clear();
+
+        let both = handle("getSearchResults", &range(2), &mut ctx, &session).await.unwrap();
+        assert_eq!(both["nodeIds"][0], first["nodeIds"][0]);
+        assert_eq!(ctx.pending_events.len(), 1);
+        let event = &ctx.pending_events[0];
+        assert_eq!(event.params["parentId"], second_parent);
+        let link = &event.params["nodes"][0];
+        assert_eq!(link["nodeId"], both["nodeIds"][1]);
+        assert_eq!(link["attributes"], json!(["href", "two"]));
+        assert_eq!(link["childNodeCount"], 1);
+        assert!(link.get("children").is_none());
+        ctx.pending_events.clear();
+        assert_eq!(handle("getSearchResults", &range(2), &mut ctx, &session).await.unwrap(), both);
+        assert!(ctx.pending_events.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn search_results_use_fresh_frontend_ids_before_the_next_document_request() {
         let mut ctx = CdpContext::new();
         let page = ctx.create_page();
