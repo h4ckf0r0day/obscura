@@ -278,6 +278,12 @@ impl Context {
     pub(crate) fn new_with_stencil(
         directory: &Path, width: u32, height: u32, alpha: bool, depth: bool, stencil: bool,
     ) -> Result<Self> {
+        Self::new_with_profile(directory, width, height, alpha, depth, stencil, false, false)
+    }
+    pub(crate) fn new_with_profile(
+        directory: &Path, width: u32, height: u32, alpha: bool, depth: bool, stencil: bool, webgl2: bool,
+        radv: bool,
+    ) -> Result<Self> {
         ensure!(
             width > 0 && height > 0 && width <= 4096 && height <= 4096,
             "unsupported drawing-buffer dimensions"
@@ -315,15 +321,13 @@ impl Context {
             "unexpected software driver path"
         );
         // Set both loader generations before creating any thread or loading a driver.
-        std::env::set_var("VK_DRIVER_FILES", directory.join("vk_swiftshader_icd.json"));
-        std::env::set_var(
-            "VK_ICD_FILENAMES",
-            directory.join("vk_swiftshader_icd.json"),
-        );
+        let driver = directory.join(if radv { "radv.json" } else { "vk_swiftshader_icd.json" });
+        std::env::set_var("VK_DRIVER_FILES", &driver);
+        std::env::set_var("VK_ICD_FILENAMES", &driver);
         std::env::remove_var("VK_INSTANCE_LAYERS");
         std::env::set_var("VK_LOADER_LAYERS_DISABLE", "~all~");
 
-        unsafe { Self::initialize(&directory, width, height, byte_len, lease, obscura_webgl::WebGlAttributes { alpha, depth, stencil }) }
+        unsafe { Self::initialize(&directory, width, height, byte_len, lease, obscura_webgl::WebGlAttributes { alpha, depth, stencil }, webgl2, radv) }
     }
 
     unsafe fn initialize(
@@ -333,6 +337,8 @@ impl Context {
         byte_len: usize,
         lease: Lease,
         attributes: obscura_webgl::WebGlAttributes,
+        webgl2: bool,
+        radv: bool,
     ) -> Result<Self> {
         let obscura_webgl::WebGlAttributes { alpha, depth, stencil } = attributes;
         let stencil_only = stencil && !depth;
@@ -379,8 +385,13 @@ impl Context {
             unsafe extern "C" fn(Handle, Handle) -> u32
         );
         let terminate = proc!("eglTerminate", unsafe extern "C" fn(Handle) -> u32);
-        // ANGLE platform, Vulkan backend, SwiftShader device, headless native platform.
-        let attributes = [0x3203, 0x3450, 0x3209, 0x3487, 0x348f, 0x34a5, NONE];
+        // Headless ANGLE Vulkan. Only request the SwiftShader device for
+        // software sessions. RADV sees one render node and one system ICD.
+        let attributes: &[i32] = if radv {
+            &[0x3203, 0x3450, 0x348f, 0x34a5, NONE]
+        } else {
+            &[0x3203, 0x3450, 0x3209, 0x3487, 0x348f, 0x34a5, NONE]
+        };
         let display = platform(0x3202, ptr::null_mut(), attributes.as_ptr());
         ensure!(
             !display.is_null(),
@@ -432,7 +443,7 @@ impl Context {
             0x3033,
             1,
             0x3040,
-            4,
+            if webgl2 { 0x40 } else { 4 },
             0x3021,
             8,
             0x3024,
@@ -512,10 +523,10 @@ impl Context {
             "eglCreateContext",
             unsafe extern "C" fn(Handle, Handle, Handle, *const i32) -> Handle
         );
-        // ES2, WebGL validation, initialized resources, no client arrays or version upgrade, robust access.
+        // Exact ES version, WebGL validation, initialized resources, no client arrays or version upgrade, robust access.
         let context_attributes = [
             0x3098,
-            2,
+            if webgl2 { 3 } else { 2 },
             0x33ac,
             1,
             ROBUST_INIT,
@@ -595,15 +606,23 @@ impl Context {
         let version = CStr::from_ptr(version).to_str()?;
         let renderer = CStr::from_ptr(renderer).to_str()?;
         ensure!(
-            version.starts_with("OpenGL ES 2.0 "),
+            version.starts_with(if webgl2 { "OpenGL ES 3.0 " } else { "OpenGL ES 2.0 " }),
             "unexpected GL version: {version}"
         );
         ensure!(
-            renderer.contains("SwiftShader"),
+            if radv {
+                renderer.contains("RADV") && renderer.contains("Vulkan")
+            } else {
+                renderer.contains("SwiftShader")
+            },
             "unexpected renderer: {renderer}"
         );
         #[cfg(target_os = "linux")]
-        crate::sandbox::restrict_syscalls()?;
+        if radv {
+            crate::sandbox::restrict_radv_syscalls()?;
+        } else {
+            crate::sandbox::restrict_syscalls()?;
+        }
 
         let clear_color = proc!("glClearColor", unsafe extern "C" fn(f32, f32, f32, f32));
         let clear_buffer = proc!("glClear", unsafe extern "C" fn(u32));

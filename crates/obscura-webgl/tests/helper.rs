@@ -4,6 +4,39 @@ use std::process::Command;
 
 #[test]
 #[ignore = "requires bubblewrap namespaces and OBSCURA_WEBGL_RUNTIME_DIR"]
+fn software_session_preserves_pixels_across_repeated_draw_buffer_reads() {
+    use obscura_webgl::protocol::{Batch, Command as Draw};
+    let runtime = std::env::var_os("OBSCURA_WEBGL_RUNTIME_DIR").unwrap();
+    let timeout = std::time::Duration::from_secs(5);
+    let mut session = obscura_webgl::Session::start_webgl(
+        std::path::Path::new(env!("CARGO_BIN_EXE_obscura-webgl-helper")),
+        std::path::Path::new(&runtime),
+        16,
+        16,
+        timeout,
+    )
+    .unwrap();
+    // Require actual, changing nonempty replies throughout the same session.
+    for frame in 0..512 {
+        let color = if frame % 2 == 0 { [1., 0., 0., 1.] } else { [0., 1., 0., 1.] };
+        let expected = if frame % 2 == 0 { [255, 0, 0, 255] } else { [0, 255, 0, 255] };
+        let batch = Batch {
+            width: 16,
+            height: 16,
+            commands: vec![
+                Draw::Clear(color),
+                Draw::ReadPixelsRect { x: 0, y: 0, width: 16, height: 16 },
+                Draw::GetError,
+            ],
+        };
+        let replies = session.execute(&batch, timeout).unwrap();
+        assert_eq!(replies[0], expected.repeat(16 * 16), "frame {frame}");
+        assert_eq!(replies[1], 0u32.to_le_bytes(), "frame {frame}");
+    }
+}
+
+#[test]
+#[ignore = "requires bubblewrap namespaces and OBSCURA_WEBGL_RUNTIME_DIR"]
 fn object_budget_exhaustion_preserves_session_and_recovers_after_delete() {
     use obscura_webgl::protocol::{Batch, Command as Draw};
     let runtime = std::env::var_os("OBSCURA_WEBGL_RUNTIME_DIR").unwrap();
