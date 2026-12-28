@@ -2642,6 +2642,15 @@ impl PreparedRender {
         let style = self.layout.styles.get(&id)?;
         let rect = self.layout.rects.get(&id);
         let mut out = non_geometric_computed_style(style);
+        if let Some([columns, rows]) = self.layout.grid_tracks.get(&id) {
+            // Named lines and subgrid axes need more than a list of sizes.
+            if style.grid_col_line_names.is_none() && !style.grid_template_columns_subgrid {
+                out.insert("grid-template-columns", css_grid_tracks(columns));
+            }
+            if style.grid_row_line_names.is_none() && !style.grid_template_rows_subgrid {
+                out.insert("grid-template-rows", css_grid_tracks(rows));
+            }
+        }
         out.insert(
             "vertical-align",
             match style.vertical_align {
@@ -3421,6 +3430,21 @@ fn css_number(value: f32) -> String {
     } else {
         value.to_string()
     }
+}
+
+fn css_grid_tracks(sizes: &[f32]) -> String {
+    use std::fmt::Write;
+    if sizes.is_empty() {
+        return "none".to_string();
+    }
+    let mut out = String::with_capacity(sizes.len() * 6);
+    for &size in sizes {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        write!(out, "{}px", size.max(0.0)).unwrap();
+    }
+    out
 }
 
 fn css_px(value: f32) -> String {
