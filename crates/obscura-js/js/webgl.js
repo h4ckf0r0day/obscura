@@ -546,6 +546,90 @@ const __obscuraCreateWebGL = (() => {
     }
     return new BufferBytes(source[0], source[1], source[2]);
   }
+  function bufferSlot(s, target) {
+    if (target === 0x8892) return 'arrayBuffer';
+    if (target === 0x8893) return 'elementBuffer';
+    if (s.webgl2) {
+      if (target === 0x8f36) return 'copyReadBuffer';
+      if (target === 0x8f37) return 'copyWriteBuffer';
+      if (target === 0x8a11) return 'uniformBuffer';
+      if (target === 0x8c8e) return 'feedbackBuffer';
+    }
+    return null;
+  }
+  // Reject aliases before transfers, including those with zero-length data.
+  // For a draw, only unpaused capture uses the indexed outputs.
+  function feedbackAlias(s, object) {
+    const tf = s.feedback ? objectData(s.feedback) : s.feedbackDefault;
+    if (!tf?.bindings || (object === undefined && !tf.capturing)) return false;
+    for (const buffer of tf.bindings.values()) {
+      if (object !== undefined && object !== buffer) continue;
+      if (buffer === s.arrayBuffer || buffer === s.copyReadBuffer || buffer === s.copyWriteBuffer ||
+          buffer === s.uniformBuffer) return true;
+      for (const uniform of s.uniformBindings.values()) if (uniform === buffer) return true;
+    }
+    return false;
+  }
+  function boundBuffer(s, target, queryOnly = false) {
+    const slot = bufferSlot(s, target);
+    if (!slot) { error(s, INVALID_ENUM); return; }
+    const object = s[slot];
+    if (!queryOnly && object && s.webgl2 && feedbackAlias(s, object)) {
+      error(s, INVALID_OPERATION); return;
+    }
+    // A VAO can retain a deleted element buffer. Allow indirect operations
+    // only through its current binding, never through bindBuffer itself.
+    if (s.webgl2 && target === 0x8893 && object) {
+      const b = objectData(object);
+      if (sameContext(s, b) && b.kind === 'Buffer' && b.target === target) return b;
+    }
+    return resource(s, object, 'Buffer');
+  }
+  function canRunConversion(value) {
+    return value !== null && (typeof value === 'object' || typeof value === 'function');
+  }
+  function bufferViewRange(s, input, source, args) {
+    // Element offsets are relative to the view. DataView is byte-addressed.
+    // Use the internal typed-array kind even across realms and transfers.
+    let stride = 1;
+    switch (typedArrayKind(input)) {
+      case 'Int16Array': case 'Uint16Array': case 'Float16Array': stride = 2; break;
+      case 'Int32Array': case 'Uint32Array': case 'Float32Array': stride = 4; break;
+      case 'Float64Array': case 'BigInt64Array': case 'BigUint64Array': stride = 8; break;
+    }
+    // Offsets are unsigned long long. The high half of that range cannot
+    // fit any view, so reject negative signed representations as well.
+    const start = signedOffset(args[3]) * stride;
+    const requested = args.length > 4 ? (args[4] >>> 0) * stride : 0;
+    const remaining = byteLength(source) - start;
+    if (start < 0 || requested > remaining) { error(s, INVALID_VALUE); return null; }
+    if (!remaining) return bytes(0);
+    return new BufferBytes(byteBuffer(source), byteOffset(source) + start, requested || remaining);
+  }
+  function transferBufferRange(gl, args, read) {
+    const s = read ? context2(gl) : context(gl);
+    if (args.length < 3) throw new TypeError('Missing buffer transfer arguments');
+    const target = args[0] >>> 0, offset = signedOffset(args[1]), input = args[2];
+    const ranged = s.webgl2 && args.length > 3;
+    if ((read || ranged) && !isArrayBufferView(input)) throw new TypeError('Expected an ArrayBufferView');
+    const source = bufferSourceBytes(input);
+    if (!source) throw new TypeError('Expected a BufferSource');
+    const data = ranged ? bufferViewRange(s, input, source, args) : source;
+    if (!data || !alive(s)) return;
+    const b = boundBuffer(s, target); if (!b) return;
+    if (offset > 0x7fffffff) { error(s, INVALID_OPERATION); return; }
+    const size = b.size || 0, length = byteLength(data);
+    if (offset < 0 || offset > size || length > size - offset) { error(s, INVALID_VALUE); return; }
+    if (!length) return;
+    if (read) {
+      const reply = invoke(s, command(107, [b.id, target, offset, length]));
+      const bytes = reply?.replies[0];
+      if (reply?.ok && bytes && byteLength(bytes) === length && byteLength(data) === length)
+        setBytes(data, bytes);
+    } else {
+      invoke(s, append([command(81, [b.id, target, offset, length]), data]));
+    }
+  }
   function viewBytes(data) {
     if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
     if (data instanceof ArrayBuffer) return new Uint8Array(data);
@@ -889,63 +973,94 @@ const __obscuraCreateWebGL = (() => {
     uniformMatrix4fv(location, transpose, values) { setUniform(this, arguments, 4, 'matrix'); }
     createBuffer() { return create(this, 'Buffer', 18); }
     bindBuffer(target, buffer) {
-      const s = context(this); if (!alive(s)) return;
-      if (target !== 0x8892 && target !== 0x8893) { error(s, INVALID_ENUM); return; }
+      const s = context(this);
+      if (arguments.length < 2) throw new TypeError('Missing buffer binding arguments');
+      target >>>= 0;
+      if (!alive(s)) return;
+      const slot = bufferSlot(s, target);
+      if (!slot) { error(s, INVALID_ENUM); return; }
       const b = resource(s, buffer, 'Buffer', true); if (b === undefined) return;
-      if (b && b.target && b.target !== target) { error(s, INVALID_OPERATION); return; }
-      if (b) { b.target = target; b.bound = true; }
-      s[target === 0x8892 ? 'arrayBuffer' : 'elementBuffer'] = buffer;
+      // COPY bindings accept either storage class and retain the existing
+      // one. A first COPY binding establishes non-element storage.
+      const copy = target === 0x8f36 || target === 0x8f37;
+      const kind = target === 0x8893 ? 0x8893 : 0x8892;
+      if (b?.target && !copy && b.target !== kind) { error(s, INVALID_OPERATION); return; }
+      if (s.webgl2 && s[slot] !== (buffer ?? null)) {
+        // GLES checks transform feedback conflicts against generic bindings
+        // even when the next operation does not use the binding itself.
+        const bind = target === 0x8893 ? command(108, [b?.id || 0]) : command(142, [target, b?.id || 0]);
+        if (!invoke(s, bind)?.ok) return;
+      }
+      if (b) { b.target ||= kind; b.bound = true; }
+      s[slot] = buffer ?? null;
     }
     bufferData(target, input, usage) {
       const s = context(this);
       if (arguments.length < 3) throw new TypeError('Missing buffer allocation arguments');
       target >>>= 0;
-      const pin = usage !== null && (typeof usage === 'object' || typeof usage === 'function');
+      const ranged = s.webgl2 && arguments.length > 3;
+      if (ranged && !isArrayBufferView(input)) throw new TypeError('Expected an ArrayBufferView');
+      // The ranged overload observes the live view after offset conversion.
+      const pin = !ranged && canRunConversion(usage);
       let source = null;
       try {
-        if (input !== null && (typeof input === 'object' || typeof input === 'function'))
-          source = bufferSourceBytes(input, pin);
+        if (canRunConversion(input)) source = bufferSourceBytes(input, pin);
         let size = input == null || source ? 0 : signedOffset(input);
         usage >>>= 0;
-        if (!alive(s)) return;
+        const slice = ranged ? bufferViewRange(s, input, source, arguments) : source;
+        if ((ranged && !slice) || !alive(s)) return;
         if (input == null) { error(s, INVALID_VALUE); return; }
-        if (target !== 0x8892 && target !== 0x8893 || ![0x88e0, 0x88e4, 0x88e8].includes(usage)) { error(s, INVALID_ENUM); return; }
-        const b = resource(s, s[target === 0x8892 ? 'arrayBuffer' : 'elementBuffer'], 'Buffer'); if (!b) return;
-        if (source) size = byteLength(source);
+        const validUsage = [0x88e0, 0x88e4, 0x88e8].includes(usage) ||
+          (s.webgl2 && [0x88e1, 0x88e2, 0x88e5, 0x88e6, 0x88e9, 0x88ea].includes(usage));
+        if (!validUsage) { error(s, INVALID_ENUM); return; }
+        const b = boundBuffer(s, target); if (!b) return;
+        if (slice) size = byteLength(slice);
         if (size < 0) { error(s, INVALID_VALUE); return; }
         if (size > 131072) { error(s, OUT_OF_MEMORY); return; }
-        const data = source || bytes(size);
-        if (invoke(s, append([command(target === 0x8892 ? 19 : 31, [b.id, size]), data]))?.ok) assignRecord(b, { size, usage });
+        const data = slice || bytes(size);
+        const upload = target === 0x8892 || target === 0x8893
+          ? command(target === 0x8892 ? 19 : 31, [b.id, size])
+          : command(115, [b.id, target, size]);
+        if (invoke(s, append([upload, data]))?.ok) assignRecord(b, { size, usage });
       } finally {
         if (pin && source) ops.op_native_webgl_release_buffer(source);
       }
     }
     bufferSubData(target, offset, input) {
-      const s = context(this);
-      if (arguments.length < 3) throw new TypeError('Missing buffer upload arguments');
-      target >>>= 0;
-      offset = signedOffset(offset);
-      const data = bufferSourceBytes(input);
-      if (!data) throw new TypeError('Expected a BufferSource');
-      if (!alive(s)) return;
-      if (target !== 0x8892 && target !== 0x8893) { error(s, INVALID_ENUM); return; }
-      const b = resource(s, s[target === 0x8892 ? 'arrayBuffer' : 'elementBuffer'], 'Buffer'); if (!b) return;
-      if (offset > 0x7fffffff) { error(s, INVALID_OPERATION); return; }
-      const size = b.size || 0, length = byteLength(data);
-      if (offset < 0 || offset > size || length > size - offset) { error(s, INVALID_VALUE); return; }
-      invoke(s, append([command(81, [b.id, target, offset, length]), data]));
+      transferBufferRange(this, arguments, false);
     }
     getBufferParameter(target, pname) {
-      const s = context(this); if (!alive(s)) return null;
-      if (target !== 0x8892 && target !== 0x8893) { error(s, INVALID_ENUM); return null; }
-      const b = resource(s, s[target === 0x8892 ? 'arrayBuffer' : 'elementBuffer'], 'Buffer'); if (!b) return null;
+      const s = context(this);
+      if (arguments.length < 2) throw new TypeError('Missing buffer parameter arguments');
+      target >>>= 0; pname >>>= 0;
+      if (!alive(s)) return null;
+      const b = boundBuffer(s, target, true); if (!b) return null;
       if (pname === 0x8764) return b.size || 0;
       if (pname === 0x8765) return b.usage || 0x88e4;
       error(s, INVALID_ENUM); return null;
     }
     deleteBuffer(buffer) {
-      const s = context(this); remove(this, buffer, 'Buffer', 20);
-      if (objectData(buffer)?.deleted) { if (s.arrayBuffer === buffer) s.arrayBuffer = null; if (s.elementBuffer === buffer) s.elementBuffer = null; }
+      const s = context(this);
+      if (remove(this, buffer, 'Buffer', 20)) {
+        if (s.arrayBuffer === buffer) s.arrayBuffer = null;
+        if (s.elementBuffer === buffer) s.elementBuffer = null;
+        if (s.webgl2) {
+          if (s.copyReadBuffer === buffer) s.copyReadBuffer = null;
+          if (s.copyWriteBuffer === buffer) s.copyWriteBuffer = null;
+          if (s.feedbackBuffer === buffer) s.feedbackBuffer = null;
+          if (s.uniformBuffer === buffer) s.uniformBuffer = null;
+          for (const [index, bound] of s.uniformBindings) {
+            if (bound === buffer) {
+              s.uniformBindings.delete(index);
+              s.uniformRanges.delete(index);
+            }
+          }
+          detachFeedbackBuffer(s, buffer);
+        }
+        for (const attribute of s.attributesState.values()) {
+          if (attribute.buffer === buffer) attribute.buffer = null;
+        }
+      }
     }
     isBuffer(buffer) { return isResource(this, buffer, 'Buffer'); }
     vertexAttrib1f(index, x) { attributeValue(this, index, 1, [x], arguments.length, false); }
@@ -980,6 +1095,8 @@ const __obscuraCreateWebGL = (() => {
       if (arguments.length < 2) throw new TypeError('getVertexAttrib requires an index and parameter');
       index >>>= 0; pname >>>= 0;
       if (!alive(s) || !indexValid(s, index)) return null;
+      if (pname === 0x88fd && s.webgl2) return !!s.attributesState.get(index)?.integer;
+      if (pname === 0x88fe && s.webgl2) return s.divisors.get(index) || 0;
       if (pname === 0x8626) {
         const reply = query(s, command(79, [index]));
         if (reply?.length !== 16) return null;
@@ -1001,7 +1118,7 @@ const __obscuraCreateWebGL = (() => {
       mode >>>= 0; first |= 0; count |= 0;
       if (mode < 0 || mode > 6) { error(s, INVALID_ENUM); return; }
       if (first < 0 || count < 0) { error(s, INVALID_VALUE); return; }
-      if (!s.program) { error(s, INVALID_OPERATION); return; }
+      if (!s.program || (s.webgl2 && feedbackAlias(s))) { error(s, INVALID_OPERATION); return; }
       if (invoke(s, command(23, [mode, first, count]))?.ok) damage(s);
     }
     drawElements(mode, count, type, offset) {
