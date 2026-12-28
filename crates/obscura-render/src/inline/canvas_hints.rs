@@ -23,10 +23,24 @@ struct HintFace {
 }
 
 impl Hints {
-    const FACES: usize = 4;
+    pub(super) const FACES: usize = 4;
     const SEGMENTS: usize = 8192;
 
     pub(super) fn path(&mut self, font: &Font, size: f32, glyph: u16) -> Option<Cow<'_, Path>> {
+        self.path_with_limits(font, size, glyph, Self::SEGMENTS, 256)
+    }
+
+    // Preserve the former two-slot aggregate of 16,384 segments and 512
+    // outlines across the four optional bundled faces. Each owns one Hints.
+    pub(super) fn bundled_path(
+        &mut self, font: &Font, size: f32, glyph: u16,
+    ) -> Option<Cow<'_, Path>> {
+        self.path_with_limits(font, size, glyph, 16_384 / Self::FACES, 512 / Self::FACES)
+    }
+
+    fn path_with_limits(
+        &mut self, font: &Font, size: f32, glyph: u16, segments: usize, paths: usize,
+    ) -> Option<Cow<'_, Path>> {
         // Avoid quantizing subpixel text or overflowing fixed-point scalers.
         // Preserve the original path for variable, collection and CFF fonts.
         let face: &cosmic_text::ttf_parser::Face<'_> = font.rustybuzz().as_ref();
@@ -76,10 +90,10 @@ impl Hints {
             .draw(settings, &mut pen)
             .ok()?;
         let path = pen.0.finish()?;
-        if path.len() > Self::SEGMENTS {
+        if path.len() > segments {
             return Some(Cow::Owned(path));
         }
-        if entry.segments + path.len() > Self::SEGMENTS || entry.paths.len() >= 256 {
+        if entry.segments + path.len() > segments || entry.paths.len() >= paths {
             entry.paths.clear();
             entry.segments = 0;
         }

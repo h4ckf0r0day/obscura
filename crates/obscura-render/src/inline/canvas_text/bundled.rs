@@ -10,12 +10,11 @@ use std::sync::Arc;
 #[derive(Default)]
 pub struct BundledCanvas {
     faces: Vec<Selection>,
+    styles: Vec<(String, usize, f32)>,
 }
 
 struct Selection {
-    css: String,
     font: Font,
-    size: f32,
     plans: [Option<ShapePlan>; 2],
     buffer: UnicodeBuffer,
     hints: Hints,
@@ -72,7 +71,7 @@ impl WordCache {
     }
 }
 
-// Four entries plus admission history, at most two selections per canvas
+// Four entries plus admission history per physical face, up to four per canvas
 // engine. This includes the box pointer and excludes allocator bookkeeping.
 const _: () = assert!(
     std::mem::size_of::<WordCache>() + std::mem::size_of::<[Word; 4]>() <= 2_800
@@ -89,22 +88,16 @@ impl BundledCanvas {
         {
             return None;
         }
-        if let Some(i) = self.faces.iter().position(|s| s.css == css) {
-            self.faces.swap(0, i);
-        } else {
-            // Keep the startup path bounded. Cycling sizes or families must
-            // not force repeated font parsing and autohint classification.
-            if self.faces.len() == 2 {
-                return None;
-            }
-            self.faces.insert(0, Selection::new(css)?);
-        }
-        self.faces[0].shape(text, draw)
+        let (index, size) = self.resolve(css)?;
+        self.faces[index].shape(text, size, draw)
     }
-}
 
-impl Selection {
-    fn new(css: &str) -> Option<Self> {
+    // Shaping uses design units for these static fonts. CSS sizes and aliases
+    // can reuse the face, plans and words. Fitted outlines remain size-keyed.
+    fn resolve(&mut self, css: &str) -> Option<(usize, f32)> {
+        if let Some((_, index, size)) = self.styles.iter().find(|(key, _, _)| key == css) {
+            return Some((*index, *size));
+        }
         let mut style = LayoutStyle::default();
         crate::style::apply_font_shorthand(&mut style, css);
         let family = style.font_family.as_deref()?;
@@ -118,12 +111,33 @@ impl Selection {
             return None;
         }
         let data = bundled_font_bytes(Some(family), weight == 700);
+        // Each supported face is one immutable embedded slice. Standalone
+        // font databases may assign the same fontdb ID to different faces.
+        let index = match self.faces.iter().position(|f| std::ptr::eq(f.font.data(), data)) {
+            Some(index) => index,
+            None if self.faces.len() < Hints::FACES => {
+                let index = self.faces.len();
+                self.faces.push(Selection::new(data)?);
+                index
+            }
+            None => return None,
+        };
+        let size = (size * 64.0).floor() / 64.0;
+        // Evicting a spelling never invalidates the stable face indices.
+        if self.styles.len() == 8 {
+            self.styles.remove(0);
+        }
+        self.styles.push((css.to_owned(), index, size));
+        Some((index, size))
+    }
+}
+
+impl Selection {
+    fn new(data: &'static [u8]) -> Option<Self> {
         let mut db = fontdb::Database::new();
         let ids = db.load_font_source(fontdb::Source::Binary(Arc::new(data)));
         Some(Self {
-            css: css.to_owned(),
             font: Font::new(&db, *ids.first()?)?,
-            size: (size * 64.0).floor() / 64.0,
             plans: [None, None],
             buffer: UnicodeBuffer::new(),
             hints: Hints::default(),
@@ -131,7 +145,7 @@ impl Selection {
         })
     }
 
-    fn shape(&mut self, mut text: &str, draw: bool) -> Option<GlyphRun> {
+    fn shape(&mut self, mut text: &str, size: f32, draw: bool) -> Option<GlyphRun> {
         let face: &Face<'_> = self.font.rustybuzz().as_ref();
         let units = f32::from(face.units_per_em());
         let metrics = FaceMetrics {
@@ -140,13 +154,13 @@ impl Selection {
             line_gap: face.line_gap().max(0) as f32,
             units_per_em: units,
         };
-        let (ascent, descent) = fitted_font_box_metrics(self.size, metrics);
-        let em_ascent = em_ascent(face, self.size);
+        let (ascent, descent) = fitted_font_box_metrics(size, metrics);
+        let em_ascent = em_ascent(face, size);
         let mut run = GlyphRun {
             ascent,
             descent,
             em_ascent,
-            em_descent: self.size - em_ascent,
+            em_descent: size - em_ascent,
             ..GlyphRun::default()
         };
         let mut pen = 0.0;
@@ -194,11 +208,11 @@ impl Selection {
                 if info.glyph_id == 0 || pos.y_advance != 0 {
                     return None;
                 }
-                let advance = self.size * (pos.x_advance as f32 / units);
-                let x = pen + self.size * (pos.x_offset as f32 / units);
+                let advance = size * (pos.x_advance as f32 / units);
+                let x = pen + size * (pos.x_offset as f32 / units);
                 // Match layout's baseline minus offset, including the sign
                 // of zero exposed by all-space actualBoundingBoxAscent.
-                let y = 0.0 - self.size * (pos.y_offset as f32 / units);
+                let y = 0.0 - size * (pos.y_offset as f32 / units);
                 width += advance;
                 pen += advance;
                 if word == " " {
@@ -207,7 +221,7 @@ impl Selection {
                     }
                     continue;
                 }
-                let outline = self.hints.path(&self.font, self.size, info.glyph_id as u16)?;
+                let outline = self.hints.bundled_path(&self.font, size, info.glyph_id as u16)?;
                 let bounds = place_outline(&mut path, outline, x, y, draw)?;
                 run.include(bounds, &mut has_ink);
             }
@@ -251,10 +265,46 @@ mod tests {
                 if i == 0 {
                     let mut key = Key::default();
                     key[..2].copy_from_slice(b"AV");
-                    assert!(direct.faces[0].words.find(key).is_some());
+                    assert!(direct.faces.last().unwrap().words.find(key).is_some());
                 }
             }
         }
+    }
+
+    #[test]
+    fn canvas_sizes_and_aliases_share_faces_but_keep_fitted_ink() {
+        let mut direct = BundledCanvas::default();
+        let mut full = TextEngine::new();
+        for round in 0..3 {
+            for css in [
+                "16px Arial", "18px serif", "19px system-ui", "19px Arial",
+                "bold 14px monospace", "21.666px Helvetica", "16px sans-serif",
+            ] {
+                let text = format!("To AV {round}");
+                let expected = full.canvas_glyph_run(css, &text, true);
+                for draw in [false, true] {
+                    let run = direct.glyph_run(css, &text, draw).unwrap();
+                    let origin = (0.0, 0.0);
+                    assert_eq!(
+                        run.metrics(origin).map(f32::to_bits),
+                        expected.metrics(origin).map(f32::to_bits),
+                        "{css}"
+                    );
+                    if draw {
+                        assert!(run.path == expected.path, "{css}");
+                    }
+                }
+            }
+        }
+        assert_eq!(direct.faces.len(), 4);
+        for i in 12..48 {
+            let css = format!("{i}px Arial");
+            assert!(direct.glyph_run(&css, "AV", false).is_some());
+        }
+        assert_eq!(direct.styles.len(), 8);
+        assert_eq!(direct.faces.len(), 4);
+        assert!(direct.glyph_run("bold 16px Arial", "AV", false).is_none());
+        assert!(direct.glyph_run("18px serif", "AV", false).is_some());
     }
 
     #[test]

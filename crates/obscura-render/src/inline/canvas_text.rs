@@ -421,7 +421,9 @@ mod tests {
         assert!(cache.glyph_run(FONT, "café", false).is_none());
         assert!(cache.glyph_run(FONT, "A", false).is_some());
         assert!(cache.glyph_run("24px serif", "A", false).is_some());
-        assert!(cache.glyph_run("18px monospace", "A", false).is_none());
+        assert!(cache.glyph_run("18px monospace", "A", false).is_some());
+        assert!(cache.glyph_run("14px system-ui", "A", false).is_some());
+        assert!(cache.glyph_run("bold 18px Arial", "A", false).is_none());
         assert!(cache.glyph_run(FONT, "A", false).is_some());
     }
 
