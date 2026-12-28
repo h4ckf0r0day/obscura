@@ -1,5 +1,5 @@
 // Compiled only into the experimental native-webgl build. Graphics start on first getContext.
-let __obscuraInitializeWebGL;
+let __obscuraInitializeWebGL, __obscuraWebGL2Context;
 const __obscuraCreateWebGL = (() => {
   const ops = __obscuraCore.ops;
   const contexts = new WeakMap();
@@ -8,7 +8,8 @@ const __obscuraCreateWebGL = (() => {
   const setContextRecord = WeakMap.prototype.set.bind(contexts);
   const getObjectRecord = WeakMap.prototype.get.bind(objects);
   const setObjectRecord = WeakMap.prototype.set.bind(objects);
-  const assignRecord = Object.assign;
+  const assignRecord = Object.assign, encodeOptions = JSON.stringify;
+  const toFloat = Math.fround, finiteFloat = Number.isFinite;
   const recordPrototype = Object.create(null);
   const ownerArray = Array.from.bind(Array);
   const OwnerFloat32Array = Float32Array;
@@ -20,7 +21,7 @@ const __obscuraCreateWebGL = (() => {
   const token = {};
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
-  const BufferBytes = Uint8Array;
+  const BufferBytes = Uint8Array, PackedWords = Uint16Array;
   const BufferView = DataView;
   const typedArrayPrototype = Object.getPrototypeOf(BufferBytes.prototype);
   const typedArrayKind = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag).get);
@@ -358,26 +359,44 @@ const __obscuraCreateWebGL = (() => {
     return data;
   }
   function error(s, value) { if (!s.lost) s.errors.add(value); }
-  function lose(s) {
+  function lose(s, simulated = false) {
     if (s.lost) return;
     s.lost = true;
     s.errors.clear();
     s.lossError = true;
-    try { ops.op_native_webgl_destroy(s.canvas._nid, s.frameId); } catch (_) {}
-    s.owner.lost(s);
+    try { ops.op_native_webgl_destroy(s.node, s.frameId); } catch (_) {}
+    if (!s.initializing) s.owner.lost(s, simulated);
   }
+  function lossContext(object) {
+    const record = objectData(object);
+    if (record?.kind !== 'LoseContext') throw new TypeError('Illegal invocation');
+    return record.context;
+  }
+  const loseContextPrototype = {
+    loseContext() {
+      const s = lossContext(this);
+      if (!alive(s)) { s.errors.add(INVALID_OPERATION); return; }
+      lose(s, true);
+    },
+    restoreContext() {
+      const s = lossContext(this);
+      if (!s.restorable) { s.errors.add(INVALID_OPERATION); return; }
+      if (!s.restorePending) s.owner.restore(s);
+    }
+  };
+  Object.defineProperty(loseContextPrototype, Symbol.toStringTag, { value: 'WebGLLoseContext', configurable: true });
   function alive(s) {
     if (s.lost) return false;
     try {
-      if (!ops.op_native_webgl_status(s.canvas._nid, s.frameId)) lose(s);
+      if (!ops.op_native_webgl_status(s.node, s.frameId)) lose(s);
     } catch (_) { lose(s); }
     return !s.lost;
   }
   function bytes(size) { return new BufferBytes(size); }
-  function command(op, words = [], floats = false) {
-    const data = bytes(1 + 4 * words.length), view = new BufferView(byteBuffer(data));
+  function command(op, words = [], floats = false, count = words.length) {
+    const data = bytes(1 + 4 * count), view = new BufferView(byteBuffer(data));
     data[0] = op;
-    for (let i = 0; i < words.length; i++) {
+    for (let i = 0; i < count; i++) {
       if (floats) writeFloat32(view, 1 + 4 * i, words[i], true);
       else writeUint32(view, 1 + 4 * i, words[i], true);
     }
@@ -391,15 +410,17 @@ const __obscuraCreateWebGL = (() => {
     for (let i = 0; i < parts.length; i++) { setBytes(out, parts[i], offset); offset += byteLength(parts[i]); }
     return out;
   }
-  function words(values, floats = false) {
-    const data = command(0, values, floats);
-    return new BufferBytes(byteBuffer(data), byteOffset(data) + 1, byteLength(data) - 1);
+  function words(values, floats = false, count = values.length, offset = 0) {
+    const data = bytes(4 * count), view = new BufferView(byteBuffer(data));
+    const write = floats ? writeFloat32 : writeUint32;
+    for (let i = 0; i < count; i++) write(view, i * 4, values[offset + i], true);
+    return data;
   }
   function named(op, id, name, tail = []) {
     const text = encoder.encode(String(name));
     return append([command(op, [id, text.length]), text, ...tail]);
   }
-  function send(s, commands) {
+  function send(s, commands, tracked) {
     if (!alive(s)) return null;
     const header = bytes(14), view = new BufferView(byteBuffer(header));
     setBytes(header, [79, 71, 76, 49]);
@@ -409,7 +430,7 @@ const __obscuraCreateWebGL = (() => {
     try {
       const parts = [header];
       for (let i = 0; i < commands.length; i++) parts[i + 1] = commands[i];
-      const result = ops.op_native_webgl_execute(s.canvas._nid, s.frameId, append(parts));
+      const result = ops.op_native_webgl_execute(s.node, s.frameId, append(parts), tracked);
       const buffer = byteBuffer(result), start = byteOffset(result), size = byteLength(result);
       const data = new BufferView(buffer, start, size);
       let offset = 0;
@@ -425,7 +446,7 @@ const __obscuraCreateWebGL = (() => {
         replies[i] = new BufferBytes(buffer, start + offset, length); offset += length;
       }
       if (offset !== size) throw new Error('Invalid native graphics response');
-      return { replies, ok: count === 0 };
+      return { replies, ok: count === 0, header: view };
     } catch (_) { lose(s); return null; }
   }
   function invoke(s, data) { return send(s, [data]); }
@@ -436,24 +457,29 @@ const __obscuraCreateWebGL = (() => {
   }
   function present(s) {
     if (!alive(s)) return false;
-    try { if (!ops.op_native_webgl_present(s.canvas._nid, s.frameId)) lose(s); }
+    try { if (!ops.op_native_webgl_present(s.node, s.frameId)) lose(s); }
     catch (_) { lose(s); }
     return !s.lost;
   }
   function damage(s) {
     if (s.framebuffer || s.lost) return;
     try {
-      if (!ops.op_native_webgl_mark_dirty(s.canvas._nid, s.frameId)) { lose(s); return; }
+      if (!ops.op_native_webgl_mark_dirty(s.node, s.frameId)) { lose(s); return; }
     } catch (_) { lose(s); return; }
     if (s.presentQueued) return;
     s.presentQueued = true;
     s.owner.present(s);
   }
+  // Native names can repeat after restoration. The context wrapper (and
+  // its cross-realm metadata) survives, but resource generations do not.
+  function sameContext(s, data) {
+    return data?.context === s && data.epoch === s.epoch;
+  }
   function resource(s, object, kind, nullable = false, deleted = false) {
     if (object == null && nullable) return null;
     const data = objectData(object);
     if (object != null && (!data || data.kind !== kind)) throw new TypeError('Expected WebGL' + kind);
-    if (!data || data.context !== s) { error(s, INVALID_OPERATION); return undefined; }
+    if (!sameContext(s, data)) { error(s, INVALID_OPERATION); return undefined; }
     if (data.deleted && !retained(data)) {
       error(s, kind === 'Shader' || kind === 'Program' ? INVALID_VALUE : INVALID_OPERATION); return undefined;
     }
@@ -526,10 +552,11 @@ const __obscuraCreateWebGL = (() => {
     return null;
   }
   const classes = {};
-  for (const kind of ['Buffer', 'Framebuffer', 'Program', 'Renderbuffer', 'Shader', 'Texture', 'UniformLocation']) {
+  for (const kind of ['Buffer', 'Framebuffer', 'Program', 'Renderbuffer', 'Shader', 'Texture', 'UniformLocation', 'VertexArrayObject', 'TransformFeedback', 'Sync']) {
     const cls = class {
       constructor(key, state) {
         if (key !== token) throw new TypeError('Illegal constructor');
+        state.epoch = state.context.epoch;
         ops.op_native_webgl_metadata(this, state, 1);
         setObjectRecord(this, state);
       }
@@ -559,12 +586,21 @@ const __obscuraCreateWebGL = (() => {
   }
   function create(gl, kind, op, extra = []) {
     const s = context(gl);
-    if (!alive(s)) return null;
+    // WebGL objects created during loss start invalidated. They own no
+    // native name, and cannot become valid when a new session starts.
+    if (!alive(s)) return s.owner.resource(kind, {
+      __proto__: recordPrototype, context: s, kind, id: 0, deleted: true
+    });
     const id = (s.next[kind] || 0) + 1;
     if (id > 0xffffffff) { error(s, OUT_OF_MEMORY); return null; }
     s.next[kind] = id;
-    if (!invoke(s, command(op, [id, ...extra]))?.ok) return null;
-    const object = s.owner.resource(kind, { __proto__: recordPrototype, context: s, kind, id, deleted: false, ...kind === 'Program' ? { generation: 0, attached: new Set() } : {} });
+    const record = { __proto__: recordPrototype, context: s, kind, id, deleted: false, ...kind === 'Program' ? { generation: 0, attached: new Set() } : {} };
+    // Pass the actual wrapper to the native owner for weak tracking. Bound
+    // textures and framebuffer attachments are still held by ordinary JS refs.
+    const tracked = kind === 'Texture' || kind === 'Framebuffer' || kind === 'Sync'
+      ? s.owner.resource(kind, record) : undefined;
+    if (!send(s, [command(op, [id, ...extra])], tracked)?.ok) return null;
+    const object = tracked ?? s.owner.resource(kind, record);
     objectData(object).object = object;
     return object;
   }
@@ -572,7 +608,7 @@ const __obscuraCreateWebGL = (() => {
     const s = context(gl);
     if (!alive(s) || object == null) return;
     const raw = objectData(object);
-    if (raw?.context === s && raw.kind === kind && raw.deleted) return;
+    if (sameContext(s, raw) && raw.kind === kind && raw.deleted) return;
     const data = resource(s, object, kind, false, true);
     if (!data) return;
     if (invoke(s, command(op, [data.id]))?.ok) {
@@ -655,18 +691,20 @@ const __obscuraCreateWebGL = (() => {
     get drawingBufferHeight() { const s = context(this); return alive(s) ? Math.max(1, s.canvas.height) : 0; }
     getContextAttributes() { const s = context(this); return alive(s) ? { ...s.attributes } : null; }
     isContextLost() { return !alive(context(this)); }
-    getSupportedExtensions() { const s = context(this); return alive(s) ? s.owner.array(['WEBGL_debug_renderer_info']) : null; }
+    getSupportedExtensions() { const s = context(this); return alive(s) ? s.owner.array(['WEBGL_debug_renderer_info', 'WEBGL_lose_context']) : null; }
     getExtension(name) {
       const s = context(this);
       if (arguments.length === 0) throw new TypeError('getExtension requires an extension name');
       name = `${name}`.replace(/[A-Z]/g, letter => String.fromCharCode(letter.charCodeAt(0) + 32));
-      if (!alive(s) || name !== 'webgl_debug_renderer_info') return null;
-      return s.debugRendererInfo ||= s.owner.debugRendererInfo();
+      if (!alive(s)) return null;
+      if (name === 'webgl_lose_context') return s.lossExtension ||= s.owner.lossExtension(s);
+      if (name === 'webgl_debug_renderer_info') return s.debugRendererInfo ||= s.owner.debugRendererInfo();
+      return null;
     }
     getError() {
       const s = context(this);
-      if (!alive(s)) { const code = s.lossError ? 0x9242 : 0; s.lossError = false; return code; }
-      const result = send(s, Array.from({ length: 6 }, () => command(58)));
+      const result = s.lost ? null : send(s, Array.from({ length: 6 }, () => command(58)));
+      if (s.lossError) { s.lossError = false; return 0x9242; }
       if (result) for (const reply of result.replies) {
         const value = new DataView(reply.buffer, reply.byteOffset, reply.byteLength).getUint32(0, true);
         if (value) s.errors.add(value);
@@ -683,12 +721,20 @@ const __obscuraCreateWebGL = (() => {
         if (!s.debugRendererInfo) { error(s, INVALID_ENUM); return null; }
         return parameter(s, pname === 0x9245 ? 0x1f00 : 0x1f01);
       }
+      if (s.webgl2) {
+        if (pname === 0x9247) return 0;
+        if (pname === 0x8e25) return s.feedback;
+        if (pname === 0x8c8f) return s.feedbackBuffer;
+        if (pname === 0x8a28) return s.uniformBuffer;
+      }
+      if (pname === 0x85b5 && s.webgl2) return s.vertexArray;
+      if (s.webgl2 && (pname === 0x8f36 || pname === 0x8f37)) return s[bufferSlot(s, pname)] ?? null;
       const bindings = { 0x8894: s.arrayBuffer, 0x8895: s.elementBuffer, 0x8b8d: s.program,
-        0x8ca6: s.framebuffer, 0x8ca7: s.renderbuffer, 0x8069: s.textures.get(s.activeTexture) || null };
+        0x8ca6: s.framebuffer, 0x8ca7: s.renderbuffer, 0x8069: s.textures.get(s.activeTexture) || null,
+        0x8514: s.cubes.get(s.activeTexture) || null };
       if (Object.hasOwn(bindings, pname)) return bindings[pname];
       if (pname === 0x84e0) return 0x84c0 + s.activeTexture;
       if (pname === 0x86a3) return s.owner.uintArray(0);
-      if (pname === 0x851c) return 0;
       if (pname === 0x9240) return s.unpackFlip;
       if (pname === 0x9241) return s.unpackPremultiply;
       if (pname === 0x9243) return s.unpackColorSpace;
@@ -697,8 +743,8 @@ const __obscuraCreateWebGL = (() => {
       if (pname === 0x1f03) { error(s, INVALID_ENUM); return null; }
       const value = parameter(s, pname);
       if ([0x0b93, 0x0b98, 0x8ca4, 0x8ca5].includes(pname) && value !== null) return value >>> 0;
-      if (pname === 0x1f02 && typeof value === 'string') return 'WebGL 1.0 (Obscura; ' + value + ')';
-      if (pname === 0x8b8c && typeof value === 'string') return 'WebGL GLSL ES 1.0 (' + value + ')';
+      if (pname === 0x1f02 && typeof value === 'string') return (s.webgl2 ? 'WebGL 2.0 (' : 'WebGL 1.0 (Obscura; ') + value + ')';
+      if (pname === 0x8b8c && typeof value === 'string') return (s.webgl2 ? 'WebGL GLSL ES 3.00 (' : 'WebGL GLSL ES 1.0 (') + value + ')';
       return value;
     }
     createShader(type) {
@@ -1190,7 +1236,7 @@ const __obscuraCreateWebGL = (() => {
     finish() { const s = context(this); if (alive(s)) query(s, command(59)); }
     _resizeFromCanvas() {
       const s = context(this); if (s.lost) return;
-      try { if (!ops.op_native_webgl_resize(s.canvas._nid, s.frameId)) lose(s); } catch (_) { lose(s); }
+      try { if (!ops.op_native_webgl_resize(s.node, s.frameId)) lose(s); } catch (_) { lose(s); }
       damage(s);
     }
     _snapshotForCanvas() {
@@ -1206,7 +1252,7 @@ const __obscuraCreateWebGL = (() => {
       return { _w: s.canvas.width, _h: s.canvas.height, _buf: data };
     }
   }
-  function isResource(gl, object, kind) { const s = context(gl), data = objectData(object); return alive(s) && !!data && data.context === s && data.kind === kind && (!data.deleted || retained(data)) && (!['Buffer', 'Texture', 'Framebuffer', 'Renderbuffer'].includes(kind) || !!data.bound); }
+  function isResource(gl, object, kind) { const s = context(gl), data = objectData(object); return alive(s) && sameContext(s, data) && data.kind === kind && (!data.deleted || retained(data)) && (!['Buffer', 'Texture', 'Framebuffer', 'Renderbuffer'].includes(kind) || !!data.bound); }
   function infoLog(gl, object, kind, op) {
     const s = context(gl); if (!alive(s)) return null;
     const r = resource(s, object, kind, false, true); if (!r) return null;
@@ -1381,6 +1427,7 @@ const __obscuraCreateWebGL = (() => {
         Object.defineProperty(prototype, name, descriptor);
       }
     };
+    install(loseContextPrototype, ['loseContext', 'restoreContext']);
     install(WebGLRenderingContext.prototype,
       Object.getOwnPropertyNames(WebGLRenderingContext.prototype).filter(name => name !== 'constructor' && !name.startsWith('_')),
       { texImage2D: 6, texSubImage2D: 7 });
@@ -1397,39 +1444,86 @@ const __obscuraCreateWebGL = (() => {
     activeInfo(size, type, name) { return new WebGLActiveInfo(token, size, type, name); },
     precision(min, max, value) { return new WebGLShaderPrecisionFormat(token, min, max, value); },
     debugRendererInfo() { return createObject(debugRendererInfoPrototype); },
-    present(s) { scheduleMicrotask(() => { s.presentQueued = false; present(s); }); },
-    lost(s) {
+    lossExtension(s) {
+      // Unlike GL resources this object remains usable after restoration.
+      const extension = createObject(loseContextPrototype);
+      const record = { __proto__: recordPrototype, kind: 'LoseContext', context: s };
+      ops.op_native_webgl_metadata(extension, record, 1);
+      setObjectRecord(extension, record);
+      return extension;
+    },
+    present(s) {
+      const epoch = s.epoch;
       scheduleMicrotask(() => {
-        const event = new WebGLContextEvent('webglcontextlost', { cancelable: true, statusMessage: 'Native graphics context lost' });
-        s.canvas.dispatchEvent(event);
+        if (s.epoch !== epoch) return;
+        s.presentQueued = false;
+        present(s);
+      });
+    },
+    lost(s, simulated) {
+      const notify = () => {
+        const event = new WebGLContextEvent('webglcontextlost', {
+          cancelable: true, statusMessage: simulated ? '' : 'Native graphics context lost'
+        });
+        const canceled = !_domEventDispatch(s.canvas, event);
+        // Restoration is forbidden until dispatch has finished, and cannot
+        // override permanent losses such as a failed helper.
+        s.restorable = simulated && canceled;
+      };
+      if (simulated) _scheduleAfter(0, notify);
+      else scheduleMicrotask(notify);
+    },
+    restore(s) {
+      s.restorePending = true;
+      _scheduleAfter(0, () => {
+        const fresh = startContext(s.canvas, s.node, s.webgl2, s.options, true);
+        s.restorePending = false;
+        if (!fresh) return;
+        // Keep the context's private record stable across borrowed methods.
+        assignRecord(s, fresh);
+        _domEventDispatch(s.canvas, new WebGLContextEvent('webglcontextrestored', { cancelable: true }));
       });
     }
   };
-  return function __obscuraCreateWebGL(canvas, options) {
+  return function __obscuraCreateWebGL(canvas, options, webgl2) {
     if (typeof ops.op_native_webgl_create !== 'function') return null;
     if (options != null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError('WebGL context attributes must be an object');
-    const attributes = {};
+    const attributes = { __proto__: null, webgl2 };
     for (const name of ['alpha', 'depth', 'stencil', 'antialias', 'premultipliedAlpha', 'preserveDrawingBuffer', 'failIfMajorPerformanceCaveat', 'desynchronized']) {
       const value = options?.[name];
       if (value !== undefined) attributes[name] = !!value;
     }
     const powerPreference = options?.powerPreference;
     if (powerPreference !== undefined) attributes.powerPreference = String(powerPreference);
+    const state = startContext(canvas, canvas._nid, webgl2, encodeOptions(attributes), false);
+    if (!state) return null;
+    return webgl2 ? new WebGL2RenderingContext(token, state) : new WebGLRenderingContext(token, state);
+  };
+  function startContext(canvas, node, webgl2, options, restoring) {
     let created;
-    try { created = ops.op_native_webgl_create(canvas._nid, _realmFrameId, JSON.stringify(attributes)); }
+    try { created = ops.op_native_webgl_create(node, _realmFrameId, options, restoring); }
     catch (_) { return null; }
     if (!created?.ok) {
+      if (restoring) return null;
       const event = new WebGLContextEvent('webglcontextcreationerror', { statusMessage: created?.message || 'Native graphics unavailable' });
       canvas.dispatchEvent(event); return null;
     }
-    const state = { __proto__: recordPrototype, canvas, frameId: _realmFrameId, owner, attributes: created.attributes, lost: false, lossError: false, errors: new Set(), next: { __proto__: recordPrototype },
+    const state = { __proto__: recordPrototype, canvas, node, webgl2, options, frameId: _realmFrameId, owner,
+      attributes: created.attributes, initializing: true, lost: false, lossError: false, restorable: false,
+      restorePending: false, errors: new Set(), next: { __proto__: recordPrototype }, epoch: {},
+      divisors: webgl2 ? new Map() : null,
+      vertexArray: null, defaultArray: webgl2 ? { __proto__: recordPrototype } : null,
+      copyReadBuffer: null, copyWriteBuffer: null, feedbackBuffer: null, feedback: null, feedbackDefault: null,
+      uniformBuffer: null, uniformBindings: webgl2 ? new Map() : null, uniformRanges: webgl2 ? new Map() : null,
+      uniformBindingLimit: null, feedbackBindingLimit: null,
       arrayBuffer: null, elementBuffer: null, program: null, framebuffer: null, renderbuffer: null,
-      textures: new Map(), activeTexture: 0, attributesState: new Map(), enabledAttributes: new Set(),
+      textures: new Map(), cubes: new Map(), activeTexture: 0, attributesState: new Map(), enabledAttributes: new Set(),
       unpackFlip: false, unpackPremultiply: false, unpackColorSpace: 0x9244, packAlignment: 4, unpackAlignment: 4,
       presentQueued: false, debugRendererInfo: null };
     state.maxAttributes = parameter(state, 0x8869);
     state.maxTextureUnits = parameter(state, 0x8b4d);
     if (!state.maxAttributes || !state.maxTextureUnits || state.lost) { lose(state); return null; }
-    return new WebGLRenderingContext(token, state);
-  };
+    state.initializing = false;
+    return state;
+  }
 })();
