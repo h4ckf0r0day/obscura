@@ -518,11 +518,23 @@ impl StealthHttpClient {
                 resource_type: request.resource_type,
             };
 
+            let needs_zero_content_length = matches!(
+                method,
+                wreq::Method::POST | wreq::Method::PUT | wreq::Method::PATCH
+            ) && body.as_ref().is_none_or(|b| b.is_empty())
+                && !effective_headers
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case("content-length"));
+            if needs_zero_content_length {
+                req = req.header("content-length", "0");
+            }
             if let Some(bytes) = &body {
                 if method == wreq::Method::POST && !effective_headers.keys().any(|name| name.eq_ignore_ascii_case("content-type")) {
                     req = req.header("content-type", "application/x-www-form-urlencoded");
                 }
                 req = req.body(bytes.clone());
+            } else if needs_zero_content_length {
+                req = req.body(Vec::new());
             }
             drop(extra_headers);
             if !request_callback_fired {
@@ -692,6 +704,10 @@ impl StealthHttpClient {
         let req_method = method
             .parse::<wreq::Method>()
             .map_err(|e| ObscuraNetError::Network(format!("invalid method '{}': {}", method, e)))?;
+        let needs_zero_content_length = matches!(
+            req_method,
+            wreq::Method::POST | wreq::Method::PUT | wreq::Method::PATCH
+        ) && body.is_empty();
         let mut req = self.client()?.request(req_method, url.as_str());
 
         if let Some(context) = cookie_context {
@@ -726,12 +742,18 @@ impl StealthHttpClient {
             }
             req = req.header(k.as_str(), v.as_str());
         }
+        let has_content_length = extra_headers
+            .keys()
+            .chain(headers.keys())
+            .any(|k| k.eq_ignore_ascii_case("content-length"));
         drop(extra_headers);
         for (k, v) in headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
             req = req.header(k.as_str(), v.as_str());
         }
         if !body.is_empty() {
             req = req.body(body.to_vec());
+        } else if needs_zero_content_length && !has_content_length {
+            req = req.header("content-length", "0").body(Vec::new());
         }
 
         let in_flight = InFlightGuard::new(&self.in_flight);

@@ -30834,6 +30834,92 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn empty_body_fetch_post_put_patch_send_content_length_zero() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let mut results = Vec::new();
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let head = raw.split("\r\n\r\n").next().unwrap_or("");
+                let method = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_ascii_whitespace().next())
+                    .unwrap_or("")
+                    .to_string();
+                let cl = head
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .map(|(_, v)| v.trim().to_string());
+                let ok = match method.as_str() {
+                    "POST" | "PUT" | "PATCH" => cl.as_deref() == Some("0"),
+                    "GET" => cl.is_none(),
+                    _ => false,
+                };
+                results.push((method, cl));
+                let resp = if ok {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                } else {
+                    "HTTP/1.1 411 Length Required\r\nContent-Length: 3\r\nConnection: close\r\n\r\n411"
+                };
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+            results
+        });
+
+        let base = format!("http://{address}");
+        let jar = std::sync::Arc::new(obscura_net::CookieJar::new());
+        let client = std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
+            jar, None, true,
+        ));
+        let mut rt = ObscuraJsRuntime::with_base_url(&format!("{base}/"));
+        rt.set_http_client(client);
+        rt.set_dom(parse_html("<html><body></body></html>"));
+        rt.run_page_init();
+
+        rt.execute_script(
+            "<test>",
+            &format!(
+                r#"
+                (async () => {{
+                    const methods = ["POST", "PUT", "PATCH", "GET"];
+                    const statuses = [];
+                    for (const method of methods) {{
+                        const resp = await fetch("{base}/ping", {{ method }});
+                        statuses.push(resp.status);
+                    }}
+                    globalThis.__cl_statuses = statuses;
+                }})();
+                "#
+            ),
+        )
+        .unwrap();
+        rt.run_event_loop().await.unwrap();
+
+        assert_eq!(
+            rt.evaluate("globalThis.__cl_statuses").unwrap(),
+            serde_json::json!([200, 200, 200, 200])
+        );
+        let observed = server_thread.join().unwrap();
+        assert_eq!(
+            observed,
+            vec![
+                ("POST".to_string(), Some("0".to_string())),
+                ("PUT".to_string(), Some("0".to_string())),
+                ("PATCH".to_string(), Some("0".to_string())),
+                ("GET".to_string(), None),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn guarded_classic_script_preserves_completion_microtasks_and_errors() {
         let mut rt = ObscuraJsRuntime::new();
         let padding = format!("/*{}*/", "x".repeat(10_000));

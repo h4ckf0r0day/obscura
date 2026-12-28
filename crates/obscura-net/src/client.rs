@@ -1828,6 +1828,15 @@ impl ObscuraHttpClient {
 
             drop(extra_headers);
             let default_form_type = method == Method::POST && !headers.contains_key(reqwest::header::CONTENT_TYPE);
+            let needs_zero_content_length = matches!(method, Method::POST | Method::PUT | Method::PATCH)
+                && body.as_ref().is_none_or(|b| b.is_empty())
+                && !headers.contains_key(reqwest::header::CONTENT_LENGTH);
+            if needs_zero_content_length {
+                headers.insert(
+                    reqwest::header::CONTENT_LENGTH,
+                    HeaderValue::from_static("0"),
+                );
+            }
             let mut req_builder = self.get_client().await?.request(method.clone(), current_url.clone())
                 .headers(headers);
 
@@ -1839,6 +1848,8 @@ impl ObscuraHttpClient {
                     );
                 }
                 req_builder = req_builder.body(b.clone());
+            } else if needs_zero_content_length {
+                req_builder = req_builder.body(Vec::new());
             }
 
             let in_flight = InFlightGuard::new(&self.in_flight);

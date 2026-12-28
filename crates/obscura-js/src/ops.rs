@@ -6061,6 +6061,14 @@ async fn fetch_url_inner(
 
         if !current_body.is_empty() {
             req = req.body(current_body.clone());
+        } else if matches!(
+            current_method,
+            reqwest::Method::POST | reqwest::Method::PUT | reqwest::Method::PATCH
+        ) && !current_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("content-length"))
+        {
+            req = req.header("Content-Length", "0").body(Vec::new());
         }
 
         let resp = {
