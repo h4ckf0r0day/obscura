@@ -5631,23 +5631,12 @@ impl ObscuraJsRuntime {
             return Ok(serde_json::Value::String(s));
         }
 
-        let global = scope.get_current_context().global(scope);
-        let json_obj_str = deno_core::v8::String::new(scope, "JSON").unwrap();
-        if let Some(json_obj) = global.get(scope, json_obj_str.into()) {
-            if let Some(json_obj) = json_obj.to_object(scope) {
-                let stringify_str = deno_core::v8::String::new(scope, "stringify").unwrap();
-                if let Some(stringify_fn) = json_obj.get(scope, stringify_str.into()) {
-                    if let Ok(stringify_fn) =
-                        deno_core::v8::Local::<deno_core::v8::Function>::try_from(stringify_fn)
-                    {
-                        let args = [local];
-                        if let Some(result) = stringify_fn.call(scope, json_obj.into(), &args) {
-                            let json_str = result.to_rust_string_lossy(scope);
-                            if let Ok(val) = serde_json::from_str(&json_str) {
-                                return Ok(val);
-                            }
-                        }
-                    }
+        // The page can replace globalThis.JSON or its stringify method.
+        {
+            v8::tc_scope!(let scope, scope);
+            if let Some(json) = v8::json::stringify(scope, local) {
+                if let Ok(value) = serde_json::from_str(&json.to_rust_string_lossy(scope)) {
+                    return Ok(value);
                 }
             }
         }
