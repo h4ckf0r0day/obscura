@@ -1081,22 +1081,34 @@ const __obscuraCreateWebGL = (() => {
     }
     bindTexture(target, texture) {
       const s = context(this); if (!alive(s)) return;
-      if (target !== 0x0de1) { error(s, INVALID_ENUM); return; }
+      target >>>= 0;
+      const cube = target === 0x8513;
+      if (!cube && target !== 0x0de1) { error(s, INVALID_ENUM); return; }
       const t = resource(s, texture, 'Texture', true); if (t === undefined) return;
-      if (invoke(s, command(25, [s.activeTexture, t?.id || 0]))?.ok) { s.textures.set(s.activeTexture, texture); if (t) t.bound = true; }
+      if (t?.bound && t.target !== target) { error(s, INVALID_OPERATION); return; }
+      if (invoke(s, command(cube ? 94 : 25, [s.activeTexture, t?.id || 0]))?.ok) {
+        (cube ? s.cubes : s.textures).set(s.activeTexture, texture);
+        if (t) { t.bound = true; t.target = target; }
+      }
     }
     texParameteri(target, pname, value) {
       const s = context(this); if (!alive(s)) return;
-      if (target !== 0x0de1 || ![0x2800, 0x2801, 0x2802, 0x2803].includes(pname)) { error(s, INVALID_ENUM); return; }
-      const t = resource(s, s.textures.get(s.activeTexture), 'Texture'); if (!t) return;
-      if (invoke(s, command(27, [s.activeTexture, pname, value]))?.ok) (t.parameters ||= new Map()).set(pname, value);
+      if ((target !== 0x0de1 && target !== 0x8513) || ![0x2800, 0x2801, 0x2802, 0x2803].includes(pname)) { error(s, INVALID_ENUM); return; }
+      const t = resource(s, (target === 0x8513 ? s.cubes : s.textures).get(s.activeTexture), 'Texture'); if (!t) return;
+      if (invoke(s, command(target === 0x8513 ? 95 : 27, [s.activeTexture, pname, value]))?.ok) (t.parameters ||= new Map()).set(pname, value);
     }
     texParameterf(target, pname, value) { this.texParameteri(target, pname, value | 0); }
     getTexParameter(target, pname) {
       const s = context(this); if (!alive(s)) return null;
-      if (target !== 0x0de1 || ![0x2800, 0x2801, 0x2802, 0x2803].includes(pname)) { error(s, INVALID_ENUM); return null; }
-      const t = resource(s, s.textures.get(s.activeTexture), 'Texture'); if (!t) return null;
+      if ((target !== 0x0de1 && target !== 0x8513) || ![0x2800, 0x2801, 0x2802, 0x2803].includes(pname)) { error(s, INVALID_ENUM); return null; }
+      const t = resource(s, (target === 0x8513 ? s.cubes : s.textures).get(s.activeTexture), 'Texture'); if (!t) return null;
       return t.parameters?.get(pname) ?? ({ 0x2800: 0x2601, 0x2801: 0x2702, 0x2802: 0x2901, 0x2803: 0x2901 })[pname];
+    }
+    copyTexImage2D(target, level, internalFormat, x, y, width, height, border) {
+      copyTexture(this, arguments, false);
+    }
+    copyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height) {
+      copyTexture(this, arguments, true);
     }
     texImage2D(target, level, internalFormat, format, type, source) {
       textureUpload(this, false, Array.from(arguments));
@@ -1112,7 +1124,9 @@ const __obscuraCreateWebGL = (() => {
     deleteTexture(texture) {
       const s = context(this);
       if (!remove(this, texture, 'Texture', 28)) return;
-      for (const [unit, bound] of s.textures) if (bound === texture) s.textures.set(unit, null);
+      for (const bindings of [s.textures, s.cubes]) {
+        for (const [unit, bound] of bindings) if (bound === texture) bindings.set(unit, null);
+      }
       const framebuffer = objectData(s.framebuffer);
       if (framebuffer?.colorAttachment === texture) framebuffer.colorAttachment = null;
     }
@@ -1333,12 +1347,39 @@ const __obscuraCreateWebGL = (() => {
       default: return null;
     }
   }
-  function imagePixels(s, image) {
-    if (!(image instanceof HTMLImageElement) || _cache.get(image._nid) !== image) {
-      throw new TypeError('Expected an HTMLImageElement from this document');
+  function imagePixels(s, image, canvas, imageData) {
+    if (canvas || imageData) {
+      const offscreen = canvas && _getOffscreenCanvas(image);
+      if (canvas && !offscreen && _nodeDocumentOf(image) !== globalThis.document) { error(s, INVALID_OPERATION); return null; }
+      const width = offscreen ? offscreen.width : canvas ? _canvasDimension(image, 'width', 300) : imageData.width;
+      const height = offscreen ? offscreen.height : canvas ? _canvasDimension(image, 'height', 150) : imageData.height;
+      if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+        error(s, canvas && !offscreen && getContextRecord(image._ctx) ? INVALID_OPERATION : INVALID_VALUE); return null;
+      }
+      const size = width * height * 4;
+      if (width > 4096 || height > 4096 || size > 8388608) { error(s, OUT_OF_MEMORY); return null; }
+      let pixels;
+      if (canvas) {
+        const ctx = offscreen ? offscreen.context : image._ctx;
+        if (!ctx) return { width, height, data: bytes(size) };
+        const source = getContextRecord(ctx);
+        if (source) {
+          if (source.canvas !== image) { error(s, INVALID_OPERATION); return null; }
+          const data = query(source, command(59));
+          if (!data || byteLength(data) !== size) { error(s, INVALID_OPERATION); return null; }
+          return { width, height, data, bottomUp: true, premultiplied: source.attributes.premultipliedAlpha };
+        }
+        if (ctx.canvas !== image || ctx._w !== width || ctx._h !== height) { error(s, INVALID_OPERATION); return null; }
+        pixels = ctx._buf;
+      } else pixels = imageData.data;
+      const kind = typedArrayKind(pixels);
+      if ((kind !== 'Uint8ClampedArray' && kind !== 'Uint8Array') || byteLength(pixels) !== size) {
+        error(s, INVALID_VALUE); return null;
+      }
+      return { width, height, data: new BufferBytes(byteBuffer(pixels), byteOffset(pixels), size) };
     }
     if (_nodeDocumentOf(image) !== globalThis.document) { error(s, INVALID_OPERATION); return null; }
-    const result = ops.op_native_webgl_image_pixels(image._nid, _realmFrameId);
+    const result = ops.op_canvas_image_pixels(image._nid, _realmFrameId);
     if (!result || result.length < 8) { error(s, INVALID_VALUE); return null; }
     const header = new DataView(result.buffer, result.byteOffset, result.byteLength);
     const width = header.getUint32(0, true), height = header.getUint32(4, true);
@@ -1349,73 +1390,171 @@ const __obscuraCreateWebGL = (() => {
     if (width > 4096 || height > 4096 || width * height * 4 > 8388608 || result.length !== 8 + width * height * 4) {
       error(s, OUT_OF_MEMORY); return null;
     }
-    return { width, height, data: result.subarray(8) };
+    return { width, height, data: new BufferBytes(byteBuffer(result), byteOffset(result) + 8, width * height * 4) };
+  }
+  function copyTexture(gl, args, sub) {
+    const s = context(gl);
+    if (args.length < 8) throw new TypeError('Missing texture copy arguments');
+    const target = args[0] >>> 0, level = args[1] | 0;
+    const format = sub ? 0x1908 : args[2] >>> 0;
+    const dx = sub ? args[2] | 0 : 0, dy = sub ? args[3] | 0 : 0;
+    const i = sub ? 4 : 3, x = args[i] | 0, y = args[i+1] | 0;
+    const width = args[i+2] | 0, height = args[i+3] | 0, border = sub ? 0 : args[7] | 0;
+    if (!alive(s)) return;
+    if (target !== 0x0de1 || format !== 0x1908) { error(s, INVALID_ENUM); return; }
+    if (level || border || dx < 0 || dy < 0 || width < 0 || height < 0 || width > 4096 || height > 4096) {
+      error(s, INVALID_VALUE); return;
+    }
+    const t = resource(s, s.textures.get(s.activeTexture), 'Texture');
+    if (!t) return;
+    if (sub && t.width === undefined) { error(s, INVALID_OPERATION); return; }
+    if (sub && (dx+width > t.width || dy+height > t.height)) { error(s, INVALID_VALUE); return; }
+    const copy = sub ? [s.activeTexture,x,y,1,dx,dy,width,height] : [s.activeTexture,x,y,0,width,height];
+    if (invoke(s, command(134, copy))?.ok && !sub) assignRecord(t, {width, height, type:0x1401});
+  }
+  function textureFormat(format) {
+    return format >= 0x1906 && format <= 0x190a;
   }
   function textureUpload(gl, sub, args) {
-    const s = context(gl); if (!alive(s)) return;
+    const s = context(gl);
     const imageOverload = args.length === (sub ? 7 : 6);
-    if (!imageOverload && args.length !== 9) throw new TypeError('Invalid texture upload arguments');
+    if (!imageOverload && args.length < 9) throw new TypeError('Invalid texture upload arguments');
     let target, level, internalFormat, width, height, border = 0, format, type, pixels, x = 0, y = 0;
     if (imageOverload) {
       if (sub) [target, level, x, y, format, type, pixels] = args;
       else [target, level, internalFormat, format, type, pixels] = args;
     } else if (sub) [target, level, x, y, width, height, format, type, pixels] = args;
     else [target, level, internalFormat, width, height, border, format, type, pixels] = args;
-    target >>>= 0; level |= 0; format >>>= 0; type >>>= 0; x |= 0; y |= 0;
-    if (target !== 0x0de1 || format !== 0x1908 || type !== 0x1401 || !sub && (internalFormat >>> 0) !== format) { error(s, INVALID_ENUM); return; }
-    if (level !== 0 || !sub && (border | 0) !== 0) { error(s, INVALID_VALUE); return; }
-    const t = resource(s, s.textures.get(s.activeTexture), 'Texture'); if (!t) return;
+    target >>>= 0; level |= 0;
+    if (sub) { x |= 0; y |= 0; } else internalFormat >>>= 0;
+    if (!imageOverload) { width |= 0; height |= 0; border |= 0; }
+    format >>>= 0; type >>>= 0;
+    const canvas = imageOverload && (_canvasHas(pixels) || !!_getOffscreenCanvas(pixels));
+    const imageData = imageOverload && _getCanvasImageData(pixels);
+    const video = imageOverload && pixels instanceof HTMLVideoElement;
+    if (imageOverload) {
+      if (!canvas && !imageData && ((!video && !(pixels instanceof HTMLImageElement)) || _cache.get(pixels._nid) !== pixels)) {
+        throw new TypeError('Expected ImageData or an image, video or canvas from this document');
+      }
+    } else if (pixels != null && !isArrayBufferView(pixels)) throw new TypeError('Expected an ArrayBufferView');
+    if (!alive(s)) return;
+    // A video is a valid source, but the media element has no decoded frame yet.
+    if (video) { error(s, INVALID_VALUE); return; }
+    const cube = target >= 0x8515 && target <= 0x851a;
+    const packed = type === 0x8033 || type === 0x8034;
+    if ((!cube && target !== 0x0de1) || !textureFormat(format) || (!packed && type !== 0x1401)) {
+      error(s, INVALID_ENUM); return;
+    }
+    if (!sub && !textureFormat(internalFormat)) { error(s, INVALID_VALUE); return; }
+    if (!sub && internalFormat !== format) { error(s, INVALID_OPERATION); return; }
+    if (format !== 0x1908) { error(s, INVALID_ENUM); return; }
+    if (level !== 0 || border !== 0 || sub && pixels == null) { error(s, INVALID_VALUE); return; }
+    const t = resource(s, (cube ? s.cubes : s.textures).get(s.activeTexture), 'Texture'); if (!t) return;
     let image;
     if (imageOverload) {
-      image = imagePixels(s, pixels); if (!image) return;
+      image = imagePixels(s, pixels, canvas, imageData); if (!image) return;
       width = image.width; height = image.height;
-    } else { width |= 0; height |= 0; }
-    if (width < 0 || height < 0 || width > 4096 || height > 4096) { error(s, INVALID_VALUE); return; }
-    if (sub) {
-      if (t.width === undefined) { error(s, INVALID_OPERATION); return; }
-      if (x < 0 || y < 0 || x + width > t.width || y + height > t.height) { error(s, INVALID_VALUE); return; }
     }
+    if (width < 0 || height < 0 || width > 4096 || height > 4096) { error(s, INVALID_VALUE); return; }
+    if (cube && !sub && width !== height) { error(s, INVALID_VALUE); return; }
+    const storage = cube ? t.faces?.get(target) : t;
+    if (sub) {
+      if (storage?.width === undefined || (!s.webgl2 && storage.type !== type)) { error(s, INVALID_OPERATION); return; }
+      if (x < 0 || y < 0 || x + width > storage.width || y + height > storage.height) { error(s, INVALID_VALUE); return; }
+    }
+    function remember() {
+      const info = { width, height, type };
+      if (cube) (t.faces ||= new Map()).set(target, info);
+      else assignRecord(t, info);
+    }
+    const allocate = () => cube ? command(96, [s.activeTexture, target, width]) : command(76, [s.activeTexture, width, height]);
     const size = width * height * 4;
     if (size > 8388608) { error(s, OUT_OF_MEMORY); return; }
     if (!imageOverload && pixels == null && !sub) {
-      if (invoke(s, command(76, [s.activeTexture, width, height]))?.ok) assignRecord(t, { width, height });
+      if (invoke(s, allocate())?.ok) remember();
       return;
     }
-    let data = image ? image.data : pixels instanceof Uint8Array ? pixels : null;
-    if (!data) { error(s, INVALID_OPERATION); return; }
-    const row = width * 4, stride = image ? row : Math.ceil(row / s.unpackAlignment) * s.unpackAlignment;
-    if (data.length < (height ? stride * (height - 1) + row : 0)) { error(s, INVALID_OPERATION); return; }
-    if (stride !== row) {
-      const compact = bytes(size); for (let rowIndex = 0; rowIndex < height; rowIndex++) compact.set(data.subarray(rowIndex * stride, rowIndex * stride + row), rowIndex * row); data = compact;
-    } else data = data.subarray(0, size);
-    if (s.unpackFlip || s.unpackPremultiply) {
+    let data = image?.data;
+    if (!image) {
+      const kind = typedArrayKind(pixels);
+      if (packed ? kind !== 'Uint16Array' : kind !== 'Uint8Array' && kind !== 'Uint8ClampedArray') { error(s, INVALID_OPERATION); return; }
+      data = bufferSourceBytes(pixels);
+    }
+    const row = width * 4, inputRow = packed && !image ? width * 2 : row;
+    let stride = image ? row : Math.ceil(inputRow / s.unpackAlignment) * s.unpackAlignment;
+    if (byteLength(data) < (height ? stride * (height - 1) + inputRow : 0)) { error(s, INVALID_OPERATION); return; }
+    if (packed && !image) {
+      const words = new PackedWords(byteBuffer(data), byteOffset(data), byteLength(data) / 2);
+      const expanded = bytes(size);
+      for (let y = 0, j = 0; y < height; ++y) {
+        for (let x = 0; x < width; ++x) {
+          const v = words[y * stride / 2 + x];
+          if (type === 0x8033) {
+            expanded[j++] = (v >>> 12) * 17;
+            expanded[j++] = ((v >>> 8) & 15) * 17;
+            expanded[j++] = ((v >>> 4) & 15) * 17;
+            expanded[j++] = (v & 15) * 17;
+          } else {
+            for (let shift = 11; shift > 0; shift -= 5) {
+              const c = (v >>> shift) & 31;
+              expanded[j++] = (c << 3) | (c >>> 2);
+            }
+            expanded[j++] = (v & 1) * 255;
+          }
+        }
+      }
+      data = expanded;
+      stride = row;
+    }
+    const flip = s.unpackFlip !== !!image?.bottomUp;
+    const convertAlpha = s.unpackPremultiply !== !!image?.premultiplied;
+    if (stride !== row || flip || convertAlpha) {
       const converted = bytes(size);
       for (let rowIndex = 0; rowIndex < height; rowIndex++) {
-        const destination = (s.unpackFlip ? height - 1 - rowIndex : rowIndex) * row;
-        converted.set(data.subarray(rowIndex * row, (rowIndex + 1) * row), destination);
+        const destination = (flip ? height - 1 - rowIndex : rowIndex) * row;
+        setBytes(converted, new BufferBytes(byteBuffer(data), byteOffset(data) + rowIndex * stride, row), destination);
       }
-      if (s.unpackPremultiply) for (let offset = 0; offset < converted.length; offset += 4) {
+      // Premultiplication of packed RGBA4 data must return to four bits
+      // before expansion. Image sources are quantized separately below.
+      const repack4444 = !image && type === 0x8033;
+      if (convertAlpha) for (let offset = 0; offset < size; offset += 4) {
         const alpha = converted[offset + 3] / 255;
-        converted[offset] = Math.round(converted[offset] * alpha);
-        converted[offset + 1] = Math.round(converted[offset + 1] * alpha);
-        converted[offset + 2] = Math.round(converted[offset + 2] * alpha);
+        const scale = s.unpackPremultiply || !alpha ? alpha : 1 / alpha;
+        for (let channel = offset; channel < offset + 3; channel++) {
+          const value = converted[channel] * scale;
+          converted[channel] = repack4444 ? (value >>> 4) * 17 : Math.min(255, Math.round(value));
+        }
       }
       data = converted;
+    } else if (byteLength(data) !== size) data = new BufferBytes(byteBuffer(data), byteOffset(data), size);
+    if (packed && image) {
+      const quantized = bytes(size);
+      for (let i = 0; i < size; ++i) {
+        const bits = type === 0x8033 ? 4 : i % 4 === 3 ? 1 : 5;
+        const c = data[i] >>> (8 - bits);
+        quantized[i] = bits === 5 ? (c << 3) | (c >>> 2) : c * (bits === 4 ? 17 : 255);
+      }
+      data = quantized;
     }
+    const patchCommand = (offset, rows) => cube
+      ? command(98, [s.activeTexture, target, x, offset, width, rows])
+      : command(60, [s.activeTexture, x, offset, width, rows, rows * row]);
     if (size <= 131072) {
-      const payload = sub ? [s.activeTexture, x, y, width, height, size] : [s.activeTexture, width, height, size];
-      if (invoke(s, append([command(sub ? 60 : 26, payload), data]))?.ok && !sub) assignRecord(t, { width, height });
+      const header = sub ? patchCommand(y, height) : cube
+        ? command(97, [s.activeTexture, target, width]) : command(26, [s.activeTexture, width, height, size]);
+      if (invoke(s, append([header, data]))?.ok && !sub) remember();
       return;
     }
     if (!sub) {
-      if (!invoke(s, command(76, [s.activeTexture, width, height]))?.ok) return;
-      assignRecord(t, { width, height });
+      if (!invoke(s, allocate())?.ok) return;
+      remember();
     }
-    const rowsPerUpload = Math.floor(131072 / row);
+    const rowsPerUpload = (131072 / row) | 0;
+    const buffer = byteBuffer(data), offset = byteOffset(data);
     for (let firstRow = 0; firstRow < height; firstRow += rowsPerUpload) {
-      const rows = Math.min(rowsPerUpload, height - firstRow);
-      const patch = data.subarray(firstRow * row, (firstRow + rows) * row);
-      if (!invoke(s, append([command(60, [s.activeTexture, x, y + firstRow, width, rows, patch.length]), patch]))?.ok) return;
+      const rows = height - firstRow < rowsPerUpload ? height - firstRow : rowsPerUpload;
+      const patch = new BufferBytes(buffer, offset + firstRow * row, rows * row);
+      if (!invoke(s, append([patchCommand(y + firstRow, rows), patch]))?.ok) return;
     }
   }
 

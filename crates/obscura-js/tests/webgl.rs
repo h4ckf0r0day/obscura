@@ -126,6 +126,47 @@ fn offscreen_canvas_does_not_claim_unbacked_webgl_support() {
 
 #[test]
 #[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn offscreen_canvas_2d_upload_retains_pixels_and_resets_on_resize() {
+    let mut runtime = runtime();
+    assert_eq!(runtime.evaluate(r#"
+        (() => {
+            const g = document.getElementById('canvas').getContext('webgl');
+            const image = new OffscreenCanvas(1, 1);
+            const ctx = image.getContext('2d');
+            ctx.canvas.height = 2;
+            ctx.fillStyle = '#ff0000';
+            ctx.fillRect(0, 0, 1, 1);
+            ctx.fillStyle = '#00ff00';
+            ctx.fillRect(0, 1, 1, 1);
+            const t = g.TEXTURE_2D, rgba = g.RGBA, b = g.UNSIGNED_BYTE;
+            const tex = g.createTexture();
+            g.bindTexture(t, tex);
+            g.bindFramebuffer(g.FRAMEBUFFER, g.createFramebuffer());
+            g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, t, tex, 0);
+            const pixels = () => {
+                const out = new Uint8Array(8);
+                g.readPixels(0, 0, 1, 2, rgba, b, out);
+                return Array.from(out);
+            };
+            g.texImage2D(t, 0, rgba, rgba, b, image);
+            const before = pixels();
+            g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL, true);
+            g.texSubImage2D(t, 0, 0, 0, rgba, b, image);
+            const flipped = pixels();
+            image.width = 1;
+            g.texSubImage2D(t, 0, 0, 0, rgba, b, image);
+            let forged = false;
+            try { g.texImage2D(t, 0, rgba, rgba, b, Object.create(image)); }
+            catch (e) { forged = e instanceof TypeError; }
+            return [ctx.canvas === image, image.height, ctx === image.getContext('2d'),
+                before, flipped, pixels(), forged, g.getError(), g.isContextLost()];
+        })()
+    "#).unwrap(), json!([true, 2, true, [255,0,0,255,0,255,0,255],
+        [0,255,0,255,255,0,0,255], [0,0,0,0,0,0,0,0], true, 0, false]));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
 fn webgl_clear_and_read_pixels_match_the_canvas_presentation() {
     let mut runtime = runtime();
     assert_eq!(runtime.evaluate(r#"(() => {
@@ -284,6 +325,133 @@ fn webgl_texture_updates_validate_bounds_and_preserve_other_pixels() {
 
 #[test]
 #[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl_canvas_and_image_data_uploads_preserve_pixels_and_unpack_state() {
+    let mut runtime = runtime();
+    let actual = runtime.evaluate(r#"(() => {
+        const gl = document.getElementById('canvas').getContext('webgl');
+        const texture = gl.createTexture(), target = gl.TEXTURE_2D;
+        gl.bindTexture(target, texture);
+        gl.texImage2D(target, 0, gl.RGBA, 1, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, target, texture, 0);
+        const out = [];
+        function read() {
+            const p = new Uint8Array(8);
+            gl.readPixels(0, 0, 1, 2, gl.RGBA, gl.UNSIGNED_BYTE, p);
+            out.push([gl.getError(), Array.from(p)]);
+        }
+        function upload(source, sub = false) {
+            if (sub) gl.texSubImage2D(target, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, source);
+            else gl.texImage2D(target, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+            read();
+        }
+        const data = new Uint8ClampedArray(16).subarray(4, 12);
+        data.set([255,0,0,128,0,255,0,255]);
+        const image = new ImageData(data, 1, 2);
+        upload(image);
+        gl.texImage2D(target, 0, gl.RGBA, 1, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+        read();
+        const src = document.createElement('canvas');
+        src.width = 1; src.height = 2;
+        upload(src);
+        const ctx = src.getContext('2d');
+        ctx.fillStyle = 'red'; ctx.fillRect(0, 0, 1, 1);
+        ctx.fillStyle = 'blue'; ctx.fillRect(0, 1, 1, 1);
+        upload(src, true);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 8);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+        upload(src);
+        upload(image, true);
+        const copy = ctx.getImageData(0, 0, 1, 2);
+        upload(copy, true);
+        upload(ctx.createImageData(copy), true);
+        out.push(Array.from(data));
+        const other = document.createElement('canvas');
+        other.width = 1; other.height = 2;
+        const gl2 = other.getContext('webgl');
+        gl2.clearColor(0, 1, 1, 1); gl2.clear(gl2.COLOR_BUFFER_BIT);
+        gl2.enable(gl2.SCISSOR_TEST); gl2.scissor(0, 1, 1, 1);
+        gl2.clearColor(0, 0.25, 0, 0.5); gl2.clear(gl2.COLOR_BUFFER_BIT);
+        gl2._snapshotForCanvas = () => { throw Error("Author method called") };
+        upload(other);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+        upload(other);
+        src.width = 0;
+        gl.texImage2D(target, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+        out.push(gl.getError());
+        try { upload({width: 1, height: 2, data}); } catch (e) { out.push(e.name); }
+        read();
+        return out;
+    })()"#).unwrap();
+    assert_eq!(actual, json!([
+        [0, [255,0,0,128,0,255,0,255]],
+        [0, [255,0,0,128,0,255,0,255]],
+        [0, [0,0,0,0,0,0,0,0]],
+        [0, [255,0,0,255,0,0,255,255]],
+        [0, [0,0,255,255,255,0,0,255]],
+        [0, [0,255,0,255,128,0,0,128]],
+        [0, [0,0,255,255,255,0,0,255]],
+        [0, [0,0,0,0,0,0,0,0]],
+        [255,0,0,128,0,255,0,255],
+        [0, [0,255,255,255,0,64,0,128]],
+        [0, [0,128,0,128,0,255,255,255]],
+        0x0501, "TypeError",
+        [0, [0,128,0,128,0,255,255,255]],
+    ]));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl_texture_overloads_validate_source_brand_and_format_before_upload() {
+    let mut runtime = runtime();
+    let actual = runtime.evaluate(r#"(() => {
+        const gl = document.getElementById('canvas').getContext('webgl');
+        const t = gl.TEXTURE_2D, f = gl.RGBA, b = gl.UNSIGNED_BYTE;
+        const image = new ImageData(1, 1);
+        image.data.set([1, 2, 3, 4]);
+        const out = {};
+        function test(key, fn) {
+            try { fn(); out[key] = gl.getError(); }
+            catch (e) { out[key] = [e.name, gl.getError()]; }
+        }
+        const upload = x => gl.texImage2D(t, 0, f, f, b, x);
+        test('unboundObject', () => upload({}));
+        const texture = gl.createTexture();
+        gl.bindTexture(t, texture);
+        test('extra', () => gl.texImage2D(t, 0, f, 1, 1, 0, f, b, null, 1n));
+        test('nullSubimage', () => gl.texSubImage2D(t, 0, 0, 0, 1, 1, f, b, null));
+        test('imageMismatch', () => gl.texImage2D(t, 0, gl.RGB, f, b, image));
+        test('arrayMismatch', () => gl.texImage2D(t, 0, gl.RGB, 1, 1, 0, f, b, image.data));
+        test('reverseMismatch', () => gl.texImage2D(t, 0, f, gl.RGB, b, image));
+        test('unknown', () => gl.texImage2D(t, 0, 0xdead, f, b, image));
+        const fake = Object.create(ImageData.prototype, {
+            width: {value: 1}, height: {value: 1}, data: {value: image.data}
+        });
+        test('fake', () => upload(fake));
+        for (const key of ['width', 'height', 'data']) {
+            Object.defineProperty(image, key, {get() { throw Error('author getter'); }});
+        }
+        test('shadow', () => upload(image));
+        gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, t, texture, 0);
+        const pixels = new Uint8Array(4);
+        gl.readPixels(0, 0, 1, 1, f, b, pixels);
+        out.pixels = Array.from(pixels);
+        out.error = gl.getError();
+        return out;
+    })()"#).unwrap();
+    assert_eq!(actual, json!({
+        "unboundObject": ["TypeError", 0], "extra": 0, "nullSubimage": 0x0501,
+        "imageMismatch": 0x0502, "arrayMismatch": 0x0502, "reverseMismatch": 0x0502,
+        "unknown": 0x0501, "fake": ["TypeError", 0], "shadow": 0,
+        "pixels": [1, 2, 3, 4], "error": 0,
+    }));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
 fn webgl_texture_upload_larger_than_one_message_reaches_the_framebuffer() {
     let mut runtime = runtime();
     assert_eq!(runtime.evaluate(r#"(() => {
@@ -291,7 +459,13 @@ fn webgl_texture_upload_larger_than_one_message_reaches_the_framebuffer() {
         const texture=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,texture);
         const pixels=new Uint8Array(256*256*4);
         for(let i=0;i<pixels.length;i+=4){pixels[i]=255;pixels[i+3]=255;}
-        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,256,256,0,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+        const subarray = Uint8Array.prototype.subarray;
+        Uint8Array.prototype.subarray = () => { throw Error("Author method called during upload"); };
+        try {
+            gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,256,256,0,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+        } finally {
+            Uint8Array.prototype.subarray = subarray;
+        }
         const uploadError=gl.getError();
         const fb=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
         gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,texture,0);
