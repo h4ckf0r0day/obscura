@@ -12,7 +12,10 @@ use tiny_skia::{Path, PathBuilder};
 /// Per TextEngine, so font IDs never outlive their database. Cache the
 /// expensive per-face classification across sizes, but cap retained outlines.
 #[derive(Default)]
-pub(super) struct Hints(Vec<HintFace>);
+pub(super) struct Hints {
+    faces: Vec<HintFace>,
+    bundled_limits: Option<(usize, usize)>,
+}
 
 struct HintFace {
     id: fontdb::ID,
@@ -30,12 +33,41 @@ impl Hints {
         self.path_with_limits(font, size, glyph, Self::SEGMENTS, 256)
     }
 
-    // Preserve the former two-slot aggregate of 16,384 segments and 512
-    // outlines across the four optional bundled faces. Each owns one Hints.
+    // A new physical face is rare. Rebalance only then, so using several
+    // sizes of one face does not reserve space for three unused fonts.
+    pub(super) fn set_bundled_faces(&mut self, count: usize) {
+        debug_assert!((1..=Self::FACES).contains(&count));
+        let (segments, paths) = (16_384 / count, 512 / count);
+        self.bundled_limits = Some((segments, paths));
+        for face in &mut self.faces {
+            if face.segments > segments || face.paths.len() > paths {
+                let mut kept = 0;
+                let mut used = 0;
+                face.paths.retain(|_, path| {
+                    if kept == paths || used + path.len() > segments {
+                        return false;
+                    }
+                    kept += 1;
+                    used += path.len();
+                    true
+                });
+                face.segments = used;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn bundled_usage(&self) -> (usize, usize) {
+        self.faces.iter().fold((0, 0), |(segments, paths), face| {
+            (segments + face.segments, paths + face.paths.len())
+        })
+    }
+
     pub(super) fn bundled_path(
         &mut self, font: &Font, size: f32, glyph: u16,
     ) -> Option<Cow<'_, Path>> {
-        self.path_with_limits(font, size, glyph, 16_384 / Self::FACES, 512 / Self::FACES)
+        let (segments, paths) = self.bundled_limits?;
+        self.path_with_limits(font, size, glyph, segments, paths)
     }
 
     fn path_with_limits(
@@ -48,16 +80,16 @@ impl Hints {
             return None;
         }
         let key = (size.to_bits(), glyph);
-        let entry = if let Some(i) = self.0.iter().position(|f| f.id == font.id()) {
-            self.0.swap(0, i);
-            &mut self.0[0]
+        let entry = if let Some(i) = self.faces.iter().position(|f| f.id == font.id()) {
+            self.faces.swap(0, i);
+            &mut self.faces[0]
         } else {
             let outlines = FontRef::new(font.data()).ok()?.outline_glyphs();
             let styles = GlyphStyles::new(&outlines);
-            if self.0.len() == Self::FACES {
-                self.0.pop();
+            if self.faces.len() == Self::FACES {
+                self.faces.pop();
             }
-            self.0.insert(
+            self.faces.insert(
                 0,
                 HintFace {
                     id: font.id(),
@@ -67,7 +99,7 @@ impl Hints {
                     segments: 0,
                 },
             );
-            &mut self.0[0]
+            &mut self.faces[0]
         };
         if entry.paths.contains_key(&key) {
             return entry.paths.get(&key).map(Cow::Borrowed);

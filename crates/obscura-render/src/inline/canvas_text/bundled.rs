@@ -118,6 +118,9 @@ impl BundledCanvas {
             None if self.faces.len() < Hints::FACES => {
                 let index = self.faces.len();
                 self.faces.push(Selection::new(data)?);
+                for face in &mut self.faces {
+                    face.hints.set_bundled_faces(index + 1);
+                }
                 index
             }
             None => return None,
@@ -269,6 +272,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bundled_sizes_share_the_outline_budget_until_another_face_is_used() {
+        let mut canvas = BundledCanvas::default();
+        let text = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        for size in [15, 17, 19] {
+            canvas.glyph_run(&format!("{size}px Arial"), text, true).unwrap();
+        }
+        let usage = canvas.faces[0].hints.bundled_usage();
+        assert_eq!(usage.1, 3 * text.len());
+        for style in ["bold 17px Arial", "16px serif", "19px monospace"] {
+            canvas.glyph_run(style, text, true).unwrap();
+            let count = canvas.faces.len();
+            for face in &canvas.faces {
+                let (segments, paths) = face.hints.bundled_usage();
+                assert!(segments <= 16_384 / count && paths <= 512 / count);
+            }
+        }
+        assert_eq!(canvas.faces.len(), Hints::FACES);
     }
 
     #[test]
