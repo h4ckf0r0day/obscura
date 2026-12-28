@@ -181,8 +181,24 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     let grid_auto_columns = style.grid_auto_columns();
     let grid_auto_rows = style.grid_auto_rows();
 
-    let constrained_available_space = known_dimensions
-        .or(preferred_size)
+    // Block stretch can supply a definite width after the authored sizes have
+    // been resolved. Transfer that width before sizing percentage and fr rows.
+    let mut resolved_style_size = known_dimensions.or(preferred_size);
+    let transfer_height = inputs.sizing_mode == SizingMode::InherentSize
+        && aspect_ratio.is_some()
+        && known_dimensions.width.is_some()
+        && resolved_style_size.height.is_none()
+        && style.size().height.is_auto();
+    if transfer_height {
+        let size = resolved_style_size.maybe_clamp(min_size, max_size).maybe_max(padding_border_size);
+        resolved_style_size.height = apply_preferred_aspect_ratio(size, aspect_ratio, box_sizing_adjustment).height;
+    }
+    let content_floor = transfer_height
+        && style.min_size().height.is_auto()
+        && !style.overflow().x.is_scroll_container()
+        && !style.overflow().y.is_scroll_container();
+
+    let constrained_available_space = resolved_style_size
         .map(|size| size.map(AvailableSpace::Definite))
         .unwrap_or(available_space)
         .maybe_clamp(min_size, max_size)
@@ -198,7 +214,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     };
 
     let outer_node_size =
-        known_dimensions.or(preferred_size).maybe_clamp(min_size, max_size).maybe_max(padding_border_size);
+        resolved_style_size.maybe_clamp(min_size, max_size).maybe_max(padding_border_size);
     let mut inner_node_size = Size {
         width: outer_node_size.width.map(|space| space - content_box_inset.horizontal_axis_sum()),
         height: outer_node_size.height.map(|space| space - content_box_inset.vertical_axis_sum()),
@@ -212,7 +228,9 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     // is ComputeSize (and thus the container's size is all that we're interested in)
     if run_mode == RunMode::ComputeSize {
         if let Size { width: Some(width), height: Some(height) } = outer_node_size {
-            return LayoutOutput::from_outer_size(Size { width, height });
+            if !content_floor {
+                return LayoutOutput::from_outer_size(Size { width, height });
+            }
         }
 
         // We can also short-circuit if the width is known and only the width has been requested.
@@ -406,18 +424,21 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     debug_log!(dbg: rows.iter().map(|track| track.base_size).collect::<Vec<_>>());
 
     // 6. Compute container size
-    let resolved_style_size = known_dimensions.or(preferred_size);
+    // Rows with automatic minima can overflow the transferred height. Honor
+    // that floor without expanding flexible tracks into indefinite space.
+    let grid_height = |row_sum: f32| {
+        let row_height = row_sum + content_box_inset.vertical_axis_sum();
+        let height = resolved_style_size.height.unwrap_or(row_height);
+        let height = if content_floor { f32_max(height, row_height) } else { height };
+        height.maybe_clamp(min_size.height, max_size.height).max(padding_border_size.height)
+    };
     let mut container_border_box = Size {
         width: resolved_style_size
             .get(AbstractAxis::Inline)
             .unwrap_or_else(|| initial_column_sum + content_box_inset.horizontal_axis_sum())
             .maybe_clamp(min_size.width, max_size.width)
             .max(padding_border_size.width),
-        height: resolved_style_size
-            .get(AbstractAxis::Block)
-            .unwrap_or_else(|| initial_row_sum + content_box_inset.vertical_axis_sum())
-            .maybe_clamp(min_size.height, max_size.height)
-            .max(padding_border_size.height),
+        height: grid_height(initial_row_sum),
     };
     let mut container_content_box = Size {
         width: f32_max(0.0, container_border_box.width - content_box_inset.horizontal_axis_sum()),
@@ -603,11 +624,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         }
 
         if intrinsic_row_contribution_changed && !has_percentage_row {
-            container_border_box.height = resolved_style_size
-                .get(AbstractAxis::Block)
-                .unwrap_or_else(|| final_row_sum + content_box_inset.vertical_axis_sum())
-                .maybe_clamp(min_size.height, max_size.height)
-                .max(padding_border_size.height);
+            container_border_box.height = grid_height(final_row_sum);
             container_content_box.height =
                 f32_max(0.0, container_border_box.height - content_box_inset.vertical_axis_sum());
         }

@@ -2762,6 +2762,7 @@ fn read_node(tree: &TaffyTree, id: NodeId) -> NodeRect {
 pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
     let mut s = Style::DEFAULT;
     s.direction = style.direction.unwrap_or(taffy::Direction::Ltr);
+    s.item_is_flow_root = style.flow_root;
     s.item_is_replaced = style.has_replaced_sizing;
     s.item_aspect_ratio_is_intrinsic = style.aspect_ratio_is_intrinsic;
     s.box_sizing = match style.box_sizing {
