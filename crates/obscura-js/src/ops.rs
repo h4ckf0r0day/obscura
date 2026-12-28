@@ -12670,7 +12670,10 @@ fn op_check_visibility(
 /// two-argument `CSS.supports()` overload a single native call.
 #[cfg(feature = "render")]
 #[op2(fast)]
-fn op_css_supports(#[string] name: &str, #[string] value: &str) -> bool {
+fn op_css_supports(#[string] name: &str, #[string] value: &str, assignment: bool) -> bool {
+    if assignment && name == "background-image" {
+        return !obscura_render::style::invalid_gradient(value);
+    }
     obscura_render::style::supports_declaration(name, value)
 }
 
