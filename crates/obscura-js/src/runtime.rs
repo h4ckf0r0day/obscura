@@ -10625,6 +10625,35 @@ mod tests {
     }
 
     #[test]
+    fn cssom_orders_length_sums_without_rewriting_custom_properties() {
+        let mut rt = setup_runtime("<!doctype html><div id=d></div>");
+        let values = rt.evaluate(r#"(() => {
+            const d = document.getElementById("d");
+            d.setAttribute("style", "width: calc(4vmin - 2em + 5%)");
+            const s = d.style;
+            const first = [s.width, s.cssText, d.getAttribute("style")];
+            s.height = "calc(2px - 3CQI + 5rem)";
+            const height = s.getPropertyValue("height");
+            s.setProperty("--size", "calc(1px + 1em)");
+            s.marginLeft = "calc(1px + var(--size))";
+            return [...first, height, s.removeProperty("height"),
+                s.getPropertyValue("--size"), s.marginLeft];
+        })()"#).unwrap();
+        assert_eq!(
+            values,
+            serde_json::json!([
+                "calc(5% - 2em + 4vmin)",
+                "width: calc(5% - 2em + 4vmin);",
+                "width: calc(4vmin - 2em + 5%)",
+                "calc(-3cqi + 2px + 5rem)",
+                "calc(-3cqi + 2px + 5rem)",
+                "calc(1px + 1em)",
+                "calc(1px + var(--size))"
+            ])
+        );
+    }
+
+    #[test]
     fn style_attribute_parses_into_style_object() {
         // Inline styles present in the parsed HTML must be visible via el.style.*
         let mut rt = setup_runtime(
@@ -10654,6 +10683,44 @@ mod tests {
     }
 
     #[test]
+    fn invalid_contain_intrinsic_assignment_keeps_the_previous_fallback() {
+        let mut rt = setup_runtime("<!doctype html><div id=d></div>");
+        let result = rt.evaluate(r#"(() => {
+            const d = document.getElementById("d");
+            const s = d.style;
+            const known = "containIntrinsicSize" in s;
+            s.cssText = "contain-intrinsic-size:160px 112px;contain-intrinsic-size:22px -1px";
+            const specified = s.containIntrinsicSize;
+            s.containIntrinsicSize = "auto";
+            s.containIntrinsicHeight = "auto 3em";
+            s.containIntrinsicHeight = "5px 8px";
+            return [known, specified, s.containIntrinsicSize, s.containIntrinsicHeight];
+        })()"#).unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([true, "160px 112px", "160px 112px", "auto 3em"])
+        );
+    }
+
+    #[test]
+    fn intrinsic_size_serializes_zero_lengths_and_identical_axes() {
+        let mut rt = setup_runtime(r#"<div id="d"></div>"#);
+        let result = rt.evaluate(r#"(() => {
+            const s = document.getElementById("d").style;
+            return ["0", "0 0", "auto 0 auto 1em", "auto 2px auto 2px",
+                    "calc(100px + 1em)", "var(--size)"].map(value => {
+                s.containIntrinsicSize = value;
+                return s.containIntrinsicSize;
+            });
+        })()"#).unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!(["0px", "0px", "auto 0px auto 1em", "auto 2px",
+                               "calc(1em + 100px)", "var(--size)"])
+        );
+    }
+
+    #[test]
     fn null_namespace_style_attribute_stays_in_sync() {
         let mut rt = setup_runtime(r#"<html><body><div id="d">hi</div></body></html>"#);
         let result = rt
@@ -10662,6 +10729,82 @@ mod tests {
             )
             .unwrap();
         assert_eq!(result, serde_json::json!("green||null"));
+    }
+
+    #[test]
+    fn cssom_color_read_ignores_replaced_page_intrinsics() {
+        let mut rt = setup_runtime(
+            r#"<!doctype html><body style="color: color(srgb 25% 0 .5 / 2); background-color: rgb(1, 2, 3)"></body>"#,
+        );
+        let values = rt.evaluate(r#"(() => {
+            const style = document.body.style;
+            const number = Number, finite = Number.isFinite;
+            const {min, max} = Math;
+            const every = Array.prototype.every, includes = String.prototype.includes;
+            const fail = () => { throw new Error("page intrinsic called"); };
+            try {
+                Number.isFinite = fail;
+                globalThis.Number = Math.min = Math.max = fail;
+                Array.prototype.every = String.prototype.includes = fail;
+                return [style.color, style.backgroundColor];
+            } finally {
+                globalThis.Number = number;
+                number.isFinite = finite;
+                Math.min = min;
+                Math.max = max;
+                Array.prototype.every = every;
+                String.prototype.includes = includes;
+            }
+        })()"#).unwrap();
+        assert_eq!(values, serde_json::json!(["color(srgb 0.25 0 0.5)", "rgb(1, 2, 3)"]));
+    }
+
+    #[test]
+    fn invalid_color_assignment_preserves_the_previous_declaration() {
+        let mut rt = setup_runtime("<!doctype html><div id=d></div>");
+        let values = rt
+            .evaluate(r#"(() => {
+                const e = document.getElementById("d");
+                e.style.color = "green";
+                for (const bad of [
+                    "rgb(255, 0%, 0)", "rgb(none, 0, 0)", "rgba(1, 2, 3, 45deg)",
+                    "rgb(from red r h b)", "hwb(from blue 10% w b)",
+                    "color(from color(srgb 0 0 0) xyz r y z)",
+                    "color(from blue srgb r g b / 20deg)"
+                ]) {
+                    e.style.setProperty("color", bad);
+                    if (e.style.color !== "green") return bad;
+                }
+                const previous = e.getAttribute("style");
+                e.style.cssText = "color: blue; color: hsl(from red, h, s, l); background-color: rgb(1, 2)";
+                return [previous, e.style.color, e.style.backgroundColor];
+            })()"#)
+            .unwrap();
+        assert_eq!(values, serde_json::json!(["color: green;", "blue", ""]));
+    }
+
+    #[test]
+    fn color_assignment_retains_valid_channels_and_deferred_values() {
+        let mut rt = setup_runtime("<!doctype html>");
+        let accepted = rt
+            .evaluate(r#"(() => {
+                const s = document.createElement("div").style;
+                for (const value of [
+                    "rgb(100%, 0%, 20%, 25%)", "rgb(120 20% none / none)",
+                    "rgb(from rgb(1, 2, 3) b r g / alpha)",
+                    "hsl(from green 0.5turn s l)", "oklch(from red l c 90deg)",
+                    "color(from #cab xyz y z x)", "color(from green display-p3 b r g)",
+                    "rgb(from var(--source) calc(r / 2) g b)", "rgba(var(--channels), 0.5)"
+                ]) {
+                    s.color = "";
+                    s.color = value;
+                    if (!s.color) return value;
+                }
+                s.setProperty("--raw", "rgb(1, 2)");
+                return s.getPropertyValue("--raw");
+            })()"#)
+            .unwrap();
+        assert_eq!(accepted, serde_json::json!("rgb(1, 2)"));
     }
 
     #[test]
@@ -10680,6 +10823,36 @@ mod tests {
             html.as_str().unwrap().contains("color: blue"),
             "outerHTML should carry the style set via el.style: {html}"
         );
+    }
+
+    #[test]
+    fn cssom_serializes_absolute_color_channels_without_gamut_clipping() {
+        let mut rt = setup_runtime("<!doctype html><div id=d></div>");
+        let values = rt.evaluate(r#"(() => {
+            const e = document.getElementById("d");
+            e.style.color = "COLOR(Display-P3 125% -.25 1e-2 / 25%)";
+            const first = e.style.getPropertyValue("color");
+            e.style.color = first;
+            const reflected = e.getAttribute("style");
+            e.style.setProperty("background-color", "color(srgb 20% 50% none/140%)");
+            const surface = e.style.backgroundColor;
+            e.style.cssText = "color: color(xyz .25 0 100% / -1); --theme: color(srgb 80% 0 0)";
+            const text = e.style.color;
+            const custom = e.style.getPropertyValue("--theme");
+            e.setAttribute("style", "color: color(a98-rgb none 25% 1/none)");
+            const missing = e.style.color;
+            e.style.color = "color(srgb var(--r) 25% 0)";
+            return [first, reflected, surface, text, custom, missing, e.style.color];
+        })()"#).unwrap();
+        assert_eq!(values, serde_json::json!([
+            "color(display-p3 1.25 -0.25 0.01 / 0.25)",
+            "color: color(display-p3 1.25 -0.25 0.01 / 0.25);",
+            "color(srgb 0.2 0.5 none)",
+            "color(xyz-d65 0.25 0 1 / 0)",
+            "color(srgb 80% 0 0)",
+            "color(a98-rgb none 0.25 1 / none)",
+            "color(srgb var(--r) 25% 0)"
+        ]));
     }
 
     #[test]
@@ -21608,6 +21781,61 @@ mod tests {
                 "value": "bar",
             })
         );
+    }
+
+    #[test]
+    fn grid_declarations_round_trip_through_longhands_and_priorities() {
+        let mut rt = setup_runtime("<!doctype html><div id='target'></div>");
+        let result = rt
+            .evaluate(
+                r#"(() => {
+                    const style = document.getElementById('target').style;
+                    style.cssText = 'grid: auto-flow 24px / repeat(2, 1fr) !important; grid-auto-rows: 4px';
+                    const important = [style.grid, style.gridAutoRows, style.getPropertyPriority('grid')];
+                    style.gridAutoRows = 'minmax(1fr, 20px)';
+                    const retained = style.gridAutoRows;
+                    style.gridAutoRows = '24px';
+                    const mixed = [style.grid, style.gridTemplate, style.getPropertyPriority('grid')];
+                    style.setProperty('grid-auto-rows', '24px', 'important');
+                    const removed = style.removeProperty('grid');
+                    const empty = style.length;
+                    style.gridTemplate = '[a] "one   one" [b] [c] "two three" 1fr / auto 1fr';
+                    const template = [style.grid, style.gridTemplate, style.gridTemplateRows];
+                    style.gridTemplateAreas = '"one one" "one two"';
+                    return [important, retained, mixed, removed, empty, template, style.gridTemplateAreas];
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                ["auto-flow 24px / repeat(2, 1fr)", "24px", "important"],
+                "24px",
+                ["", "none / repeat(2, 1fr)", ""],
+                "auto-flow 24px / repeat(2, 1fr)",
+                0,
+                ["", "[a] \"one one\" [b c] \"two three\" 1fr / auto 1fr", "[a] auto [b c] 1fr"],
+                "\"one one\" \"two three\""
+            ])
+        );
+    }
+
+    #[test]
+    fn cssom_shadows_and_insets_reject_invalid_literals_without_dropping_valid_css() {
+        let mut rt = setup_runtime("<!doctype html><div id='target'></div>");
+        let values = rt.evaluate(r#"(() => {
+            const s = document.getElementById('target').style;
+            s.boxShadow = '0 1ch hwb(120 0% 0%)';
+            s.boxShadow = '4px red 2px';
+            s.insetInlineStart = 'anchor(--card right)';
+            s.insetInlineStart = 'calc(20deg)';
+            const first = [s.boxShadow, s.insetInlineStart];
+            s.cssText = 'box-shadow:0 0 calc(-1px) red;box-shadow:1px 2px -3px;inset:auto 4px;inset:none';
+            return [...first, s.boxShadow, s.inset];
+        })()"#).unwrap();
+        assert_eq!(values, serde_json::json!([
+            "0 1ch hwb(120 0% 0%)", "anchor(--card right)", "0 0 calc(-1px) red", "auto 4px"
+        ]));
     }
 
     #[test]
