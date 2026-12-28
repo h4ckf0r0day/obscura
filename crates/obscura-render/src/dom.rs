@@ -2278,6 +2278,8 @@ struct FixedTableColumn {
 }
 
 struct MulticolBuild {
+    trim_trailing_margins: bool,
+    sequential_container: Option<taffy::NodeId>,
     columns: Vec<taffy::NodeId>,
     children: Vec<taffy::NodeId>,
 }
@@ -10599,6 +10601,33 @@ fn apply_multicol_balance(taffy_tree: &mut TaffyTree<usize>, multicol: &[Multico
         if column_count < 2 || set.children.is_empty() {
             continue;
         }
+        if let Some(container) = set.sequential_container {
+            let Ok(layout) = taffy_tree.layout(container) else { continue };
+            let height = (layout.size.height - layout.padding.top - layout.padding.bottom
+                - layout.border.top - layout.border.bottom).max(0.0);
+            // Unforced column breaks discard the trailing margin. It still
+            // separates adjacent boxes inside the same column.
+            let mut start = 0;
+            let mut column = 0;
+            let mut used = 0.0;
+            for (index, child) in set.children.iter().enumerate() {
+                let Ok(layout) = taffy_tree.layout(*child) else { continue };
+                let block = layout.size.height + layout.margin.top;
+                let trailing = layout.margin.bottom;
+                if index > start && column + 1 < column_count && used + block > height {
+                    let _ = taffy_tree.set_children(set.columns[column], &set.children[start..index]);
+                    column += 1;
+                    start = index;
+                    used = 0.0;
+                }
+                used += block + trailing;
+            }
+            if column > 0 {
+                let _ = taffy_tree.set_children(set.columns[column], &set.children[start..]);
+                changed = true;
+            }
+            continue;
+        }
         let weights: Vec<f32> = set
             .children
             .iter()
@@ -10656,7 +10685,33 @@ fn apply_multicol_balance(taffy_tree: &mut TaffyTree<usize>, multicol: &[Multico
         }
         ranges.reverse();
 
+        // A soft column break can consume a trailing margin. Keep the
+        // uninterrupted flow's average as a floor and fit all border boxes.
+        // Only constrain anonymous columns so child margins remain intact.
+        let balanced_height = set.trim_trailing_margins.then(|| {
+            let mut natural = 0.0;
+            let mut tallest = 0.0f32;
+            for range in &ranges {
+                let mut extent = 0.0;
+                for &child in &set.children[range.clone()] {
+                    let layout = taffy_tree.unrounded_layout(child);
+                    extent += layout.size.height;
+                    tallest = tallest.max(extent);
+                    extent += layout.margin.bottom;
+                }
+                natural += extent;
+            }
+            tallest.max(natural / column_count as f32)
+        });
+
         for (index, column) in set.columns.iter().enumerate() {
+            if let Some(limit) = balanced_height {
+                if let Ok(style) = taffy_tree.style(*column) {
+                    let mut capped = style.clone();
+                    capped.max_size.height = taffy::Dimension::length(limit);
+                    let _ = taffy_tree.set_style(*column, capped);
+                }
+            }
             let children = ranges
                 .get(index)
                 .map(|range| &set.children[range.clone()])
@@ -15235,24 +15290,35 @@ fn build(
         .column_count
         .filter(|count| *count > 1)
         .map(usize::from);
-    // Box-level balancing is sound only when every generated direct box is an
-    // authored atomic fragment. Ordinary prose needs line-level fragmentation;
-    // pretending its paragraph boxes are columns would be worse than the
-    // current single-column fallback. This gate intentionally makes
-    // `break-inside:avoid` the capability boundary until inline fragment
-    // continuations exist.
-    let atomic_multicol_children = !child_ids.is_empty()
-        && child_ids.iter().all(|child| {
-            id_map
-                .get(child)
-                .and_then(|dom_id| styles.get(dom_id))
-                .map_or(false, |child_style| {
-                    child_style.break_inside_avoid
-                        && child_style.float.is_none()
-                        && !matches!(child_style.position, Some(taffy::Position::Absolute))
-                })
+    let leading_span = multicol_count.is_some()
+        && child_ids.len() > 1
+        && style.height == crate::Dimension::Auto
+        && id_map
+            .get(&child_ids[0])
+            .and_then(|id| styles.get(id))
+            .is_some_and(|s| {
+                s.column_span_all
+                    && s.display == crate::Display::Block
+                    && s.float.is_none()
+                    && s.position != Some(taffy::Position::Absolute)
+            });
+    let eligible = multicol_count.filter(|&count| {
+        !child_ids.is_empty() && child_ids[usize::from(leading_span)..].iter().all(|node| {
+            let Some(&dom_id) = id_map.get(node) else { return false };
+            let Some(child) = styles.get(&dom_id) else { return false };
+            !child.column_span_all && child.float.is_none()
+                && child.position != Some(taffy::Position::Absolute)
+                && (child.break_inside_avoid
+                    || short_column_text(style, count, child, ifc_items.whole.get(&dom_id), engine))
+        })
+    });
+    let taffy_id = if let Some(column_count) = eligible {
+        let spanning = leading_span.then(|| {
+            let outer = std::mem::take(&mut taffy_style);
+            taffy_style.gap = outer.gap;
+            taffy_style.direction = outer.direction;
+            (outer, child_ids.remove(0))
         });
-    let taffy_id = if let Some(column_count) = multicol_count.filter(|_| atomic_multicol_children) {
         // A multicol container keeps its ordinary outer/block box, but its
         // inner formatting context is a horizontal sequence of equal-width
         // fragmentainers. Taffy does not expose CSS fragmentation, so build
@@ -15289,11 +15355,42 @@ fn build(
             columns.push(taffy_tree.new_leaf(column_style.clone()).ok()?);
         }
         let multicol = taffy_tree.new_with_children(taffy_style, &columns).ok()?;
+        let mut has_gap = false;
+        let trim_trailing_margins = style.height == crate::Dimension::Auto
+            && style.min_height == crate::Dimension::Auto
+            && style.max_height == crate::Dimension::Auto
+            && style.size_expressions[1].is_none()
+            && style.vertical_writing != Some(true)
+            && child_ids.len() > column_count
+            && child_ids.iter().all(|node| {
+                let Some(&dom_id) = id_map.get(node) else { return false };
+                let Some(child) = styles.get(&dom_id) else { return false };
+                has_gap |= child.margin.bottom > 0.0;
+                child.display == crate::Display::Block
+                    && !child.column_break_before
+                    && !child.column_break_after
+                    && child.margin.top == 0.0
+                    && child.margin.bottom >= 0.0
+                    && !has_deferred_or_auto_margin(child)
+                    && child.margin_percent.iter().all(Option::is_none)
+                    && (matches!(child.height, crate::Dimension::Px(_))
+                        || (child.height == crate::Dimension::Auto
+                            && ifc_items.whole.contains_key(&dom_id)))
+                    && child.size_expressions[1].is_none()
+            })
+            && has_gap;
         ifc_items.multicol.push(MulticolBuild {
+            trim_trailing_margins,
             columns,
             children: child_ids,
+            sequential_container: (style.column_fill_auto
+                && matches!(style.height, crate::Dimension::Px(_))).then_some(multicol),
         });
-        multicol
+        if let Some((outer, heading)) = spanning {
+            taffy_tree.new_with_children(outer, &[heading, multicol]).ok()?
+        } else {
+            multicol
+        }
     } else if child_ids.is_empty() {
         taffy_tree.new_leaf(taffy_style).ok()?
     } else {
@@ -15301,6 +15398,63 @@ fn build(
     };
     id_map.insert(taffy_id, id);
     Some(taffy_id)
+}
+
+/// With the default two widows and two orphans there is no legal internal
+/// break in a one-, two- or three-line paragraph. Use the same shaped width
+/// as the column rather than estimating line count from text length.
+fn short_column_text(
+    parent: &crate::LayoutStyle,
+    count: usize,
+    child: &crate::LayoutStyle,
+    item: Option<&usize>,
+    engine: &mut crate::inline::TextEngine,
+) -> bool {
+    let (Some(&idx), crate::Dimension::Px(width)) = (item, parent.width) else { return false };
+    if parent.display != crate::Display::Block
+        || parent.min_width != crate::Dimension::Auto
+        || parent.max_width != crate::Dimension::Auto
+        || parent.size_expressions[0].is_some()
+        || parent.column_gap_expression.is_some()
+        || parent.padding != crate::Edges::default()
+        || parent.border != crate::Edges::default()
+        || parent.padding_percent.iter().any(Option::is_some)
+        || parent.padding_expressions.iter().any(Option::is_some)
+        || (parent.height != crate::Dimension::Auto
+            && !(parent.column_fill_auto && matches!(parent.height, crate::Dimension::Px(_))))
+        || child.display != crate::Display::Block
+        || child.width != crate::Dimension::Auto
+        || child.height != crate::Dimension::Auto
+        || child.min_width != crate::Dimension::Auto
+        || child.max_width != crate::Dimension::Auto
+        || child.size_expressions.iter().any(Option::is_some)
+        || child.width_fit_content
+        || child.width_intrinsic.is_some()
+        || child.padding != crate::Edges::default()
+        || child.padding_percent.iter().any(Option::is_some)
+        || child.padding_expressions.iter().any(Option::is_some)
+        || child.border != crate::Edges::default()
+        || child.margin.left != 0.0
+        || child.margin.right != 0.0
+        || child.margin_percent.iter().any(Option::is_some)
+        || has_deferred_or_auto_margin(child)
+    {
+        return false;
+    }
+    let gap = parent.column_gap.or(parent.font_size).unwrap_or(16.0);
+    let width = (width - gap * (count - 1) as f32) / count as f32;
+    if width <= 0.0 {
+        return false;
+    }
+    let size = engine.measure_taffy(
+        idx,
+        taffy::Size { width: Some(width), height: None },
+        taffy::Size {
+            width: taffy::AvailableSpace::Definite(width),
+            height: taffy::AvailableSpace::MaxContent,
+        },
+    );
+    size.height > 0.0 && size.height <= engine.selected_line_height(child) * 3.0 + 0.01
 }
 
 fn inline_wrapper_float(
@@ -23121,6 +23275,33 @@ mod tests {
     }
 
     #[test]
+    fn balanced_columns_fit_border_boxes_and_keep_the_natural_average() {
+        let tree = parse_html(
+            r#"<style>
+              body { margin:0 }
+              main { columns:2; width:210px; column-gap:10px }
+              div { height:40px; margin-bottom:12px; break-inside:avoid }
+              #average div:last-child { height:20px }
+              #forced div:nth-child(2) { break-before:column }
+              #fixed { height:125px }
+            </style>
+            <main id="soft"><div></div><div></div><div id="last"></div></main>
+            <main id="average"><div></div><div></div><div></div><div></div></main>
+            <main id="forced"><div></div><div></div><div></div></main>
+            <main id="fixed"><div></div><div></div><div></div></main>"#,
+        );
+        let laid = layout_dom(&tree, (500.0, 600.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("soft").height, 92.0);
+        assert_eq!(rect("average").y, rect("soft").y + 92.0);
+        assert_eq!(rect("average").height, 94.0);
+        assert_eq!(rect("forced").height, 104.0);
+        assert_eq!(rect("fixed").height, 125.0);
+        let last = tree.get_element_by_id("last").unwrap();
+        assert_eq!(laid.styles[&last].margin.bottom, 12.0);
+    }
+
+    #[test]
     fn multicol_balances_atomic_blocks_like_chromium() {
         // Chromium 140 geometry for this reduction is a 630x300 container,
         // 190px columns at x=0/220/440, and a 2/3/3 source-order partition.
@@ -23224,6 +23405,38 @@ mod tests {
             (800.0, 400.0),
             "a stale preliminary static position must not create scrolling overflow"
         );
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn short_columns_keep_leading_spanner_and_reject_long_prose() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+               body{margin:0;font:16px/20px Arial}main{columns:2;width:260px;column-gap:20px}
+               p,h2{margin:0}h2{column-span:all;font:20px/30px Arial}
+               </style><main><h2 id="title">Travel</h2><p id="a">A<br>B</p><p id="b">C<br>D</p></main>
+               <main><p id="long">One<br>Two<br>Three<br>Four</p><p>Five</p></main>"#,
+        );
+        let laid = layout_dom(&tree, (500.0, 400.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("title").width, 260.0);
+        assert_eq!((rect("a").y, rect("a").width), (30.0, 120.0));
+        assert_eq!((rect("b").x, rect("b").y), (140.0, 30.0));
+        assert_eq!(rect("long").width, 260.0);
+    }
+
+    #[test]
+    fn columns_auto_fill_follow_definite_content_height() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+               body{margin:0}main{columns:2;width:260px;column-gap:20px;height:90px;column-fill:auto}
+               div{height:25px;margin-bottom:6px;break-inside:avoid}
+               </style><main><div></div><div></div><div id="third"></div><div id="last"></div></main>"#,
+        );
+        let laid = layout_dom(&tree, (500.0, 400.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect("third").x, rect("third").y), (0.0, 62.0));
+        assert_eq!((rect("last").x, rect("last").y), (140.0, 0.0));
     }
 
     #[test]
