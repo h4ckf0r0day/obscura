@@ -249,7 +249,7 @@ pub async fn handle(
 
             let committed_document = if let Some(page) = ctx.get_page_mut(&page_id) {
                 if url == "about:blank" || url.is_empty() {
-                    page.navigate_blank();
+                    // create_page_in_context already installed the blank document.
                     // Chrome keeps the new tab's about:blank as the first
                     // session history entry, so history.back() can return to it.
                     page.push_history(page.url_string());

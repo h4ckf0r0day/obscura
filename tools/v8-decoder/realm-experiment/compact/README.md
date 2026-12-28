@@ -1,6 +1,8 @@
 # Predecoded context experiment
 
-This opt-in Linux x86-64 reader targets the private uncompressed V8 release build with indirect handles, no sandbox and the 213-op render profile. Use only on controlled test pages. The [binding and lifetime constraints](../BINDINGS.md) still apply. Neither tool changes the V8 checkout or enables the experiment in ordinary builds.
+This opt-in Linux x86-64 reader targets the private uncompressed V8 release build with indirect handles, no sandbox and a 213-op, 219-op or 223-op render profile. Use only on controlled test pages. The [binding and lifetime constraints](../BINDINGS.md) still apply. Neither tool changes the V8 checkout or enables the experiment in ordinary builds.
+
+The generator checks the external reference count, ordered operation names and slot layout. The original two-pass build produces the 213-op profile. The 219-op and 223-op builds each need their own frame, overlay and profile data. The 223-op profile also pins the complete binding manifest, including metadata and slot aliases for the worker and canvas operations. The generator does not port the runtime patches to a different browser revision. Always build from the exact frame linked into the target browser.
 
 ## Prerequisites
 
@@ -13,6 +15,7 @@ set -eu
 mkdir "$work/recorded"
 cp "$frame" "$work/recorded/frame.bin"
 frame="$work/recorded/frame.bin"
+python3 -B "$kit/compact/check_profiles.py" "$frame"
 python3 -B "$kit/compact/compact.py" --check "$frame"
 python3 -B "$kit/compact/compact.py" "$frame" --source "$source" --out "$work/compact-vfs"
 python3 -B "$kit/compact/archive.py" --source "$source" --overlay "$work/compact-vfs" \

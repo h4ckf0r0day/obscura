@@ -980,7 +980,7 @@ const _consoleRemoteObject = (value) => {
     remote.subtype = "node";
     remote.description = value.tagName ? value.tagName.toLowerCase() : (value.nodeName || "node");
   } else if (type === "object" && value &&
-      (className === "NodeList" || className === "DOMTokenList")) {
+      (className === "NodeList" || className === "HTMLCollection" || className === "DOMTokenList")) {
     remote.subtype = "array";
     remote.description = className + "(" + value.length + ")";
   }
@@ -1881,12 +1881,13 @@ function _cssPropertyNames() {
   "borderTopRightRadius","borderTopStyle","borderTopWidth","borderWidth","bottom","boxShadow",
   "boxSizing","breakAfter","breakBefore","breakInside","captionSide","caretColor","clear","clip",
   "clipPath","color","colorScheme","columnCount","columnFill","columnGap","columnRule","columnRuleColor",
-  "columnRuleStyle","columnRuleWidth","columnSpan","columnWidth","columns","contain","container",
+  "columnRuleStyle","columnRuleWidth","columnSpan","columnWidth","columns","contain","containIntrinsicSize",
+  "containIntrinsicWidth","containIntrinsicHeight","container",
   "containerName","containerType","content","counterIncrement","counterReset","counterSet","cssFloat",
   "cursor","direction","display","emptyCells","filter","flex","flexBasis","flexDirection","flexFlow",
   "flexGrow","flexShrink","flexWrap","float","font","fontFamily","fontFeatureSettings","fontKerning",
   "fontOpticalSizing","fontSize","fontSizeAdjust","fontStretch","fontStyle","fontVariant",
-  "fontVariantCaps","fontVariantLigatures","fontVariantNumeric","fontWeight","gap","grid","gridArea",
+  "fontVariantCaps","fontVariantLigatures","fontVariantNumeric","fontVariationSettings","fontWeight","gap","grid","gridArea",
   "gridAutoColumns","gridAutoFlow","gridAutoRows","gridColumn","gridColumnEnd","gridColumnGap",
   "gridColumnStart","gridGap","gridRow","gridRowEnd","gridRowGap","gridRowStart","gridTemplate",
   "gridTemplateAreas","gridTemplateColumns","gridTemplateRows","height","hyphens","imageRendering",
@@ -1930,13 +1931,548 @@ function _isCssProperty(name) {
   return typeof camel === 'string' && index[camel] === true;
 }
 
+const _styleEvery = Function.prototype.call.bind(Array.prototype.every);
+const _styleIncludes = Function.prototype.call.bind(String.prototype.includes);
+const _styleFinite = Number.isFinite;
+
+// CSSOM assignments discard invalid declarations without overwriting the
+// previous value. Check literal channels only. Substitutions, calculations
+// and complex origins stay on the ordinary declaration path.
+function _validLiteralColor(value) {
+  const fn = /^\s*(rgba?|hsla?|hwb|(?:ok)?l(?:ab|ch)|color)\((.*)\)\s*$/is.exec(value);
+  if (!fn || /[^\t\n\f\r -~]|\\|\/\*|["']/.test(value)) return true;
+  const name = fn[1].toLowerCase();
+  let body = fn[2].trim().toLowerCase();
+  const number = /^[+-]?(?:\d+|\d*\.\d+)(?:e[+-]?\d+)?%?$/;
+  if (!/^from\s/.test(body)) {
+    if (!/^rgba?$/.test(name) || /[()]/.test(body)) return true;
+    if (!_styleIncludes(body, ",")) {
+      // Modern RGB allows mixtures of percentages, numbers and none.
+      if (!body) return false;
+      const fields = body.split("/");
+      const coords = fields[0].trim().split(/\s+/);
+      const literal = s => s === "none" || number.test(s);
+      if (!_styleEvery(coords, literal)) return true;
+      return coords.length === 3 && (fields.length === 1 ||
+        (fields.length === 2 && literal(fields[1].trim())));
+    }
+    const parts = body.split(",").map(s => s.trim());
+    if (parts.length !== 3 && parts.length !== 4) return false;
+    // Legacy comma syntax requires three channels in the same units.
+    return _styleEvery(parts, (s, i) => number.test(s) &&
+      (i === 3 || s.endsWith("%") === parts[0].endsWith("%")));
+  }
+
+  // Commas and slashes inside an origin color belong to that function.
+  const source = /^from\s+(?:[a-z][a-z0-9-]*\([^()]*\)|[#a-z0-9-]+)(?=[\s,])/.exec(body);
+  if (!source || /\b(?:var|attr|env|if)\(/.test(body)) return true;
+  body = body.slice(source[0].length).trim();
+  if (/[()]/.test(body)) return true;
+  if (_styleIncludes(body, ",")) return false;
+  const parts = body.split("/");
+  const coords = parts[0].trim().split(/\s+/);
+  let names = name.replace(/^ok/, "").replace(/^(rgb|hsl)a$/, "$1");
+  if (name === "color") {
+    const space = coords.shift();
+    if (/^xyz(?:-d(?:50|65))?$/.test(space)) names = "xyz";
+    else if (/^(?:srgb|srgb-linear|display-p3|display-p3-linear|a98-rgb|rec2020|prophoto-rgb)$/.test(space)) names = "rgb";
+    else return true;
+  }
+  if (parts.length > 2) return false;
+  if (coords.length !== 3) {
+    // Adjacent numeric tokens can have no intervening whitespace.
+    return !_styleEvery(coords, s => number.test(s) || /^[a-z]+$/.test(s));
+  }
+  if (parts.length === 2) coords.push(parts[1].trim());
+  return _styleEvery(coords, (s, i) => {
+    if (s === "none" || s === "alpha") return true;
+    if (/^[a-z]+$/.test(s)) return s.length === 1 && _styleIncludes(names, s);
+    if (number.test(s)) return names[i] !== "h" || !s.endsWith("%");
+    if (/(?:deg|grad|rad|turn)$/.test(s)) return names[i] === "h";
+    return true;
+  });
+}
+
+// Only reject malformed literal declarations here. A renderer's inability
+// to resolve a color, length unit or calculation cannot invalidate CSSOM.
+function _validLiteralShadowOrInset(name, value) {
+  const shadow = name === "box-shadow" || name === "-webkit-box-shadow";
+  const raw = value.replace(/!\s*important\s*$/i, "").trim().toLowerCase();
+  if (/^(?:initial|inherit|unset|revert|revert-layer)$/.test(raw) || (shadow && raw === "none")) return true;
+  if (/\\|\/\*|[^\t\n\f\r -~]/.test(raw)) return true;
+
+  // A flat sum of lengths and percentages cannot yield a shadow length.
+  // Keep calculations opaque when nested inside a color or another function.
+  let invalid = false;
+  const text = raw.replace(/\bcalc\(([^()]*)\)/g, (_, body) => {
+    if ((shadow && body.includes("%") && !/[*/]/.test(body)) ||
+        /^[+-]?(?:\d+|\d*\.\d+)(?:deg|grad|rad|turn|ms|s)$/.test(body.trim())) invalid = true;
+    return "0px";
+  });
+  if (/[()]/.test(text)) return true;
+  if (invalid || (!shadow && text.includes(","))) return false;
+
+  const max = shadow || name === "inset" ? 4 : /-(?:start|end)$/.test(name) ? 1 : 2;
+  const layers = text.split(",");
+  for (let i = 0; i < layers.length; i++) {
+    const fields = layers[i].trim().split(/\s+/);
+    let count = 0, color = false, inset = false, ended = false;
+    for (let j = 0; j < fields.length; j++) {
+      const field = fields[j];
+      if (!shadow && field === "auto") { count++; continue; }
+      const length = /^([+-]?(?:\d+|\d*\.\d+)(?:e[+-]?\d+)?)(%|[a-z]+)?$/.exec(field);
+      if (length) {
+        const unit = length[2], number = Number(length[1]);
+        if (ended || (!unit && number !== 0) || (shadow && (unit === "%" || (count === 2 && number < 0)))) return false;
+        if (unit && !/^(?:%|px|pt|pc|cm|mm|q|in|r?(?:em|ex|cap|ch|ic|lh)|(?:[sld]?v|cq)(?:w|h|i|b|min|max))$/.test(unit)) return false;
+        count++;
+      } else {
+        if (!field) return false;
+        // Adjacent CSS tokens need a tokenizer, not a whitespace split.
+        if (!/^(?:[a-z-]+|#[a-f0-9]+)$/.test(field)) return true;
+        if (!shadow || /^(?:auto|none|initial|inherit|unset|revert|revert-layer)$/.test(field)) return false;
+        if (field === "inset") {
+          if (inset) return false;
+          inset = true;
+        } else {
+          if (color) return false;
+          color = true;
+        }
+        ended = count > 0;
+      }
+    }
+    if (count < (shadow ? 2 : 1) || count > max) return false;
+  }
+  return true;
+}
+
+function _validStyleAssignment(name, value) {
+  if (name === "box-shadow" || name === "-webkit-box-shadow" || name === "inset" ||
+      (name[0] === "i" && /^inset-(?:block|inline)(?:-start|-end)?$/.test(name))) {
+    return _validLiteralShadowOrInset(name, value);
+  }
+  if (name === "font-variation-settings" || name === "font-optical-sizing") {
+    const supports = __obscuraCore.ops.op_css_supports;
+    return typeof supports !== "function" || supports(name, value.replace(/!\s*important\s*$/i, ""), true);
+  }
+  if ((name === 'color' || name === 'background-color' || name === 'background' ||
+       name === '-webkit-text-fill-color') && /^\s*color-mix\(/i.test(value)) {
+    const text = value.replace(/!\s*important\s*$/i, '').trim();
+    // Context-dependent colors and compound backgrounds need later resolution.
+    if (name === 'background' && /\)\s+[^,\d%.)]/.test(text)) return true;
+    if (!/\b(?:currentcolor|from|var|env|calc|min|max|clamp)\b|[\\/][*]/i.test(text)) {
+      const supports = __obscuraCore.ops.op_css_supports;
+      return typeof supports !== 'function' || supports('color', text, true);
+    }
+  }
+  if (name === "contain-intrinsic-size" || name === "contain-intrinsic-width" ||
+      name === "contain-intrinsic-height") {
+    // cssText coalesces duplicate declarations before the native cascade.
+    // Leave functions, escaped tokens and comments for later parsing.
+    if (/[()\\/]|[^\t\n\f\r -~]/.test(value)) return true;
+    const text = value.replace(/!\s*important\s*$/i, "").trim().toLowerCase();
+    if (/^(?:inherit|initial|unset|revert|revert-layer)$/.test(text)) return true;
+    const fields = text.split(/\s+/);
+    let i = 0;
+    for (let axes = name === "contain-intrinsic-size" ? 2 : 1; axes > 0; --axes) {
+      if (fields[i] === "auto") i++;
+      const item = fields[i++];
+      if (item !== "none") {
+        const m = /^([+-]?(?:\d+|\d*\.\d+)(?:e[+-]?\d+)?)(px|pt|pc|in|mm|cm|q|r?(?:em|ex|cap|ch|ic|lh)|(?:[sld]?v|cq)(?:w|h|i|b|min|max))?$/.exec(item);
+        if (!m || Number(m[1]) < 0 || (!m[2] && Number(m[1]) !== 0)) return false;
+      }
+      if (i === fields.length) return true;
+    }
+    return false;
+  }
+  if ((name === "color" || name === "background-color") && _styleIncludes(value, "(")) {
+    return _validLiteralColor(value);
+  }
+  if (name !== 'background-image' || !/-gradient\(/i.test(value)) return true;
+  const supports = __obscuraCore.ops.op_css_supports;
+  return typeof supports !== 'function' || supports(name, value, true);
+}
+
+// Specified color() values retain the source space and out-of-gamut
+// channels. Only alpha is clamped. Keep expressions and custom profiles
+// intact for the cascade, including any pending variable substitutions.
+function _specifiedStyleValue(name, value) {
+  if (value.length < 16 || !/^[\t\n\f\r ]*color\(/i.test(value)) return value;
+  if (name !== "color" && name !== "fill" && name !== "stroke" &&
+      !(name.endsWith("-color") && !name.startsWith("--") && _isCssProperty(name))) return value;
+  const match = /^[\t\n\f\r ]*color\(([^()]*)\)[\t\n\f\r ]*$/i.exec(value);
+  if (!match || /[^\t\n\f\r -~]/.test(match[1])) return value;
+  const parts = match[1].toLowerCase().split("/");
+  if (parts.length > 2) return value;
+  const tokens = parts[0].trim().split(/\s+/);
+  if (tokens.length !== 4) return value;
+  let space = tokens[0];
+  if (!/^(?:srgb|srgb-linear|display-p3|display-p3-linear|a98-rgb|prophoto-rgb|rec2020|xyz|xyz-d50|xyz-d65)$/.test(space)) return value;
+  if (space === "xyz") space = "xyz-d65";
+  const channel = (token) => {
+    if (token === "none") return token;
+    const m = /^([+-]?(?:\d*\.\d+|\d+))(?:e([+-]?\d+))?(%)?$/.exec(token);
+    if (!m) return null;
+    // Shift the decimal exponent before conversion to avoid a second rounding.
+    const exponent = m[2] ? +m[2] : 0;
+    const n = +(m[1] + "e" + (exponent - (m[3] ? 2 : 0)));
+    return _styleFinite(n) ? n : null;
+  };
+  const x = channel(tokens[1]), y = channel(tokens[2]), z = channel(tokens[3]);
+  let alpha = parts.length === 1 ? 1 : channel(parts[1].trim());
+  if (x === null || y === null || z === null || alpha === null) return value;
+  if (alpha !== "none") {
+    if (alpha < 0) alpha = 0;
+    else if (alpha > 1) alpha = 1;
+  }
+  return "color(" + space + " " + x + " " + y + " " + z + (alpha === 1 ? "" : " / " + alpha) + ")";
+}
+
+// Grid and grid-template share three explicit-track declarations. Store
+// their constituents so later longhands and priorities cascade independently.
+let _gridDeclarations;
+function _gridDeclaration(name) {
+  if (name[0] !== "g") return;
+  switch (name) {
+    case "grid": case "grid-template":
+    case "grid-template-rows": case "grid-template-columns": case "grid-template-areas":
+    case "grid-auto-rows": case "grid-auto-columns": case "grid-auto-flow":
+      return _gridDeclarations ??= _createGridDeclarations();
+  }
+}
+
+function _createGridDeclarations() {
+  const names = ["grid-template-rows", "grid-template-columns", "grid-template-areas",
+    "grid-auto-rows", "grid-auto-columns", "grid-auto-flow"];
+  const wide = /^(?:inherit|initial|unset|revert|revert-layer)$/i;
+  const pending = /\b(?:var|env)\(/i;
+  const priority = /!\s*important\s*$/i;
+  const isLine = s => s && s.startsWith("[");
+  const isArea = s => s && /^['"]/.test(s);
+  const isShorthand = name => name === "grid" || name === "grid-template";
+
+  // Keep functions, line names and strings intact, including nested commas
+  // and division operators in math expressions.
+  function tokens(text) {
+    const out = [];
+    let start = 0, depth = 0, quote = "", bracket = false;
+    function take(end) {
+      if (end > start) out.push(text.slice(start, end));
+      start = end;
+    }
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (c === "\\") { if (++i === text.length) return null; continue; }
+      if (quote) {
+        if (c === quote) { quote = ""; if (!depth) take(i + 1); }
+      } else if (c === "'" || c === '"') {
+        if (!depth) take(i);
+        quote = c;
+      } else if (c === "(") depth++;
+      else if (c === ")") { if (!depth) return null; depth--; }
+      else if (!depth) {
+        if (c === "[") { if (bracket) return null; take(i); bracket = true; }
+        else if (c === "]") { if (!bracket) return null; bracket = false; take(i + 1); }
+        else if (!bracket && (c === "/" || c === "," || /\s/.test(c))) {
+          take(i);
+          if (c === "/" || c === ",") out.push(c);
+          start++;
+        }
+      }
+    }
+    if (quote || depth || bracket) return null;
+    take(text.length);
+    return out;
+  }
+
+  function breadth(s, flex = true, lengthOnly = false) {
+    if (!s) return null;
+    if (/^(?:calc|min|max|clamp|round)\(.+\)$/i.test(s)) return s;
+    s = s.toLowerCase();
+    if (!lengthOnly && /^(?:auto|min-content|max-content)$/.test(s)) return s;
+    const m = /^([+-]?(?:\d+|\d*\.\d+)(?:e[+-]?\d+)?)(%|fr|px|pt|pc|cm|mm|q|in|r?(?:em|ex|cap|ch|ic|lh)|(?:[sld]?v|cq)(?:w|h|i|b|min|max))?$/.exec(s);
+    if (!m || !_styleFinite(+m[1]) || +m[1] < 0 || (!m[2] && +m[1]) || (m[2] === "fr" && !flex)) return null;
+    return Number(m[1]) + (m[2] || "px");
+  }
+  function size(s) {
+    const fn = /^(minmax|fit-content)\((.*)\)$/is.exec(s);
+    if (!fn) return breadth(s);
+    const args = tokens(fn[2]);
+    if (!args) return null;
+    if (fn[1].toLowerCase() === "fit-content") {
+      const length = args.length === 1 && breadth(args[0], false, true);
+      return length && "fit-content(" + length + ")";
+    }
+    const min = breadth(args[0], false), max = breadth(args[2]);
+    return args.length === 3 && args[1] === "," && min && max && "minmax(" + min + ", " + max + ")";
+  }
+  function line(s) {
+    const inner = s.slice(1, -1).trim();
+    if (!inner) return "[]";
+    const parts = inner.split(/\s+/);
+    if (parts.some(p => wide.test(p) || /^(?:span|auto|default)$/i.test(p) || !/^(?:--|-?[a-z_\u0080-\uffff])[\w\u0080-\uffff-]*$/i.test(p))) return null;
+    return "[" + parts.join(" ") + "]";
+  }
+  function tracks(items, implicit = false, repeated = false, fixed = false) {
+    if (!items.length) return null;
+    if (!implicit && !repeated && items.length === 1 && /^none$/i.test(items[0])) return "none";
+    const subgrid = !implicit && !repeated && /^subgrid$/i.test(items[0]);
+    const out = subgrid ? ["subgrid"] : [];
+    const automatic = items.filter(x => /^repeat\(\s*auto-(?:fill|fit)\s*,/i.test(x)).length;
+    if (automatic > 1) return null;
+    fixed ||= !!automatic;
+    let count = 0;
+    for (let i = subgrid ? 1 : 0; i < items.length; i++) {
+      const s = items[i];
+      if (isLine(s)) {
+        if (implicit || (!subgrid && isLine(items[i-1]))) return null;
+        const n = line(s);
+        if (!n) return null;
+        out.push(n);
+        continue;
+      }
+      const repeat = /^repeat\((.*)\)$/is.exec(s);
+      if (repeat && !implicit && !repeated) {
+        const args = tokens(repeat[1]);
+        if (!args || args[1] !== "," || args.length < 3) return null;
+        const n = args[0].toLowerCase();
+        if (!/^(?:auto-fill|auto-fit)$/.test(n) && !(/^\+?\d+$/.test(n) && +n > 0)) return null;
+        let body;
+        if (subgrid) {
+          if (n === "auto-fit" || !args.slice(2).every(s => isLine(s) && line(s))) return null;
+          body = args.slice(2).map(line).join(" ");
+        } else {
+          body = tracks(args.slice(2), false, true, fixed);
+          if (!body) return null;
+        }
+        out.push("repeat(" + n + ", " + body + ")");
+      } else {
+        const track = size(s);
+        if (!track || subgrid) return null;
+        if (fixed && !breadth(s, false, true)) {
+          const pair = /^minmax\((.*)\)$/is.exec(s);
+          const a = pair && tokens(pair[1]);
+          if (!a || !(breadth(a[0], false, true) || breadth(a[2], false, true))) return null;
+        }
+        out.push(track);
+      }
+      count++;
+    }
+    return (count || subgrid) ? out.join(" ") : null;
+  }
+
+  function areas(strings) {
+    let width;
+    const boxes = new Map(), rows = [];
+    for (const s of strings) {
+      if (!isArea(s)) return null;
+      const text = s.slice(1, -1);
+      if (/[^\w\u0080-\uffff.\t \f-]/.test(text)) return null;
+      const cells = text.match(/[\w\u0080-\uffff-]+|\.+/g);
+      if (!cells || (width && width !== cells.length)) return null;
+      width = cells.length;
+      for (let x = 0; x < width; x++) {
+        const name = cells[x];
+        if (name[0] === ".") { cells[x] = "."; continue; }
+        const b = boxes.get(name);
+        if (!b) boxes.set(name, {left:x, right:x, top:rows.length, bottom:rows.length, count:1});
+        else {
+          b.left = Math.min(b.left, x); b.right = Math.max(b.right, x);
+          b.bottom = rows.length; b.count++;
+        }
+      }
+      rows.push('"' + cells.join(" ") + '"');
+    }
+    for (const b of boxes.values()) {
+      if (b.count !== (b.right-b.left+1) * (b.bottom-b.top+1)) return null;
+    }
+    return rows.join(" ");
+  }
+
+  function areaTemplate(left, right) {
+    if (right && right.some(s => /^(?:repeat\(|none$|subgrid$)/i.test(s))) return null;
+    const rows = [], strings = [];
+    for (let i = 0; i < left.length;) {
+      if (isLine(left[i])) {
+        let names = line(left[i++]);
+        if (!names) return null;
+        if (strings.length && isLine(left[i])) {
+          const second = line(left[i++]);
+          if (!second) return null;
+          names = line(names.slice(0, -1) + " " + second.slice(1));
+          if (i === left.length) return null;
+        }
+        rows.push(names);
+        if (i === left.length) break;
+      }
+      if (!isArea(left[i])) return null;
+      strings.push(left[i++]);
+      const track = i < left.length && !isLine(left[i]) && !isArea(left[i]) ? size(left[i++]) : "auto";
+      if (!track) return null;
+      rows.push(track);
+    }
+    return [rows.join(" "), right ? tracks(right) : "none", areas(strings)];
+  }
+
+  function expand(name, value) {
+    const count = name === "grid" ? 6 : name === "grid-template" ? 3 : 1;
+    if (wide.test(value)) return Array(count).fill(value.toLowerCase());
+    const list = tokens(value);
+    if (!list || !list.length) return null;
+    if (count === 1) {
+      if (name === "grid-template-areas") return [/^none$/i.test(value) ? "none" : areas(list)];
+      if (name === "grid-auto-flow") {
+        const flow = list.join(" ").toLowerCase();
+        if (!/^(?:(?:row|column)(?: dense)?|dense(?: row| column)?)$/.test(flow)) return null;
+        if (!flow.includes("dense")) return [flow];
+        return [flow.includes("column") ? "column dense" : "dense"];
+      }
+      return [tracks(list, name.startsWith("grid-auto"))];
+    }
+    const slash = list.indexOf("/");
+    const left = slash < 0 ? list : list.slice(0,slash);
+    const right = slash < 0 ? null : list.slice(slash+1);
+    if (!left.length || (right && !right.length)) return null;
+    if (right && name === "grid") {
+      const isFlow = s => /^auto-flow$/i.test(s);
+      const row = left.some(isFlow), column = right.some(isFlow);
+      if (row || column) {
+        if (row && column) return null;
+        const auto = row ? left : right;
+        const dense = /^dense$/i.test(auto[0]) || /^dense$/i.test(auto[1]);
+        if (!isFlow(auto[0]) && !(/^dense$/i.test(auto[0]) && isFlow(auto[1]))) return null;
+        const rest = auto.slice(dense ? 2 : 1);
+        const implicit = rest.length ? tracks(rest,true) : "auto";
+        return [row ? "none" : tracks(left), column ? "none" : tracks(right), "none",
+          row ? implicit : "auto", column ? implicit : "auto",
+          column ? (dense ? "column dense" : "column") : (dense ? "dense" : "row")];
+      }
+    }
+    const result = left.some(isArea) ? areaTemplate(left,right)
+      : right ? [tracks(left), tracks(right), "none"]
+      : /^none$/i.test(value) ? ["none", "none", "none"] : null;
+    if (result && count === 6) result.push("auto", "auto", "row");
+    return result;
+  }
+
+  function template(rows, cols, strings) {
+    if (strings === "none") return rows === "none" && cols === "none" ? "none" : rows + " / " + cols;
+    if (rows === "none" || /(?:^|\s)(?:repeat\(|subgrid\b)/i.test(rows + " " + cols)) return "";
+    const areas = tokens(strings), parts = tokens(rows);
+    if (!areas || !parts) return "";
+    let i = 0;
+    for (let n = 0; n < parts.length; n++) {
+      if (isLine(parts[n])) continue;
+      if (i >= areas.length) return "";
+      parts[n] = areas[i++] + (parts[n] === "auto" ? "" : " " + parts[n]);
+    }
+    if (i !== areas.length) return "";
+    return parts.join(" ") + (cols === "none" ? "" : " / " + cols);
+  }
+
+  function shorthand(values) {
+    if (values.some(s => wide.test(s))) return values.every(s => s === values[0]) ? values[0] : "";
+    if (values.some(s => pending.test(s))) return "";
+    const [rows, cols, strings, autoRows, autoCols, flow] = values;
+    if (values.length === 3 || (autoRows === "auto" && autoCols === "auto" && flow === "row"))
+      return template(rows, cols, strings);
+    if (strings !== "none") return "";
+    const prefix = flow.includes("dense") ? "auto-flow dense" : "auto-flow";
+    if (flow.startsWith("column")) {
+      if (cols !== "none" || autoRows !== "auto") return "";
+      return rows + " / " + prefix + (autoCols === "auto" ? "" : " " + autoCols);
+    }
+    if (rows !== "none" || autoCols !== "auto") return "";
+    return prefix + (autoRows === "auto" ? "" : " " + autoRows) + " / " + cols;
+  }
+
+  const keys = name => name === "grid" ? names : name === "grid-template" ? names.slice(0,3) : [name];
+  const important = value => priority.test(value);
+  const strip = value => value.replace(priority, "").trim();
+  function read(props, name, wantPriority = false) {
+    if (props[name]) {
+      if (isShorthand(name) && keys(name).some(k => props[k])) return "";
+      return wantPriority ? (important(props[name]) ? "important" : "") : strip(props[name]);
+    }
+    if (!isShorthand(name)) return "";
+    const fields = keys(name).map(k => props[k]);
+    if (fields.some(s => !s || important(s) !== important(fields[0]))) return "";
+    if (wantPriority) return important(fields[0]) ? "important" : "";
+    return shorthand(fields.map(strip));
+  }
+  function write(props, name, raw, rank = "", parsing = false) {
+    const remove = !parsing && (raw === "" || raw == null);
+    const text = remove ? "" : String(raw).trim();
+    let value = parsing ? strip(text) : text;
+    if (value.includes("/*") && !/["'\\]/.test(value))
+      value = value.replace(/\/\*[\s\S]*?\*\//g, " ").trim();
+    if (!remove && (!value || (!parsing && (important(text) || !/^(?:important)?$/i.test(rank))))) return false;
+    const strong = parsing ? important(text) : !!rank;
+    const suffix = strong ? " !important" : "";
+    const fields = keys(name);
+    const deferred = pending.test(value) || /\\|\/\*/.test(value);
+    if (deferred) {
+      if (!tokens(value) || /\bvar\(\s*(?!--|\s)/i.test(value)) return false;
+      const supports = __obscuraCore.ops.op_css_supports;
+      if (/\bvar\(/i.test(value) && typeof supports === "function" && !supports(name, value, true)) return false;
+    }
+    const values = remove || deferred ? null : expand(name, value);
+    if (!remove && !deferred && (!values || values.some(v => !v))) return false;
+    let changed = false;
+    function assign(key, next) {
+      if (parsing && !strong && (important(props[key]) || important(props.grid)
+          || (key.startsWith("grid-template-") && important(props["grid-template"])))) return;
+      if (props[key] === next) return;
+      changed = true;
+      if (next === undefined) delete props[key]; else props[key] = next;
+    }
+    if (isShorthand(name)) {
+      assign(name, deferred ? value + suffix : undefined);
+      if (name === "grid") assign("grid-template", undefined);
+    }
+    for (let i=0; i<fields.length; i++) {
+      if (deferred && !isShorthand(name)) assign(name, value + suffix);
+      else assign(fields[i], values ? values[i] + suffix : undefined);
+    }
+    return changed;
+  }
+
+  // Compress a complete, uniform-priority group only when the shorthand
+  // can express every constituent. Partial groups keep their source order.
+  function serialize(props, entries) {
+    if (props.all || props.grid || props["grid-template"]) return entries;
+    for (const name of ["grid", "grid-template"]) {
+      const value = read(props, name);
+      if (!value) continue;
+      const members = keys(name), out = [];
+      let written = false;
+      for (const entry of entries) {
+        if (!members.includes(entry[0])) out.push(entry);
+        else if (!written) {
+          out.push([name, value + (important(props[members[0]]) ? " !important" : "")]);
+          written = true;
+        }
+      }
+      return out;
+    }
+    return entries;
+  }
+  return { write, read, serialize };
+}
+
 // Parse a `style` attribute string (`"color: red; margin: 5px"`) into the given
 // dashed-key store, replacing its contents in place.
 function _parseCssInto(props, text) {
   for (const k in props) delete props[k];
   if (text) _splitCssDeclarations(text).forEach((p) => {
     const i = p.indexOf(":");
-    if (i > 0) { const k = p.slice(0, i).trim(); const v = p.slice(i + 1).trim(); if (k && v) props[_cssCamelToKebab(k)] = v; }
+    if (i > 0) {
+      const k = _cssCamelToKebab(p.slice(0, i).trim());
+      const v = p.slice(i + 1).trim();
+      const grid = _gridDeclaration(k);
+      if (grid) grid.write(props, k, v, "", true);
+      else if (k && v && _validStyleAssignment(k, v)) props[k] = _specifiedStyleValue(k, v);
+    }
   });
 }
 // Declaration values routinely contain semicolons in quoted `content`, data
@@ -1964,11 +2500,11 @@ function _splitCssDeclarations(value) {
     if (ch === "/" && next === "*") { comment = true; index++; continue; }
     if (ch === '"' || ch === "'") { quote = ch; continue; }
     if (ch === "(") { parens++; continue; }
-    if (ch === ")") { parens = Math.max(0, parens - 1); continue; }
+    if (ch === ")") { if (parens) parens--; continue; }
     if (ch === "[") { brackets++; continue; }
-    if (ch === "]") { brackets = Math.max(0, brackets - 1); continue; }
+    if (ch === "]") { if (brackets) brackets--; continue; }
     if (ch === "{") { braces++; continue; }
-    if (ch === "}") { braces = Math.max(0, braces - 1); continue; }
+    if (ch === "}") { if (braces) braces--; continue; }
     if (ch === ";" && !parens && !brackets && !braces) {
       push(index);
       start = index + 1;
@@ -1977,9 +2513,49 @@ function _splitCssDeclarations(value) {
   push(text.length);
   return declarations;
 }
-function _serializeCss(props) {
-  const e = Object.entries(props);
-  return e.length ? e.map(([k, v]) => `${k}: ${v}`).join("; ") + ";" : "";
+function _cssomValue(name, value) {
+  if ((name === "contain-intrinsic-size" || name === "contain-intrinsic-width" ||
+       name === "contain-intrinsic-height") && value && !/[()\\/!]/.test(value)) {
+    const fields = value.trim().split(/\s+/);
+    for (let i = 0; i < fields.length; i++) {
+      if (/^[+-]?(?:0+|0*\.0+)(?:e[+-]?\d+)?$/i.test(fields[i])) fields[i] = "0px";
+    }
+    if (name === "contain-intrinsic-size") {
+      const split = /^auto$/i.test(fields[0]) ? 2 : 1;
+      const first = fields.slice(0, split).join(" ");
+      if (first === fields.slice(split).join(" ")) return first;
+    }
+    return fields.join(" ");
+  }
+  // Only reorder flat sums with distinct units that need no conversion.
+  // Keep the original token stream for custom properties and renderer input.
+  if (value.length < 12 || !/^calc\(/i.test(value) || !value.endsWith(")") ||
+      name.startsWith("--") || !_isCssProperty(name) || /[^\t\n\f\r -~]/.test(value)) return value;
+  const fields = value.slice(5, -1).trim().split(/\s+/);
+  if (fields.length < 3 || fields.length % 2 === 0) return value;
+  const terms = new Map();
+  for (let i = 0; i < fields.length; i += 2) {
+    if (i && fields[i - 1] !== "+" && fields[i - 1] !== "-") return value;
+    const match = /^([+-]?)((?:\d+|\d*\.\d+)(?:e[+-]?\d+)?)(%|px|r?(?:em|ex|cap|ch|ic|lh)|(?:[sld]?v|cq)(?:w|h|i|b|min|max))$/i.exec(fields[i]);
+    if (!match) return value;
+    const unit = match[3].toLowerCase();
+    if (terms.has(unit)) return value;
+    const negative = (match[1] === "-") !== (i > 0 && fields[i - 1] === "-");
+    terms.set(unit, { negative, number: match[2] });
+  }
+  return "calc(" + [...terms.keys()].sort().map((unit, index) => {
+    const { negative, number } = terms.get(unit);
+    const sign = index ? (negative ? " - " : " + ") : (negative ? "-" : "");
+    return sign + number + unit;
+  }).join("") + ")";
+}
+function _serializeCss(props, cssom = false) {
+  let e = Object.entries(props);
+  // Keep explicit longhands for the renderer. Only compress the public
+  // CSSOM string, since layout consumes the resolved implicit track sizes.
+  if (cssom && props["grid-template-rows"] && _gridDeclarations)
+    e = _gridDeclarations.serialize(props, e);
+  return e.length ? e.map(([k, v]) => `${k}: ${cssom ? _cssomValue(k, v) : v}`).join("; ") + ";" : "";
 }
 
 const _styleDefineProperty = Object.defineProperty;
@@ -2031,16 +2607,21 @@ class CSSStyleDeclaration {
   // changed. Rewriting it on a no-op set queued a mutation record, so a
   // MutationObserver that re-applies the same style re-triggered itself
   // forever (a page pinning body `top: 0` spun at 100% CPU).
-  setProperty(name, value) {
+  setProperty(name, value, priority = "") {
     this._pull();
     const k = _cssCamelToKebab(String(name));
+    const grid = _gridDeclaration(k);
+    if (grid) {
+      if (grid.write(this._props, k, value, priority == null ? "" : String(priority))) this._push();
+      return;
+    }
     const old = this._props[k];
     if (value === "" || value == null) {
       if (old === undefined) return;
       delete this._props[k];
     } else {
-      value = String(value);
-      if (old === value) return;
+      value = _specifiedStyleValue(k, String(value));
+      if (old === value || !_validStyleAssignment(k, value)) return;
       this._props[k] = value;
     }
     this._push();
@@ -2048,15 +2629,32 @@ class CSSStyleDeclaration {
   removeProperty(name) {
     this._pull();
     const k = _cssCamelToKebab(String(name));
+    const grid = _gridDeclaration(k);
+    if (grid) {
+      const previous = grid.read(this._props, k);
+      if (grid.write(this._props, k, "")) this._push();
+      return previous;
+    }
     const old = this._props[k];
     if (old === undefined) return "";
     delete this._props[k];
     this._push();
-    return old;
+    return _cssomValue(k, old);
   }
-  getPropertyValue(name) { this._pull(); return this._props[_cssCamelToKebab(String(name))] || ""; }
-  getPropertyPriority() { return ""; }
-  get cssText() { this._pull(); return _serializeCss(this._props); }
+  getPropertyValue(name) {
+    this._pull();
+    const k = _cssCamelToKebab(String(name));
+    const grid = _gridDeclaration(k);
+    return grid ? grid.read(this._props, k) : _cssomValue(k, this._props[k] || "");
+  }
+  getPropertyPriority(name) {
+    const k = _cssCamelToKebab(String(name));
+    const grid = _gridDeclaration(k);
+    if (!grid) return "";
+    this._pull();
+    return grid.read(this._props, k, true);
+  }
+  get cssText() { this._pull(); return _serializeCss(this._props, true); }
   set cssText(v) {
     _parseCssInto(this._props, v);
     this._push();
@@ -2206,7 +2804,7 @@ function _eventTargetRemove(target, type, callback, options) {
   if (byType.size === 0) _eventTargetListeners.delete(target);
   _eventTargetListenerChanged.get(target)?.();
 }
-function _eventTargetDispatch(target, event, authorDispatch = false) {
+function _eventTargetDispatch(target, event, authorDispatch = false, invoke = null) {
   if (!event || typeof event.type === "undefined") {
     throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
   }
@@ -2247,7 +2845,8 @@ function _eventTargetDispatch(target, event, authorDispatch = false) {
       if (entry.once) _eventTargetRemove(target, event.type, entry.callback, entry.capture);
       const callback = entry.callback;
       try {
-        if (typeof callback === "function") callback.call(target, event);
+        if (invoke) invoke(callback, target, event);
+        else if (typeof callback === "function") callback.call(target, event);
         else callback.handleEvent.call(callback, event);
       } catch (error) {
         console.error(error);
@@ -2733,7 +3332,7 @@ let _foreignDocumentCount = 0;
 function _nodeDocumentOf(node) {
   if (_foreignDocumentCount === 0 || node.isConnected) return globalThis.document;
   let root = node;
-  for (let parent = root.parentNode; parent; parent = parent.parentNode) root = parent;
+  for (let parent = _treeParentOf(root); parent; parent = _treeParentOf(parent)) root = parent;
   if (root.nodeType === 9 && root._detached) return root;
   if (root instanceof ShadowRoot && root.host) return _nodeDocumentOf(root.host);
   return root._nodeDocument || globalThis.document;
@@ -2812,9 +3411,25 @@ function _treeParentOf(node) {
   return _nodeCacheGet(node._nid) === node ? _styleReflectApply(_nodeParentGetter, node, []) : node.parentNode;
 }
 
-function _isHostIncludingInclusiveAncestor(node, parent) {
+function _treeLinkOf(node, link) {
+  return _nodeCacheGet(node._nid) === node ? _styleReflectApply(_nodeLinkGetters[link], node, []) : node[link];
+}
+
+// Author-defined properties must not change the kind of node being inserted.
+// Fragments and CDATA share native storage with documents and text.
+function _treeNodeType(node) {
+  if (node instanceof Element) return 1;
+  if (node instanceof Text) return node instanceof CDATASection ? 4 : 3;
+  if (node instanceof DocumentFragment) return 11;
+  if (node instanceof Comment) return 8;
+  if (node instanceof Document) return 9;
+  if (node instanceof DocumentType) return 10;
+  if (node instanceof ProcessingInstruction) return 7;
+  return node.nodeType;
+}
+
+function _isHostIncludingInclusiveAncestor(node, parent, type) {
   if (node === parent) return true;
-  const type = node.nodeType;
   if (type !== 1 && type !== 9 && type !== 11) return false;
   // The native walk goes up from parent and through shadow hosts; leaves
   // that host no shadow root answer without walking.
@@ -2824,17 +3439,18 @@ function _isHostIncludingInclusiveAncestor(node, parent) {
 // "Ensure pre-insertion validity" and the validity checks of "replace"
 // (`replacing` true). Steps run in the spec's order because the order is
 // observable through which exception is thrown.
-function _ensureInsertionValidity(parent, node, child, method, replacing) {
-  const parentType = parent.nodeType;
+function _ensureInsertionValidity(parent, node, child, method, replacing, insertingNow = false) {
+  const parentType = _treeNodeType(parent);
   if (parentType !== 1 && parentType !== 9 && parentType !== 11) {
     throw _mutationError(method, "This node type does not support this method.", "HierarchyRequestError", parent);
   }
   // Appending a parentless non-fragment node has no side effect before the
   // native insert, whose cycle guard rejects the same case with the same
   // error, so the walk is only needed when ordering or side effects matter.
-  const needsAncestorCheck = child !== null || node.nodeType === 11
+  const nodeType = _treeNodeType(node);
+  const needsAncestorCheck = !insertingNow || child !== null || nodeType === 11
     || node._shadowParent || _treeParentOf(node) !== null;
-  if (needsAncestorCheck ? _isHostIncludingInclusiveAncestor(node, parent) : node === parent) {
+  if (needsAncestorCheck ? _isHostIncludingInclusiveAncestor(node, parent, nodeType) : node === parent) {
     throw _mutationError(method, "The new child element contains the parent.", "HierarchyRequestError", parent);
   }
   if (child !== null && _treeParentOf(child) !== parent) {
@@ -2847,7 +3463,6 @@ function _ensureInsertionValidity(parent, node, child, method, replacing) {
       parent,
     );
   }
-  const nodeType = node.nodeType;
   if ((nodeType !== 1 && nodeType !== 3 && nodeType !== 4 && nodeType !== 7
       && nodeType !== 8 && nodeType !== 10 && nodeType !== 11) || node instanceof ShadowRoot) {
     throw _mutationError(
@@ -2867,25 +3482,26 @@ function _ensureInsertionValidity(parent, node, child, method, replacing) {
     );
   }
   if (parentType === 9) _ensureDocumentChildValidity(parent, node, nodeType, child, method, replacing);
+  return nodeType;
 }
 
 function _ensureDocumentChildValidity(parent, node, nodeType, child, method, replacing) {
   const doc = parent;
-  const children = Array.from(doc.childNodes);
+  const children = replacing && child === null ? [] : Array.from(_treeLinkOf(doc, "childNodes"));
   const childIndex = child === null ? children.length : children.indexOf(child);
-  const hasElementOtherThanChild = children.some(c => c.nodeType === 1 && !(replacing && c === child));
+  const hasElementOtherThanChild = children.some(c => _treeNodeType(c) === 1 && !(replacing && c === child));
   const doctypeFollowsChild = child !== null
-    && children.slice(childIndex + (replacing ? 1 : 0)).some(c => c.nodeType === 10);
-  const elementPrecedesChild = children.slice(0, childIndex).some(c => c.nodeType === 1);
+    && children.slice(childIndex + (replacing ? 1 : 0)).some(c => _treeNodeType(c) === 10);
+  const elementPrecedesChild = children.slice(0, childIndex).some(c => _treeNodeType(c) === 1);
   const oneElement = () => {
-    if (hasElementOtherThanChild || (!replacing && child !== null && child.nodeType === 10) || doctypeFollowsChild) {
+    if (hasElementOtherThanChild || (!replacing && child !== null && _treeNodeType(child) === 10) || doctypeFollowsChild) {
       throw _mutationError(method, "Only one element on document allowed.", "HierarchyRequestError", parent);
     }
   };
   if (nodeType === 11) {
     let elements = 0;
-    for (const c of Array.from(node.childNodes)) {
-      const t = c.nodeType;
+    for (const c of Array.from(_treeLinkOf(node, "childNodes"))) {
+      const t = _treeNodeType(c);
       if (t === 1) elements++;
       else if (t === 3 || t === 4) {
         throw _mutationError(method, "Nodes of type '#text' may not be inserted inside nodes of type '#document'.", "HierarchyRequestError", parent);
@@ -2896,9 +3512,9 @@ function _ensureDocumentChildValidity(parent, node, nodeType, child, method, rep
   } else if (nodeType === 1) {
     oneElement();
   } else if (nodeType === 10) {
-    const hasOtherDoctype = children.some(c => c.nodeType === 10 && !(replacing && c === child));
+    const hasOtherDoctype = children.some(c => _treeNodeType(c) === 10 && !(replacing && c === child));
     if (hasOtherDoctype) throw _mutationError(method, "Only one doctype on document allowed.", "HierarchyRequestError", parent);
-    if (child !== null ? elementPrecedesChild : children.some(c => c.nodeType === 1)) {
+    if (child !== null ? elementPrecedesChild : children.some(c => _treeNodeType(c) === 1)) {
       throw _mutationError(method, "Can't insert a doctype after the document element.", "HierarchyRequestError", parent);
     }
   }
@@ -2929,14 +3545,14 @@ function _convertNodesIntoNode(nodes, context) {
 // Anything else takes the fragment path. `reference` is read after conversion.
 function _preInsertConverted(parent, args, context, reference, method) {
   if (args.length === 1 && _isDomNode(args[0])) return _preInsertNode(parent, args[0], reference(), method);
-  const parentType = parent.nodeType;
+  const parentType = _treeNodeType(parent);
   if (args.length > 1 && (parentType === 1 || parentType === 11) && !(parent instanceof ShadowRoot)) {
     const nodes = _plainInsertionNodes(parent, args, context);
     const child = nodes && reference();
     if (nodes && (child === null || (!nodes.includes(child) && _treeParentOf(child) === parent))) {
       const observed = _hasMutationObservers();
       const previousSibling = observed
-        ? (child === null ? parent.lastChild : _recordSiblings(child)[0])
+        ? (child === null ? _treeLinkOf(parent, "lastChild") : _recordSiblings(child)[0])
         : null;
       for (const n of nodes) _insertOneNode(parent, n, child, method, true);
       if (observed) _queueTreeMutationRecord(parent, nodes, [], previousSibling, child);
@@ -2953,13 +3569,16 @@ function _plainInsertionNodes(parent, args, context) {
   for (let i = 0; i < args.length; i++) {
     let n = args[i];
     if (!_isDomNode(n)) {
+      // Coercion can move a sibling or change the destination. Run it once
+      // on the general path before checking any insertion preconditions.
+      if (typeof n === "object" || typeof n === "function") return null;
       owner = owner || _nodeDocumentForInsertion(context);
       n = owner.createTextNode(String(n));
     } else {
-      const type = n.nodeType;
+      const type = _treeNodeType(n);
       if (type !== 1 && type !== 3 && type !== 4 && type !== 7 && type !== 8) return null;
       if (seen.has(n) || _treeParentOf(n) === parent || n._shadowParent) return null;
-      if (type === 1 && _isHostIncludingInclusiveAncestor(n, parent)) return null;
+      if (type === 1 && _isHostIncludingInclusiveAncestor(n, parent, type)) return null;
       seen.add(n);
     }
     nodes.push(n);
@@ -2968,14 +3587,14 @@ function _plainInsertionNodes(parent, args, context) {
 }
 
 function _nodeDocumentForInsertion(node) {
-  if (node.nodeType === 9) return node._detached ? node : globalThis.document;
+  if (_treeNodeType(node) === 9) return node._detached ? node : globalThis.document;
   return _nodeDocumentOf(node);
 }
 
 // Previous and next sibling of a node as record values: node ids resolved
 // lazily by MutationRecord, captured in one native call.
 function _recordSiblings(node) {
-  if (node._shadowParent) return [node.previousSibling, node.nextSibling];
+  if (node._shadowParent) return [_treeLinkOf(node, "previousSibling"), _treeLinkOf(node, "nextSibling")];
   const pair = _dom("sibling_nids", node._nid) || "-1,-1";
   const comma = pair.indexOf(",");
   return [+pair.slice(0, comma), +pair.slice(comma + 1)];
@@ -3003,12 +3622,14 @@ function _removeNode(parent, child, suppress, method = "removeChild") {
   if (child instanceof Element) _releaseLinkedStylesheetsIn(child);
   const leavingCustomElements = _connectedCustomElementsIn(child, true);
   const parentConnected = parent.isConnected;
+  const rangeIndex = _liveBoundaries ? _rangeRemovalIndex(parent, child) : -1;
   const removed = _dom("remove_child", child._nid) === "true";
   if (!removed) {
     throw _mutationError(method, "The node to be removed is not a child of this node.", "NotFoundError");
   }
   _seedUnchangedConnection(parent, parentConnected);
   _seedDetachedTreeState(child);
+  if (rangeIndex >= 0) _rangeRemoved(parent, child, rangeIndex);
   if (_foreignDocumentCount) _stampNodeDocument(child, _nodeDocumentForInsertion(parent));
   _detachStyleSheetsInSubtree(child);
   _reconcileWindowNamedProperties(removedWindowNames);
@@ -3021,11 +3642,13 @@ function _removeNode(parent, child, suppress, method = "removeChild") {
 // observers see as a removal (adopt runs "remove" before inserting).
 function _insertOneNode(parent, node, child, method, queueOldParentRecord, single = false) {
   let leavingCustomElements = null;
+  let oldParent = null, oldIndex = -1;
   if (node._shadowParent) {
     node._shadowParent.removeChild(node);
   } else {
-    const oldParent = _treeParentOf(node);
+    oldParent = _treeParentOf(node);
     if (oldParent) {
+      if (_liveBoundaries) oldIndex = _rangeRemovalIndex(oldParent, node);
       if (queueOldParentRecord && _hasMutationObservers()) {
         const [previousSibling, nextSibling] = _recordSiblings(node);
         _queueTreeMutationRecord(oldParent, [], [node], previousSibling, nextSibling);
@@ -3044,6 +3667,10 @@ function _insertOneNode(parent, node, child, method, queueOldParentRecord, singl
   }
   _seedUnchangedConnection(parent, parentConnected);
   _seedInsertedTreeState(node, parent, parentConnected);
+  if (_liveBoundaries) {
+    if (oldIndex >= 0) _rangeRemoved(oldParent, node, oldIndex);
+    _rangeInserted(parent, node, child);
+  }
   if (node._nodeDocument !== undefined) node._nodeDocument = undefined;
   // A batch can contain a script that mutates a later sibling before its
   // connection steps. Only elide scans for one independent, inert subtree.
@@ -3059,10 +3686,10 @@ function _insertOneNode(parent, node, child, method, queueOldParentRecord, singl
 
 // "Insert": returns the inserted nodes. `suppress` skips parent's record.
 function _insertNode(parent, node, child, suppress, method) {
-  const isFragment = node.nodeType === 11;
+  const isFragment = _treeNodeType(node) === 11;
   let nodes;
   if (isFragment) {
-    nodes = Array.from(node.childNodes);
+    nodes = Array.from(_treeLinkOf(node, "childNodes"));
     if (nodes.length === 0) return nodes;
     // The children leave the fragment silently; the fragment's own
     // observers get one record for all of them.
@@ -3071,9 +3698,13 @@ function _insertNode(parent, node, child, suppress, method) {
     nodes = [node];
   }
   const observed = !suppress && _hasMutationObservers();
-  const previousSibling = observed
-    ? (child === null ? parent.lastChild : _recordSiblings(child)[0])
+  let previousSibling = observed
+    ? (child === null ? _treeLinkOf(parent, "lastChild") : _recordSiblings(child)[0])
     : null;
+  // The insertion record describes the tree after the old-parent removal.
+  if (observed && !isFragment && (previousSibling === node || previousSibling === node._nid)) {
+    previousSibling = _recordSiblings(node)[0];
+  }
   for (const n of nodes) _insertOneNode(parent, n, child, method, !isFragment);
   if (observed) _queueTreeMutationRecord(parent, nodes, [], previousSibling, child);
   _runPostConnectionSteps(nodes);
@@ -3095,6 +3726,7 @@ function _preInsertNode(parent, node, child, method) {
   const page = slot === undefined ? null : _elementPages[slot >>> 10];
   const handle = page ? page[slot & 1023] : 0;
   if (child === null && (page ? handle >= 0 : node._treeDetachedExact) && !node._shadowParent &&
+      (!_liveBoundaries || !_rangePaths.has(node)) &&
       !_foreignDocumentCount && !_hasMutationObservers() && !globalThis.customElements?._registry?.size) {
     let result = 0;
     if (_batchSize >= 2 && _pendingElements[_batchSize - 2] === parent &&
@@ -3119,10 +3751,10 @@ function _preInsertNode(parent, node, child, method) {
       return node;
     }
   }
-  _ensureInsertionValidity(parent, node, child, method, false);
+  const type = _ensureInsertionValidity(parent, node, child, method, false, true);
   let reference = child;
-  if (reference === node) reference = node.nextSibling;
-  if (node.nodeType !== 11 && !_hasMutationObservers()) {
+  if (reference === node) reference = _treeLinkOf(node, "nextSibling");
+  if (type !== 11 && !_hasMutationObservers()) {
     if (!_insertOneNode(parent, node, reference, method, true, true)) _runPostConnectionSteps([node]);
   } else {
     _insertNode(parent, node, reference, false, method);
@@ -3131,17 +3763,17 @@ function _preInsertNode(parent, node, child, method) {
 }
 
 function _replaceChildNode(parent, node, child, method) {
-  _ensureInsertionValidity(parent, node, child, method, true);
-  let reference = child.nextSibling;
-  if (reference === node) reference = node.nextSibling;
-  let previousSibling = child.previousSibling;
-  if (previousSibling === node) previousSibling = node.previousSibling;
+  const type = _ensureInsertionValidity(parent, node, child, method, true);
+  let reference = _treeLinkOf(child, "nextSibling");
+  if (reference === node) reference = _treeLinkOf(node, "nextSibling");
+  let previousSibling = _treeLinkOf(child, "previousSibling");
+  if (previousSibling === node) previousSibling = _treeLinkOf(node, "previousSibling");
 
   const observed = _hasMutationObservers();
-  const addedNodes = observed ? (node.nodeType === 11 ? Array.from(node.childNodes) : [node]) : null;
+  const addedNodes = observed ? (type === 11 ? Array.from(_treeLinkOf(node, "childNodes")) : [node]) : null;
   // Adopting node removes it from its parent before child is removed, so its
   // old parent (possibly this one) sees that removal first.
-  if (node.nodeType !== 11) {
+  if (type !== 11) {
     const oldParent = node._shadowParent || _treeParentOf(node);
     if (oldParent) oldParent.removeChild(node);
   }
@@ -3157,9 +3789,9 @@ function _replaceChildNode(parent, node, child, method) {
 
 // "Replace all" (replaceChildren, textContent). `node` may be null.
 function _replaceAllChildren(parent, node, method) {
-  const removedNodes = Array.from(parent.childNodes);
+  const removedNodes = Array.from(_treeLinkOf(parent, "childNodes"));
   const observed = _hasMutationObservers();
-  const addedNodes = node === null ? [] : (node.nodeType === 11 ? Array.from(node.childNodes) : [node]);
+  const addedNodes = node === null ? [] : (_treeNodeType(node) === 11 ? Array.from(_treeLinkOf(node, "childNodes")) : [node]);
   for (const c of removedNodes) _removeNode(parent, c, true, method);
   if (node !== null) _insertNode(parent, node, null, true, method);
   if (observed && (addedNodes.length || removedNodes.length)) {
@@ -3190,6 +3822,7 @@ function _replaceNodeText(parent, value) {
       _stampNodeDocument(child, doc);
     }
   }
+  if (_liveBoundaries) _rangeChildrenReplaced(parent);
   let addedNodes = [];
   if (value !== "") {
     const text = _nodeDocumentForInsertion(parent).createTextNode(value);
@@ -3225,7 +3858,11 @@ class Node {
   #childList;
   // Parsed and eagerly constructed nodes shadow the lazy HTML ID accessor.
   _nid;
-  _treeDetachedExact;
+  // The detached hint must remain writable when a page freezes a node.
+  // Indexed selects have no Node fields and can use the native tree instead.
+  #detached;
+  get _treeDetachedExact() { return #detached in this && this.#detached; }
+  set _treeDetachedExact(value) { if (#detached in this) this.#detached = value; }
   constructor(nid) { this._nid = nid; }
   get nodeType() { return +_dom("node_type", this._nid); }
   get nodeName() { return _domParse("node_name", this._nid) || ""; }
@@ -3487,8 +4124,14 @@ class Node {
         let sibling = child.nextSibling;
         while (sibling && sibling.nodeType === 3) { following.push(sibling); sibling = sibling.nextSibling; }
         if (following.length) {
-          child.data = child.data + following.map(t => t.data).join("");
-          for (const t of following) this.removeChild(t);
+          const parts = following.map(t => t.data);
+          let offset = child.data.length;
+          _replaceCharacterData(child, offset, 0, parts.join(""));
+          for (let i = 0; i < following.length; i++) {
+            if (_liveBoundaries) _rangeMerge(this, child, following[i], offset);
+            offset += parts[i].length;
+            this.removeChild(following[i]);
+          }
         }
         child = sibling;
         continue;
@@ -3531,16 +4174,34 @@ class Node {
   }
 }
 const _nodeParentGetter = Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode').get;
+const _nodeLinkGetters = {};
+for (const link of ['firstChild', 'lastChild', 'nextSibling', 'previousSibling', 'childNodes']) {
+  _nodeLinkGetters[link] = Object.getOwnPropertyDescriptor(Node.prototype, link).get;
+}
+function _replaceCharacterData(node, offset, count, value) {
+  const old = _domTextContent(node._nid);
+  if (offset === null) offset = old.length;
+  if (offset > old.length) throw new DOMException("Offset is outside the data", "IndexSizeError");
+  count = Math.min(count, old.length - offset);
+  const next = offset === 0 && count === old.length ? value
+    : old.slice(0, offset) + value + old.slice(offset + count);
+  _dom("set_text_content", node._nid, next);
+  if (_liveBoundaries) {
+    _visitBoundaries(_rangePaths.get(node), point => {
+      if (point.offset > offset + count) point.offset += value.length - count;
+      else if (point.offset > offset) point.offset = offset;
+    });
+  }
+  if (globalThis.__mutationObservers?.length) {
+    globalThis.__notifyMutation('characterData', node._nid, [], [], null, old);
+  }
+}
 class CharacterData extends Node {
   get data() {
     return _domTextContent(this._nid);
   }
   set data(v) {
-    const oldValue = _domParse("text_content", this._nid) ?? "";
-    _dom("set_text_content", this._nid, v === null ? "" : String(v));
-    if (globalThis.__mutationObservers?.length) {
-      globalThis.__notifyMutation('characterData', this._nid, [], [], null, oldValue);
-    }
+    _replaceCharacterData(this, 0, Infinity, v === null ? "" : `${v}`);
   }
   get length() { return this.data.length; }
   substringData(offset, count) {
@@ -3553,30 +4214,19 @@ class CharacterData extends Node {
   }
   appendData(s) {
     if (arguments.length < 1) throw new TypeError("CharacterData.appendData requires 1 argument");
-    this.data = this.data + String(s);
+    _replaceCharacterData(this, null, 0, `${s}`);
   }
   insertData(offset, s) {
     if (arguments.length < 2) throw new TypeError("CharacterData.insertData requires 2 arguments");
-    const d = this.data;
-    offset = offset >>> 0;
-    if (offset > d.length) throw new DOMException("Offset is outside the data", "IndexSizeError");
-    this.data = d.slice(0, offset) + String(s) + d.slice(offset);
+    _replaceCharacterData(this, offset >>> 0, 0, `${s}`);
   }
   deleteData(offset, count) {
     if (arguments.length < 2) throw new TypeError("CharacterData.deleteData requires 2 arguments");
-    const d = this.data;
-    offset = offset >>> 0;
-    count = count >>> 0;
-    if (offset > d.length) throw new DOMException("Offset is outside the data", "IndexSizeError");
-    this.data = d.slice(0, offset) + d.slice(offset + count);
+    _replaceCharacterData(this, offset >>> 0, count >>> 0, "");
   }
   replaceData(offset, count, s) {
     if (arguments.length < 3) throw new TypeError("CharacterData.replaceData requires 3 arguments");
-    const d = this.data;
-    offset = offset >>> 0;
-    count = count >>> 0;
-    if (offset > d.length) throw new DOMException("Offset is outside the data", "IndexSizeError");
-    this.data = d.slice(0, offset) + String(s) + d.slice(offset + count);
+    _replaceCharacterData(this, offset >>> 0, count >>> 0, `${s}`);
   }
 }
 
@@ -3596,18 +4246,18 @@ class Text extends CharacterData {
   get nodeType() { return 3; }
   get wholeText() { return this.data; }
   splitText(offset) {
-    const d = this.data;
-    offset = offset >>> 0;
-    if (offset > d.length) throw new DOMException("Offset is outside the data", "IndexSizeError");
-    const tail = d.slice(offset);
-    this.data = d.slice(0, offset);
-    const newNid = _createTextNodeId(tail);
-    const parent = this.parentNode;
+    if (!arguments.length) throw new TypeError("Text.splitText requires an offset");
+    offset >>>= 0;
+    const data = _domTextContent(this._nid);
+    if (offset > data.length) throw new DOMException("Offset is outside the data", "IndexSizeError");
+    const tail = _nodeDocumentOf(this).createTextNode(data.slice(offset));
+    const parent = _treeParentOf(this);
     if (parent) {
-      const ref = this.nextSibling;
-      parent.insertBefore(_wrap(newNid), ref);
+      _preInsertNode(parent, tail, _treeLinkOf(this, "nextSibling"), "splitText");
+      if (_liveBoundaries) _rangeSplit(parent, this, tail, offset);
     }
-    return _wrap(newNid);
+    _replaceCharacterData(this, offset, Infinity, "");
+    return tail;
   }
   cloneNode() { return document.createTextNode(this.data); }
 }
@@ -4620,14 +5270,12 @@ class Element extends Node {
   }
   get _treeDetachedExact() {
     const slot = this[_elementSlot];
-    return slot !== undefined && _elementPages[slot >>> 10][slot & 1023] >= 0;
+    return slot === undefined ? super._treeDetachedExact : _elementPages[slot >>> 10][slot & 1023] >= 0;
   }
   set _treeDetachedExact(detached) {
     const slot = this[_elementSlot];
     if (slot === undefined) {
-      Object.defineProperty(this, "_treeDetachedExact", {
-        value:detached, writable:true, configurable:true, enumerable:true,
-      });
+      super._treeDetachedExact = detached;
       return;
     }
     const page = _elementPages[slot >>> 10], index = slot & 1023;
@@ -4669,8 +5317,9 @@ class Element extends Node {
     // nodeName/tagName repeatedly while hydrating; crossing the native bridge
     // for every comparison adds thousands of calls on modern component trees.
     if (this._tagName !== undefined) return this._tagName;
-    this._tagName = _domParse("tag_name", this._nid) || "";
-    return this._tagName;
+    const name = _domParse("tag_name", this._nid) || "";
+    if (Object.isExtensible(this)) this._tagName = name;
+    return name;
   }
   get nodeName() { return this.tagName; }
   get prefix() {
@@ -4684,17 +5333,14 @@ class Element extends Node {
     if (this._lname !== undefined) return this._lname;
     const ln = _domParse("local_name", this._nid)
       || (this.tagName || "").toLowerCase();
-    if (ln) this._lname = ln;
+    if (ln && Object.isExtensible(this)) this._lname = ln;
     return ln;
   }
   get id() { return this.getAttribute("id") || ""; }
   set id(v) { this.setAttribute("id", v); }
   get className() {
-    // SVG elements reflect class as an SVGAnimatedString (.baseVal/.animVal),
-    // not a plain string. Anti-fraud sensors read el.className.animVal.
     if (this.namespaceURI === "http://www.w3.org/2000/svg") {
-      if (!this._svgClassName) this._svgClassName = new SVGAnimatedString(this, "class");
-      return this._svgClassName;
+      return _svgAnimatedString(this, "class");
     }
     return this.getAttribute("class") || "";
   }
@@ -4751,6 +5397,7 @@ class Element extends Node {
     }
     const html = String(v ?? "");
     const plain = _dom("set_inner_html", this._nid, html) === "plain";
+    if (_liveBoundaries) _rangeChildrenReplaced(this);
     // The native parser only reports plain for trees without attributes or
     // resource elements. Removed names and observers still need their hooks.
     if (!plain) _registerWindowNamedTree(this);
@@ -4764,6 +5411,26 @@ class Element extends Node {
     _connectCustomElements(this, false);
   }
   get outerHTML() { return _domParse("outer_html", this._nid) ?? ""; }
+  set outerHTML(value) {
+    if (!(this instanceof Element) || _nodeCacheGet(this._nid) !== this) {
+      const setter = this && _documentRealmMember(this, 'setOuterHTML');
+      if (setter) return _styleReflectApply(setter, this, [value]);
+      throw new TypeError('Illegal invocation');
+    }
+    const html = value === null ? '' : `${value}`;
+    const parent = _treeParentOf(this);
+    if (!parent) return;
+    const type = _treeNodeType(parent);
+    if (type === 9) throw new DOMException('Cannot replace a document element', 'NoModificationAllowedError');
+    // Use the parent's local name for table insertion modes and preserve foreign namespaces.
+    const context = type === 11 ? 'body' : _domParse('tag_name', parent._nid, 'interface');
+    const payload = typeof context === 'string'
+      ? _fragmentContextPayload(context.toLowerCase(), html)
+      : context[1] + '\0' + context[2] + '\0' + html;
+    const fragment = _stampNodeDocument(new DocumentFragment(), _nodeDocumentOf(this));
+    _dom('set_inner_html_context', fragment._nid, payload);
+    _replaceChildNode(parent, fragment, this, 'outerHTML');
+  }
   get innerText() {
     if (!this.isConnected
         || typeof __obscuraCore.ops.op_computed_style !== 'function'
@@ -5716,8 +6383,7 @@ class Element extends Node {
         (ln === 'a' || ln === 'image' || ln === 'use' || ln === 'script' ||
          ln === 'pattern' || ln === 'filter' || ln === 'textPath' || ln === 'mpath' ||
          ln === 'linearGradient' || ln === 'radialGradient' || ln === 'feImage' || ln === 'tref')) {
-      if (!this._svgHref) this._svgHref = new SVGAnimatedString(this, "href", "xlink:href");
-      return this._svgHref;
+      return _svgAnimatedString(this, "href");
     }
     if (ln === 'a' || ln === 'area') {
       const raw = this.getAttribute('href');
@@ -6305,13 +6971,7 @@ class Element extends Node {
     return null;
   }
   _rectFromRenderGeometry(geometry) {
-    const x = geometry.x, y = geometry.y;
-    const width = geometry.width, height = geometry.height;
-    const rect = {
-      x, y, width, height,
-      top: y, right: x + width, bottom: y + height, left: x,
-      toJSON() { return this; },
-    };
+    const rect = new DOMRect(geometry.x, geometry.y, geometry.width, geometry.height);
     Object.defineProperty(rect, "__obscuraViewportFixed", {
       value: !!geometry.viewportFixed,
       enumerable: false,
@@ -6483,11 +7143,7 @@ class Element extends Node {
       if (geometry) return this._rectFromRenderGeometry(geometry);
       // CSSOM View: an element without an associated box has an all-zero
       // bounding rect. Do not leak the non-render 100x20 compatibility cell.
-      return {
-        x: 0, y: 0, width: 0, height: 0,
-        top: 0, right: 0, bottom: 0, left: 0,
-        toJSON() { return this; },
-      };
+      return new DOMRect();
     }
     // Default (non-render) builds keep viewport-sized roots. Without this
     // synthetic fallback every hit test against them clips down to a 100x20
@@ -6495,11 +7151,7 @@ class Element extends Node {
     if (this._isViewportRoot()) {
       const vw = globalThis.innerWidth || 1280;
       const vh = globalThis.innerHeight || 720;
-      return {
-        x: 0, y: 0, width: vw, height: vh,
-        top: 0, right: vw, bottom: vh, left: 0,
-        toJSON() { return this; },
-      };
+      return new DOMRect(0, 0, vw, vh);
     }
     // No layout engine (default build): synthesize a deterministic position
     // from the node id so Playwright's actionability polling still gets a
@@ -6512,27 +7164,23 @@ class Element extends Node {
     const row = (((cell * 13) | 0) >> 0) % rowsPerScreen;
     const x = 10 + col * GX;
     const y = 10 + row * GY;
-    return {
-      x, y, width: CW, height: CH,
-      top: y, right: x + CW, bottom: y + CH, left: x,
-      toJSON() { return this; },
-    };
+    return new DOMRect(x, y, CW, CH);
   }
   getClientRects() {
     const geometry = this._renderBoxGeometry();
-    if (geometry === null) return new DOMRectList([]);
+    if (geometry === null) return new DOMRectList(_rectListToken, []);
     if (geometry !== undefined) {
       if (Array.isArray(geometry.clientRects)) {
-        return new DOMRectList(geometry.clientRects.map(
+        return new DOMRectList(_rectListToken, geometry.clientRects.map(
           rect => this._rectFromRenderGeometry({
             ...rect,
             viewportFixed: geometry.viewportFixed,
           })
         ));
       }
-      return new DOMRectList([this._rectFromRenderGeometry(geometry)]);
+      return new DOMRectList(_rectListToken, [this._rectFromRenderGeometry(geometry)]);
     }
-    return new DOMRectList([this.getBoundingClientRect()]);
+    return new DOMRectList(_rectListToken, [this.getBoundingClientRect()]);
   }
   // CSSOM View checkVisibility(). Box existence is judged from display along
   // the flattened ancestor chain rather than from geometry, since some
@@ -6721,17 +7369,24 @@ class Element extends Node {
     return animation;
   }
   getAnimations() { return _animationsForTarget(this); }
-  remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+  remove() {
+    if (_nodeCacheGet(this._nid) !== this) {
+      const remove = _documentRealmMember(this, 'removeElement');
+      if (remove) return _styleReflectApply(remove, this, []);
+    }
+    const parent = _treeParentOf(this);
+    if (parent) _removeNode(parent, this, false);
+  }
   append(...nodes) {
     _preInsertConverted(this, nodes, this, () => null, "append");
   }
   prepend(...nodes) {
-    _preInsertConverted(this, nodes, this, () => this.firstChild, "prepend");
+    _preInsertConverted(this, nodes, this, () => _treeLinkOf(this, "firstChild"), "prepend");
   }
   replaceChildren(...nodes) {
     const node = _convertNodesIntoNode(nodes, this);
-    const empty = node.nodeType === 11 && !node.firstChild;
-    _ensureInsertionValidity(this, node, null, "replaceChildren", false);
+    const empty = _treeNodeType(node) === 11 && !_treeLinkOf(node, "firstChild");
+    _ensureInsertionValidity(this, node, null, "replaceChildren", true);
     _replaceAllChildren(this, empty ? null : node, "replaceChildren");
   }
 }
@@ -7067,10 +7722,7 @@ class Document extends Node {
       && (animation.playState !== 'finished' || animation.effect?._timing.fill === 'forwards' || animation.effect?._timing.fill === 'both'));
   }
   get documentElement() { return _documentPart(this, 'documentElement', 'document_element'); }
-  get children() {
-    const root = this.documentElement;
-    return HTMLCollection._from(root ? [root] : []);
-  }
+  get children() { return _elementChildren(this); }
   get childElementCount() { return this.documentElement ? 1 : 0; }
   get firstElementChild() { return this.documentElement; }
   get lastElementChild() { return this.documentElement; }
@@ -7213,13 +7865,12 @@ class Document extends Node {
   get hidden() { return false; }
   get visibilityState() { return "visible"; }
   getElementById(id) {
+    if (!arguments.length) throw new TypeError('Expected an ID');
     const method = _documentRealmMember(this, 'getElementById');
     if (method) return Reflect.apply(method, this, [id]);
-    const needle = String(id);
+    const needle = `${id}`;
     if (needle === "") return null;
-    if (this._detached) {
-      return this.querySelector('[id="' + needle.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"]');
-    }
+    if (this._detached) return _wrapEl(+_dom("get_element_by_id_scoped", this._nid, needle));
     return _wrapEl(+_dom("get_element_by_id", needle));
   }
   querySelector(s) {
@@ -7231,7 +7882,12 @@ class Document extends Node {
   querySelectorAll(s) {
     const method = _documentRealmMember(this, 'querySelectorAll');
     if (method) return Reflect.apply(method, this, [s]);
-    const ids = (this._detached
+    const detached = this._detached;
+    if (!detached && typeof s === "string") {
+      const ids = new _ChildIdBuffer(__obscuraCore.ops.op_dom_element_snapshot(_realmFrameId, 0, false, s));
+      return _elementNodeList(ids, _snapshotLength(ids) / 2);
+    }
+    const ids = (detached
       ? _domParse("query_selector_all_scoped", this._nid, s)
       : _domParse("query_selector_all", s)) || [];
     return _elementNodeList(ids);
@@ -7789,9 +8445,11 @@ function _documentRealmMember(receiver, name) {
 }
 
 class DocumentFragment extends Node {
+  #fragmentId;
   constructor(nid) {
     const created = nid === undefined;
     super(created ? +_dom("create_document_fragment") : nid);
+    this.#fragmentId = this._nid;
     if (created) {
       _seedDetachedTreeState(this);
       // Register the wrapper like createDocumentFragment() does. The native
@@ -7811,6 +8469,7 @@ class DocumentFragment extends Node {
     } else {
       _dom("set_inner_html", this._nid, html);
     }
+    if (_liveBoundaries) _rangeChildrenReplaced(this);
     _connectInsertedResources(this, html);
     _disconnectCustomElements(leavingCustomElements);
     _connectCustomElements(this, false);
@@ -7824,16 +8483,15 @@ class DocumentFragment extends Node {
   get firstElementChild() { return _elementChildFromEdge(this, false); }
   get lastElementChild() { return _elementChildFromEdge(this, true); }
   getElementById(id) {
-    const needle = String(id);
-    const stack = Array.from(this.childNodes || []).reverse();
-    while (stack.length) {
-      const node = stack.pop();
-      if (!node) continue;
-      if (node.nodeType === 1 && node.id === needle) return node;
-      const children = node.childNodes || [];
-      for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+    if (!arguments.length) throw new TypeError('Expected an ID');
+    if (!(#fragmentId in this)) {
+      const method = _documentRealmMember(this, 'fragmentElementById');
+      if (method) return Reflect.apply(method, this, [id]);
+      throw new TypeError('Illegal invocation');
     }
-    return null;
+    if (_nodeCacheGet(this.#fragmentId) !== this) throw new TypeError('Illegal invocation');
+    const needle = `${id}`;
+    return needle ? _wrapEl(+_dom("get_element_by_id_scoped", this.#fragmentId, needle)) : null;
   }
   cloneNode(deep) {
     const nid = +_dom("clone_node", this._nid, deep ? "true" : "false");
@@ -8333,6 +8991,25 @@ globalThis.HTMLImageElement = HTMLImageElement;
 _markNative(HTMLImageElement);
 _markNative(HTMLImageElement.prototype.decode);
 
+const _mediaElementState = new WeakMap();
+function _mediaState(element) {
+  let state = _mediaElementState.get(element);
+  if (!state) {
+    state = {currentTime:0, volume:1, muted:false, playbackRate:1, defaultPlaybackRate:1};
+    _mediaElementState.set(element, state);
+  }
+  return state;
+}
+function _mediaChange(element, key, value, event) {
+  const state = _mediaState(element);
+  if (state[key] === value) return;
+  state[key] = value;
+  setTimeout(() => _eventTargetDispatch(element, new Event(event, {cancelable:true})), 0);
+}
+function _mediaRateAllowed(value) {
+  return !value || (value >= 0.0625 && value <= 16);
+}
+
 // Report only capabilities backed by a real decoder. Poster rendering is an
 // image operation and does not make any audio/video container playable.
 class HTMLMediaElement extends Element {
@@ -8345,7 +9022,12 @@ class HTMLMediaElement extends Element {
   static HAVE_CURRENT_DATA = 2;
   static HAVE_FUTURE_DATA = 3;
   static HAVE_ENOUGH_DATA = 4;
-  canPlayType(_type) { return ''; }
+  canPlayType(type) {
+    if (!arguments.length) throw new TypeError("Expected a content type");
+    // Convert the required DOMString even when no decoder is available.
+    `${type}`;
+    return '';
+  }
   load() {}
   play() {
     return Promise.reject(new DOMException(
@@ -8369,13 +9051,50 @@ class HTMLMediaElement extends Element {
   get readyState() { return HTMLMediaElement.HAVE_NOTHING; }
   get error() { return null; }
   get seeking() { return false; }
-  get currentTime() { return 0; }
-  set currentTime(v) {}
+  get currentTime() { return _mediaState(this).currentTime; }
+  set currentTime(value) { _mediaState(this).currentTime = _audioNumber(value); }
   get duration() { return NaN; }
-  get volume() { return 1; }
-  set volume(v) {}
-  get muted() { return false; }
-  set muted(v) {}
+  get volume() { return _mediaState(this).volume; }
+  set volume(value) {
+    value = _audioNumber(value);
+    if (value < 0 || value > 1) throw new DOMException("Invalid volume", "IndexSizeError");
+    _mediaChange(this, 'volume', value, 'volumechange');
+  }
+  get muted() { return _mediaState(this).muted; }
+  set muted(value) { _mediaChange(this, 'muted', !!value, 'volumechange'); }
+  get playbackRate() { return _mediaState(this).playbackRate; }
+  set playbackRate(value) {
+    value = _audioNumber(value);
+    if (!_mediaRateAllowed(value)) throw new DOMException("Unsupported playback rate", "NotSupportedError");
+    _mediaChange(this, 'playbackRate', value, 'ratechange');
+  }
+  get defaultPlaybackRate() { return _mediaState(this).defaultPlaybackRate; }
+  set defaultPlaybackRate(value) {
+    value = _audioNumber(value);
+    if (_mediaRateAllowed(value)) _mediaChange(this, 'defaultPlaybackRate', value, 'ratechange');
+  }
+  get defaultMuted() { return this.hasAttribute('muted'); }
+  set defaultMuted(value) { this.toggleAttribute('muted', value); }
+  get controls() { return this.hasAttribute('controls'); }
+  set controls(value) { this.toggleAttribute('controls', value); }
+  get autoplay() { return this.hasAttribute('autoplay'); }
+  set autoplay(value) { this.toggleAttribute('autoplay', value); }
+  get loop() { return this.hasAttribute('loop'); }
+  set loop(value) { this.toggleAttribute('loop', value); }
+  get preload() {
+    const value = this.getAttribute('preload')?.toLowerCase();
+    return value === '' || value === 'auto' ? 'auto' : value === 'none' ? 'none' : 'metadata';
+  }
+  set preload(value) { this.setAttribute('preload', `${value}`); }
+  get crossOrigin() {
+    const value = this.getAttribute('crossorigin');
+    if (value === null) return null;
+    return value.toLowerCase() === 'use-credentials' ? 'use-credentials' : 'anonymous';
+  }
+  set crossOrigin(value) {
+    if (value == null) this.removeAttribute('crossorigin');
+    else this.setAttribute('crossorigin', `${value}`);
+  }
   get src() {
     const raw = this.getAttribute("src");
     if (!raw) return "";
@@ -8398,6 +9117,8 @@ _markNative(HTMLMediaElement.prototype.play);
 _markNative(HTMLMediaElement.prototype.load);
 _markNative(HTMLMediaElement.prototype.pause);
 class HTMLVideoElement extends HTMLMediaElement {
+  get playsInline() { return this.hasAttribute('playsinline'); }
+  set playsInline(value) { this.toggleAttribute('playsinline', value); }
   get poster() {
     const raw = this.getAttribute("poster");
     if (!raw) return "";
@@ -9794,6 +10515,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
   #withCredentials = false;
   #upload = { addEventListener(){}, removeEventListener(){} };
   #method = "GET";
+  #sync = false;
   #url = "";
   #headers = {};
   #responseHeaders = {};
@@ -9808,14 +10530,30 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
   get responseURL() { return this.#responseURL; }
   get response() { return this.#response; }
   get responseType() { return this.#responseType; }
-  set responseType(value) { this.#responseType = value; }
+  set responseType(value) {
+    if (this.#sync) throw new DOMException("Synchronous XHR cannot set responseType", "InvalidAccessError");
+    this.#responseType = value;
+  }
   get timeout() { return this.#timeout; }
-  set timeout(value) { this.#timeout = value; }
+  set timeout(value) {
+    if (this.#sync) throw new DOMException("Synchronous XHR cannot set timeout", "InvalidAccessError");
+    this.#timeout = value;
+  }
   get withCredentials() { return this.#withCredentials; }
   set withCredentials(value) { this.#withCredentials = value; }
   get upload() { return this.#upload; }
 
   open(method, url, async_) {
+    const sync = arguments.length >= 3 && !async_;
+    if (sync) {
+      method = `${method}`.toUpperCase();
+      if (['CONNECT', 'TRACE', 'TRACK'].includes(method))
+        throw new DOMException("Forbidden request method", "SecurityError");
+      if (this.#responseType !== '' || this.#timeout !== 0)
+        throw new DOMException("Synchronous XHR cannot use responseType or timeout", "InvalidAccessError");
+      url = _resolveUrl(`${url}`);
+    }
+    this.#sync = sync;
     this.#method = method;
     this.#url = url;
     this.#headers = {};
@@ -9824,6 +10562,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
     this.#status = 0;
     this.#statusText = "";
     this.#responseText = "";
+    this.#responseURL = "";
     this.#response = null;
     this._setReadyState(1);
   }
@@ -9849,9 +10588,32 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
 
   overrideMimeType(mime) { this.#overrideMime = mime; }
 
+  // Adapted from Obscura PR #1437. A blocking Window XHR exposes the
+  // complete text response inside send(), with no intermediate progress.
+  #sendSync() {
+    const raw = __obscuraCore.ops.op_fetch_url_sync(this.#url, this.#method,
+      JSON.stringify(_filterRequestHeaders(this.#headers)), _realmFrameId);
+    if (!raw) {
+      this.#readyState = 4;
+      throw new DOMException("Failed to load the requested resource", "NetworkError");
+    }
+    const response = JSON.parse(raw);
+    this.#status = response.status;
+    this.#statusText = response.statusText;
+    this.#responseURL = response.url;
+    this.#responseHeaders = response.headers;
+    const bytes = _base64ToUint8Array(response.bodyBase64);
+    const mime = this.#overrideMime || this.#responseHeaders['content-type'];
+    this.#responseText = this.#response = _decodeBodyWithCharset(bytes, {get: () => mime});
+    this._setReadyState(4);
+    this._fireEvent('load');
+    this._fireEvent('loadend');
+  }
+
   send(body) {
     if (this.#readyState !== 1) return;
     if (this.#aborted) return;
+    if (this.#sync) return this.#sendSync();
 
     const xhr = this;
     this._fireEvent('loadstart');
@@ -10282,11 +11044,11 @@ if (!Element.prototype.replaceWith) {
   // a Text node via String(n), matching the spec and append()/prepend(); the
   // old `typeof n === 'string'` check corrupted insert_before for other types.
   Element.prototype.replaceWith = function(...nodes) {
-    const parent = this.parentNode;
+    const parent = _treeParentOf(this);
     if (!parent) return;
     const next = _viableSibling(this, nodes, "nextSibling");
     const node = _convertNodesIntoNode(nodes, this);
-    if (this.parentNode === parent) _replaceChildNode(parent, node, this, "replaceWith");
+    if (_treeParentOf(this) === parent) _replaceChildNode(parent, node, this, "replaceWith");
     else _preInsertNode(parent, node, next, "replaceWith");
   };
   _markNative(Element.prototype.replaceWith);
@@ -10294,23 +11056,23 @@ if (!Element.prototype.replaceWith) {
 // ChildNode before/after/replaceWith anchor on the first sibling that is not
 // itself being inserted.
 function _viableSibling(node, nodes, direction) {
-  let sibling = node[direction];
-  while (sibling && nodes.includes(sibling)) sibling = sibling[direction];
+  let sibling = _treeLinkOf(node, direction);
+  while (sibling && nodes.includes(sibling)) sibling = _treeLinkOf(sibling, direction);
   return sibling;
 }
 if (!Element.prototype.before) {
   Element.prototype.before = function(...nodes) {
-    const parent = this.parentNode;
+    const parent = _treeParentOf(this);
     if (!parent) return;
     const previous = _viableSibling(this, nodes, "previousSibling");
     _preInsertConverted(parent, nodes, this,
-      () => (previous ? previous.nextSibling : parent.firstChild), "before");
+      () => (previous ? _treeLinkOf(previous, "nextSibling") : _treeLinkOf(parent, "firstChild")), "before");
   };
   _markNative(Element.prototype.before);
 }
 if (!Element.prototype.after) {
   Element.prototype.after = function(...nodes) {
-    const parent = this.parentNode;
+    const parent = _treeParentOf(this);
     if (!parent) return;
     const next = _viableSibling(this, nodes, "nextSibling");
     _preInsertConverted(parent, nodes, this, () => next, "after");
@@ -11061,6 +11823,7 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
     'padding-top': '0px', 'padding-right': '0px', 'padding-bottom': '0px', 'padding-left': '0px',
     'font-size': '16px', 'line-height': 'normal', 'font-weight': '400',
     'letter-spacing': 'normal',
+    'contain-intrinsic-size': 'none', 'contain-intrinsic-width': 'none', 'contain-intrinsic-height': 'none',
     'font-family': 'Times',
     color: 'rgb(0, 0, 0)', 'background-color': 'rgba(0, 0, 0, 0)',
     'border-width': '0px', 'border-style': 'none', 'border-color': 'rgb(0, 0, 0)',
@@ -12418,11 +13181,7 @@ function _runIntersectionRenderCheckpoint() {
   }
 }
 function _ioRect(x, y, width, height) {
-  return {
-    x, y, width, height,
-    top: y, left: x, right: x + width, bottom: y + height,
-    toJSON() { return this; },
-  };
+  return new DOMRectReadOnly(x, y, width, height);
 }
 function _ioMargins(value) {
   const parts = String(value || "0px").trim().split(/\s+/);
@@ -13012,7 +13771,20 @@ globalThis.KeyboardEvent = class extends Event {
 };
 globalThis.FocusEvent = class extends Event { constructor(t,o={}) { super(t,o);this.relatedTarget=o.relatedTarget||null; } };
 globalThis.InputEvent = class extends Event { constructor(t,o={}) { super(t,o);this.data=o.data||null;this.inputType=o.inputType||""; } };
-globalThis.ErrorEvent = class extends Event { constructor(t,o={}) { super(t,o);this.message=o.message||"";this.error=o.error||null; } };
+globalThis.ErrorEvent = class ErrorEvent extends Event {
+  constructor(type, init = {}) {
+    if (!arguments.length) throw new TypeError('ErrorEvent requires a type');
+    init = init ?? {};
+    super(type, init);
+    const {message = '', filename = '', error = null} = init;
+    this.message = String(message);
+    this.filename = String(filename);
+    this.lineno = init.lineno >>> 0;
+    this.colno = init.colno >>> 0;
+    this.error = error;
+  }
+};
+Object.defineProperty(ErrorEvent.prototype, Symbol.toStringTag, {value:'ErrorEvent', configurable:true});
 const _browserErrorEvent = globalThis.ErrorEvent;
 __obscuraCore.setReportExceptionCallback(error => {
   // deno_core's default reporter terminates execution, discarding the rest of
@@ -13254,7 +14026,7 @@ globalThis.PopStateEvent = class extends Event {
   }
 };
 globalThis.HashChangeEvent = class extends Event {};
-globalThis.MessageEvent = class extends Event {
+globalThis.MessageEvent = class MessageEvent extends Event {
   constructor(t,o={}) {
     super(t,o);
     this.data = Object.prototype.hasOwnProperty.call(o, "data") ? o.data : null;
@@ -13264,6 +14036,7 @@ globalThis.MessageEvent = class extends Event {
     this.ports = Array.isArray(o.ports) ? o.ports.slice() : [];
   }
 };
+Object.defineProperty(MessageEvent.prototype, Symbol.toStringTag, {value:'MessageEvent', configurable:true});
 globalThis.ProgressEvent = class ProgressEvent extends Event {
   constructor(type, init) {
     super(type, init || {});
@@ -14450,6 +15223,32 @@ function _structuredClone(value, seen, crossRealm = false) {
     throw new DOMException("Failed to execute 'structuredClone': MessagePort requires transfer.", "DataCloneError");
   }
   if (seen.has(value)) return seen.get(value);
+  const worker = crossRealm === _workerCloneMode;
+  if (worker) {
+    if (__obscuraCore.isProxy(value) || __obscuraCore.isPromise(value)
+        || __obscuraCore.isWeakMap(value) || __obscuraCore.isWeakSet(value)
+        || value instanceof Node || value instanceof EventTarget || value instanceof Event)
+      throw new DOMException('Object cannot be cloned.', 'DataCloneError');
+    if (ArrayBuffer.isView(value)) {
+      const kind = _workerViewKind(value);
+      const view = kind === undefined;
+      const slots = view ? _workerDataView : _workerTypedArray;
+      const buffer = _structuredClone(slots.buffer(value), seen, crossRealm);
+      const Constructor = view ? DataView : _workerTypedConstructors[kind];
+      const copy = new Constructor(buffer, slots.offset(value), slots.length(value));
+      seen.set(value, copy);
+      return copy;
+    }
+    if (__obscuraCore.isArrayBuffer(value)) {
+      // Copy the complete backing store once, even when the message contains
+      // multiple views or a view created in a different frame.
+      let copy;
+      try { copy = new Uint8Array(new Uint8Array(value)).buffer; }
+      catch { throw new DOMException('Detached ArrayBuffer.', 'DataCloneError'); }
+      seen.set(value, copy);
+      return copy;
+    }
+  }
   const tag = crossRealm ? Object.prototype.toString.call(value) : null;
   // Typed arrays: copy the underlying buffer slice. DataView has no .slice(),
   // so slice its buffer over the view's range and wrap a fresh view.
@@ -14517,7 +15316,7 @@ function _structuredClone(value, seen, crossRealm = false) {
   // own enumerable `__proto__` data prop (what JSON.parse('{"__proto__":...}')
   // yields) would otherwise hit the inherited __proto__ setter and reparent
   // the clone instead of copying the property.
-  const out = Array.isArray(value) ? [] : {};
+  const out = Array.isArray(value) ? (worker ? new Array(value.length) : []) : {};
   seen.set(value, out);
   for (const k in value) {
     if (Object.prototype.hasOwnProperty.call(value, k)) {
@@ -14537,6 +15336,7 @@ function _structuredClone(value, seen, crossRealm = false) {
       }
     }
   }
+  if (worker) return out;
   // Symbols are not enumerable via for-in; copy own symbol-keyed properties.
   const syms = Object.getOwnPropertySymbols(value);
   for (const s of syms) {
@@ -15609,7 +16409,7 @@ function _cssSupportsDeclaration(name, value) {
   name = name.trim().toLowerCase();
   value = value.trim();
   if (typeof __obscuraCore.ops.op_css_supports === "function") {
-    try { return !!__obscuraCore.ops.op_css_supports(name, value); }
+    try { return !!__obscuraCore.ops.op_css_supports(name, value, false); }
     catch (_) { return false; }
   }
   return (_cssParser ??= _createCssParser()).declaration(name, value);
@@ -16359,35 +17159,66 @@ for (const name of ['length', 'item', 'namedItem', 'remove']) {
 }
 _markNative(_optionIndexGetter);
 
-// SVGAnimatedString backs the className and href reflections on SVG elements.
-// baseVal and animVal both read the live attribute (no SMIL animation), and
-// baseVal is writable. Used by the SVG-aware get className()/get href() above.
-function SVGAnimatedString(el, attr, fallbackAttr) {
-  this._el = el;
-  this._attr = attr;
-  this._fallback = fallbackAttr || null;
+// SVG className and href share their live attributes until animation is supported.
+const _svgStrings = new WeakMap();
+const _svgStringsGet = WeakMap.prototype.get.bind(_svgStrings);
+const _svgStringsSet = WeakMap.prototype.set.bind(_svgStrings);
+const _svgReadAttr = Function.prototype.call.bind(Element.prototype.getAttributeNS);
+const _svgWriteAttr = Function.prototype.call.bind(Element.prototype.setAttribute);
+const _svgWriteNS = Function.prototype.call.bind(Element.prototype.setAttributeNS);
+const _svgXLink = 'http://www.w3.org/1999/xlink';
+function _svgAnimatedString(element, name) {
+  let strings = _svgStringsGet(element);
+  if (!strings) {
+    strings = { class: null, href: null };
+    _svgStringsSet(element, strings);
+  }
+  return strings[name] ??= new SVGAnimatedString(_svgAnimatedString, element, name);
 }
-SVGAnimatedString.prototype._read = function() {
-  let v = this._el.getAttribute(this._attr);
-  if (v === null && this._fallback) v = this._el.getAttribute(this._fallback);
-  return v == null ? '' : v;
-};
-Object.defineProperty(SVGAnimatedString.prototype, 'baseVal', {
-  get() { return this._read(); },
-  set(v) { this._el.setAttribute(this._attr, String(v)); },
-  configurable: true, enumerable: true,
-});
-Object.defineProperty(SVGAnimatedString.prototype, 'animVal', {
-  get() { return this._read(); },
-  configurable: true, enumerable: true,
-});
+class SVGAnimatedString {
+  #element;
+  #name;
+  constructor(token = null, element, name) {
+    if (token !== _svgAnimatedString) throw new TypeError('Illegal constructor');
+    this.#element = element;
+    this.#name = name;
+  }
+  #read() {
+    const value = _svgReadAttr(this.#element, null, this.#name);
+    if (value !== null) return value;
+    return this.#name === 'href' ? _svgReadAttr(this.#element, _svgXLink, 'href') ?? '' : '';
+  }
+  get baseVal() { return this.#read(); }
+  set baseVal(value) {
+    const element = this.#element;
+    const text = `${value}`;
+    if (this.#name === 'href' && _svgReadAttr(element, null, 'href') === null &&
+        _svgReadAttr(element, _svgXLink, 'href') !== null) {
+      _svgWriteNS(element, _svgXLink, 'xlink:href', text);
+    } else {
+      _svgWriteAttr(element, this.#name, text);
+    }
+  }
+  get animVal() { return this.#read(); }
+}
+for (const name of ['baseVal', 'animVal']) {
+  Object.defineProperty(SVGAnimatedString.prototype, name, { enumerable: true });
+}
 Object.defineProperty(SVGAnimatedString.prototype, Symbol.toStringTag, { value: 'SVGAnimatedString', configurable: true });
+Object.defineProperty(globalThis, 'SVGAnimatedString', { value: SVGAnimatedString, configurable: true, writable: true });
 _markNative(SVGAnimatedString);
 
 class SVGElement extends Element {
   get [Symbol.toStringTag]() { return "SVGElement"; }
 }
-class SVGGraphicsElement extends SVGElement {}
+class SVGGraphicsElement extends SVGElement {
+  getBBox() {
+    if (!(this instanceof SVGGraphicsElement)) throw new TypeError('Illegal invocation');
+    if (typeof __obscuraCore.ops.op_svg_shape_bounds !== 'function') return new DOMRect();
+    const raw = __obscuraCore.ops.op_svg_shape_bounds(this._nid, _realmFrameId);
+    return raw ? new DOMRect(...JSON.parse(raw)) : new DOMRect();
+  }
+}
 class SVGGeometryElement extends SVGGraphicsElement {}
 class SVGTextContentElement extends SVGGraphicsElement {}
 class SVGTextPositioningElement extends SVGTextContentElement {}
@@ -16668,29 +17499,64 @@ const _nativeCollectionProxy = Proxy;
 // Only numeric IDs are retained. A nested read while wrapping the outer
 // collection borrows a separate buffer so its snapshot cannot be overwritten.
 const _ChildIdBuffer = Uint32Array;
+function _typedViewGetter(key) {
+  const prototype = Object.getPrototypeOf(Uint32Array.prototype);
+  return Function.prototype.call.bind(Object.getOwnPropertyDescriptor(prototype, key).get);
+}
+const _snapshotLength = _typedViewGetter("length");
+const _viewKind = _typedViewGetter(Symbol.toStringTag);
+const _viewBuffer = _typedViewGetter("buffer");
+const _viewOffset = _typedViewGetter("byteOffset");
+const _bufferResizable = Function.prototype.call.bind(
+  Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "resizable").get
+);
 let _childIdScratch = null;
+const _childrenByParent = new WeakMap();
 function _elementChildren(parent) {
+  let collection = _childListGet(_childrenByParent, parent);
+  if (collection) return collection;
+  if (_nodeCacheGet(parent._nid) !== parent) {
+    const member = _documentRealmMember(parent, 'children');
+    if (member) return Reflect.apply(member, parent, []);
+  }
+  collection = _createLiveCollection(parent, _elementChildrenSnapshot);
+  _childListSet(_childrenByParent, parent, collection);
+  return collection;
+}
+function _elementChildrenSnapshot(parent, index) {
+  if (_documentRootState(_documentInstances, parent)) {
+    const root = _documentPart(parent, 'documentElement', 'document_element');
+    if (index !== undefined) return index === 0 && root ? root : undefined;
+    return root ? [root] : [];
+  }
   const nid = parent._nid;
   if (_isNodeIndex(nid) && _nodeCacheGet(nid) === parent) {
     const ids = _childIdScratch || new _ChildIdBuffer(16);
     _childIdScratch = null;
     try {
       const count = __obscuraCore.ops.op_dom_element_children(nid, _realmFrameId, ids);
-      if (count >= 0) return _collectionFromIds(ids, count, true);
+      if (count >= 0) return _collectionFromIds(ids, count, 8, index);
     } finally {
       _childIdScratch = ids;
     }
+    const wide = new _ChildIdBuffer(__obscuraCore.ops.op_dom_element_snapshot(_realmFrameId, nid, true, ""));
+    const count = _snapshotLength(wide) / 2;
+    return _collectionFromIds(wide, count, count, index);
   }
   const ids = _domParse("element_children", nid) || [];
-  return _collectionFromIds(ids, ids.length, false);
+  return _collectionFromIds(ids, ids.length, 0, index);
 }
-function _collectionFromIds(ids, count, withClasses) {
-  const collection = new _nativeHTMLCollection();
+function _collectionFromIds(ids, count, classOffset, index) {
+  if (index !== undefined) {
+    if (index >= count) return undefined;
+    return _wrapElementWithClass(ids[index], classOffset ? ids[index + classOffset] : undefined);
+  }
+  const collection = [];
   for (let i = 0; i < count; ++i) {
-    const child = _wrapElementWithClass(ids[i], withClasses ? ids[i + 8] : undefined);
+    const child = _wrapElementWithClass(ids[i], classOffset ? ids[i + classOffset] : undefined);
     if (child) collection[collection.length] = child;
   }
-  return new _nativeCollectionProxy(collection, _htmlCollectionProxy);
+  return collection;
 }
 // Shared (allocated once) Proxy traps for HTMLCollection named access. Indices,
 // length, and inherited methods resolve normally via Reflect; only an unknown
@@ -16719,87 +17585,111 @@ function _tableRowsGetter() {
   _tableRowCollections.set(this, collection);
   return collection;
 }
-function _createLiveCollection(owner, source) {
-  let epoch = -1;
-  let elements = [];
-  const refresh = typeof source === 'function' ? source : function () {
-    if (epoch !== _domMutationEpoch) {
-      const ids = _domParse(source, owner._nid);
-      if (ids === null) throw new TypeError('Illegal invocation');
-      elements = ids.map(_wrapEl);
-      epoch = _domMutationEpoch;
-    }
-    return elements;
-  };
-  const arrayIndex = key => {
-    if (typeof key !== 'string') return -1;
-    const index = key >>> 0;
-    return index !== 4294967295 && `${index}` === key ? index : -1;
-  };
-  const target = Object.create(HTMLCollection.prototype);
-  const collection = new Proxy(target, {
-    get(t, key, receiver) {
-      const rows = refresh();
-      if (key === 'length') return rows.length;
-      if (key === Symbol.toStringTag && !Reflect.has(t, key)) return 'HTMLCollection';
-      const index = arrayIndex(key);
-      if (index >= 0) return rows[index];
-      const value = Reflect.get(t, key, receiver);
-      if (value !== undefined || typeof key !== 'string') return value;
-      return HTMLCollection.prototype.namedItem.call(receiver, key) || undefined;
-    },
-    has(t, key) {
-      const index = arrayIndex(key);
-      if (index >= 0) return index < refresh().length;
-      return Reflect.has(t, key) || (typeof key === 'string'
-        && !!HTMLCollection.prototype.namedItem.call(collection, key));
-    },
-    ownKeys(t) {
-      const rows = refresh();
-      const keys = new Set();
-      for (let i = 0; i < rows.length; i++) keys.add(String(i));
-      rows.forEach(row => {
-        for (const name of [row.id, row.getAttribute('name')]) {
-          if (name && !Reflect.has(t, name)) keys.add(name);
-        }
-      });
-      for (const key of Reflect.ownKeys(t)) keys.add(key);
-      return [...keys];
-    },
-    getOwnPropertyDescriptor(t, key) {
-      const index = arrayIndex(key);
-      if (index >= 0) {
-        const row = refresh()[index];
-        return row ? {value: row, writable: false, enumerable: true, configurable: true} : undefined;
+// Keep one shared set of traps. The native generation includes edits made
+// outside this realm, including parser and host mutations.
+class _LiveCollectionTarget {
+  #owner;
+  #source;
+  #epoch;
+  #index;
+  #elements;
+  constructor(owner, source) {
+    this.#owner = owner;
+    this.#source = source;
+  }
+  static at(target, index) {
+    // Repeated access to one column only needs one wrapper per parent.
+    // Switch to a full snapshot when iteration reaches another index.
+    if (target.#source === _elementChildrenSnapshot &&
+        (target.#epoch === undefined || target.#index === index)) {
+      const epoch = __obscuraCore.ops.op_dom_mutation_generation(_realmFrameId);
+      if (epoch !== target.#epoch) {
+        target.#elements = _elementChildrenSnapshot(target.#owner, index);
+        target.#index = index;
+        target.#epoch = epoch;
       }
-      const descriptor = Reflect.getOwnPropertyDescriptor(t, key);
-      if (descriptor || typeof key !== 'string' || Reflect.has(t, key)) return descriptor;
-      const row = HTMLCollection.prototype.namedItem.call(collection, key);
-      return row ? {value: row, writable: false, enumerable: false, configurable: true} : undefined;
-    },
-    set(t, key, value, receiver) {
-      if (key === 'length' || arrayIndex(key) >= 0
-          || (typeof key === 'string' && !Reflect.has(t, key)
-            && HTMLCollection.prototype.namedItem.call(collection, key))) return false;
-      return Reflect.set(t, key, value, receiver);
-    },
-    defineProperty(t, key, descriptor) {
-      if (key === 'length' || arrayIndex(key) >= 0
-          || (typeof key === 'string' && !Reflect.has(t, key)
-            && HTMLCollection.prototype.namedItem.call(collection, key))) return false;
-      return Reflect.defineProperty(t, key, descriptor);
-    },
-    deleteProperty(t, key) {
-      const index = arrayIndex(key);
-      if (index >= 0) return index >= refresh().length;
-      if (typeof key === 'string' && !Reflect.has(t, key)
-          && HTMLCollection.prototype.namedItem.call(collection, key)) return false;
-      return Reflect.deleteProperty(t, key);
-    },
-    preventExtensions() { return false; },
-  });
-  refresh();
-  return collection;
+      return target.#elements;
+    }
+    const rows = _LiveCollectionTarget.read(target);
+    return index < rows.length ? rows[index] : undefined;
+  }
+  static read(target) {
+    const source = target.#source;
+    if (source !== _elementChildrenSnapshot && typeof source === 'function') return source();
+    const epoch = source === _elementChildrenSnapshot
+      ? __obscuraCore.ops.op_dom_mutation_generation(_realmFrameId)
+      : _domMutationEpoch;
+    if (target.#index !== undefined || epoch !== target.#epoch) {
+      if (source === _elementChildrenSnapshot) {
+        target.#elements = _elementChildrenSnapshot(target.#owner);
+        target.#index = undefined;
+      } else {
+        const ids = _domParse(source, target.#owner._nid);
+        if (ids === null) throw new TypeError('Illegal invocation');
+        target.#elements = ids.map(_wrapEl);
+      }
+      target.#epoch = epoch;
+    }
+    return target.#elements;
+  }
+}
+const _collectionNamedItem = Function.prototype.call.bind(_nativeHTMLCollection.prototype.namedItem);
+function _liveNamed(t, key) {
+  if (!key || typeof key !== 'string' || Reflect.has(t, key)) return undefined;
+  return _collectionNamedItem(_LiveCollectionTarget.read(t), key) || undefined;
+}
+const _liveCollectionHandler = {
+  get(t, key, receiver) {
+    if (key === 'length') return _LiveCollectionTarget.read(t).length;
+    if (_childListIndex(key)) return _LiveCollectionTarget.at(t, +key);
+    if (Reflect.has(t, key)) return Reflect.get(t, key, receiver);
+    return _liveNamed(t, key);
+  },
+  has(t, key) {
+    if (_childListIndex(key)) return +key < _LiveCollectionTarget.read(t).length;
+    return Reflect.has(t, key) || !!_liveNamed(t, key);
+  },
+  ownKeys(t) {
+    const rows = _LiveCollectionTarget.read(t);
+    const keys = new Set();
+    for (let i = 0; i < rows.length; i++) keys.add(String(i));
+    for (const row of rows) {
+      for (const name of [row.id, _isHTMLEl(row) && row.getAttribute('name')]) {
+        if (name && !Reflect.has(t, name)) keys.add(name);
+      }
+    }
+    for (const key of Reflect.ownKeys(t)) keys.add(key);
+    return [...keys];
+  },
+  getOwnPropertyDescriptor(t, key) {
+    if (_childListIndex(key)) {
+      const rows = _LiveCollectionTarget.read(t);
+      return +key < rows.length
+        ? {value: rows[key], writable: false, enumerable: true, configurable: true} : undefined;
+    }
+    const descriptor = Reflect.getOwnPropertyDescriptor(t, key);
+    if (descriptor) return descriptor;
+    const row = _liveNamed(t, key);
+    return row ? {value: row, writable: false, enumerable: false, configurable: true} : undefined;
+  },
+  set(t, key, value, receiver) {
+    if (key === 'length' || _childListIndex(key) || _liveNamed(t, key)) return false;
+    return Reflect.set(t, key, value, receiver);
+  },
+  defineProperty(t, key, descriptor) {
+    if (key === 'length' || _childListIndex(key) || _liveNamed(t, key)) return false;
+    return Reflect.defineProperty(t, key, descriptor);
+  },
+  deleteProperty(t, key) {
+    if (_childListIndex(key)) return +key >= _LiveCollectionTarget.read(t).length;
+    return !_liveNamed(t, key) && Reflect.deleteProperty(t, key);
+  },
+  preventExtensions() { return false; },
+};
+function _createLiveCollection(owner, source) {
+  const target = _constructChildList(_LiveCollectionTarget, [owner, source], _nativeHTMLCollection);
+  if (typeof source === "string") _LiveCollectionTarget.read(target);
+  return new _nativeCollectionProxy(target, _liveCollectionHandler);
 }
 const _selectedOptionsCollections = new WeakMap();
 function _selectedOptionsGetter() {
@@ -17041,11 +17931,12 @@ function _isHTMLEl(el) {
 }
 // Selector ops already return element IDs in document order. Build a
 // static result in one pass without the two temporary wrapper arrays.
-function _elementNodeList(ids) {
+function _elementNodeList(ids, classOffset) {
   const list = new NodeList();
   let count = 0;
-  for (let i = 0; i < ids.length; i++) {
-    const element = _wrapEl(ids[i]);
+  const length = classOffset === undefined ? ids.length : classOffset;
+  for (let i = 0; i < length; i++) {
+    const element = _wrapElementWithClass(ids[i], classOffset ? ids[i + classOffset] : undefined);
     if (element) list[count++] = element;
   }
   list.length = count;
@@ -17245,15 +18136,174 @@ const _nativeNodeList = NodeList;
 _markNative(NodeList);
 _markNative(NodeList.prototype.item);
 _markNative(NodeList.prototype.forEach);
-// Live Range over the real DOM tree. dom/ranges/* tests are pure boundary-point
-// algorithms (no layout, no editing engine), so a property-storing Range with
-// correct tree-order comparison passes them. Mutating ops (extract/delete/
-// insert/surround) are kept minimal: they do not throw, but do not rewrite the
-// tree (that is the editing mega-bucket, out of scope).
+// Only paths to live boundaries participate in this index. A record has no
+// strong reference to a DOM node or to a range. In particular, a document
+// with many ranges in unrelated branches never needs to scan them all.
+const _rangePaths = new WeakMap();
+const _rangeWeakRef = WeakRef;
+let _liveBoundaries = 0;
+function _rangePath(node) {
+  let first, child;
+  for (let current = node; current; current = _nodeCacheGet(current._nid) === current ? _wrap(_domLink(current._nid, 0)) : null) {
+    let entry = _rangePaths.get(current);
+    const existing = !!entry;
+    if (!entry) {
+      entry = {node:new _rangeWeakRef(current), parent:null, children:new Set(), points:new Set()};
+      _rangePaths.set(current, entry);
+    }
+    if (!first) first = entry;
+    if (child) {
+      entry.children.add(child);
+      child.parent = entry;
+    }
+    if (existing) break;
+    child = entry;
+  }
+  return first;
+}
+function _unlinkBoundary(token) {
+  let entry = token.entry;
+  if (!entry) return;
+  token.entry = null;
+  entry.points.delete(token);
+  while (entry && !entry.points.size && !entry.children.size) {
+    const node = entry.node.deref();
+    if (node) _rangePaths.delete(node);
+    const parent = entry.parent;
+    if (parent) parent.children.delete(entry);
+    entry = parent;
+  }
+}
+const _rangeFinalizer = new FinalizationRegistry(token => {
+  _unlinkBoundary(token);
+  _liveBoundaries--;
+});
+function _newBoundary() {
+  const point = {node:null, offset:0};
+  point.token = {ref:new _rangeWeakRef(point), entry:null};
+  _rangeFinalizer.register(point, point.token);
+  _liveBoundaries++;
+  return point;
+}
+function _bindBoundary(point, node) {
+  if (point.node === node) return;
+  const entry = node ? _rangePath(node) : null;
+  // Retargeting the last boundary in a subtree to an ancestor must keep
+  // that ancestor indexed while the old branch is pruned.
+  if (entry) entry.points.add(point.token);
+  _unlinkBoundary(point.token);
+  point.node = node;
+  point.token.entry = entry;
+}
+function _visitBoundaries(entry, visit) {
+  if (!entry) return;
+  for (const token of entry.points) {
+    const point = token.ref.deref();
+    if (point) visit(point);
+    else _unlinkBoundary(token);
+  }
+}
+// Retarget descendants iteratively so deeply nested nodes do not consume
+// the JS stack. No mutation saves ranges or references to the removed tree.
+function _retargetBranch(entry, parent, offset) {
+  const pending = [entry];
+  const move = point => { _bindBoundary(point, parent); point.offset = offset; };
+  while (pending.length) {
+    const next = pending.pop();
+    for (const child of next.children) pending.push(child);
+    _visitBoundaries(next, move);
+  }
+}
+function _rangeRemovalIndex(parent, child) {
+  return _rangePaths.has(child) || _rangePaths.get(parent)?.points.size
+    ? +_dom('node_index', child._nid) : -1;
+}
+function _rangeRemoved(parent, child, index) {
+  _visitBoundaries(_rangePaths.get(parent), point => {
+    if (point.offset > index) point.offset--;
+  });
+  const branch = _rangePaths.get(child);
+  if (branch) _retargetBranch(branch, parent, index);
+}
+function _rangeInserted(parent, node, reference) {
+  const target = _rangePaths.get(parent);
+  if (reference && target?.points.size) {
+    const index = +_dom('node_index', node._nid);
+    _visitBoundaries(target, point => { if (point.offset > index) point.offset++; });
+  }
+  // Inserting a formerly detached root preserves its internal boundaries.
+  const branch = _rangePaths.get(node);
+  if (branch && !branch.parent) {
+    branch.parent = target || _rangePath(parent);
+    branch.parent.children.add(branch);
+  }
+}
+function _rangeChildrenReplaced(parent) {
+  const entry = _rangePaths.get(parent);
+  if (!entry) return;
+  _visitBoundaries(entry, point => { point.offset = 0; });
+  for (const branch of entry.children) _retargetBranch(branch, parent, 0);
+}
+function _rangeSplit(parent, head, tail, offset) {
+  const entry = _rangePaths.get(parent);
+  if (entry?.points.size) {
+    const index = +_dom('node_index', tail._nid);
+    _visitBoundaries(entry, point => { if (point.offset === index) point.offset++; });
+  }
+  _visitBoundaries(_rangePaths.get(head), point => {
+    if (point.offset > offset) {
+      _bindBoundary(point, tail);
+      point.offset -= offset;
+    }
+  });
+}
+function _rangeMerge(parent, head, tail, offset) {
+  const entry = _rangePaths.get(parent);
+  if (entry?.points.size) {
+    const index = +_dom('node_index', tail._nid);
+    _visitBoundaries(entry, point => {
+      if (point.offset === index) { _bindBoundary(point, head); point.offset = offset; }
+    });
+  }
+  _visitBoundaries(_rangePaths.get(tail), point => {
+    _bindBoundary(point, head);
+    point.offset += offset;
+  });
+}
+function _rangeRectValues(range) {
+  if (typeof __obscuraCore.ops.op_layout_range_rects === 'function') {
+    const raw = __obscuraCore.ops.op_layout_range_rects(
+      range._sc._nid, range._so, range._ec._nid, range._eo, _realmFrameId);
+    return raw ? JSON.parse(raw) : [];
+  }
+  if (range.collapsed) return [];
+  let node = range.commonAncestorContainer;
+  while (node && node.nodeType !== 1) node = node.parentNode;
+  if (!node) return [];
+  const {x, y, width, height} = node.getBoundingClientRect();
+  return [[x, y, width, height]];
+}
+
 function _rngNodeLength(n) {
   const t = n.nodeType;
-  if (t === 3 || t === 4 || t === 8 || t === 7) return (n.data || n.nodeValue || "").length;
-  return n.childNodes.length;
+  if (t === 3 || t === 4 || t === 8 || t === 7) return _rngData(n).length;
+  return _treeLinkOf(n, 'childNodes').length;
+}
+function _rngData(node) {
+  return _nodeCacheGet(node._nid) === node ? _domTextContent(node._nid) : node.data;
+}
+// First node following the whole subtree in tree order. A boundary at
+// childNodes.length also has this successor, including for an empty element.
+function _rngAfter(node) {
+  for (; node; node = _treeParentOf(node)) {
+    const next = _treeLinkOf(node, 'nextSibling');
+    if (next) return next;
+  }
+  return null;
+}
+function _rngAtOffset(node, offset) {
+  const child = offset === 0 ? _treeLinkOf(node, 'firstChild') : _treeLinkOf(node, 'childNodes')[offset];
+  return child || _rngAfter(node);
 }
 // Index among siblings, computed in Rust (one op) instead of serializing the
 // whole childNodes list per call: the Range matrices call this heavily.
@@ -17361,16 +18411,32 @@ function _rngCheckOffset(n, o) {
   if (n && n.nodeType === 10) throw new DOMException("Range boundary cannot be a DocumentType", "InvalidNodeTypeError");
   if (o < 0 || o > _rngNodeLength(n)) throw new DOMException("Range offset out of bounds", "IndexSizeError");
 }
-globalThis.Range = class Range {
-  constructor() {
-    const d = globalThis.document || null;
-    this._sc = d; this._so = 0; this._ec = d; this._eo = 0;
+const _abstractRangeKey = {};
+globalThis.AbstractRange = class AbstractRange {
+  constructor(key = undefined) {
+    if (key !== _abstractRangeKey) throw new TypeError('Illegal constructor');
   }
   get startContainer() { return this._sc; }
   get startOffset() { return this._so; }
   get endContainer() { return this._ec; }
   get endOffset() { return this._eo; }
   get collapsed() { return _rngSame(this._sc, this._ec) && this._so === this._eo; }
+};
+globalThis.Range = class Range extends AbstractRange {
+  #start = _newBoundary();
+  #end = _newBoundary();
+  constructor() {
+    super(_abstractRangeKey);
+    this._sc = this._ec = globalThis.document || null;
+  }
+  get _sc() { return this.#start.node; }
+  set _sc(node) { _bindBoundary(this.#start, node); }
+  get _so() { return this.#start.offset; }
+  set _so(value) { this.#start.offset = value; }
+  get _ec() { return this.#end.node; }
+  set _ec(node) { _bindBoundary(this.#end, node); }
+  get _eo() { return this.#end.offset; }
+  set _eo(value) { this.#end.offset = value; }
   get commonAncestorContainer() {
     if (!this._sc || !this._ec) return null;
     const setA = new Set(_rngAncestors(this._sc).map(n => n._nid));
@@ -17378,8 +18444,26 @@ globalThis.Range = class Range {
     while (c) { if (setA.has(c._nid)) return c; c = c.parentNode; }
     return null;
   }
-  setStart(n, o) { _rngCheckOffset(n, o); this._sc = n; this._so = o; if (_rngRoot(n)._nid !== _rngRoot(this._ec)._nid || _rngCmp(this._sc, this._so, this._ec, this._eo) > 0) { this._ec = n; this._eo = o; } }
-  setEnd(n, o) { _rngCheckOffset(n, o); this._ec = n; this._eo = o; if (_rngRoot(n)._nid !== _rngRoot(this._sc)._nid || _rngCmp(this._sc, this._so, this._ec, this._eo) > 0) { this._sc = n; this._so = o; } }
+  setStart(n, o) {
+    if (arguments.length < 2) throw new TypeError("Expected a node and offset");
+    _requireNodeArgument(n, "setStart", 1, "Range");
+    o >>>= 0;
+    _rngCheckOffset(n, o);
+    const reset = n === this._ec ? o > this._eo
+      : _rngRoot(n)._nid !== _rngRoot(this._ec)._nid || _rngCmp(n, o, this._ec, this._eo) > 0;
+    this._sc = n; this._so = o;
+    if (reset) { this._ec = n; this._eo = o; }
+  }
+  setEnd(n, o) {
+    if (arguments.length < 2) throw new TypeError("Expected a node and offset");
+    _requireNodeArgument(n, "setEnd", 1, "Range");
+    o >>>= 0;
+    _rngCheckOffset(n, o);
+    const reset = n === this._sc ? o < this._so
+      : _rngRoot(n)._nid !== _rngRoot(this._sc)._nid || _rngCmp(this._sc, this._so, n, o) > 0;
+    this._ec = n; this._eo = o;
+    if (reset) { this._sc = n; this._so = o; }
+  }
   setStartBefore(n) { const p = n.parentNode; if (!p) throw new DOMException("node has no parent", "InvalidNodeTypeError"); this.setStart(p, _rngNodeIndex(n)); }
   setStartAfter(n) { const p = n.parentNode; if (!p) throw new DOMException("node has no parent", "InvalidNodeTypeError"); this.setStart(p, _rngNodeIndex(n) + 1); }
   setEndBefore(n) { const p = n.parentNode; if (!p) throw new DOMException("node has no parent", "InvalidNodeTypeError"); this.setEnd(p, _rngNodeIndex(n)); }
@@ -17450,25 +18534,21 @@ globalThis.Range = class Range {
   }
   toString() {
     const sc = this._sc, ec = this._ec;
-    if (!sc) return "";
-    if (_rngSame(sc, ec) && (sc.nodeType === 3 || sc.nodeType === 4)) return (sc.data || "").slice(this._so, this._eo);
-    let s = "";
-    if (sc.nodeType === 3 || sc.nodeType === 4) s += (sc.data || "").slice(this._so);
-    const cac = this.commonAncestorContainer;
-    if (cac) {
-      const walk = (node) => {
-        if (node.nodeType === 3 || node.nodeType === 4) {
-          if (!_rngSame(node, sc) && !_rngSame(node, ec) &&
-              _rngCmp(node, 0, this._sc, this._so) >= 0 && _rngCmp(node, _rngNodeLength(node), this._ec, this._eo) <= 0) {
-            s += (node.data || "");
-          }
-        }
-        const kids = node.childNodes;
-        for (let i = 0; i < kids.length; i++) if (kids[i]) walk(kids[i]);
-      };
-      walk(cac);
+    if (!sc || this.collapsed) return "";
+    const startText = sc.nodeType === 3 || sc.nodeType === 4;
+    if (_rngSame(sc, ec) && _rngIsCharacterData(sc)) {
+      return startText ? _rngData(sc).slice(this._so, this._eo) : "";
     }
-    if (!_rngSame(sc, ec) && (ec.nodeType === 3 || ec.nodeType === 4)) s += (ec.data || "").slice(0, this._eo);
+    // Visit only the selected interval. Partial Text endpoints use UTF-16
+    // offsets. Comments and processing instructions contribute no text.
+    let s = startText ? _rngData(sc).slice(this._so) : "";
+    let node = _rngIsCharacterData(sc) ? _rngAfter(sc) : _rngAtOffset(sc, this._so);
+    const stop = _rngIsCharacterData(ec) ? ec : _rngAtOffset(ec, this._eo);
+    while (node && !_rngSame(node, stop)) {
+      if (node.nodeType === 3 || node.nodeType === 4) s += _rngData(node);
+      node = _treeLinkOf(node, 'firstChild') || _rngAfter(node);
+    }
+    if (ec.nodeType === 3 || ec.nodeType === 4) s += _rngData(ec).slice(0, this._eo);
     return s;
   }
   cloneContents() { return _rngCopyContents(this, false); }
@@ -17560,18 +18640,20 @@ globalThis.Range = class Range {
   }
   detach() {}
   getBoundingClientRect() {
-    if (this.collapsed) return new DOMRect();
-    let cac = this.commonAncestorContainer;
-    while (cac && cac.nodeType !== 1 && cac.nodeType !== 9) cac = cac.parentNode;
-    if (cac && cac.getBoundingClientRect) {
-      const r = cac.getBoundingClientRect();
-      return new DOMRect(r.x, r.y, r.width, r.height);
+    const rects = _rangeRectValues(this);
+    if (!rects.length) return new DOMRect();
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    for (const [x, y, width, height] of rects) {
+      if (!width || !height) continue;
+      left = Math.min(left, x);
+      top = Math.min(top, y);
+      right = Math.max(right, x + width);
+      bottom = Math.max(bottom, y + height);
     }
-    return new DOMRect();
+    return left === Infinity ? new DOMRect(...rects[0]) : new DOMRect(left, top, right - left, bottom - top);
   }
   getClientRects() {
-    if (this.collapsed) return new DOMRectList([]);
-    return new DOMRectList([this.getBoundingClientRect()]);
+    return new DOMRectList(_rectListToken, _rangeRectValues(this).map(values => new DOMRect(...values)));
   }
   static get START_TO_START() { return 0; }
   static get START_TO_END() { return 1; }
@@ -17579,20 +18661,31 @@ globalThis.Range = class Range {
   static get END_TO_START() { return 3; }
 };
 Object.assign(globalThis.Range.prototype, { START_TO_START: 0, START_TO_END: 1, END_TO_END: 2, END_TO_START: 3 });
-globalThis.StaticRange = class StaticRange {
+globalThis.StaticRange = class StaticRange extends AbstractRange {
+  #sc; #so; #ec; #eo;
   constructor(init) {
-    if (!init || init.startContainer == null || init.endContainer == null)
-      throw new TypeError("Failed to construct 'StaticRange': required members are undefined");
-    const sc = init.startContainer, ec = init.endContainer;
-    if (sc.nodeType === 10 || ec.nodeType === 10 || sc.nodeType === 7 || ec.nodeType === 7)
-      throw new DOMException("StaticRange endpoints cannot be DocumentType or ProcessingInstruction", "InvalidNodeTypeError");
-    this._sc = sc; this._so = init.startOffset >>> 0; this._ec = ec; this._eo = init.endOffset >>> 0;
+    super(_abstractRangeKey);
+    // Convert required dictionary members once, in Web IDL order. Unlike
+    // live ranges, static endpoints can lie outside the current node length.
+    const ec = init?.endContainer;
+    if (!_isDomNode(ec)) throw new TypeError("StaticRange requires an endContainer node");
+    const eo = init.endOffset;
+    if (eo === undefined) throw new TypeError("StaticRange requires an endOffset");
+    this.#eo = eo >>> 0;
+    const sc = init.startContainer;
+    if (!_isDomNode(sc)) throw new TypeError("StaticRange requires a startContainer node");
+    const so = init.startOffset;
+    if (so === undefined) throw new TypeError("StaticRange requires a startOffset");
+    this.#so = so >>> 0;
+    if (sc.nodeType === 10 || ec.nodeType === 10 || sc.nodeType === 2 || ec.nodeType === 2)
+      throw new DOMException("StaticRange endpoints cannot be DocumentType or Attr", "InvalidNodeTypeError");
+    this.#sc = sc;
+    this.#ec = ec;
   }
-  get startContainer() { return this._sc; }
-  get startOffset() { return this._so; }
-  get endContainer() { return this._ec; }
-  get endOffset() { return this._eo; }
-  get collapsed() { return _rngSame(this._sc, this._ec) && this._so === this._eo; }
+  get _sc() { return this.#sc; }
+  get _so() { return this.#so; }
+  get _ec() { return this.#ec; }
+  get _eo() { return this.#eo; }
 };
 // Live Selection over the real Range: at most one range + a direction, one
 // instance per document. Everything except modify() (needs visual line/word
@@ -17663,7 +18756,7 @@ _markNative(globalThis.Selection);
   Element.prototype.before, Element.prototype.after, Element.prototype.replaceWith,
   HTMLFormElement.prototype.reset,
   Element.prototype.getContext, Element.prototype.toDataURL, Element.prototype.toBlob,
-  Element.prototype.getBBox,
+  SVGGraphicsElement.prototype.getBBox,
   Node.prototype.appendChild, Node.prototype.removeChild,
   Node.prototype.replaceChild, Node.prototype.insertBefore,
   Node.prototype.contains, Node.prototype.hasChildNodes, Node.prototype.cloneNode,
@@ -18631,6 +19724,11 @@ function _encodePNG(w, h, rgba) {
 
 globalThis.__ariaQuerySelector = function(root, selector) { return null; };
 globalThis.__ariaQuerySelectorAll = async function*(root, selector) { /* yields nothing */ };
+function _canvasLong(value) {
+  const n = Math.trunc(+value);
+  if (!(n >= -2147483648 && n <= 2147483647)) throw new TypeError('Invalid pixel coordinate');
+  return n;
+}
 const _MAX_CANVAS_DIMENSION = 32767;
 const _MAX_CANVAS_PIXELS = 67108864;
 // Postmultiply in canvas order. Replace the tuple on each change so saved
@@ -18661,42 +19759,240 @@ function _canvasMatrixInit(value) {
           component('d','m22',1), component('e','m41',0), component('f','m42',0)];
 }
 
+const _canvasTextStyle = globalThis.getComputedStyle;
+const _canvasTextValues = new WeakMap();
+const _canvasTextMetrics = class TextMetrics {
+  constructor() { throw new TypeError('Illegal constructor'); }
+};
+Object.defineProperty(_canvasTextMetrics.prototype, Symbol.toStringTag, {value: 'TextMetrics', configurable: true});
+for (const [index, key] of [
+  'width', 'actualBoundingBoxLeft', 'actualBoundingBoxRight',
+  'actualBoundingBoxAscent', 'actualBoundingBoxDescent',
+  'fontBoundingBoxAscent', 'fontBoundingBoxDescent',
+  'emHeightAscent', 'emHeightDescent',
+  'hangingBaseline', 'alphabeticBaseline', 'ideographicBaseline',
+].entries()) {
+  Object.defineProperty(_canvasTextMetrics.prototype, key, {
+    enumerable: true, configurable: true,
+    get() {
+      const data = _canvasTextValues.get(this);
+      if (!data) throw new TypeError('Illegal invocation');
+      return data[index];
+    },
+  });
+}
+Object.defineProperty(globalThis, 'TextMetrics', {value: _canvasTextMetrics, configurable:true, writable:true});
+
 // Only getContext needs the private drawing implementation. Keep the
 // public HTMLCanvasElement and its operations eagerly installed as before.
+const _offscreenCanvases = new WeakMap();
+const _getOffscreenCanvas = WeakMap.prototype.get.bind(_offscreenCanvases);
+const _setOffscreenCanvas = WeakMap.prototype.set.bind(_offscreenCanvases);
+function _canvasSurfaceNode(canvas) {
+  return _getOffscreenCanvas(canvas)?.backing ?? canvas;
+}
 let _canvas2DClass;
 function _createCanvas2DClass() {
-const _canvasBlendPixel = (buf, idx, r, g, b, alpha, multiply) => {
-  if (alpha === 0) return;
-  if (alpha === 1 && !multiply) {
+const _canvasTextContexts = new WeakSet();
+const _canvasGlyphRun = __obscuraCore.ops.op_canvas_glyph_run;
+const _canvasMeasureText = __obscuraCore.ops.op_canvas_measure_text;
+function _canvasTextAlignment(ctx) {
+  if (ctx.textAlign === 'center') return 0.5;
+  if (ctx.textAlign === 'left') return 0;
+  if (ctx.textAlign === 'right') return 1;
+  return (ctx.textAlign === 'end') !== (ctx.direction === 'rtl') ? 1 : 0;
+}
+function _canvasPaintText(ctx, args, stroke) {
+  if (!_canvasTextContexts.has(ctx)) throw new TypeError('Illegal invocation');
+  if (args.length < 3) throw new TypeError('Expected text and two coordinates');
+  const text = `${args[0]}`, x = +args[1], y = +args[2];
+  const limit = args.length > 3 ? +args[3] : Infinity;
+  const line = stroke ? +ctx.lineWidth : 0;
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !(limit > 0)
+      || (args.length > 3 && !Number.isFinite(limit))
+      || (stroke && (!(line > 0) || !Number.isFinite(line)))) return;
+  const [a,b,c,d,e,f] = ctx._matrix;
+  if (a*d === b*c) return;
+  const values = new Float32Array([
+    _canvasTextAlignment(ctx),limit,line,ctx._w,ctx._h,
+    a,b,c,d,e+a*x+c*y,f+b*x+d*y,0,
+    ctx._letterSpacing.amount,ctx._letterSpacing.unit,ctx._wordSpacing.amount,ctx._wordSpacing.unit,
+  ]);
+  const alpha = _canvasGlyphRun(ctx.font, text, ctx.textBaseline, values,
+    _canvasSurfaceNode(ctx.canvas)._nid, ctx.direction === 'inherit' ? ctx.textAlign : '', _realmFrameId);
+  const [left, top, width, height] = values;
+  ctx._compositeLayer(() => {
+    if (!width || !height) return;
+    const style = stroke ? ctx.strokeStyle : ctx.fillStyle;
+    if (ctx._operation === 'source-over' && !ctx._covered && typeof style === 'string') {
+      const [r,g,b,a] = ctx._resolvePaint(style).at(0, 0);
+      const opacity = (a/255) * ctx.globalAlpha;
+      const buf = ctx._buf, stride = ctx._w;
+      // Glyph edges often change coverage at every pixel. Avoid allocating
+      // spans and dispatching the general painter for each coverage change.
+      ctx._paintRows(left, top, left+width, top+height, (py, start, end) => {
+        let src = (py-top)*width + start-left;
+        let dst = (py*stride+start)*4;
+        for (let x = start; x < end; x++, src++, dst+=4) {
+          const coverage = alpha[src];
+          if (!coverage) continue;
+          const weight = opacity * (coverage/255);
+          if (!weight) continue;
+          const prev = buf[dst+3];
+          if (weight === 1 || !prev) {
+            const byte = Math.round(weight*255);
+            buf[dst] = byte ? r : 0;
+            buf[dst+1] = byte ? g : 0;
+            buf[dst+2] = byte ? b : 0;
+            buf[dst+3] = byte;
+          } else if (buf[dst] === r && buf[dst+1] === g && buf[dst+2] === b) {
+            buf[dst+3] = Math.round((weight+prev/255*(1-weight))*255);
+          } else {
+            _canvasBlendPixel(buf, dst, r, g, b, weight, 'source-over', null);
+          }
+        }
+      });
+      return;
+    }
+    const paint = ctx._paintSpan(style);
+    ctx._paintRows(left, top, left+width, top+height, (py, start, end) => {
+      const row = (py-top)*width-left;
+      for (let px = start; px < end;) {
+        const coverage = alpha[row + px];
+        const from = px++;
+        while (px < end && alpha[row + px] === coverage) px++;
+        if (coverage) paint(py, from, px, coverage / 255);
+      }
+    });
+  });
+  ctx._markPaintDamage();
+}
+const _canvasModes = new Set([
+  'source-over', 'source-in', 'source-out', 'source-atop', 'destination-over',
+  'destination-in', 'destination-out', 'destination-atop', 'lighter', 'copy', 'xor',
+  'multiply', 'screen', 'overlay', 'darken', 'lighten', 'color-dodge', 'color-burn',
+  'hard-light', 'soft-light', 'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity',
+]);
+const _canvasUnbounded = new Set(['source-in', 'source-out', 'destination-in', 'destination-atop', 'copy']);
+function _canvasBlendChannel(mode, d, s) {
+  switch (mode) {
+    case 'multiply': return d*s;
+    case 'screen': return d+s-d*s;
+    case 'overlay': return d <= 0.5 ? 2*d*s : 1-2*(1-d)*(1-s);
+    case 'darken': return Math.min(d,s);
+    case 'lighten': return Math.max(d,s);
+    case 'color-dodge': return d === 0 ? 0 : s === 1 ? 1 : Math.min(1,d/(1-s));
+    case 'color-burn': return d === 1 ? 1 : s === 0 ? 0 : 1-Math.min(1,(1-d)/s);
+    case 'hard-light': return s <= 0.5 ? 2*d*s : 1-2*(1-d)*(1-s);
+    case 'soft-light': {
+      if (s <= 0.5) return d-(1-2*s)*d*(1-d);
+      const curve = d <= 0.25 ? ((16*d-12)*d+4)*d : Math.sqrt(d);
+      return d+(2*s-1)*(curve-d);
+    }
+    case 'difference': return Math.abs(d-s);
+    case 'exclusion': return d+s-2*d*s;
+  }
+}
+// Nonseparable modes preserve the target luminance while clipping to the RGB gamut.
+function _canvasBlendColor(mode, dr, dg, db, sr, sg, sb) {
+  const useSource = mode === 'color' || mode === 'hue';
+  let r = useSource ? sr : dr, g = useSource ? sg : dg, b = useSource ? sb : db;
+  if (mode === 'hue' || mode === 'saturation') {
+    const sat = useSource ? Math.max(dr,dg,db)-Math.min(dr,dg,db) : Math.max(sr,sg,sb)-Math.min(sr,sg,sb);
+    const lo = Math.min(r,g,b), span = Math.max(r,g,b)-lo;
+    const scale = span ? sat/span : 0;
+    r = (r-lo)*scale; g = (g-lo)*scale; b = (b-lo)*scale;
+  }
+  const lum = mode === 'luminosity' ? 0.3*sr+0.59*sg+0.11*sb : 0.3*dr+0.59*dg+0.11*db;
+  const shift = lum-(0.3*r+0.59*g+0.11*b);
+  r += shift; g += shift; b += shift;
+  const min = Math.min(r,g,b), max = Math.max(r,g,b);
+  const factor = min < 0 ? lum/(lum-min) : max > 255 ? (255-lum)/(max-lum) : 1;
+  return [lum+(r-lum)*factor, lum+(g-lum)*factor, lum+(b-lum)*factor];
+}
+function _canvasBlendPixel(buf, idx, r, g, b, alpha, mode, covered, channels) {
+  if (covered) covered[idx >>> 5] |= 1 << ((idx >>> 2) & 7);
+  if (!alpha && !covered) return;
+  if (alpha === 1 && mode === 'source-over') {
     buf[idx] = r; buf[idx+1] = g; buf[idx+2] = b; buf[idx+3] = 255;
     return;
   }
-  if (buf[idx+3] === 255) {
-    if (multiply) {
-      r *= buf[idx] / 255;
-      g *= buf[idx+1] / 255;
-      b *= buf[idx+2] / 255;
+  const dr = buf[idx], dg = buf[idx+1], db = buf[idx+2], dst = buf[idx+3]/255;
+  let srcWeight = alpha, dstWeight = dst*(1-alpha);
+  switch (mode) {
+    case 'source-over': break;
+    case 'source-in': srcWeight *= dst; dstWeight = 0; break;
+    case 'source-out': srcWeight *= 1-dst; dstWeight = 0; break;
+    case 'source-atop': srcWeight *= dst; break;
+    case 'destination-over': srcWeight *= 1-dst; dstWeight = dst; break;
+    case 'destination-in': srcWeight = 0; dstWeight = dst*alpha; break;
+    case 'destination-out': srcWeight = 0; break;
+    case 'destination-atop': srcWeight *= 1-dst; dstWeight = dst*alpha; break;
+    case 'copy': dstWeight = 0; break;
+    case 'xor': srcWeight *= 1-dst; break;
+    case 'lighter': dstWeight = dst; break;
+    default: {
+      if (!dst) break;
+      let br, bg, bb;
+      if (channels) {
+        br = channels[dr]; bg = channels[256+dg]; bb = channels[512+db];
+      } else if (mode === 'hue' || mode === 'saturation' || mode === 'color' || mode === 'luminosity') {
+        [br,bg,bb] = _canvasBlendColor(mode,dr,dg,db,r,g,b);
+      } else {
+        br = 255*_canvasBlendChannel(mode,dr/255,r/255);
+        bg = 255*_canvasBlendChannel(mode,dg/255,g/255);
+        bb = 255*_canvasBlendChannel(mode,db/255,b/255);
+      }
+      r += dst*(br-r); g += dst*(bg-g); b += dst*(bb-b);
     }
-    const inverseAlpha = 1 - alpha;
-    buf[idx] = Math.round(r * alpha + buf[idx] * inverseAlpha);
-    buf[idx+1] = Math.round(g * alpha + buf[idx+1] * inverseAlpha);
-    buf[idx+2] = Math.round(b * alpha + buf[idx+2] * inverseAlpha);
-    return;
   }
-  const dstAlpha = buf[idx+3] / 255;
-  if (multiply) {
-    r *= 1 - dstAlpha + dstAlpha * buf[idx] / 255;
-    g *= 1 - dstAlpha + dstAlpha * buf[idx+1] / 255;
-    b *= 1 - dstAlpha + dstAlpha * buf[idx+2] / 255;
+  const out = Math.min(1,srcWeight+dstWeight);
+  const byteAlpha = Math.round(out*255);
+  // Storage and ImageData use straight color channels.
+  buf[idx] = byteAlpha ? Math.round((r*srcWeight+dr*dstWeight)/out) : 0;
+  buf[idx+1] = byteAlpha ? Math.round((g*srcWeight+dg*dstWeight)/out) : 0;
+  buf[idx+2] = byteAlpha ? Math.round((b*srcWeight+db*dstWeight)/out) : 0;
+  buf[idx+3] = byteAlpha;
+}
+// For a solid span the destination is the only varying blend input. Compare
+// the actual backing pixels so interleaved ImageData writes need no invalidation.
+// The word view only copies bytes, independent of host endianness.
+function _canvasBlendSolid(buf, words, start, end, color, alpha, mode, covered, cache) {
+  if (covered) {
+    const first = start >>> 3, last = (end-1) >>> 3;
+    const head = 255 << (start & 7), tail = 255 >>> (7 - ((end-1) & 7));
+    if (first === last) covered[first] |= head & tail;
+    else {
+      covered[first] |= head;
+      covered.fill(255, first+1, last);
+      covered[last] |= tail;
+    }
+  } else if (!alpha) return;
+  const replace = mode === 'copy' || (alpha === 1 && mode === 'source-over');
+  let channels = cache && cache.channels;
+  for (let i = start; i < end;) {
+    const input = words[i];
+    // Delay the fixed work until enough distinct destination runs appear.
+    // A byte channel has only 256 inputs. Preserve double precision until
+    // the ordinary per-pixel alpha weighting and rounding have finished.
+    if (cache && !channels && i !== start && --cache.remaining === 0) {
+      channels = cache.channels = new Float64Array(3*256);
+      for (let j = 0; j < 3; j++) {
+        const source = color[j]/255;
+        for (let d = 0; d < 256; d++) {
+          channels[j*256+d] = 255*_canvasBlendChannel(mode, d/255, source);
+        }
+      }
+    }
+    _canvasBlendPixel(buf, i*4, color[0], color[1], color[2], alpha, mode, covered, channels);
+    const output = words[i++];
+    if (replace) {
+      words.fill(output, i, end);
+      return;
+    }
+    while (i < end && words[i] === input) words[i++] = output;
   }
-  const dstWeight = dstAlpha * (1 - alpha);
-  const outAlpha = alpha + dstWeight;
-  // Canvas backing pixels and ImageData contain straight RGB, not premultiplied RGB.
-  buf[idx] = Math.round((r * alpha + buf[idx] * dstWeight) / outAlpha);
-  buf[idx+1] = Math.round((g * alpha + buf[idx+1] * dstWeight) / outAlpha);
-  buf[idx+2] = Math.round((b * alpha + buf[idx+2] * dstWeight) / outAlpha);
-  buf[idx+3] = Math.round(outAlpha * 255);
-};
+}
 const _canvasPixelEdge = value => Math.ceil(value - 0.5);
 function _canvasPathGeometry(path) {
   const edges = [], circles = [];
@@ -18795,22 +20091,96 @@ function _canvasAppendRect(path, m, x, y, w, h) {
   _canvasPathPoint(path, m, 'L', x, bottom);
   path.push({t:'Z'});
 }
+const _zeroCanvasSpacing = Object.freeze({text:'0px', amount:0, unit:0});
+const _canvasSpacingUnits = Object.freeze({__proto__:null, px:1, in:96, cm:96/2.54, mm:96/25.4, q:96/101.6, pt:96/72, pc:16});
+function _canvasSpacing(value, previous) {
+  const match = /^([+-]?(?:\d*\.\d+|\d+)(?:e[+-]?\d+)?)(px|in|cm|mm|q|pt|pc|em|rem|ex|ch)$/i.exec(`${value}`);
+  if (!match) return previous;
+  const n = +match[1], suffix = match[2].toLowerCase();
+  const factor = _canvasSpacingUnits[suffix];
+  const amount = factor ? n * factor : n;
+  if (!(amount >= -3.4028234e38 && amount <= 3.4028234e38)) return previous;
+  // Resolve font-relative lengths at shaping time, including after a font change.
+  const unit = factor ? 0 : suffix === 'ex' ? 2 : suffix === 'ch' ? 3 : 1;
+  return {text:n + suffix, amount, unit};
+}
 class _Canvas2D {
+  get letterSpacing() { return this._letterSpacing.text; }
+  set letterSpacing(value) { this._letterSpacing = _canvasSpacing(value, this._letterSpacing); }
+  get wordSpacing() { return this._wordSpacing.text; }
+  set wordSpacing(value) { this._wordSpacing = _canvasSpacing(value, this._wordSpacing); }
   constructor(canvas) {
+    _canvasTextContexts.add(this);
     this.canvas = canvas;
     this._damageQueued = false;
     this._resizeFromCanvas();
   }
   _canvasDimension(name, fallback) {
-    return _canvasDimension(this.canvas, name, fallback);
+    return _getOffscreenCanvas(this.canvas)?.[name] ?? _canvasDimension(this.canvas, name, fallback);
+  }
+  get font() { return this._font; }
+  set font(value) {
+    if (!_canvasGlyphRun) { this._font = value; return; }
+    const font = `${value}`.trim();
+    if (font === this._font) return;
+    // Most draws use an ordinary pixel size and a single family.
+    if (/^(?:italic )?(?:bold )?\d{1,6}(?:\.\d+)?px (?!inherit$|initial$|unset$|revert$|revert-layer$|default$)[a-zA-Z_][a-zA-Z0-9_-]*$/i.test(font)) {
+      this._font = font;
+      return;
+    }
+    const pixels = style => {
+      const size = parseFloat(style?.fontSize);
+      return Number.isFinite(size) ? size : 16;
+    };
+    const parent = /(?:[\d.](?:em|ex|ch|%)|larger|smaller)/i.test(font) ? _canvasTextStyle(_canvasSurfaceNode(this.canvas)) : null;
+    const root = /[\d.]rem/i.test(font) && this.canvas.ownerDocument?.documentElement;
+    const rem = root ? pixels(_canvasTextStyle(root)) : 16;
+    const inherited = /[\d.](?:ex|ch)/i.test(font)
+      ? [parent.fontStyle, parent.fontWeight, parent.fontSize, parent.fontFamily].join(' ') : '';
+    const resolved = __obscuraCore.ops.op_canvas_font(font, pixels(parent), rem, globalThis.innerWidth,
+      globalThis.innerHeight, inherited, _realmFrameId);
+    if (resolved) this._font = resolved;
+  }
+  get globalAlpha() { return this._alpha; }
+  set globalAlpha(value) {
+    value = +value;
+    if (value >= 0 && value <= 1) this._alpha = value;
+  }
+  get globalCompositeOperation() { return this._operation; }
+  set globalCompositeOperation(value) {
+    value = `${value}`;
+    if (_canvasModes.has(value)) this._operation = value;
+  }
+  _compositeLayer(draw) {
+    if (!_canvasUnbounded.has(this._operation) || this._covered) return draw();
+    // Transparent source outside the primitive clears the destination in five
+    // modes. Track coverage across all strips of a draw, limited by the clip.
+    const covered = new Uint8Array(Math.ceil(this._w*this._h/8));
+    this._covered = covered;
+    try { draw(); } finally { this._covered = null; }
+    this._paintRows(0, 0, this._w, this._h, (y, left, right) => {
+      const end = y*this._w+right;
+      for (let i = y*this._w+left; i < end;) {
+        const bits = covered[i >>> 3];
+        if (bits === 255) {
+          i = (i | 7) + 1;
+          continue;
+        }
+        if (!(bits & (1 << (i & 7)))) this._words[i] = 0;
+        i++;
+      }
+    });
   }
   _resetDrawingState() {
     this.fillStyle = '#000000';
     this.strokeStyle = '#000000';
     this.lineWidth = 1;
     this.font = '10px sans-serif';
+    this._letterSpacing = this._wordSpacing = _zeroCanvasSpacing;
     this.textAlign = 'start';
     this.textBaseline = 'alphabetic';
+    this.direction = 'inherit';
+    this.imageSmoothingEnabled = true;
     this.globalAlpha = 1;
     this.globalCompositeOperation = 'source-over';
     this._stateStack = [];
@@ -18827,6 +20197,7 @@ class _Canvas2D {
     this._w = valid ? requestedWidth : 0;
     this._h = valid ? requestedHeight : 0;
     this._buf = new Uint8ClampedArray(this._w * this._h * 4);
+    this._words = new Uint32Array(this._buf.buffer);
     this._resetDrawingState();
     const register = __obscuraCore.ops.op_canvas_register_surface;
     if (typeof register === 'function') {
@@ -18837,13 +20208,13 @@ class _Canvas2D {
         this._buf.byteOffset,
         this._buf.byteLength,
       );
-      if (!register(this.canvas._nid, this._w, this._h, bytes, _realmFrameId)) {
+      if (!register(_canvasSurfaceNode(this.canvas)._nid, this._w, this._h, bytes, _realmFrameId)) {
         throw new RangeError('Canvas backing store allocation failed');
       }
     }
   }
   _markPaintDamage() {
-    if (this._damageQueued) return;
+    if (this._damageQueued || _getOffscreenCanvas(this.canvas)) return;
     this._damageQueued = true;
     queueMicrotask(() => {
       this._damageQueued = false;
@@ -18890,7 +20261,7 @@ class _Canvas2D {
       }
     }
     _canvasBlendPixel(this._buf, (y * this._w + x) * 4, r, g, b, (a / 255) * this.globalAlpha,
-      this.globalCompositeOperation === 'multiply');
+      this._operation, this._covered);
   }
   _clipSpans(clip, y) {
     if (clip.row === y) return clip.spans;
@@ -18948,17 +20319,29 @@ class _Canvas2D {
     const solid = typeof paint === 'string' ? style.at(0, 0) : null;
     const globalAlpha = this.globalAlpha;
     const sourceAlpha = solid ? (solid[3] / 255) * globalAlpha : 0;
-    const multiply = this.globalCompositeOperation === 'multiply';
-    return (py, start, end) => {
+    const mode = this._operation;
+    // The channel blend is independent of both source coverage and destination
+    // alpha. Limit reuse to one solid draw with a separable blend function.
+    const cache = solid && _canvasBlendChannel(mode, 0, 0) !== undefined
+      ? {remaining:512, channels:null} : null;
+    return (py, start, end, coverage = 1) => {
+      if (solid && end-start >= 8) {
+        const row = py * this._w;
+        _canvasBlendSolid(this._buf, this._words, row+start, row+end, solid,
+          sourceAlpha*coverage, mode, this._covered, cache);
+        return;
+      }
       let idx = (py * this._w + start) * 4;
       for (let px = start; px < end; px++, idx+=4) {
         const c = solid || style.at(px, py);
-        _canvasBlendPixel(this._buf, idx, c[0], c[1], c[2], solid ? sourceAlpha : (c[3] / 255) * globalAlpha, multiply);
+        _canvasBlendPixel(this._buf, idx, c[0], c[1], c[2], (solid ? sourceAlpha : (c[3] / 255) * globalAlpha) * coverage, mode, this._covered);
       }
     };
   }
   fillRect(x, y, w, h) {
-    this._rectRows(this._matrix, +x, +y, +w, +h, this._paintSpan(this.fillStyle));
+    x = +x; y = +y; w = +w; h = +h;
+    if (!w || !h || ![x,y,w,h].every(Number.isFinite) || !_canvasInverse(this._matrix)) return;
+    this._compositeLayer(() => this._rectRows(this._matrix, x, y, w, h, this._paintSpan(this.fillStyle)));
     this._markPaintDamage();
   }
   clearRect(x, y, w, h) {
@@ -18974,26 +20357,29 @@ class _Canvas2D {
     if (h < 0) { y += h; h = -h; }
     const lw = +this.lineWidth, half = lw/2, m = this._matrix;
     if (![x,y,w,h,lw].every(Number.isFinite) || (!w && !h) || lw <= 0) return;
-    if (!w || !h) {
-      this._rectRows(m, w ? x : x-half, h ? y : y-half, w || lw, h || lw, this._paintSpan(this.strokeStyle));
-    } else if (w <= lw || h <= lw) {
-      this._rectRows(m, x-half, y-half, w+lw, h+lw, this._paintSpan(this.strokeStyle));
-    } else if (m[1] === 0 && m[2] === 0) {
-      // Four disjoint strips avoid both path allocation and corner overdraw.
-      const paint = this._paintSpan(this.strokeStyle);
-      this._rectRows(m, x-half, y-half, w+lw, lw, paint);
-      this._rectRows(m, x-half, y+h-half, w+lw, lw, paint);
-      this._rectRows(m, x-half, y+half, lw, h-lw, paint);
-      this._rectRows(m, x+w-half, y+half, lw, h-lw, paint);
-    } else {
-      const path = [];
-      _canvasAppendRect(path, m, x-half, y-half, w+lw, h+lw);
-      _canvasAppendRect(path, m, x+half, y+half, w-lw, h-lw);
-      this._fillPath(path, this.strokeStyle, true);
-    }
+    this._compositeLayer(() => {
+      if (!w || !h) {
+        this._rectRows(m, w ? x : x-half, h ? y : y-half, w || lw, h || lw, this._paintSpan(this.strokeStyle));
+      } else if (w <= lw || h <= lw) {
+        this._rectRows(m, x-half, y-half, w+lw, h+lw, this._paintSpan(this.strokeStyle));
+      } else if (m[1] === 0 && m[2] === 0) {
+        // Four disjoint strips avoid both path allocation and corner overdraw.
+        const paint = this._paintSpan(this.strokeStyle);
+        this._rectRows(m, x-half, y-half, w+lw, lw, paint);
+        this._rectRows(m, x-half, y+h-half, w+lw, lw, paint);
+        this._rectRows(m, x-half, y+half, lw, h-lw, paint);
+        this._rectRows(m, x+w-half, y+half, lw, h-lw, paint);
+      } else {
+        const path = [];
+        _canvasAppendRect(path, m, x-half, y-half, w+lw, h+lw);
+        _canvasAppendRect(path, m, x+half, y+half, w-lw, h-lw);
+        this._fillPath(path, this.strokeStyle, true);
+      }
+    });
     this._markPaintDamage();
   }
   fillText(text, x, y) {
+    if (_canvasGlyphRun) return _canvasPaintText(this, arguments, false);
     const paint = this._paintSpan(this.fillStyle);
     const fontSize = parseInt(this.font) || 10;
     const scale = Math.max(1, Math.round(fontSize / 10));
@@ -19015,52 +20401,115 @@ class _Canvas2D {
     }
     this._markPaintDamage();
   }
-  strokeText(text, x, y) { this.fillText(text, x, y); }
+  strokeText(text, x, y) {
+    if (_canvasGlyphRun) return _canvasPaintText(this, arguments, true);
+    this.fillText(text, x, y);
+  }
   measureText(t) {
+    if (_canvasMeasureText) {
+      if (!_canvasTextContexts.has(this)) throw new TypeError('Illegal invocation');
+      if (arguments.length < 1) throw new TypeError('Expected text');
+      const text = `${t}`;
+      const values = new Float32Array(16);
+      values[0] = _canvasTextAlignment(this);
+      values[12] = this._letterSpacing.amount;
+      values[13] = this._letterSpacing.unit;
+      values[14] = this._wordSpacing.amount;
+      values[15] = this._wordSpacing.unit;
+      _canvasMeasureText(this.font, text, this.textBaseline, values,
+        _canvasSurfaceNode(this.canvas)._nid, this.direction === 'inherit' ? this.textAlign : '', _realmFrameId);
+      const result = Object.create(_canvasTextMetrics.prototype);
+      _canvasTextValues.set(result, values);
+      return result;
+    }
     const fontSize = parseInt(this.font) || 10;
     const scale = Math.max(1, Math.round(fontSize / 10));
     return { width: String(t).length * 6 * scale, actualBoundingBoxAscent: 7*scale, actualBoundingBoxDescent: 2*scale };
   }
   getImageData(x, y, w, h) {
-    x=Math.round(x); y=Math.round(y); w=Math.round(w); h=Math.round(h);
-    const data = new Uint8ClampedArray(w * h * 4);
-    for (let py = 0; py < h; py++) {
-      for (let px = 0; px < w; px++) {
-        const srcX = x + px, srcY = y + py;
-        const dstIdx = (py * w + px) * 4;
-        if (srcX >= 0 && srcX < this._w && srcY >= 0 && srcY < this._h) {
-          const srcIdx = (srcY * this._w + srcX) * 4;
-          data[dstIdx] = this._buf[srcIdx];
-          data[dstIdx+1] = this._buf[srcIdx+1];
-          data[dstIdx+2] = this._buf[srcIdx+2];
-          data[dstIdx+3] = this._buf[srcIdx+3];
-        }
-      }
+    if (arguments.length < 4) throw new TypeError('Expected four arguments');
+    x = _canvasLong(x); y = _canvasLong(y); w = _canvasLong(w); h = _canvasLong(h);
+    if (w < 0) { x += w; w = -w; }
+    if (h < 0) { y += h; h = -h; }
+    const result = new _canvasImageData(w, h);
+    const data = _getCanvasImageData(result).data;
+    const left = Math.max(0, x), right = Math.min(this._w, x + w);
+    if (left >= right) return result;
+    const bottom = Math.min(this._h, y + h);
+    for (let row = Math.max(0, y); row < bottom; row++) {
+      const start = (row * this._w + left) * 4;
+      data.set(this._buf.subarray(start, start + (right - left) * 4), ((row - y) * w + left - x) * 4);
     }
-    return { data, width: w, height: h };
+    return result;
   }
-  putImageData(imageData, dx, dy) {
-    dx=Math.round(dx); dy=Math.round(dy);
-    const {data, width: w, height: h} = imageData;
-    for (let py = 0; py < h; py++) {
-      for (let px = 0; px < w; px++) {
-        const srcIdx = (py * w + px) * 4;
-        const x = dx + px, y = dy + py;
-        if (x >= 0 && x < this._w && y >= 0 && y < this._h) {
-          const dstIdx = (y * this._w + x) * 4;
-          this._buf[dstIdx] = data[srcIdx];
-          this._buf[dstIdx+1] = data[srcIdx+1];
-          this._buf[dstIdx+2] = data[srcIdx+2];
-          this._buf[dstIdx+3] = data[srcIdx+3];
-        }
-      }
+  putImageData(imageData, dx, dy, dirtyX=undefined, dirtyY, dirtyWidth, dirtyHeight) {
+    if (arguments.length < 3 || (arguments.length > 3 && arguments.length < 7))
+      throw new TypeError('Expected three or seven arguments');
+    const source = _getCanvasImageData(imageData);
+    if (!source) throw new TypeError('Expected ImageData');
+    const {data, width, height} = source;
+    dx = _canvasLong(dx); dy = _canvasLong(dy);
+    if (arguments.length >= 7) {
+      dirtyX = _canvasLong(dirtyX); dirtyY = _canvasLong(dirtyY);
+      dirtyWidth = _canvasLong(dirtyWidth); dirtyHeight = _canvasLong(dirtyHeight);
+      if (dirtyWidth < 0) { dirtyX += dirtyWidth; dirtyWidth = -dirtyWidth; }
+      if (dirtyHeight < 0) { dirtyY += dirtyHeight; dirtyHeight = -dirtyHeight; }
+    } else {
+      dirtyX = dirtyY = 0;
+      dirtyWidth = width;
+      dirtyHeight = height;
+    }
+    if (!_snapshotLength(data)) throw new DOMException('Detached image data', 'InvalidStateError');
+    const buffer = _viewBuffer(data), offset = _viewOffset(data);
+    const left = Math.max(0, dirtyX, -dx), top = Math.max(0, dirtyY, -dy);
+    const right = Math.min(width, dirtyX + dirtyWidth, this._w - dx);
+    const bottom = Math.min(height, dirtyY + dirtyHeight, this._h - dy);
+    if (left >= right || top >= bottom) return;
+    for (let row = top; row < bottom; row++) {
+      const start = (row * width + left) * 4;
+      const pixels = new Uint8ClampedArray(buffer, offset + start, (right - left) * 4);
+      this._buf.set(pixels, ((row + dy) * this._w + left + dx) * 4);
     }
     this._markPaintDamage();
   }
-  createImageData(w, h) { return { data: new Uint8ClampedArray(w*h*4), width: w, height: h }; }
+  createImageData(w, h) {
+    if (arguments.length === 1) {
+      const source = _getCanvasImageData(w);
+      if (!source) throw new TypeError('Expected ImageData');
+      return new _canvasImageData(source.width, source.height);
+    }
+    if (!arguments.length) throw new TypeError('Expected image dimensions');
+    return new _canvasImageData(Math.abs(_canvasLong(w)), Math.abs(_canvasLong(h)));
+  }
   drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh) {
-    const src = img && img._ctx;
-    if (!src || !src._buf) return;
+    if (arguments.length !== 3 && arguments.length !== 5 && arguments.length < 9)
+      throw new TypeError('Expected three, five or nine arguments');
+    let src;
+    const offscreen = _getOffscreenCanvas(img);
+    if (offscreen || _canvasHas(img)) {
+      const width = offscreen?.width ?? _canvasDimension(img, 'width', 300);
+      const height = offscreen?.height ?? _canvasDimension(img, 'height', 150);
+      if (!width || !height) throw new DOMException('The source canvas is empty', 'InvalidStateError');
+      src = offscreen ? offscreen.context : img._ctx;
+      if (src && typeof src._snapshotForCanvas === 'function') src = src._snapshotForCanvas();
+      if (!src) src = { _w:width, _h:height, _buf:null };
+    } else if (img instanceof HTMLImageElement) {
+      const decode = __obscuraCore.ops.op_canvas_image_pixels;
+      if (!decode || _nodeDocumentOf(img) !== globalThis.document) return;
+      const data = decode(img._nid, _realmFrameId);
+      if (data.length < 8) return;
+      const header = new DataView(data.buffer, data.byteOffset, 8);
+      const width = header.getUint32(0, true), height = header.getUint32(4, true);
+      if (width === 0xffffffff) {
+        if (height === 1) throw new DOMException('The image is not origin-clean.', 'SecurityError');
+        return;
+      }
+      if (data.length !== 8 + width*height*4) return;
+      src = { _w:width, _h:height, _buf:data.subarray(8) };
+    } else if (img instanceof ImageBitmap ||
+        (typeof HTMLVideoElement !== 'undefined' && img instanceof HTMLVideoElement)) {
+      return;
+    } else throw new TypeError('Expected a CanvasImageSource');
     if (arguments.length === 3 || arguments.length === 5) {
       dx = sx; dy = sy;
       dw = arguments.length === 3 ? src._w : sw;
@@ -19069,7 +20518,7 @@ class _Canvas2D {
     }
     sx = +sx; sy = +sy; sw = +sw; sh = +sh;
     dx = +dx; dy = +dy; dw = +dw; dh = +dh;
-    if (!sw || !sh || !dw || !dh) return;
+    if (!sw || !sh || !dw || !dh || ![sx,sy,sw,sh,dx,dy,dw,dh].every(Number.isFinite)) return;
     if (sw < 0) { sx += sw; sw = -sw; }
     if (sh < 0) { sy += sh; sh = -sh; }
     if (dw < 0) { dx += dw; dw = -dw; }
@@ -19077,33 +20526,57 @@ class _Canvas2D {
     const inverse = this._matrix === _canvasIdentity ? _canvasIdentity : _canvasInverse(this._matrix);
     if (!inverse) return;
     const [a,b,c,d,e,f] = inverse;
+    if (sx >= src._w || sy >= src._h || sx+sw <= 0 || sy+sh <= 0) return;
     // Sample destination pixel centers so magnification and rotation leave no holes.
     const pixels = src === this ? src._buf.slice() : src._buf;
-    const alpha = this.globalAlpha, multiply = this.globalCompositeOperation === 'multiply';
-    if (inverse === _canvasIdentity && sw === dw && sh === dh &&
-        [sx,sy,dx,dy,dw,dh].every(Number.isInteger) &&
-        sx >= 0 && sy >= 0 && sx+sw <= src._w && sy+sh <= src._h) {
-      this._paintRows(dx, dy, dx+dw, dy+dh, (py, left, right) => {
-        let i = ((sy+py-dy)*src._w + sx+left-dx)*4;
-        let j = (py*this._w + left)*4;
-        for (let px = left; px < right; px++, i+=4, j+=4) {
-          _canvasBlendPixel(this._buf, j, pixels[i], pixels[i+1], pixels[i+2], pixels[i+3]/255 * alpha, multiply);
+    const alpha = this.globalAlpha, mode = this._operation;
+    const smooth = !!this.imageSmoothingEnabled;
+    this._compositeLayer(() => {
+      if (!pixels) return;
+      if (inverse === _canvasIdentity && sw === dw && sh === dh &&
+          [sx,sy,dx,dy,dw,dh].every(Number.isInteger) &&
+          sx >= 0 && sy >= 0 && sx+sw <= src._w && sy+sh <= src._h) {
+        this._paintRows(dx, dy, dx+dw, dy+dh, (py, left, right) => {
+          let i = ((sy+py-dy)*src._w + sx+left-dx)*4;
+          let j = (py*this._w + left)*4;
+          for (let px = left; px < right; px++, i+=4, j+=4) {
+            _canvasBlendPixel(this._buf, j, pixels[i], pixels[i+1], pixels[i+2], pixels[i+3]/255 * alpha, mode, this._covered);
+          }
+        });
+        return;
+      }
+      this._rectRows(this._matrix, dx, dy, dw, dh, (py, left, right) => {
+        const tx = c*(py+0.5) + e - dx, ty = d*(py+0.5) + f - dy;
+        for (let px = left; px < right; px++) {
+          const u = sx + (a*(px+0.5) + tx) * sw/dw;
+          const v = sy + (b*(px+0.5) + ty) * sh/dh;
+          if (!(u >= 0 && u < src._w && v >= 0 && v < src._h)) continue;
+          const j = (py*this._w + px)*4;
+          if (!smooth) {
+            const i = (Math.floor(v)*src._w + Math.floor(u))*4;
+            _canvasBlendPixel(this._buf, j, pixels[i], pixels[i+1], pixels[i+2],
+                              pixels[i+3]/255 * alpha, mode, this._covered);
+            continue;
+          }
+          // Filter premultiplied colors to keep transparent pixels from bleeding.
+          const x0 = Math.floor(u-0.5), y0 = Math.floor(v-0.5);
+          const fx = u-0.5-x0, fy = v-0.5-y0;
+          let red = 0, green = 0, blue = 0, weight = 0;
+          for (let row = 0; row < 2; row++) {
+            const y = Math.min(src._h-1, Math.max(0, y0+row));
+            for (let col = 0; col < 2; col++) {
+              const x = Math.min(src._w-1, Math.max(0, x0+col));
+              const i = (y*src._w+x)*4;
+              const w = (col ? fx : 1-fx)*(row ? fy : 1-fy)*pixels[i+3];
+              weight += w;
+              red += w*pixels[i]; green += w*pixels[i+1]; blue += w*pixels[i+2];
+            }
+          }
+          const scale = weight ? 1/weight : 0;
+          _canvasBlendPixel(this._buf, j, red*scale, green*scale, blue*scale,
+                            weight/255 * alpha, mode, this._covered);
         }
       });
-      this._markPaintDamage();
-      return;
-    }
-    this._rectRows(this._matrix, dx, dy, dw, dh, (py, left, right) => {
-      const tx = c*(py+0.5) + e - dx, ty = d*(py+0.5) + f - dy;
-      for (let px = left; px < right; px++) {
-        const x = Math.floor(sx + (a*(px+0.5) + tx) * sw/dw);
-        const y = Math.floor(sy + (b*(px+0.5) + ty) * sh/dh);
-        if (x >= 0 && x < src._w && y >= 0 && y < src._h) {
-          const i = (y*src._w + x)*4;
-          _canvasBlendPixel(this._buf, (py*this._w + px)*4, pixels[i], pixels[i+1], pixels[i+2],
-                            pixels[i+3]/255 * alpha, multiply);
-        }
-      }
     });
     this._markPaintDamage();
   }
@@ -19150,7 +20623,7 @@ class _Canvas2D {
     if (typeof rule !== 'string') return;
     if (rule !== 'nonzero' && rule !== 'evenodd') throw new TypeError('Invalid CanvasFillRule');
     if (!this._path.length) return;
-    this._fillPath(this._path, this.fillStyle, rule === 'evenodd');
+    this._compositeLayer(() => this._fillPath(this._path, this.fillStyle, rule === 'evenodd'));
     this._markPaintDamage();
   }
   stroke() {
@@ -19158,64 +20631,65 @@ class _Canvas2D {
     const [a,b,c,d] = this._matrix;
     if (a*d === b*c) return;
     const lw = Math.max(0, +this.lineWidth);
-    const circle = this._path[0];
-    if (this._path.length === 1 && circle.t === 'A' && a === d && b === -c) {
-      if (!circle.r) return;
-      // Paint each pixel once even for translucent strokes.
-      const half = lw * Math.hypot(a,b) / 2;
-      this._fillPath([{...circle, r:circle.r+half}, {...circle, r:circle.r-half}], this.strokeStyle, true);
-      this._markPaintDamage();
-      return;
-    }
-    const style = this._resolvePaint(this.strokeStyle);
-    const dot = (px, py) => {
-      const c = style.at(px, py);
-      this._setPixel(px, py, c[0], c[1], c[2], c[3]);
-    };
-    const segment = (x0, y0, x1, y1) => {
-      // Clip the dominant axis before walking. Even enormous transformed lines
-      // perform at most one pass across the bitmap, with no offscreen stepping.
-      const steep = Math.abs(y1-y0) > Math.abs(x1-x0);
-      if (steep) { [x0,y0] = [y0,x0]; [x1,y1] = [y1,x1]; }
-      if (x0 === x1) return;
-      const slope = (y1-y0)/(x1-x0);
-      const half = lw/2 * (steep ? Math.hypot(a-b*slope, c-d*slope) : Math.hypot(b-a*slope, d-c*slope));
-      const end = Math.min(steep ? this._h : this._w, _canvasPixelEdge(Math.max(x0,x1)));
-      for (let x = Math.max(0, _canvasPixelEdge(Math.min(x0,x1))); x < end; x++) {
-        const center = y0 + (x+0.5-x0)*slope;
-        const limit = Math.min(steep ? this._w : this._h, _canvasPixelEdge(center+half));
-        for (let y = Math.max(0, _canvasPixelEdge(center-half)); y < limit; y++) {
-          if (steep) dot(y,x); else dot(x,y);
+    this._compositeLayer(() => {
+      const circle = this._path[0];
+      if (this._path.length === 1 && circle.t === 'A' && a === d && b === -c) {
+        if (!circle.r) return;
+        // Paint each pixel once even for translucent strokes.
+        const half = lw * Math.hypot(a,b) / 2;
+        this._fillPath([{...circle, r:circle.r+half}, {...circle, r:circle.r-half}], this.strokeStyle, true);
+        return;
+      }
+      const style = this._resolvePaint(this.strokeStyle);
+      const dot = (px, py) => {
+        const c = style.at(px, py);
+        this._setPixel(px, py, c[0], c[1], c[2], c[3]);
+      };
+      const segment = (x0, y0, x1, y1) => {
+        // Clip the dominant axis before walking. Even enormous transformed lines
+        // perform at most one pass across the bitmap, with no offscreen stepping.
+        const steep = Math.abs(y1-y0) > Math.abs(x1-x0);
+        if (steep) { [x0,y0] = [y0,x0]; [x1,y1] = [y1,x1]; }
+        if (x0 === x1) return;
+        const slope = (y1-y0)/(x1-x0);
+        const half = lw/2 * (steep ? Math.hypot(a-b*slope, c-d*slope) : Math.hypot(b-a*slope, d-c*slope));
+        const end = Math.min(steep ? this._h : this._w, _canvasPixelEdge(Math.max(x0,x1)));
+        for (let x = Math.max(0, _canvasPixelEdge(Math.min(x0,x1))); x < end; x++) {
+          const center = y0 + (x+0.5-x0)*slope;
+          const limit = Math.min(steep ? this._w : this._h, _canvasPixelEdge(center+half));
+          for (let y = Math.max(0, _canvasPixelEdge(center-half)); y < limit; y++) {
+            if (steep) dot(y,x); else dot(x,y);
+          }
         }
-      }
-    };
-    let cur = null, sub = null;
-    for (const seg of this._path) {
-      if (seg.t === 'M') { cur = seg; sub = seg; }
-      else if (seg.t === 'L') {
-        if (cur) segment(cur.x, cur.y, seg.x, seg.y);
-        else sub = seg;
-        cur = seg;
-      }
-      else if (seg.t === 'R') {
-        segment(seg.x, seg.y, seg.right, seg.y);
-        segment(seg.right, seg.y, seg.right, seg.bottom);
-        segment(seg.right, seg.bottom, seg.x, seg.bottom);
-        segment(seg.x, seg.bottom, seg.x, seg.y);
-        cur = sub = seg;
-      }
-      else if (seg.t === 'A') {
-        const steps = Math.min(4096, Math.max(24, Math.ceil(Math.sqrt(seg.r) * 8)));
-        let prev = null;
-        for (let i = 0; i <= steps; i++) {
-          const a = (i / steps) * Math.PI * 2;
-          const p = { x: seg.x + Math.cos(a) * seg.r, y: seg.y + Math.sin(a) * seg.r };
-          if (prev) segment(prev.x, prev.y, p.x, p.y);
-          prev = p;
+      };
+      let cur = null, sub = null;
+      for (const seg of this._path) {
+        if (seg.t === 'M') { cur = seg; sub = seg; }
+        else if (seg.t === 'L') {
+          if (cur) segment(cur.x, cur.y, seg.x, seg.y);
+          else sub = seg;
+          cur = seg;
         }
-        cur = seg;
-      } else if (seg.t === 'Z') { if (cur && sub) segment(cur.x, cur.y, sub.x, sub.y); cur = sub; }
-    }
+        else if (seg.t === 'R') {
+          segment(seg.x, seg.y, seg.right, seg.y);
+          segment(seg.right, seg.y, seg.right, seg.bottom);
+          segment(seg.right, seg.bottom, seg.x, seg.bottom);
+          segment(seg.x, seg.bottom, seg.x, seg.y);
+          cur = sub = seg;
+        }
+        else if (seg.t === 'A') {
+          const steps = Math.min(4096, Math.max(24, Math.ceil(Math.sqrt(seg.r) * 8)));
+          let prev = null;
+          for (let i = 0; i <= steps; i++) {
+            const a = (i / steps) * Math.PI * 2;
+            const p = { x: seg.x + Math.cos(a) * seg.r, y: seg.y + Math.sin(a) * seg.r };
+            if (prev) segment(prev.x, prev.y, p.x, p.y);
+            prev = p;
+          }
+          cur = seg;
+        } else if (seg.t === 'Z') { if (cur && sub) segment(cur.x, cur.y, sub.x, sub.y); cur = sub; }
+      }
+    });
     this._markPaintDamage();
   }
   clip(rule = 'nonzero') {
@@ -19245,7 +20719,9 @@ class _Canvas2D {
   save() {
     this._stateStack.push({
       fillStyle:this.fillStyle, strokeStyle:this.strokeStyle, lineWidth:this.lineWidth,
-      font:this.font, textAlign:this.textAlign, textBaseline:this.textBaseline,
+      font:this.font, textAlign:this.textAlign, textBaseline:this.textBaseline, direction:this.direction,
+      _letterSpacing:this._letterSpacing, _wordSpacing:this._wordSpacing,
+      imageSmoothingEnabled:this.imageSmoothingEnabled,
       globalAlpha:this.globalAlpha, globalCompositeOperation:this.globalCompositeOperation,
       _clip:this._clip, _matrix:this._matrix,
     });
@@ -19448,13 +20924,15 @@ const _canvasOperations = {
       }
       return this._ctx;
     }
-    if (type === 'webgl' || type === 'experimental-webgl') {
+    if (type === 'webgl' || type === 'experimental-webgl' || type === 'webgl2') {
       if (this._ctx) {
         const Context2D = _canvas2DClass ??= _createCanvas2DClass();
-        return this._ctx instanceof Context2D ? null : this._ctx;
+        if (this._ctx instanceof Context2D) return null;
+        return typeof __obscuraWebGL2Context === 'function' &&
+          __obscuraWebGL2Context(this._ctx) === (type === 'webgl2') ? this._ctx : null;
       }
       if (typeof __obscuraCreateWebGL === 'function') {
-        const context = __obscuraCreateWebGL(this, options);
+        const context = __obscuraCreateWebGL(this, options, type === 'webgl2');
         if (context) this._ctx = context;
         return context;
       }
@@ -19505,7 +20983,6 @@ function _canvasRealmDispatch(operation, args) {
 }
 /* NATIVE_WEBGL */
 
-Element.prototype.getBBox = function() { return { x: 0, y: 0, width: 0, height: 0 }; };
 Element.prototype.getComputedTextLength = function() { return 0; };
 Element.prototype.getExtentOfChar = function(ch) { return { x: 0, y: 0, width: 0, height: 0 }; };
 Element.prototype.getSubStringLength = function(ch, len) { return 0; };
@@ -19583,85 +21060,913 @@ if (typeof Document !== 'undefined' && typeof Document.parseHTMLUnsafe !== 'func
   _markNative(Document.parseHTMLUnsafe);
 }
 
-globalThis.AudioBuffer = class AudioBuffer {
-  constructor(opts) {
-    var o = (typeof opts === 'object' && opts !== null) ? opts : {};
-    this.numberOfChannels = o.numberOfChannels || 1;
-    this.length = o.length || 0;
-    this.sampleRate = o.sampleRate || 44100;
-    this.duration = this.length / (this.sampleRate || 44100);
-    this._chs = [];
-    for (var c = 0; c < this.numberOfChannels; c++) this._chs.push(new Float32Array(this.length));
+function _audioNumber(value) {
+  const number = +value;
+  if (!Number.isFinite(number)) throw new TypeError("Expected a finite number");
+  return number;
+}
+function _audioTime(value) {
+  const time = _audioNumber(value);
+  if (time < 0) throw new RangeError("Time must be non-negative");
+  return time;
+}
+function _audioFormat(options, decoded = false) {
+  const {length:frames, numberOfChannels = 1, sampleRate} = _audioOptions(options);
+  if (frames === undefined || sampleRate === undefined)
+    throw new TypeError("length and sampleRate are required");
+  const length = frames >>> 0;
+  const channels = numberOfChannels >>> 0;
+  const rate = _audioFloat(sampleRate);
+  if (channels < 1 || channels > 32 || (!length && !decoded) || rate < 3000 || rate > 768000)
+    throw new DOMException("Invalid audio buffer format", "NotSupportedError");
+  return {channels, length, rate};
+}
+
+const _decodedAudio = {};
+const _SampleArray = Float32Array;
+const _setAudioSamples = Function.call.bind(_SampleArray.prototype.set);
+function _copyAudioSamples(dst, offset, src, start) {
+  const length = Math.min(_snapshotLength(dst) - offset, _snapshotLength(src) - start);
+  if (length <= 0) return;
+  const samples = new _SampleArray(_viewBuffer(src), _viewOffset(src) + 4 * start, length);
+  _setAudioSamples(dst, samples, offset);
+}
+const _audioBuffers = new WeakMap();
+const _audioChannels = _audioBuffers.get.bind(_audioBuffers);
+const _registerAudioChannels = _audioBuffers.set.bind(_audioBuffers);
+const _AudioBuffer = globalThis.AudioBuffer = class AudioBuffer {
+  constructor(options, key = null) {
+    const {channels, length, rate} = _audioFormat(options, key === _decodedAudio);
+    if (length * channels > 67108864) throw new DOMException("Audio buffer too large", "NotSupportedError");
+    Object.defineProperties(this, {
+      numberOfChannels: {value:channels}, length: {value:length},
+      sampleRate: {value:rate}, duration: {value:length / rate}
+    });
+    _registerAudioChannels(this, Array.from({length:channels}, () => new _SampleArray(length)));
   }
-  getChannelData(c) { return this._chs[c] || this._chs[0] || new Float32Array(0); }
-  copyFromChannel(dst, ch, start) { var s=this._chs[ch]||this._chs[0]; start=start||0; for(var i=0;i<dst.length;i++) dst[i]=(s&&s[start+i])||0; }
-  copyToChannel(src, ch, start) { var d=this._chs[ch]||this._chs[0]; start=start||0; if(d) for(var i=0;i<src.length;i++) d[start+i]=src[i]; }
+  getChannelData(channel) {
+    if (!arguments.length) throw new TypeError("Channel is required");
+    return this.#channel(channel);
+  }
+  #channel(channel) {
+    const data = _audioChannels(this)[channel >>> 0];
+    if (!data) throw new DOMException("Invalid channel", "IndexSizeError");
+    return data;
+  }
+  copyFromChannel(dst, channel, start = 0) {
+    if (arguments.length < 2) throw new TypeError("Expected Float32Array and channel");
+    _audioSamples(dst);
+    _copyAudioSamples(dst, 0, this.#channel(channel), start >>> 0);
+  }
+  copyToChannel(src, channel, start = 0) {
+    if (arguments.length < 2) throw new TypeError("Expected Float32Array and channel");
+    _audioSamples(src);
+    _copyAudioSamples(this.#channel(channel), start >>> 0, src, 0);
+  }
 };
+const _arrayBufferByteLength = Function.call.bind(Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get);
+const _audioTransfer = Function.call.bind(ArrayBuffer.prototype.transfer);
+function _audioSamples(view) {
+  if (_viewKind(view) !== "Float32Array") throw new TypeError("Expected a Float32Array");
+  // The ArrayBuffer getter rejects SharedArrayBuffer, including foreign views.
+  if (_bufferResizable(_viewBuffer(view))) throw new TypeError("Expected a fixed buffer");
+}
+
+function _decodeWave(buffer, outputRate) {
+  const v = new DataView(buffer);
+  const u16 = off => v.getUint16(off, true);
+  const u32 = off => v.getUint32(off, true);
+  const tag = off => String.fromCharCode(v.getUint8(off), v.getUint8(off+1), v.getUint8(off+2), v.getUint8(off+3));
+  if (v.byteLength < 12 || tag(0) !== 'RIFF' || tag(8) !== 'WAVE') return null;
+  const end = 8 + u32(4);
+  if (end > v.byteLength) return null;
+  let format = 0, channels, rate, stride, bits, data, size;
+  for (let cursor = 12; cursor + 8 <= end;) {
+    const kind = tag(cursor), bytes = u32(cursor + 4), start = cursor + 8;
+    if (start + bytes > end) return null;
+    if (kind === 'fmt ') {
+      if (bytes < 16) return null;
+      format = u16(start);
+      channels = u16(start + 2);
+      rate = u32(start + 4);
+      stride = u16(start + 12);
+      bits = u16(start + 14);
+      // WAVE_FORMAT_EXTENSIBLE uses the PCM or IEEE float subformat GUID.
+      if (format === 65534) {
+        if (bytes < 40 || u16(start + 16) < 22 || u32(start + 28) !== 0x00100000 ||
+            u32(start + 32) !== 0xaa000080 || u32(start + 36) !== 0x719b3800) return null;
+        format = u32(start + 24);
+      }
+    } else if (kind === 'data' && data === undefined) {
+      data = start;
+      size = bytes;
+    }
+    cursor = start + bytes + (bytes & 1);
+  }
+  if (!size || rate < 3000 || rate > 768000 || !channels || channels > 32 || !stride || size % stride ||
+      stride !== channels * bits / 8) return null;
+  let read;
+  if (format === 1 && bits === 8) read = off => v.getUint8(off) - 128;
+  else if (format === 1 && bits === 16) read = off => v.getInt16(off, true);
+  else if (format === 1 && bits === 24) read = off => (v.getInt8(off + 2) << 16) | u16(off);
+  else if (format === 1 && bits === 32) read = off => v.getInt32(off, true);
+  else if (format === 3 && bits === 32) read = off => v.getFloat32(off, true);
+  else if (format === 3 && bits === 64) read = off => v.getFloat64(off, true);
+  else return null;
+
+  const frames = size / stride;
+  // A valid input shorter than one output frame can decode to an empty buffer.
+  const length = Math.floor(frames * outputRate / rate);
+  if (length * channels > 67108864) return null;
+  const result = new _AudioBuffer({numberOfChannels:channels, sampleRate:outputRate, length}, _decodedAudio);
+  const range = 2 ** (bits - 1);
+  function sample(off) {
+    const value = read(off);
+    return format === 3 ? value : value / (value < 0 ? range : range - 1);
+  }
+  for (let c = 0; c < channels; c++) {
+    const dst = _audioChannels(result)[c];
+    const start = data + c * bits / 8;
+    for (let i = 0; i < length; i++) {
+      const position = i * rate / outputRate, index = Math.floor(position);
+      const offset = start + index * stride;
+      const left = sample(offset);
+      dst[i] = position === index || index + 1 >= frames
+        ? left : left + (sample(offset + stride) - left) * (position - index);
+    }
+  }
+  return result;
+}
+
+async function _decodeAudioData(rate, data, success, failure) {
+  if ((success != null && typeof success !== 'function') || (failure != null && typeof failure !== 'function'))
+    throw new TypeError("Expected callback functions");
+  _arrayBufferByteLength(data);
+  let bytes;
+  try { bytes = _audioTransfer(data); } catch {}
+  await Promise.resolve();
+  const result = bytes && _decodeWave(bytes, rate);
+  if (!result) {
+    const error = bytes ? new DOMException("Unsupported or invalid audio", "EncodingError")
+      : new DOMException("Audio data cannot be transferred", "DataCloneError");
+    try { failure?.(error); } catch (e) { console.error(e); }
+    throw error;
+  }
+  try { success?.(result); } catch (e) { console.error(e); }
+  return result;
+}
+
 globalThis.AudioContext = class AudioContext {
-  constructor() { this.sampleRate=_fp('audioSampleRate'); this.state='running'; this.currentTime=0; this.baseLatency=_fp('audioBaseLatency'); this.destination={maxChannelCount:2,numberOfInputs:1,numberOfOutputs:0,channelCount:2}; this._listeners={}; }
+  constructor() {
+    this.sampleRate = _fp('audioSampleRate');
+    this.state = 'running';
+    this.currentTime = 0;
+    this.baseLatency = _fp('audioBaseLatency');
+    this.destination = new _OfflineNode(this, 1, 0);
+    this.destination.maxChannelCount = this.destination.channelCount = 2;
+    this._listeners = {};
+  }
   addEventListener(type, fn) { if (!this._listeners[type]) this._listeners[type]=[]; this._listeners[type].push(fn); }
   removeEventListener(type, fn) { if (this._listeners[type]) this._listeners[type]=this._listeners[type].filter(h=>h!==fn); }
-  _ap(v, min=-3.4028235e38, max=3.4028235e38) { return { value: v, defaultValue: v, minValue: min, maxValue: max, setValueAtTime(){} }; }
+  _ap(value, min, max) { return _newAudioParam(this, value, min, max); }
   createOscillator() { return {context:this,type:'sine',frequency:this._ap(440, -22050, 22050),detune:this._ap(0, -153600, 153600),connect(){},start(){},stop(){},disconnect(){},addEventListener(){},removeEventListener(){}}; }
   createDynamicsCompressor() { return {context:this,threshold:this._ap(_fp('compThreshold'), -100, 0),knee:this._ap(_fp('compKnee'), 0, 40),ratio:this._ap(_fp('compRatio'), 1, 20),attack:this._ap(0.003, 0, 1),release:this._ap(0.25, 0, 1),reduction:0,connect(){},disconnect(){}}; }
   createAnalyser() {
-    return {context:this,fftSize:2048,frequencyBinCount:1024,channelCount:2,channelCountMode:'max',channelInterpretation:'speakers',maxDecibels:-30,minDecibels:-100,numberOfInputs:1,numberOfOutputs:1,smoothingTimeConstant:0.8,connect(){},disconnect(){},
-      getByteFrequencyData(a){for(let i=0;i<a.length;i++)a[i]=Math.floor(_fpRand(600+i)*10);},
-      getFloatFrequencyData(a){for(let i=0;i<a.length;i++)a[i]=-100+_fpRand(700+i)*5;}
-    };
+    return new _AnalyserNode(this);
   }
   createGain() { return {context:this,gain:this._ap(1),connect(){},disconnect(){}}; }
   createBiquadFilter() { return {context:this,type:'lowpass',frequency:this._ap(350, 0, 22050),Q:this._ap(1, 0.0001, 1000),gain:this._ap(0, -40, 40),connect(){},disconnect(){}}; }
   createBufferSource() { return {context:this,buffer:null,connect(){},start(){},stop(){},disconnect(){},loop:false}; }
-  createBuffer(ch,len,rate) { return new globalThis.AudioBuffer({numberOfChannels:ch||1,length:len||0,sampleRate:rate||44100}); }
+  createBuffer(ch, len, rate) { return new _AudioBuffer({numberOfChannels:ch, length:len, sampleRate:rate}); }
+  decodeAudioData(data, success = null, failure = null) {
+    return _decodeAudioData(this.sampleRate, data, success, failure);
+  }
   createScriptProcessor() { return {connect(){},disconnect(){},onaudioprocess:null}; }
-  decodeAudioData(buf) { return Promise.resolve(this.createBuffer(2,44100,44100)); }
   resume() { this.state='running'; return Promise.resolve(); }
   suspend() { this.state='suspended'; return Promise.resolve(); }
   close() { this.state='closed'; return Promise.resolve(); }
 };
-globalThis.OfflineAudioContext = class OfflineAudioContext extends AudioContext {
-  constructor(ch,len,rate) {
-    super();
-    if (typeof ch === 'object' && ch !== null) {
-      this.length = ch.length || 44100;
-      this.sampleRate = ch.sampleRate || 44100;
-    } else {
-      this.length = len || 44100;
-      this.sampleRate = rate || 44100;
-    }
-    this.oncomplete = null;
+const _audioParamKey = {};
+const _audioFloatMax = Math.fround(3.4028235e38);
+function _audioFloat(value) {
+  const number = Math.fround(_audioNumber(value));
+  if (!Number.isFinite(number)) throw new TypeError("Expected a finite float");
+  return number;
+}
+function _newAudioParam(context, value, min, max, fixedRate) {
+  return new _AudioParam(_audioParamKey, context, value, min, max, fixedRate);
+}
+function _targetAt(event, time) {
+  if (event.kind !== 'target' || !event.constant) return event.value;
+  return event.value + (event.initial - event.value) * Math.exp((event.time - time) / event.constant);
+}
+
+const _AudioParam = globalThis.AudioParam = class AudioParam {
+  #context;
+  #rate;
+  #fixed;
+  #initial;
+  #value;
+  #min;
+  #max;
+  #events = [];
+  constructor(key = null, context, value, min = -_audioFloatMax, max = _audioFloatMax, fixed = false) {
+    if (key !== _audioParamKey) throw new TypeError("Illegal constructor");
+    this.#context = context;
+    this.#initial = this.#value = _audioFloat(value);
+    this.#min = Math.fround(min);
+    this.#max = Math.fround(max);
+    this.#fixed = fixed;
+    this.#rate = fixed ? 'k-rate' : 'a-rate';
   }
-  startRendering() {
-    var self = this;
-    var buf = this.createBuffer(1, self.length, 44100);
-    var data = buf.getChannelData(0);
-    // Simulate compressed triangle wave at 10kHz.
-    // Target: sum(|data[4500..5000]|) matches Chrome Linux (~124.04347527516074).
-    var target = 124.04347527516074 + (_fpRand(9991) - 0.5) * 0.002;
-    var freq = 10000, sr = 44100;
-    for (var i = 0; i < self.length; i++) {
-      var phase = ((i * freq / sr) % 1 + 1) % 1;
-      data[i] = phase < 0.5 ? 4*phase - 1 : 3 - 4*phase;
+  get [Symbol.toStringTag]() { return 'AudioParam'; }
+  get defaultValue() { return this.#initial; }
+  get minValue() { return this.#min; }
+  get maxValue() { return this.#max; }
+  get automationRate() { return this.#rate; }
+  set automationRate(rate) {
+    if (rate !== 'a-rate' && rate !== 'k-rate') return;
+    if (this.#fixed) throw new DOMException("Automation rate is fixed", "InvalidStateError");
+    this.#rate = rate;
+  }
+  get value() {
+    if (this.#context.state !== 'closed' || !this.#context.length) return this.#value;
+    const frame = Math.ceil(this.#context.length / 128) * 128 - 1;
+    return Math.fround(this._at(frame));
+  }
+  set value(next) {
+    const value = Math.max(this.#min, Math.min(this.#max, _audioFloat(next)));
+    this.#add('set', value, this.#context.currentTime);
+    this.#value = value;
+  }
+  // Insert after equal-time events, preserving scheduling order.
+  #index(time, includeEqual = true) {
+    let low = 0, high = this.#events.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      const at = this.#events[mid].time;
+      if (at < time || (includeEqual && at === time)) low = mid + 1;
+      else high = mid;
     }
-    var s = 0;
-    for (var i = 4500; i < 5000; i++) s += Math.abs(data[i]);
-    var scale = s > 0 ? target / s : 0;
-    for (var i = 0; i < self.length; i++) data[i] *= scale;
-    // Fire oncomplete + 'complete' listeners on next microtask so callers
-    // can register handlers synchronously after startRendering().
-    var p = Promise.resolve().then(function() {
-      var evt = {renderedBuffer: buf, target: self, type: 'complete'};
-      if (typeof self.oncomplete === 'function') {
-        try { self.oncomplete(evt); } catch(e) {}
-      }
-      var listeners = (self._listeners && self._listeners['complete']) || [];
-      for (var i = 0; i < listeners.length; i++) {
-        try { listeners[i](evt); } catch(e) {}
-      }
-      return buf;
+    return low;
+  }
+  #add(kind, value, time, constant = 0, curve = null) {
+    value = _audioFloat(value);
+    time = Math.max(_audioTime(time), this.#context.currentTime);
+    if (kind === 'exponential' && !value) throw new RangeError("Exponential ramp cannot end at zero");
+    const index = this.#index(time);
+    const events = this.#events;
+    const endpoint = curve ? time + constant : time;
+    if ((index && events[index - 1].endpoint > time) ||
+        (curve && index < events.length && events[index].time < endpoint))
+      throw new DOMException("Overlapping automation curve", "NotSupportedError");
+    events.splice(index, 0, {kind, value, time, constant, curve, endpoint});
+    // A target starts at the preceding event's value. Recompute successive
+    // targets when an event is inserted out of chronological order.
+    for (let i = kind === 'target' ? index : index + 1; i < events.length && events[i].kind === 'target'; i++) {
+      events[i].initial = i ? _targetAt(events[i - 1], events[i].time) : this.#value;
+    }
+    return this;
+  }
+  setValueAtTime(value, time) { return this.#add('set', value, time); }
+  linearRampToValueAtTime(value, time) { return this.#add('linear', value, time); }
+  exponentialRampToValueAtTime(value, time) { return this.#add('exponential', value, time); }
+  setTargetAtTime(value, time, constant) { return this.#add('target', value, time, _audioTime(constant)); }
+  setValueCurveAtTime(values, time, duration) {
+    if (values === null || (typeof values !== 'object' && typeof values !== 'function'))
+      throw new TypeError("Expected a sequence of values");
+    const curve = [];
+    for (const value of values) curve.push(_audioFloat(value));
+    time = _audioTime(time);
+    duration = _audioTime(duration);
+    if (curve.length < 2) throw new DOMException("Curve needs at least two values", "InvalidStateError");
+    if (!duration) throw new RangeError("Curve duration must be positive");
+    return this.#add('curve', curve[curve.length - 1], time, duration, curve);
+  }
+  cancelScheduledValues(time) {
+    const end = Math.max(_audioTime(time), this.#context.currentTime);
+    this.#events = this.#events.filter(e => e.endpoint < end);
+    return this;
+  }
+  cancelAndHoldAtTime(time) {
+    const end = Math.max(_audioTime(time), this.#context.currentTime);
+    const index = this.#index(end, false);
+    const value = this.#atTime(end, index);
+    const prev = this.#events[index - 1], next = this.#events[index];
+    this.#events.length = index;
+    // Truncate the interval without changing its original sampling rate.
+    if (prev?.curve && prev.endpoint > end) {
+      prev.endpoint = end;
+      prev.value = value;
+      return this.#add('set', value, end);
+    }
+    const kind = next && (next.kind === 'linear' || next.kind === 'exponential') ? next.kind : 'set';
+    return this.#add(kind, value, end);
+  }
+  #atTime(time, index = this.#index(time)) {
+    const prev = this.#events[index - 1], next = this.#events[index];
+    let value = prev ? _targetAt(prev, time) : this.#value;
+    if (prev?.curve && time < prev.endpoint) {
+      const position = (time - prev.time) / prev.constant * (prev.curve.length - 1);
+      const left = Math.min(Math.floor(position), prev.curve.length - 2);
+      value = prev.curve[left] + (prev.curve[left + 1] - prev.curve[left]) * (position - left);
+    } else if (next && (next.kind === 'linear' || next.kind === 'exponential')) {
+      const start = prev ? prev.endpoint : 0;
+      if (next.time === start) return value;
+      if (prev?.kind === 'target') value = prev.initial;
+      const fraction = (time - start) / (next.time - start);
+      if (next.kind === 'linear') value += (next.value - value) * fraction;
+      else if (next.value * value > 0) value *= (next.value / value) ** fraction;
+    }
+    return Math.max(this.#min, Math.min(this.#max, value));
+  }
+  _at(frame) {
+    if (!this.#events.length) return this.#value;
+    if (this.#rate === 'k-rate') frame -= frame % 128;
+    return this.#atTime(frame / this.#context.sampleRate);
+  }
+};
+
+class _OfflineEvents {
+  addEventListener(type, callback, options) { _eventTargetAdd(this, type, callback, options); }
+  removeEventListener(type, callback, options) { _eventTargetRemove(this, type, callback, options); }
+  dispatchEvent(event) { return _eventTargetDispatch(this, event, true); }
+}
+
+const _offlineEdges = new WeakMap();
+const _nodeEdges = _offlineEdges.get.bind(_offlineEdges);
+const _storeEdges = _offlineEdges.set.bind(_offlineEdges);
+
+const _nodeModes = ['max', 'clamped-max', 'explicit'];
+const _nodeInterpretations = ['speakers', 'discrete'];
+class _OfflineNode extends _OfflineEvents {
+  #count = 2;
+  #mode = 'max';
+  #interpretation = 'speakers';
+  get channelCount() { return this.#count; }
+  set channelCount(value) {
+    value >>>= 0;
+    if (!value || value > 32) throw new DOMException("Invalid channel count", "NotSupportedError");
+    this.#count = value;
+  }
+  get channelCountMode() { return this.#mode; }
+  set channelCountMode(mode) {
+    if (_nodeModes.includes(mode)) this.#mode = mode;
+  }
+  get channelInterpretation() { return this.#interpretation; }
+  set channelInterpretation(mode) {
+    if (_nodeInterpretations.includes(mode)) this.#interpretation = mode;
+  }
+  constructor(context, inputs, outputs, options) {
+    super();
+    if (options != null) {
+      const {channelCount = 2, channelCountMode = 'max', channelInterpretation = 'speakers'} =
+        _audioOptions(options);
+      this.channelCount = channelCount;
+      this.#mode = _mediaEnum(channelCountMode, _nodeModes);
+      this.#interpretation = _mediaEnum(channelInterpretation, _nodeInterpretations);
+    }
+    Object.defineProperties(this, {
+      context: {value:context}, numberOfInputs: {value:inputs}, numberOfOutputs: {value:outputs}
     });
-    return p;
+    _storeEdges(this, {inputs:new Set(), outputs:new Set()});
+  }
+  connect(destination, output = 0, input = 0) {
+    const target = _nodeEdges(destination);
+    if (!target) throw new TypeError("Expected an audio node");
+    if (destination.context !== this.context) throw new DOMException("Different audio contexts", "InvalidAccessError");
+    output >>>= 0;
+    input >>>= 0;
+    if (output >= this.numberOfOutputs || input >= destination.numberOfInputs)
+      throw new DOMException("Invalid audio port", "IndexSizeError");
+    const {outputs} = _nodeEdges(this);
+    for (const edge of outputs) {
+      if (edge.to === destination && edge.input === input && edge.output === output) return destination;
+    }
+    const edge = {from:this, to:destination, output, input};
+    outputs.add(edge);
+    target.inputs.add(edge);
+    if (destination instanceof _AnalyserNode) _analysers.get(this.context)?.add(destination);
+    return destination;
+  }
+  disconnect(destination, output, input) {
+    const hasTarget = _nodeEdges(destination) !== undefined;
+    if (!hasTarget && arguments.length) {
+      if (arguments.length > 1) throw new TypeError("Expected an audio node");
+      output = destination >>> 0;
+    }
+    if (arguments.length > 1) output >>>= 0;
+    if (arguments.length > 2) input >>>= 0;
+    if (output >= this.numberOfOutputs || (hasTarget && input >= destination.numberOfInputs))
+      throw new DOMException("Invalid audio port", "IndexSizeError");
+    const {outputs} = _nodeEdges(this);
+    let removed = false;
+    for (const edge of outputs) {
+      if (hasTarget && edge.to !== destination) continue;
+      if (output !== undefined && output !== edge.output) continue;
+      if (input !== undefined && input !== edge.input) continue;
+      const incoming = _nodeEdges(edge.to).inputs;
+      incoming.delete(edge);
+      if (!incoming.size && edge.to instanceof _AnalyserNode) _analysers.get(this.context)?.delete(edge.to);
+      outputs.delete(edge);
+      removed = true;
+    }
+    if (hasTarget && !removed) throw new DOMException("Not connected", "InvalidAccessError");
+  }
+}
+
+// A radix-2 FFT of the latest mono samples with a periodic Blackman window.
+function _audioSpectrum(history, cursor, n, bins, smoothing) {
+  const real = new Float64Array(n), imag = new Float64Array(n);
+  for (let i = 0, j = 0; i < n; i++) {
+    const angle = 2 * Math.PI * i / n;
+    const window = 0.42 - 0.5 * Math.cos(angle) + 0.08 * Math.cos(2 * angle);
+    real[j] = (history[(cursor - n + i) & 32767] ?? 0) * window;
+    let bit = n >> 1;
+    while (j & bit) { j ^= bit; bit >>= 1; }
+    j |= bit;
+  }
+  for (let width = 2; width <= n; width *= 2) {
+    const half = width >> 1;
+    for (let j = 0; j < half; j++) {
+      const phase = -2 * Math.PI * j / width;
+      const cos = Math.cos(phase), sin = Math.sin(phase);
+      for (let k = j; k < n; k += width) {
+        const l = k + half;
+        const x = real[l] * cos - imag[l] * sin;
+        const y = real[l] * sin + imag[l] * cos;
+        real[l] = real[k] - x;
+        imag[l] = imag[k] - y;
+        real[k] += x;
+        imag[k] += y;
+      }
+    }
+  }
+  for (let i = 0; i < bins.length; i++) {
+    const magnitude = Math.hypot(real[i], imag[i]) / n;
+    bins[i] = smoothing * bins[i] + (1 - smoothing) * magnitude;
+  }
+}
+
+const _analysers = new WeakMap();
+const _AnalyserNode = globalThis.AnalyserNode = class AnalyserNode extends _OfflineNode {
+  #size = 2048;
+  #min = -100;
+  #max = -30;
+  #smoothing = 0.8;
+  #history;
+  #cursor = 0;
+  #bins;
+  #changed = false;
+  constructor(context, options = {}) {
+    if (!(context instanceof _OfflineAudioContext || context instanceof AudioContext))
+      throw new TypeError("Expected an audio context");
+    super(context, 1, 1, options);
+    const {fftSize = 2048, minDecibels = -100, maxDecibels = -30, smoothingTimeConstant = 0.8} =
+      _audioOptions(options);
+    this.fftSize = fftSize;
+    this.#max = _audioNumber(maxDecibels);
+    this.minDecibels = minDecibels;
+    this.smoothingTimeConstant = smoothingTimeConstant;
+  }
+  get fftSize() { return this.#size; }
+  set fftSize(n) {
+    n >>>= 0;
+    if (n < 32 || n > 32768 || (n & (n - 1)))
+      throw new DOMException("Invalid FFT size", "IndexSizeError");
+    if (n === this.#size) return;
+    this.#size = n;
+    this.#bins = undefined;
+    this.#changed = true;
+  }
+  get frequencyBinCount() { return this.#size / 2; }
+  get minDecibels() { return this.#min; }
+  set minDecibels(v) {
+    v = _audioNumber(v);
+    if (v >= this.#max) throw new DOMException("Invalid minimum", "IndexSizeError");
+    this.#min = v;
+  }
+  get maxDecibels() { return this.#max; }
+  set maxDecibels(v) {
+    v = _audioNumber(v);
+    if (v <= this.#min) throw new DOMException("Invalid maximum", "IndexSizeError");
+    this.#max = v;
+  }
+  get smoothingTimeConstant() { return this.#smoothing; }
+  set smoothingTimeConstant(v) {
+    v = _audioNumber(v);
+    if (v < 0 || v > 1) throw new DOMException("Invalid smoothing", "IndexSizeError");
+    this.#smoothing = v;
+  }
+  _capture(mono, size) {
+    this.#history ??= new _SampleArray(Math.min(32768, this.context.length));
+    for (let i = 0; i < size; i++) {
+      this.#history[this.#cursor] = mono[i];
+      this.#cursor = (this.#cursor + 1) & 32767;
+    }
+    this.#changed = true;
+  }
+  #read(dst, frequency, bytes) {
+    if (_viewKind(dst) !== (bytes ? 'Uint8Array' : 'Float32Array') || _bufferResizable(_viewBuffer(dst)))
+      throw new TypeError("Invalid analysis buffer");
+    const n = this.#size;
+    if (frequency && this.#history && this.#changed) {
+      this.#bins ??= new _SampleArray(n / 2);
+      _audioSpectrum(this.#history, this.#cursor, n, this.#bins, this.#smoothing);
+      this.#changed = false;
+    }
+    const length = Math.min(_snapshotLength(dst), frequency ? n / 2 : n);
+    for (let i = 0; i < length; i++) {
+      let sample;
+      if (frequency) {
+        sample = 20 * Math.log10(this.#bins?.[i] ?? 0);
+        if (bytes) sample = 255 * (sample - this.#min) / (this.#max - this.#min);
+      } else {
+        sample = this.#history?.[(this.#cursor - n + i) & 32767] ?? 0;
+        if (bytes) sample = 128 * (1 + sample);
+      }
+      dst[i] = bytes ? Math.max(0, Math.min(255, sample)) : sample;
+    }
+  }
+  getByteFrequencyData(dst) { this.#read(dst, true, true); }
+  getFloatFrequencyData(dst) { this.#read(dst, true, false); }
+  getByteTimeDomainData(dst) { this.#read(dst, false, true); }
+  getFloatTimeDomainData(dst) { this.#read(dst, false, false); }
+};
+
+function _audioPortCount(context, count) {
+  if (!(context instanceof _OfflineAudioContext)) throw new TypeError("Expected an OfflineAudioContext");
+  count >>>= 0;
+  if (!count || count > 32) throw new DOMException("Invalid port count", "IndexSizeError");
+  return count;
+}
+
+const _ChannelSplitter = globalThis.ChannelSplitterNode = class ChannelSplitterNode extends _OfflineNode {
+  constructor(context, options = {}) {
+    const {numberOfOutputs = 6, channelCount = numberOfOutputs,
+           channelCountMode = 'explicit', channelInterpretation = 'discrete'} = _audioOptions(options);
+    const count = _audioPortCount(context, numberOfOutputs);
+    if ((channelCount >>> 0) !== count || channelCountMode !== 'explicit' || channelInterpretation !== 'discrete')
+      throw new DOMException("Splitter requires one discrete channel per output", "InvalidStateError");
+    super(context, 1, count);
+    Object.defineProperties(this, {
+      channelCount:{value:count}, channelCountMode:{value:'explicit'}, channelInterpretation:{value:'discrete'}
+    });
+  }
+};
+const _ChannelMerger = globalThis.ChannelMergerNode = class ChannelMergerNode extends _OfflineNode {
+  constructor(context, options = {}) {
+    const {numberOfInputs = 6, channelCount = 1, channelCountMode = 'explicit',
+           channelInterpretation = 'speakers'} = _audioOptions(options);
+    const count = _audioPortCount(context, numberOfInputs);
+    if ((channelCount >>> 0) !== 1 || channelCountMode !== 'explicit')
+      throw new DOMException("Merger requires one channel per input", "InvalidStateError");
+    super(context, count, 1);
+    Object.defineProperties(this, {
+      channelCount:{value:1}, channelCountMode:{value:'explicit'}, channelInterpretation:{value:channelInterpretation}
+    });
+  }
+};
+
+class _OfflineSource extends _OfflineNode {
+  constructor(context, options) {
+    if (!(context instanceof _OfflineAudioContext)) throw new TypeError("Expected an OfflineAudioContext");
+    super(context, 0, 1, options);
+    this._start = this._stop = Infinity;
+  }
+  start(when = 0) {
+    const time = _audioTime(when);
+    if (this._start !== Infinity) throw new DOMException("Source already started", "InvalidStateError");
+    this._start = Math.round(time * this.context.sampleRate);
+  }
+  stop(when = 0) {
+    const time = _audioTime(when);
+    if (this._start === Infinity) throw new DOMException("Source not started", "InvalidStateError");
+    this._stop = Math.round(time * this.context.sampleRate);
+  }
+}
+
+const _ConstantSourceNode = globalThis.ConstantSourceNode = class ConstantSourceNode extends _OfflineSource {
+  constructor(context, options = {}) {
+    super(context, options);
+    const {offset = 1} = _audioOptions(options);
+    const param = _newAudioParam(context, 1);
+    param.value = offset;
+    Object.defineProperty(this, 'offset', {value:param});
+  }
+  _sample(frame, rate, channels, index) {
+    channels[0][index] = this.offset._at(frame);
+  }
+};
+
+const _oscillatorTypes = ['sine', 'square', 'sawtooth', 'triangle', 'custom'];
+const _OscillatorNode = globalThis.OscillatorNode = class OscillatorNode extends _OfflineSource {
+  #type = 'sine';
+  #phase = 0;
+  constructor(context, options = {}) {
+    super(context, options);
+    const {type = 'sine', frequency = 440, detune = 0, periodicWave} = _audioOptions(options);
+    if (periodicWave !== undefined) throw new TypeError("Expected a PeriodicWave");
+    this.type = _mediaEnum(type, _oscillatorTypes);
+    const hz = _newAudioParam(context, 440, -context.sampleRate / 2, context.sampleRate / 2);
+    const cents = _newAudioParam(context, 0, -153600, 153600);
+    hz.value = frequency;
+    cents.value = detune;
+    Object.defineProperties(this, {frequency:{value:hz}, detune:{value:cents}});
+  }
+  get type() { return this.#type; }
+  set type(value) {
+    if (value === 'custom') throw new DOMException("Missing periodic wave", "InvalidStateError");
+    if (_oscillatorTypes.includes(value)) this.#type = value;
+  }
+  _sample(frame, rate, channels, index) {
+    const p = this.#phase;
+    channels[0][index] = this.#type === 'square' ? (p < 0.5 ? 1 : -1)
+      : this.#type === 'triangle' ? 1 - 4 * Math.abs((p + 0.25) % 1 - 0.5)
+      : this.#type === 'sawtooth' ? 2 * ((p + 0.5) % 1) - 1
+      : Math.sin(p * 2 * Math.PI);
+    const pitch = 2 ** (this.detune._at(frame) / 1200);
+    const next = p + this.frequency._at(frame) * pitch / rate;
+    this.#phase = next - Math.floor(next);
+  }
+};
+
+const _AudioBufferSourceNode = globalThis.AudioBufferSourceNode = class AudioBufferSourceNode extends _OfflineSource {
+  #buffer = null;
+  #assigned = false;
+  get buffer() { return this.#buffer; }
+  set buffer(value) {
+    if (value != null) {
+      if (!_audioChannels(value)) throw new TypeError("Expected an AudioBuffer");
+      if (this.#assigned) throw new DOMException("Buffer already assigned", "InvalidStateError");
+      this.#assigned = true;
+    }
+    this.#buffer = value ?? null;
+  }
+  constructor(context, options = {}) {
+    if (!(context instanceof _OfflineAudioContext)) throw new TypeError("Expected an OfflineAudioContext");
+    super(context, options);
+    Object.defineProperties(this, {
+      detune:{value:_newAudioParam(context, 0, undefined, undefined, true)},
+      playbackRate:{value:_newAudioParam(context, 1, undefined, undefined, true)}
+    });
+    const {buffer = null, detune = 0, loop = false, loopEnd = 0, loopStart = 0, playbackRate = 1} =
+      _audioOptions(options);
+    this.buffer = buffer;
+    this.detune.value = _audioNumber(detune);
+    this.loop = !!loop;
+    this.loopEnd = _audioNumber(loopEnd);
+    this.loopStart = _audioNumber(loopStart);
+    this.playbackRate.value = _audioNumber(playbackRate);
+  }
+  start(when = 0, offset = 0, duration = undefined) {
+    const position = _audioTime(offset);
+    const length = duration === undefined ? Infinity : _audioTime(duration);
+    super.start(when);
+    this._offset = position;
+    this._duration = length;
+  }
+  _sample(frame, rate, channels, index) {
+    const pitch = 2 ** (this.detune._at(frame) / 1200);
+    const b = this.#buffer;
+    if (!b?.length) return;
+    const elapsed = this._elapsed || 0;
+    let pos = this._position ?? this._offset * b.sampleRate;
+    let begin = Math.round(this.loopStart * b.sampleRate);
+    let end = Math.round(this.loopEnd * b.sampleRate);
+    if (begin < 0 || end <= begin || end > b.length) { begin = 0; end = b.length; }
+    if (this.loop && pos >= end) pos = begin + (pos - begin) % (end - begin);
+    if (pos < 0 || pos >= b.length || elapsed >= this._duration * b.sampleRate) {
+      this._ended = true;
+      return;
+    }
+    const left = Math.floor(pos);
+    const right = this.loop && left + 1 >= end ? begin : Math.min(left + 1, b.length - 1);
+    for (let c = 0; c < channels.length; c++) {
+      const src = _audioChannels(b)[c];
+      channels[c][index] = src[left] + (src[right] - src[left]) * (pos - left);
+    }
+    const step = pitch * this.playbackRate._at(frame) * b.sampleRate / rate;
+    this._position = pos + step;
+    this._elapsed = elapsed + Math.abs(step);
+  }
+};
+
+// Each edge selects an output port and input port. Expand speaker mixing
+// into weighted channel pairs once, outside the render loop.
+function _channelRoutes(routes, source, target, discrete) {
+  const n = source.length, m = target.length;
+  const mix = (from, to, scale = 1) => routes.push({from:source[from], to:target[to], scale});
+  if (!discrete && n !== m) {
+    if (n === 1 && (m === 2 || m === 4)) { mix(0, 0); mix(0, 1); return; }
+    if (n === 1 && m === 6) { mix(0, 2); return; }
+    if (n === 4 && m === 6) { mix(0, 0); mix(1, 1); mix(2, 4); mix(3, 5); return; }
+    if (m === 1 && (n === 2 || n === 4)) {
+      for (let i = 0; i < n; i++) mix(i, 0, 1 / n);
+      return;
+    }
+    if (n === 4 && m === 2) {
+      for (let i = 0; i < n; i++) mix(i, i % 2, 0.5);
+      return;
+    }
+    if (n === 6 && m === 1) {
+      mix(0, 0, Math.SQRT1_2); mix(1, 0, Math.SQRT1_2);
+      mix(2, 0); mix(4, 0, 0.5); mix(5, 0, 0.5);
+      return;
+    }
+    if (n === 6 && (m === 2 || m === 4)) {
+      for (let i = 0; i < 2; i++) {
+        mix(i, i); mix(2, i, Math.SQRT1_2);
+        if (m === 2) mix(i + 4, i, Math.SQRT1_2);
+        else mix(i + 4, i + 2);
+      }
+      return;
+    }
+  }
+  for (let i = 0; i < Math.min(n, m); i++) mix(i, i);
+}
+
+// Iterative Tarjan traversal produces dependencies first, even for deep
+// graphs. Mute complete feedback components until delay nodes are supported.
+function _offlineOrder(destination) {
+  const nodes = new Map(), pending = [], stack = [], order = [];
+  const enter = node => {
+    const index = nodes.size;
+    const entry = {node, index, low:index, active:true, inputs:_nodeEdges(node).inputs.values()};
+    nodes.set(node, entry);
+    stack.push(entry);
+    pending.push(entry);
+  };
+  // Analysers process input even when their output is disconnected.
+  const roots = _analysers.get(destination.context).values();
+  enter(destination);
+  for (;;) {
+    if (!stack.length) {
+      const next = roots.next();
+      if (next.done) break;
+      if (nodes.has(next.value)) continue;
+      enter(next.value);
+    }
+    const current = stack[stack.length - 1];
+    const edge = current.inputs.next();
+    if (!edge.done) {
+      const source = edge.value.from;
+      const other = nodes.get(source);
+      if (!other) enter(source);
+      else if (other.active) {
+        current.low = Math.min(current.low, other.index);
+        if (other === current) current.self = true;
+      }
+      continue;
+    }
+    stack.pop();
+    if (stack.length) {
+      const parent = stack[stack.length - 1];
+      parent.low = Math.min(parent.low, current.low);
+    }
+    if (current.low !== current.index) continue;
+    if (pending[pending.length - 1] === current && !current.self) order.push(current.node);
+    while (current.active) pending.pop().active = false;
+  }
+  return order;
+}
+
+function _renderOffline(context, output) {
+  const order = _offlineOrder(context.destination);
+  const blocks = new Map();
+  for (const node of order) {
+    const inputs = [];
+    let count = _audioChannels(node.buffer)?.length || 1;
+    for (const edge of _nodeEdges(node).inputs) {
+      const block = blocks.get(edge.from);
+      if (!block) continue;
+      const source = edge.from instanceof _ChannelSplitter ? [block.channels[edge.output]] : block.channels;
+      inputs.push({source, port:edge.input});
+      count = Math.max(count, source.length);
+    }
+    if (node === context.destination) count = output.numberOfChannels;
+    else if (node instanceof _ChannelSplitter) count = node.numberOfOutputs;
+    else if (node instanceof _ChannelMerger) count = node.numberOfInputs;
+    else if (node.numberOfInputs) {
+      if (node.channelCountMode === 'explicit') count = node.channelCount;
+      else if (node.channelCountMode === 'clamped-max') count = Math.min(count, node.channelCount);
+    }
+    if (count < 1 || count > 32) throw new DOMException("Invalid channel count", "NotSupportedError");
+    const channels = Array.from({length:count}, () => new _SampleArray(128));
+    const routes = [];
+    for (const {source, port} of inputs) {
+      const target = node instanceof _ChannelMerger ? [channels[port]] : channels;
+      _channelRoutes(routes, source, target, node.channelInterpretation === 'discrete');
+    }
+    let mono;
+    if (node instanceof _AnalyserNode) {
+      mono = new _SampleArray(128);
+      _channelRoutes(routes, channels, [mono], false);
+    }
+    blocks.set(node, {channels, routes, mono});
+  }
+  for (let start = 0; start < output.length; start += 128) {
+    const size = Math.min(128, output.length - start);
+    for (const node of order) {
+      const {channels, routes, mono} = blocks.get(node);
+      if (mono) mono.fill(0);
+      for (const channel of channels) channel.fill(0);
+      if (node instanceof _OfflineSource) {
+        const first = Math.max(0, node._start - start);
+        const end = Math.min(size, node._stop - start);
+        for (let i = first; i < end && !node._ended; i++) node._sample(start + i, output.sampleRate, channels, i);
+        continue;
+      }
+      for (const {from, to, scale} of routes) {
+        for (let i = 0; i < size; i++) to[i] += from[i] * scale;
+      }
+      if (mono) {
+        node._capture(mono, size);
+      } else if (node instanceof _GainNode) {
+        for (let i = 0; i < size; i++) {
+          const scale = node.gain._at(start + i);
+          for (const channel of channels) channel[i] *= scale;
+        }
+      } else if (node === context.destination) {
+        for (let c = 0; c < channels.length; c++) output.getChannelData(c).set(channels[c].subarray(0, size), start);
+      }
+    }
+  }
+}
+
+function _audioOptions(options) {
+  if (options == null) return {};
+  if (typeof options !== 'object' && typeof options !== 'function') throw new TypeError("Expected a dictionary");
+  return options;
+}
+const _GainNode = globalThis.GainNode = class GainNode extends _OfflineNode {
+  constructor(context, options = {}) {
+    if (!(context instanceof _OfflineAudioContext)) throw new TypeError("Expected an OfflineAudioContext");
+    super(context, 1, 1, options);
+    const {gain = 1} = _audioOptions(options);
+    const param = _newAudioParam(context, 1);
+    param.value = Math.fround(_audioNumber(gain));
+    Object.defineProperty(this, 'gain', {value:param});
+  }
+};
+
+const _OfflineAudioContext = globalThis.OfflineAudioContext = class OfflineAudioContext extends _OfflineEvents {
+  #state = 'suspended';
+  #time = 0;
+  #oncomplete = null;
+  get state() { return this.#state; }
+  get currentTime() { return this.#time; }
+  get oncomplete() { return this.#oncomplete; }
+  set oncomplete(fn) {
+    const previous = this.#oncomplete;
+    this.#oncomplete = typeof fn === "function" ? fn : null;
+    if (!previous && this.#oncomplete) _eventTargetAdd(this, 'complete', this.#complete);
+    if (previous && !this.#oncomplete) _eventTargetRemove(this, 'complete', this.#complete);
+  }
+  #complete(event) { this.#oncomplete?.(event); }
+  constructor(ch, len, rate) {
+    super();
+    if (arguments.length !== 1 && arguments.length < 3) throw new TypeError("Expected options or three arguments");
+    const format = _audioFormat(arguments.length === 1 ? ch : {
+      numberOfChannels: ch >>> 0, length: len, sampleRate: rate
+    });
+    _analysers.set(this, new Set());
+    const destination = new _OfflineNode(this, 1, 0);
+    Object.defineProperties(destination, {
+      channelCount: {value:format.channels}, maxChannelCount: {value:format.channels},
+      channelCountMode: {value:'explicit'}, channelInterpretation: {value:'speakers'}
+    });
+    Object.defineProperties(this, {
+      length: {value:format.length}, sampleRate: {value:format.rate}, destination: {value:destination}
+    });
+  }
+  createBuffer(ch, len, rate) { return new _AudioBuffer({numberOfChannels:ch, length:len, sampleRate:rate}); }
+  decodeAudioData(data, success = null, failure = null) {
+    return _decodeAudioData(this.sampleRate, data, success, failure);
+  }
+  createChannelSplitter(numberOfOutputs = 6) { return new _ChannelSplitter(this, {numberOfOutputs}); }
+  createChannelMerger(numberOfInputs = 6) { return new _ChannelMerger(this, {numberOfInputs}); }
+  createGain() { return new _GainNode(this); }
+  createAnalyser() { return new _AnalyserNode(this); }
+  createOscillator() { return new _OscillatorNode(this); }
+  createConstantSource() { return new _ConstantSourceNode(this); }
+  createBufferSource() { return new _AudioBufferSourceNode(this); }
+  async startRendering() {
+    if (this.#state !== 'suspended') throw new DOMException("Rendering already started", "InvalidStateError");
+    this.#state = 'running';
+    await Promise.resolve();
+    try {
+      const buffer = new _AudioBuffer({
+        numberOfChannels:this.destination.channelCount, length:this.length, sampleRate:this.sampleRate
+      });
+      _renderOffline(this, buffer);
+      this.#time = buffer.duration;
+      this.#state = 'closed';
+      _eventTargetDispatch(this, Object.assign(new Event('complete'), {renderedBuffer:buffer}));
+      return buffer;
+    } finally {
+      this.#state = 'closed';
+    }
   }
 };
 globalThis.webkitAudioContext = globalThis.AudioContext;
@@ -19717,14 +22022,101 @@ if (typeof navigator.credentials === 'undefined') {
   navigator.credentials = { get(){return Promise.resolve(null);}, create(){return Promise.resolve(null);}, store(){return Promise.resolve();}, preventSilentAccess(){return Promise.resolve();} };
 }
 
-navigator.mediaCapabilities = {
-  decodingInfo(cfg) {
-    return Promise.resolve({ supported: true, smooth: true, powerEfficient: true, keySystemAccess: null, configuration: cfg });
-  },
-  encodingInfo(cfg) {
-    return Promise.resolve({ supported: true, smooth: true, powerEfficient: true, configuration: cfg });
-  },
+function _mediaEnum(value, allowed) {
+  const name = `${value}`;
+  if (!allowed.includes(name)) throw new TypeError("Invalid media configuration");
+  return name;
+}
+function _mediaContentType(value, kind, rtc) {
+  const text = `${value}`;
+  const parts = text.trim().split(';');
+  const mime = /^(audio|video|application)\/([!#$%&'*+.^_`|~0-9A-Za-z-]+)$/.exec(parts.shift().toLowerCase());
+  if (!mime || (mime[1] !== kind && mime[1] !== 'application'))
+    throw new TypeError("Invalid media MIME type");
+  const container = /^(webm|mp4|ogg|x-matroska|3gpp|3gpp2)$/.test(mime[2]);
+  if (container && parts.length !== 1) throw new TypeError("Expected one codec");
+  for (const field of parts) {
+    const match = /^([!#$%&'*+.^_`|~0-9A-Za-z-]+)=(?:"([^"]+)"|([!#$%&'*+.^_`|~0-9A-Za-z-]+))$/.exec(field.trim());
+    if (!match) throw new TypeError("Invalid MIME parameter");
+    if (rtc && !container) continue;
+    const codec = (match[2] || match[3]).trim().toLowerCase();
+    if (parts.length !== 1 || match[1].toLowerCase() !== 'codecs' || !codec || codec.includes(','))
+      throw new TypeError("Expected a single codec");
+    if ((kind === 'video' && /^(opus|vorbis|flac|mp4a|ac-3|ec-3)(\.|$)/.test(codec)) ||
+        (kind === 'audio' && /^(theora|vp8|vp9|vp09|avc1|av01|hev1|hvc1)(\.|$)/.test(codec)))
+      throw new TypeError("Codec does not match track type");
+  }
+  return text;
+}
+
+function _mediaConfiguration(input, decode) {
+  const {audio, video, type:requested} = input;
+  const type = _mediaEnum(requested, decode ? ['file','media-source','webrtc'] : ['record','webrtc']);
+  const rtc = type === 'webrtc';
+  if (audio === undefined && video === undefined) throw new TypeError("No audio or video configuration");
+  const config = {type};
+  if (audio !== undefined) {
+    const {bitrate, channels, contentType, samplerate, spatialRendering} = audio;
+    const track = {contentType:_mediaContentType(contentType, 'audio', rtc)};
+    if (bitrate !== undefined) track.bitrate = bitrate >>> 0;
+    if (channels !== undefined) track.channels = `${channels}`;
+    if (samplerate !== undefined) track.samplerate = samplerate >>> 0;
+    if (spatialRendering !== undefined) track.spatialRendering = !!spatialRendering;
+    config.audio = track;
+  }
+  if (video !== undefined) {
+    const {bitrate, colorGamut, contentType, framerate, hasAlphaChannel, hdrMetadataType,
+           height, scalabilityMode, transferFunction, width} = video;
+    const fps = +framerate;
+    if (width === undefined || height === undefined || bitrate === undefined || !(fps > 0) || !Number.isFinite(fps))
+      throw new TypeError("Invalid video dimensions, bitrate or framerate");
+    const track = {
+      contentType:_mediaContentType(contentType, 'video', rtc), width:width >>> 0,
+      height:height >>> 0, bitrate:Math.trunc(+bitrate) || 0, framerate:fps
+    };
+    if (hasAlphaChannel !== undefined) track.hasAlphaChannel = !!hasAlphaChannel;
+    if (scalabilityMode !== undefined) {
+      if (!rtc || decode) throw new TypeError("Scalability mode requires WebRTC encoding");
+      track.scalabilityMode = `${scalabilityMode}`;
+    }
+    if ((rtc || !decode) && (hdrMetadataType !== undefined || transferFunction !== undefined || colorGamut !== undefined))
+      throw new TypeError("Color metadata requires file or media source decoding");
+    if (colorGamut !== undefined) track.colorGamut = _mediaEnum(colorGamut, ['srgb','p3','rec2020']);
+    if (transferFunction !== undefined) track.transferFunction = _mediaEnum(transferFunction, ['srgb','pq','hlg']);
+    if (hdrMetadataType !== undefined)
+      track.hdrMetadataType = _mediaEnum(hdrMetadataType, ['smpteSt2086','smpteSt2094-10','smpteSt2094-40']);
+    config.video = track;
+  }
+  const keys = decode ? input.keySystemConfiguration : undefined;
+  if (keys !== undefined) {
+    const {keySystem, audio:audioKeys, video:videoKeys} = keys;
+    if (rtc || keySystem === undefined || (audioKeys !== undefined && !config.audio) ||
+        (videoKeys !== undefined && !config.video)) throw new TypeError("Invalid key system configuration");
+    config.keySystemConfiguration = {keySystem:`${keySystem}`};
+  }
+  return config;
+}
+
+// No media playback, recording or RTP codec backends are configured.
+// Decoding a PCM file into an AudioBuffer does not enable media playback.
+const _mediaKey = {};
+globalThis.MediaCapabilities = class MediaCapabilities {
+  constructor(key = null) {
+    if (key !== _mediaKey) throw new TypeError("Illegal constructor");
+  }
+  get [Symbol.toStringTag]() { return 'MediaCapabilities'; }
+  async decodingInfo(input) {
+    const configuration = _mediaConfiguration(input, true);
+    return {supported:false, smooth:false, powerEfficient:false, keySystemAccess:null, configuration};
+  }
+  async encodingInfo(input) {
+    const configuration = _mediaConfiguration(input, false);
+    return {supported:false, smooth:false, powerEfficient:false, configuration};
+  }
 };
+Object.defineProperty(navigator, 'mediaCapabilities', {
+  value:new MediaCapabilities(_mediaKey), configurable:true, enumerable:true
+});
 navigator.locks = {
   request(name, opts, cb) {
     if (typeof opts === 'function') { cb = opts; opts = {}; }
@@ -19754,31 +22146,163 @@ const WORKER_GLOBALS = [
   'encodeURI', 'encodeURIComponent', 'escape', 'unescape', 'isFinite', 'isNaN',
   'queueMicrotask', 'structuredClone', 'URL', 'URLSearchParams', 'Blob', 'File', 'FormData', 'Headers',
   'Request', 'Response', 'AbortController', 'AbortSignal', 'Event', 'CustomEvent', 'EventTarget',
-  'MessageChannel', 'MessagePort', 'BroadcastChannel', 'ReadableStream', 'WritableStream',
+  'MessageEvent', 'ErrorEvent', 'MessageChannel', 'MessagePort', 'BroadcastChannel', 'ReadableStream', 'WritableStream',
   'ByteLengthQueuingStrategy', 'CountQueuingStrategy',
-  'TransformStream', 'XMLHttpRequest', 'WebSocket', 'indexedDB', 'navigator', 'DOMException',
+  'TransformStream', 'XMLHttpRequest', 'WebSocket', 'navigator', 'DOMException',
 ];
 
+// Direct eval keeps worker directives and closures while resolving bare names
+// on the worker scope. V8 checks classic script syntax before this runs.
+// Direct eval needs live scope metadata that V8 does not retain in a startup snapshot.
+const _workerFunction = Function;
+let _workerEvaluate;
+let _workerTimerEvaluator;
+const _workerMessageEvent = MessageEvent;
+const _workerCloneMode = {};
+const _workerTypedConstructors = {
+  Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array,
+  Uint32Array, Float16Array: globalThis.Float16Array, Float32Array, Float64Array,
+  BigInt64Array, BigUint64Array
+};
+function _workerViewGetter(proto, name) {
+  return Function.call.bind(Object.getOwnPropertyDescriptor(proto, name).get);
+}
+function _workerViewSlots(proto, length) {
+  return {
+    buffer: _workerViewGetter(proto, 'buffer'),
+    offset: _workerViewGetter(proto, 'byteOffset'),
+    length: _workerViewGetter(proto, length)
+  };
+}
+const _workerViewPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const _workerViewKind = _workerViewGetter(_workerViewPrototype, Symbol.toStringTag);
+const _workerTypedArray = _workerViewSlots(_workerViewPrototype, 'length');
+const _workerDataView = _workerViewSlots(DataView.prototype, 'byteLength');
+function _workerSnapshot(value) {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function'
+      && typeof value !== 'symbol')) return value;
+  return _structuredClone(value, new Map(), _workerCloneMode);
+}
+const _workerIndexedDB = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
 globalThis.Worker = class Worker {
-  constructor(url) {
+  #entryLoad = null;
+  #timers = null;
+  #name = '';
+  // Wrap the timer implementation selected for this scope. Timer IDs belong
+  // to one worker, and both clear methods can cancel either kind of timer.
+  #bindTimers(scope) {
+    const {setTimeout, setInterval, clearTimeout, clearInterval} = scope;
+    const start = (repeat, callback, delay, args) => {
+      if (this._terminated) return 0;
+      // A string timer executes in the same scope as the entry script.
+      if (typeof callback !== 'string' && typeof callback !== 'function') return 0;
+      const run = typeof callback === 'string'
+        ? () => {
+            // Keep the timer source inside the worker environment so that
+            // self.source cannot replace the caller's argument.
+            _workerTimerEvaluator ??= new _workerFunction(
+              'with (this) { return function(source) { eval(source); }; }');
+            _workerTimerEvaluator.call(scope).call(scope, callback);
+          }
+        : () => Reflect.apply(callback, scope, args);
+      const schedule = repeat ? setInterval : setTimeout;
+      const cancel = repeat ? clearInterval : clearTimeout;
+      const id = schedule(() => {
+        if (!repeat) this.#timers?.delete(id);
+        if (!this._terminated) this.#invokeListener(run, scope, undefined);
+      }, delay);
+      // A delay's numeric conversion can itself close the worker.
+      if (this._terminated) cancel(id);
+      else (this.#timers ??= new Map()).set(id, cancel);
+      return id;
+    };
+    const clear = value => {
+      const id = Number(value);
+      const cancel = this.#timers?.get(id);
+      if (cancel) {
+        this.#timers.delete(id);
+        cancel(id);
+      }
+    };
+    scope.setTimeout = (fn, delay = 0, ...args) => start(false, fn, delay, args);
+    scope.setInterval = (fn, delay = 0, ...args) => start(true, fn, delay, args);
+    scope.clearTimeout = id => clear(id);
+    scope.clearInterval = id => clear(id);
+  }
+  #handlers = Object.create(null);
+  #setHandler(type, value) {
+    const current = this.#handlers[type];
+    if (typeof value !== 'function') {
+      if (current) _eventTargetRemove(this, type, current.listener);
+      this.#handlers[type] = null;
+    } else if (current) {
+      current.value = value;
+    } else {
+      // Replacing an IDL handler preserves its position among listeners.
+      const listener = event => {
+        if (this.#handlers[type].value.call(this, event) === false) event.preventDefault();
+      };
+      this.#handlers[type] = { value, listener };
+      _eventTargetAdd(this, type, listener);
+    }
+  }
+  get onmessage() { return this.#handlers.message?.value ?? null; }
+  set onmessage(value) { this.#setHandler('message', value); }
+  get onerror() { return this.#handlers.error?.value ?? null; }
+  set onerror(value) { this.#setHandler('error', value); }
+  #loadFailed() {
+    if (this._terminated) return;
+    this.terminate();
+    _eventTargetDispatch(this, new _BrowserEvent('error', {cancelable:true}));
+  }
+  // Catch at each listener boundary so reporting a worker exception does not
+  // stop subsequent listeners. Keep the exception and location from V8.
+  #invokeListener = (callback, scope, event) => {
+    const listener = typeof callback === 'function' ? callback : e => callback.handleEvent(e);
+    const failure = __obscuraCore.ops.op_worker_invoke(scope, listener, event);
+    if (failure) this.#reportError(scope, failure[0], failure[1], failure[2]);
+  };
+  #reportError(scope, error, lineno, colno) {
+    if (this._terminated) return;
+    let message;
+    try { message = String(error?.message ?? error); }
+    catch (_) { message = 'Uncaught exception'; }
+    const init = {message, filename:this._url, lineno, colno, cancelable:true};
+    // Only the worker's own listeners receive the thrown value.
+    const local = new _browserErrorEvent('error', {...init, error});
+    if (!_eventTargetDispatch(scope, local) || this._terminated) return;
+    const event = new _browserErrorEvent('error', init);
+    if (_eventTargetDispatch(this, event)) console.error('Worker error:', message);
+  }
+  constructor(url, options = undefined) {
     if (arguments.length === 0) throw new TypeError("Worker requires a script URL");
     url = `${url}`;
+    // WorkerOptions is converted before fetching or scheduling the script.
+    if (options != null) {
+      if (typeof options !== 'object' && typeof options !== 'function')
+        throw new TypeError("Worker options must be a dictionary");
+      const credentials = options.credentials;
+      if (credentials !== undefined && !['omit', 'same-origin', 'include'].includes(`${credentials}`))
+        throw new TypeError("Invalid Worker credentials");
+      const name = options.name;
+      if (name !== undefined) this.#name = `${name}`;
+      const type = options.type;
+      if (type !== undefined && !['classic', 'module'].includes(`${type}`))
+        throw new TypeError("Invalid Worker type");
+    }
     // Stored blob URLs are already canonical; avoid reparsing each worker's source.
     if (!url.startsWith('blob:') || globalThis.__blobStore?.[url] === undefined) {
       url = _urlResolveOp(url, _documentBase() || 'about:blank');
       if (!url) throw new TypeError("Failed to construct 'Worker': Invalid URL");
     }
-    this.onmessage = null;
-    this.onerror = null;
     this._terminated = false;
-    this._listeners = {};
     this._scope = null;
     this._url = url;
     this._pendingMessages = [];
     const worker = this;
 
     const blob = globalThis.__blobStore?.[url];
-    if (blob) {
+    if (blob !== undefined) {
       worker._code = blob;
       // Auto-start on next tick so caller can set onmessage first.
       setTimeout(() => worker._autoRun(), 0);
@@ -19786,11 +22310,21 @@ globalThis.Worker = class Worker {
     }
     (async () => {
       try {
-        const resp = await fetch(url);
+        worker.#entryLoad = new AbortController();
+        const resp = await fetch(url, {signal:worker.#entryLoad.signal});
+        if (worker._terminated) return;
+        if (resp.ok === false) return worker.#loadFailed();
         worker._url = resp.url || url;
-        worker._code = await resp.text();
-        if (!worker._terminated) worker._autoRun();
-      } catch(e) { if (worker.onerror) worker.onerror(e); }
+        const source = await resp.text();
+        if (worker._terminated) return;
+        worker._code = source;
+      } catch (_) {
+        if (!worker._terminated) queueMicrotask(() => worker.#loadFailed());
+        return;
+      } finally {
+        worker.#entryLoad = null;
+      }
+      if (!worker._terminated) worker._autoRun();
     })();
   }
   _makeScope() {
@@ -19800,7 +22334,20 @@ globalThis.Worker = class Worker {
     const fetchImpl = globalThis.fetch;
     const RequestImpl = globalThis.Request;
     let workerLocation;
+    let onmessage = null;
+    const deliver = event => {
+      if (onmessage.call(scope, event) === false) event.preventDefault();
+    };
+    let onerror = null;
+    const report = event => {
+      if (!(event instanceof _browserErrorEvent)) {
+        if (onerror.call(scope, event) === false) event.preventDefault();
+      } else if (onerror.call(scope, event.message, event.filename, event.lineno, event.colno, event.error) === true) {
+        event.preventDefault();
+      }
+    };
     const scope = {
+      get name() { return worker.#name; },
       get location() {
         if (!workerLocation) {
           const parsed = new URLImpl(workerUrl);
@@ -19812,21 +22359,30 @@ globalThis.Worker = class Worker {
         }
         return workerLocation;
       },
-      onmessage: null,
+      get onmessage() { return onmessage; },
+      set onmessage(value) {
+        if (typeof value !== 'function') value = null;
+        if (value && !onmessage) _eventTargetAdd(scope, 'message', deliver);
+        if (!value && onmessage) _eventTargetRemove(scope, 'message', deliver);
+        onmessage = value;
+      },
+      get onerror() { return onerror; },
+      set onerror(value) {
+        if (typeof value !== 'function') value = null;
+        if (value && !onerror) _eventTargetAdd(scope, 'error', report);
+        if (!value && onerror) _eventTargetRemove(scope, 'error', report);
+        onerror = value;
+      },
       WorkerGlobalScope: function WorkerGlobalScope() {},
       DedicatedWorkerGlobalScope: function DedicatedWorkerGlobalScope() {},
       postMessage: (msg) => {
         if (worker._terminated) return;
-        const evt = { data: msg };
-        if (worker.onmessage) worker.onmessage(evt);
-        const ls = worker._listeners['message'] || [];
-        for (const h of ls) h(evt);
+        const data = _workerSnapshot(msg);
+        _eventTargetDispatch(worker, new _workerMessageEvent('message', {data}));
       },
-      addEventListener: (type, fn) => {
-        if (!scope._ev) scope._ev = {};
-        if (!scope._ev[type]) scope._ev[type] = [];
-        scope._ev[type].push(fn);
-      },
+      addEventListener: (type, fn, options) => _eventTargetAdd(scope, type, fn, options),
+      removeEventListener: (type, fn, options) => _eventTargetRemove(scope, type, fn, options),
+      dispatchEvent: event => _eventTargetDispatch(scope, event, true, worker.#invokeListener),
       close: () => { worker.terminate(); },
       crypto: globalThis.crypto,
       Crypto: globalThis.Crypto,
@@ -19866,7 +22422,10 @@ globalThis.Worker = class Worker {
     _markNative(scope.Request);
     _markNative(scope.Request.prototype.clone);
     _markNative(scope.Worker);
+    this.#bindTimers(scope);
     scope.self = scope;
+    // Opaque origins can start workers. Check storage access on first use.
+    Object.defineProperty(scope, 'indexedDB', _workerIndexedDB);
     // A worker global carries the ECMAScript builtins and the worker-visible
     // web APIs as properties. Bare identifiers already resolved through the
     // page global via `with (scope)`, but code that treats `self` as the global
@@ -19884,55 +22443,61 @@ globalThis.Worker = class Worker {
   }
   _autoRun() {
     if (this._terminated || this._scope || this._code === undefined) return;
+    const source = this._code;
+    this._code = undefined;
     const scope = this._makeScope();
     try {
-      // Direct eval preserves script directives and resolves bare handler names
-      // against the worker scope. Run once so message closures retain their state.
-      const fn = new Function('scope', 'source', 'with (scope) { eval(source); }');
-      fn.call(scope, scope, this._code);
-    } catch(e) {
-      console.error('Worker error:', e.message);
-      if (this.onerror) this.onerror(e);
+      // The worker environment must precede the function's var bindings
+      // so that even a declared onmessage installs the worker handler.
+      _workerEvaluate ??= new _workerFunction('source', 'with (this) { eval(source); }');
+      const failure = __obscuraCore.ops.op_worker_invoke(scope, _workerEvaluate, source);
+      if (failure === null) return this.#loadFailed();
+      if (failure) this.#reportError(scope, failure[0], failure[1], failure[2]);
     } finally {
       if (!this._terminated) {
         this._scope = scope;
-        for (const data of this._pendingMessages.splice(0)) this.postMessage(data);
+        for (const data of this._pendingMessages.splice(0)) this.#deliver(data);
       }
     }
   }
   postMessage(data) {
+    if (!arguments.length) throw new TypeError('Worker.postMessage requires a message');
+    if (this._terminated) return;
+    // Snapshot at send time, including before startup. Separating delivery
+    // from serialization follows PR #1256 by @ialhashim.
+    const snapshot = _workerSnapshot(data);
     if (this._terminated) return;
     if (!this._scope) {
-      this._pendingMessages.push(data);
+      this._pendingMessages.push(snapshot);
       return;
     }
+    this.#deliver(snapshot);
+  }
+  #deliver(data) {
     const worker = this;
     setTimeout(() => {
       if (worker._terminated || !worker._scope) return;
       const scope = worker._scope;
-      try {
-        const event = { data };
-        if (typeof scope.onmessage === 'function') scope.onmessage.call(scope, event);
-        const evs = (scope._ev && scope._ev['message']) || [];
-        for (const handler of evs.slice()) handler.call(scope, event);
-      } catch(e) {
-        console.error('Worker error:', e.message);
-        if (worker.onerror) worker.onerror(e);
-      }
+      const event = new _workerMessageEvent('message', {data});
+      _eventTargetDispatch(scope, event, false, worker.#invokeListener);
     }, 0);
   }
   terminate() {
+    if (this._terminated) return;
     this._terminated = true;
     this._pendingMessages.length = 0;
     this._scope = null;
+    this._code = undefined;
+    if (this.#timers) {
+      for (const [id, cancel] of this.#timers) cancel(id);
+      this.#timers = null;
+    }
+    this.#entryLoad?.abort();
+    this.#entryLoad = null;
   }
-  addEventListener(type, fn) {
-    if (!this._listeners[type]) this._listeners[type] = [];
-    this._listeners[type].push(fn);
-  }
-  removeEventListener(type, fn) {
-    if (this._listeners[type]) this._listeners[type] = this._listeners[type].filter(h => h !== fn);
-  }
+  addEventListener(type, fn, options) { _eventTargetAdd(this, type, fn, options); }
+  removeEventListener(type, fn, options) { _eventTargetRemove(this, type, fn, options); }
+  dispatchEvent(event) { return _eventTargetDispatch(this, event, true); }
 };
 
 globalThis.__blobStore = globalThis.__blobStore || {};
@@ -20733,68 +23298,372 @@ if (!globalThis.crypto.subtle) {
   globalThis.crypto.subtle = subtle;
 }
 
-if (typeof DOMRect === 'undefined') {
-  globalThis.DOMRect = class DOMRect {
-    constructor(x=0,y=0,w=0,h=0) { this.x=x;this.y=y;this.width=w;this.height=h;this.top=y;this.right=x+w;this.bottom=y+h;this.left=x; }
-    toJSON() { return {x:this.x,y:this.y,width:this.width,height:this.height,top:this.top,right:this.right,bottom:this.bottom,left:this.left}; }
-    static fromRect(r={}) { return new DOMRect(r.x,r.y,r.width,r.height); }
-  };
+function _geometryDictionary(value) {
+  if (value == null) return {};
+  if (typeof value !== 'object' && typeof value !== 'function') throw new TypeError('Expected a dictionary');
+  return value;
 }
 
-if (typeof DOMRectList === 'undefined') {
-  globalThis.DOMRectList = class DOMRectList {
-    constructor(arr=[]) {
-      this.length = arr.length;
-      for (let i = 0; i < arr.length; i++) this[i] = arr[i];
-    }
-    item(i) { return this[i] || null; }
-    [Symbol.iterator]() {
-      let i = 0, self = this;
-      return { next() { const done = i >= self.length; return { value: done ? undefined : self[i++], done }; } };
-    }
-  };
+function _rectFromDict(C, init) {
+  const {height=0, width=0, x=0, y=0} = _geometryDictionary(init);
+  return new C(x, y, width, height);
 }
-if (typeof DOMPoint === 'undefined') {
-  globalThis.DOMPoint = class DOMPoint {
-    constructor(x=0,y=0,z=0,w=1) { this.x=x;this.y=y;this.z=z;this.w=w; }
-    static fromPoint(p={}) { return new DOMPoint(p.x,p.y,p.z,p.w); }
-  };
+
+let DOMRect;
+class DOMRectReadOnly {
+  #x; #y; #width; #height;
+  constructor(x=0, y=0, width=0, height=0) {
+    this.#x = +x; this.#y = +y; this.#width = +width; this.#height = +height;
+  }
+  static fromRect(init={}) { return _rectFromDict(DOMRectReadOnly, init); }
+  get x() { return this.#x; }
+  get y() { return this.#y; }
+  get width() { return this.#width; }
+  get height() { return this.#height; }
+  get top() { return Math.min(this.#y, this.#y + this.#height); }
+  get right() { return Math.max(this.#x, this.#x + this.#width); }
+  get bottom() { return Math.max(this.#y, this.#y + this.#height); }
+  get left() { return Math.min(this.#x, this.#x + this.#width); }
+  toJSON() {
+    return {x: this.#x, y: this.#y, width: this.#width, height: this.#height,
+      top: this.top, right: this.right, bottom: this.bottom, left: this.left};
+  }
+  static {
+    DOMRect = class DOMRect extends DOMRectReadOnly {
+      static fromRect(init={}) { return _rectFromDict(DOMRect, init); }
+      get x() { return this.#x; } set x(v) { this.#x = +v; }
+      get y() { return this.#y; } set y(v) { this.#y = +v; }
+      get width() { return this.#width; } set width(v) { this.#width = +v; }
+      get height() { return this.#height; } set height(v) { this.#height = +v; }
+    };
+  }
 }
+
+const _rectListToken = {};
+class DOMRectList {
+  #rects;
+  constructor(token=undefined, rects) {
+    if (token !== _rectListToken) throw new TypeError('Illegal constructor');
+    this.#rects = rects;
+    for (let i = 0; i < rects.length; i++) {
+      Object.defineProperty(this, i, {value: rects[i], enumerable: true, configurable: true});
+    }
+  }
+  get length() { return this.#rects.length; }
+  item(i) {
+    if (!arguments.length) throw new TypeError('An index is required');
+    return this.#rects[i >>> 0] ?? null;
+  }
+  [Symbol.iterator]() { return this.#rects.values(); }
+}
+
+function _pointFromDict(C, init) {
+  const {w=1, x=0, y=0, z=0} = _geometryDictionary(init);
+  return new C(x, y, z, w);
+}
+
+let DOMPoint;
+class DOMPointReadOnly {
+  #x; #y; #z; #w;
+  constructor(x=0, y=0, z=0, w=1) {
+    this.#x = +x; this.#y = +y; this.#z = +z; this.#w = +w;
+  }
+  static fromPoint(init={}) { return _pointFromDict(DOMPointReadOnly, init); }
+  get x() { return this.#x; }
+  get y() { return this.#y; }
+  get z() { return this.#z; }
+  get w() { return this.#w; }
+  matrixTransform(init={}) {
+    const m = _geometryDictionary(init);
+    const [a,b,c,d,e,f] = _canvasMatrixInit(m);
+    const {is2D, m13=0, m14=0, m23=0, m24=0, m31=0, m32=0, m33=1, m34=0, m43=0, m44=1} = m;
+    const [xz,xw,yz,yw,zx,zy,zz,zw,wz,ww] =
+      [+m13,+m14,+m23,+m24,+m31,+m32,+m33,+m34,+m43,+m44];
+    const planar = xz===0 && xw===0 && yz===0 && yw===0 && zx===0 && zy===0 &&
+      zz===1 && zw===0 && wz===0 && ww===1;
+    if (is2D && !planar) throw new TypeError('Inconsistent 2D matrix');
+    const x = this.#x, y = this.#y, z = this.#z, w = this.#w;
+    if (planar && is2D !== false && z === 0 && w === 1) return new DOMPoint(a*x+c*y+e, b*x+d*y+f);
+    return new DOMPoint(a*x+c*y+zx*z+e*w, b*x+d*y+zy*z+f*w,
+      xz*x+yz*y+zz*z+wz*w, xw*x+yw*y+zw*z+ww*w);
+  }
+  toJSON() { return {x: this.#x, y: this.#y, z: this.#z, w: this.#w}; }
+  static {
+    DOMPoint = class DOMPoint extends DOMPointReadOnly {
+      static fromPoint(init={}) { return _pointFromDict(DOMPoint, init); }
+      get x() { return this.#x; } set x(v) { this.#x = +v; }
+      get y() { return this.#y; } set y(v) { this.#y = +v; }
+      get z() { return this.#z; } set z(v) { this.#z = +v; }
+      get w() { return this.#w; } set w(v) { this.#w = +v; }
+    };
+  }
+}
+
+class DOMQuad {
+  #p1; #p2; #p3; #p4;
+  constructor(p1={}, p2={}, p3={}, p4={}) {
+    this.#p1 = _pointFromDict(DOMPoint, p1);
+    this.#p2 = _pointFromDict(DOMPoint, p2);
+    this.#p3 = _pointFromDict(DOMPoint, p3);
+    this.#p4 = _pointFromDict(DOMPoint, p4);
+  }
+  static fromQuad(init={}) {
+    const {p1,p2,p3,p4} = _geometryDictionary(init);
+    return new DOMQuad(p1,p2,p3,p4);
+  }
+  static fromRect(init={}) {
+    const {x,y,width,height} = _rectFromDict(DOMRect, init);
+    return new DOMQuad({x,y}, {x:x+width,y}, {x:x+width,y:y+height}, {x,y:y+height});
+  }
+  get p1() { return this.#p1; }
+  get p2() { return this.#p2; }
+  get p3() { return this.#p3; }
+  get p4() { return this.#p4; }
+  getBounds() {
+    const a = this.#p1, b = this.#p2, c = this.#p3, d = this.#p4;
+    const x = Math.min(a.x,b.x,c.x,d.x), y = Math.min(a.y,b.y,c.y,d.y);
+    return new DOMRect(x, y, Math.max(a.x,b.x,c.x,d.x)-x, Math.max(a.y,b.y,c.y,d.y)-y);
+  }
+  toJSON() { return {p1:this.#p1, p2:this.#p2, p3:this.#p3, p4:this.#p4}; }
+}
+
+for (const C of [DOMRectReadOnly, DOMRect, DOMRectList, DOMPointReadOnly, DOMPoint, DOMQuad]) {
+  Object.defineProperty(globalThis, C.name, {value: C, writable: true, configurable: true});
+  Object.defineProperty(C.prototype, Symbol.toStringTag, {value: C.name, configurable: true});
+  for (const key of Object.getOwnPropertyNames(C.prototype)) {
+    if (key !== 'constructor') Object.defineProperty(C.prototype, key, {enumerable: true});
+  }
+  for (const key of ['fromRect','fromQuad','fromPoint']) {
+    if (Object.hasOwn(C, key)) Object.defineProperty(C, key, {enumerable: true});
+  }
+}
+
 if (typeof DOMMatrix === 'undefined') {
-  globalThis.DOMMatrix = class DOMMatrix {
-    constructor(values) {
-      const m = values && values.length === 6 ? Array.from(values, Number) : _canvasIdentity;
-      [this.a,this.b,this.c,this.d,this.e,this.f] = m;
-      this.is2D = true;
+  const identity = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+  const aliases = ['a','b',null,null, 'c','d',null,null, null,null,null,null, 'e','f',null,null];
+  const names = identity.map((_, i) => 'm' + (1 + (i >> 2)) + (1 + i % 4));
+  const expand = ([a,b,c,d,e,f]) => [a,b,0,0, c,d,0,0, 0,0,1,0, e,f,0,1];
+  const affine = m => [m[0],m[1],m[4],m[5],m[12],m[13]];
+
+  function product(a, b) {
+    const result = new Array(16);
+    for (let c = 0; c < 16; c += 4) {
+      for (let r = 0; r < 4; r++) {
+        result[c+r] = a[r]*b[c] + a[4+r]*b[c+1] + a[8+r]*b[c+2] + a[12+r]*b[c+3];
+      }
     }
-    get isIdentity() { return this.a===1 && this.d===1 && this.b===0 && this.c===0 && this.e===0 && this.f===0; }
-    get m11() { return this.a; } set m11(n) { this.a = +n; }
-    get m12() { return this.b; } set m12(n) { this.b = +n; }
-    get m21() { return this.c; } set m21(n) { this.c = +n; }
-    get m22() { return this.d; } set m22(n) { this.d = +n; }
-    get m41() { return this.e; } set m41(n) { this.e = +n; }
-    get m42() { return this.f; } set m42(n) { this.f = +n; }
-    static fromMatrix(m) { return new DOMMatrix(_canvasMatrixInit(m)); }
-    static fromFloat32Array(m) { return new DOMMatrix(m); }
-    static fromFloat64Array(m) { return new DOMMatrix(m); }
-    multiply(m) { return new DOMMatrix(_canvasMultiply(_canvasMatrixInit(this), _canvasMatrixInit(m))); }
-    inverse() {
-      const m = _canvasInverse(_canvasMatrixInit(this));
-      if (m) return new DOMMatrix(m);
-      const invalid = new DOMMatrix(Array(6).fill(NaN));
-      invalid.is2D = false;
-      return invalid;
+    return result;
+  }
+
+  // Column operations on a column-major matrix, with partial pivoting.
+  function inverse4(values) {
+    const a = values.slice(), out = identity.slice();
+    for (let i = 0; i < 4; i++) {
+      let pivot = i;
+      for (let j = i+1; j < 4; j++) {
+        if (Math.abs(a[4*j+i]) > Math.abs(a[4*pivot+i])) pivot = j;
+      }
+      const divisor = a[4*pivot+i];
+      if (!divisor || !Number.isFinite(divisor)) return null;
+      for (let r = 0; r < 4; r++) {
+        const x = 4*i+r, y = 4*pivot+r;
+        [a[x], a[y]] = [a[y], a[x]];
+        [out[x], out[y]] = [out[y], out[x]];
+        a[x] /= divisor;
+        out[x] /= divisor;
+      }
+      for (let j = 0; j < 4; j++) {
+        if (j === i) continue;
+        const factor = a[4*j+i];
+        for (let r = 0; r < 4; r++) {
+          a[4*j+r] -= factor*a[4*i+r];
+          out[4*j+r] -= factor*out[4*i+r];
+        }
+      }
     }
-    translate(x=0, y=0) { return this.multiply({e:x, f:y}); }
-    scale(x=1, y=x) { return this.multiply({a:x, d:y}); }
-    rotate(angle=0) {
-      const radians = angle * Math.PI/180, c = Math.cos(radians), s = Math.sin(radians);
-      return this.multiply({a:c, b:s, c:-s, d:c});
+    return out;
+  }
+
+  let Mutable;
+  class DOMMatrixReadOnly {
+    #values; #planar;
+    constructor(init = _canvasIdentity) {
+      if (init instanceof DOMMatrixReadOnly) {
+        this.#values = init.#values.slice();
+        this.#planar = init.#planar;
+        return;
+      }
+      if (typeof init === 'string') {
+        const text = init.trim();
+        if (!text || /^none$/i.test(text)) init = _canvasIdentity;
+        else {
+          const match = /^matrix(3d)?\(([^()]*)\)$/i.exec(text);
+          const fields = match && match[2].split(',').map(s => s.trim());
+          if (!fields || fields.length !== (match[1] ? 16 : 6) ||
+              !fields.every(s => /^[+-]?(?:\d*\.)?\d+(?:e[+-]?\d+)?$/i.test(s))) {
+            throw new DOMException('Invalid matrix', 'SyntaxError');
+          }
+          init = fields;
+        }
+      }
+      const values = Array.from(init, n => +n);
+      if (values.length !== 6 && values.length !== 16) throw new TypeError('Expected 6 or 16 entries');
+      this.#planar = values.length === 6;
+      this.#values = this.#planar ? expand(values) : values;
     }
-    transformPoint({x=0,y=0,z=0,w=1}={}) {
-      return new DOMPoint(this.a*x+this.c*y+this.e*w, this.b*x+this.d*y+this.f*w, z, w);
+    static fromMatrix(init = {}) {
+      const dict = _geometryDictionary(init);
+      const matrix = new this(_canvasMatrixInit(dict));
+      const planar = dict.is2D;
+      for (let i = 0; i < 16; i++) {
+        if (aliases[i]) continue;
+        const value = dict[names[i]];
+        if (value !== undefined) matrix.#set(i, +value);
+      }
+      if (planar && !matrix.#planar) throw new TypeError('Inconsistent 2D matrix');
+      if (planar !== undefined) matrix.#planar = !!planar;
+      return matrix;
     }
-  };
+    static fromFloat32Array(values) {
+      if (!(values instanceof Float32Array)) throw new TypeError('Expected Float32Array');
+      return new this(values);
+    }
+    static fromFloat64Array(values) {
+      if (!(values instanceof Float64Array)) throw new TypeError('Expected Float64Array');
+      return new this(values);
+    }
+    #set(i, value) {
+      this.#values[i] = value;
+      if (!aliases[i] && value !== identity[i]) this.#planar = false;
+    }
+    #compose(other, planar, pre = false) {
+      const [a,b] = pre ? [other,this.#values] : [this.#values,other];
+      this.#planar &&= planar;
+      this.#values = this.#planar ? expand(_canvasMultiply(affine(a), affine(b))) : product(a, b);
+      return this;
+    }
+    get is2D() { return this.#planar; }
+    get isIdentity() { return this.#values.every((x,i) => x === identity[i]); }
+    multiply(other = {}) { return new Mutable(this).multiplySelf(other); }
+    translate(...args) { return new Mutable(this).translateSelf(...args); }
+    scale(...args) { return new Mutable(this).scaleSelf(...args); }
+    scaleNonUniform(x = 1, y = 1) { return this.scale(x,y); }
+    scale3d(...args) { return new Mutable(this).scale3dSelf(...args); }
+    rotate(...args) { return new Mutable(this).rotateSelf(...args); }
+    rotateFromVector(...args) { return new Mutable(this).rotateFromVectorSelf(...args); }
+    rotateAxisAngle(...args) { return new Mutable(this).rotateAxisAngleSelf(...args); }
+    skewX(...args) { return new Mutable(this).skewXSelf(...args); }
+    skewY(...args) { return new Mutable(this).skewYSelf(...args); }
+    flipX() { return this.scale(-1,1); }
+    flipY() { return this.scale(1,-1); }
+    inverse() { return new Mutable(this).invertSelf(); }
+    transformPoint(init = {}) {
+      const {x=0,y=0,z=0,w=1} = _geometryDictionary(init);
+      const a = this.#values, u = +x, v = +y, t = +z, s = +w;
+      if (this.#planar && t === 0 && s === 1) return new DOMPoint(a[0]*u+a[4]*v+a[12], a[1]*u+a[5]*v+a[13]);
+      const row = r => a[r]*u + a[4+r]*v + a[8+r]*t + a[12+r]*s;
+      return new DOMPoint(row(0),row(1),row(2),row(3));
+    }
+    toFloat32Array() { return new Float32Array(this.#values); }
+    toFloat64Array() { return new Float64Array(this.#values); }
+    toString() {
+      if (!this.#values.every(Number.isFinite)) throw new DOMException('Non-finite matrix', 'InvalidStateError');
+      return this.#planar ? 'matrix(' + affine(this.#values).join(', ') + ')' : 'matrix3d(' + this.#values.join(', ') + ')';
+    }
+    toJSON() {
+      const [a,b,c,d,e,f] = affine(this.#values);
+      const result = {a,b,c,d,e,f};
+      names.forEach((name,i) => { result[name] = this.#values[i]; });
+      return {...result, is2D:this.#planar, isIdentity:this.isIdentity};
+    }
+    static {
+      Mutable = class DOMMatrix extends DOMMatrixReadOnly {
+        multiplySelf(init = {}) {
+          const m = DOMMatrixReadOnly.fromMatrix(init);
+          return this.#compose(m.#values, m.#planar);
+        }
+        preMultiplySelf(init = {}) {
+          const m = DOMMatrixReadOnly.fromMatrix(init);
+          return this.#compose(m.#values, m.#planar, true);
+        }
+        translateSelf(x=0,y=0,z=0) {
+          const m = identity.slice();
+          m[12] = +x; m[13] = +y; m[14] = +z;
+          return this.#compose(m, m[14] === 0);
+        }
+        scaleSelf(x=1,y=undefined,z=1,ox=0,oy=0,oz=0) {
+          const m = identity.slice();
+          m[0] = +x; m[5] = y === undefined ? m[0] : +y; m[10] = +z;
+          m[12] = +ox*(1-m[0]); m[13] = +oy*(1-m[5]);
+          const originZ = +oz;
+          m[14] = originZ*(1-m[10]);
+          return this.#compose(m, m[10] === 1 && originZ === 0);
+        }
+        scale3dSelf(scale=1,ox=0,oy=0,oz=0) {
+          const value = +scale;
+          return this.scaleSelf(value,value,value,ox,oy,oz);
+        }
+        rotateSelf(x=0,y=undefined,z=undefined) {
+          if (y === undefined && z === undefined) return this.rotateAxisAngleSelf(0,0,1,x);
+          x = +x; y = y === undefined ? 0 : +y; z = z === undefined ? 0 : +z;
+          if (z !== 0) this.rotateAxisAngleSelf(0,0,1,z);
+          if (y !== 0) this.rotateAxisAngleSelf(0,1,0,y);
+          if (x !== 0) this.rotateAxisAngleSelf(1,0,0,x);
+          return this;
+        }
+        rotateFromVectorSelf(x=0,y=0) {
+          x = +x; y = +y;
+          return this.rotateSelf(x === 0 && y === 0 ? 0 : Math.atan2(y,x)*180/Math.PI);
+        }
+        rotateAxisAngleSelf(x=0,y=0,z=0,degrees=0) {
+          x = +x; y = +y; z = +z;
+          const angle = +degrees*Math.PI/180, n = Math.hypot(x,y,z);
+          if (n === 0) return this;
+          x /= n; y /= n; z /= n;
+          const c = Math.cos(angle), s = Math.sin(angle), t = 1-c;
+          return this.#compose([
+            t*x*x+c, t*x*y+s*z, t*x*z-s*y, 0,
+            t*x*y-s*z, t*y*y+c, t*y*z+s*x, 0,
+            t*x*z+s*y, t*y*z-s*x, t*z*z+c, 0,
+            0,0,0,1,
+          ], x === 0 && y === 0);
+        }
+        skewXSelf(degrees=0) {
+          const m = identity.slice();
+          m[4] = Math.tan(+degrees*Math.PI/180);
+          return this.#compose(m, true);
+        }
+        skewYSelf(degrees=0) {
+          const m = identity.slice();
+          m[1] = Math.tan(+degrees*Math.PI/180);
+          return this.#compose(m, true);
+        }
+        invertSelf() {
+          const inv = this.#planar ? _canvasInverse(affine(this.#values)) : inverse4(this.#values);
+          if (inv) this.#values = this.#planar ? expand(inv) : inv;
+          else { this.#values.fill(NaN); this.#planar = false; }
+          return this;
+        }
+      };
+
+      for (const C of [DOMMatrixReadOnly, Mutable]) {
+        Object.defineProperty(globalThis, C.name, {value:C, writable:true, configurable:true});
+        Object.defineProperty(C.prototype, Symbol.toStringTag, {value:C.name, configurable:true});
+        for (const key of Object.getOwnPropertyNames(C.prototype)) {
+          if (key !== 'constructor') Object.defineProperty(C.prototype, key, {enumerable:true});
+        }
+        for (let i = 0; i < 16; i++) {
+          const descriptor = {
+            enumerable:true, configurable:true,
+            get() { return this.#values[i]; },
+          };
+          if (C === Mutable) descriptor.set = function(value) { this.#set(i, +value); };
+          Object.defineProperty(C.prototype, names[i], descriptor);
+          if (aliases[i]) Object.defineProperty(C.prototype, aliases[i], descriptor);
+        }
+      }
+    }
+  }
 }
 
 if (typeof Image === 'undefined') {
@@ -20831,13 +23700,14 @@ if (typeof Option === 'undefined') {
   globalThis.Option.prototype = globalThis.HTMLOptionElement.prototype;
 }
 
-if (typeof Audio === 'undefined') {
-  globalThis.Audio = class Audio {
-    constructor(src) { this.src = src || ''; this.paused = true; this.volume = 1; this.currentTime = 0; this.duration = 0; }
-    play() { return Promise.resolve(); } pause() { this.paused = true; } load() {}
-    addEventListener() {} removeEventListener() {}
-  };
-}
+globalThis.Audio = function Audio(src = undefined) {
+  if (!new.target) throw new TypeError("Audio requires new");
+  const audio = document.createElement('audio');
+  audio.preload = 'auto';
+  if (src !== undefined) audio.src = `${src}`;
+  return audio;
+};
+globalThis.Audio.prototype = HTMLAudioElement.prototype;
 
 if (typeof FileReader === 'undefined') {
   globalThis.FileReader = class FileReader {
@@ -21153,26 +24023,92 @@ globalThis.MediaQueryList = class MediaQueryList {
 };
 Object.setPrototypeOf(MediaQueryList.prototype, EventTarget.prototype);
 
+const _canvasImageDataRecords = new WeakMap();
+const _getCanvasImageData = WeakMap.prototype.get.bind(_canvasImageDataRecords);
+const _setCanvasImageData = WeakMap.prototype.set.bind(_canvasImageDataRecords);
 if (typeof ImageData === 'undefined') {
   globalThis.ImageData = class ImageData {
-    constructor(w, h) {
-      if (w instanceof Uint8ClampedArray) { this.data = w; this.width = h; this.height = w.length / (4 * h); }
-      else { this.width = w; this.height = h; this.data = new Uint8ClampedArray(w * h * 4); }
+    constructor(w, h, rows=undefined) {
+      if (arguments.length < 2) throw new TypeError('Expected image dimensions');
+      const source = _viewKind(w) === 'Uint8ClampedArray';
+      if (source && _bufferResizable(_viewBuffer(w))) throw new TypeError('Expected a fixed buffer');
+      if (!source && rows != null && typeof rows !== 'object' && typeof rows !== 'function')
+        throw new TypeError('Expected ImageData settings');
+      const width = (source ? h : w) >>> 0;
+      if (!width || width > 2147483647) throw new DOMException('Width must be positive', 'IndexSizeError');
+      let height, data;
+      if (source) {
+        const size = _snapshotLength(w);
+        if (!size || size % 4) throw new DOMException('Invalid RGBA data', 'InvalidStateError');
+        height = size / (4 * width);
+        if (!Number.isInteger(height) || (rows !== undefined && (rows >>> 0) !== height))
+          throw new DOMException('Image dimensions do not match data', 'IndexSizeError');
+        data = w;
+      } else {
+        height = h >>> 0;
+        if (!height || height > 2147483647) throw new DOMException('Height must be positive', 'IndexSizeError');
+        if (width * height > _MAX_CANVAS_PIXELS) throw new RangeError('Image data too large');
+        data = new Uint8ClampedArray(width * height * 4);
+      }
+      _setCanvasImageData(this, { data, width, height, colorSpace: 'srgb' });
     }
+    get colorSpace() { return _getCanvasImageData(this).colorSpace; }
+    get data() { return _getCanvasImageData(this).data; }
+    get width() { return _getCanvasImageData(this).width; }
+    get height() { return _getCanvasImageData(this).height; }
   };
+  Object.defineProperty(ImageData.prototype, Symbol.toStringTag, {value:'ImageData', configurable:true});
+  for (const key of ['data', 'width', 'height', 'colorSpace']) {
+    Object.defineProperty(ImageData.prototype, key, { enumerable: true });
+  }
 }
+
+const _canvasImageData = globalThis.ImageData;
 
 if (typeof CanvasRenderingContext2D === 'undefined') {
   globalThis.CanvasRenderingContext2D = class CanvasRenderingContext2D {};
 }
 
 if (typeof OffscreenCanvas === 'undefined') {
-  globalThis.OffscreenCanvas = class OffscreenCanvas {
-    constructor(w, h) { this.width = w; this.height = h; }
+  const createCanvas = Function.prototype.call.bind(Document.prototype.createElement);
+  function dimension(value) {
+    const size = Math.trunc(+value);
+    if (!Number.isSafeInteger(size) || size < 0) throw new TypeError('Invalid canvas dimension');
+    return size || 0;
+  }
+  function record(canvas) {
+    const state = _getOffscreenCanvas(canvas);
+    if (!state) throw new TypeError('Illegal invocation');
+    return state;
+  }
+  function resize(canvas, name, value) {
+    const state = record(canvas);
+    state[name] = dimension(value);
+    if (state.context) state.context._resizeFromCanvas();
+  }
+  globalThis.OffscreenCanvas = class OffscreenCanvas extends EventTarget {
+    constructor(w, h) {
+      super();
+      if (arguments.length < 2) throw new TypeError('Missing canvas dimensions');
+      _setOffscreenCanvas(this, {width:dimension(w), height:dimension(h), context:null, backing:null});
+    }
+    get width() { return record(this).width; }
+    set width(value) { resize(this, 'width', value); }
+    get height() { return record(this).height; }
+    set height(value) { resize(this, 'height', value); }
     getContext(type) {
-      type = `${type}`;
-      if (type === 'webgl' || type === 'experimental-webgl' || type === 'webgl2') return null;
-      return globalThis.document?.createElement('canvas')?.getContext(type) || null;
+      const state = record(this);
+      if (arguments.length < 1) throw new TypeError('Missing context identifier');
+      if (`${type}` !== '2d' || !globalThis.document) return null;
+      if (!state.context) {
+        // Reuse the regular surface registration and document byte budget.
+        // The detached node is never the public owner of this context.
+        state.backing ??= createCanvas(globalThis.document, 'canvas');
+        const Context2D = _canvas2DClass ??= _createCanvas2DClass();
+        try { state.context = new Context2D(this); }
+        catch (_) { return null; }
+      }
+      return state.context;
     }
     convertToBlob() { return Promise.resolve(new Blob([''])); }
     transferToImageBitmap() { return {}; }
@@ -21214,7 +24150,7 @@ if (typeof Range === 'undefined') {
     setStart(n,o){this.startContainer=n;this.startOffset=o;} setEnd(n,o){this.endContainer=n;this.endOffset=o;}
     collapse(){} selectNode(){} selectNodeContents(){} cloneContents(){return document?.createDocumentFragment();}
     deleteContents(){} insertNode(){} getBoundingClientRect(){return new DOMRect();}
-    getClientRects(){return new DOMRectList([]);} cloneRange(){return new Range();} toString(){return '';}
+    getClientRects(){return new DOMRectList(_rectListToken, []);} cloneRange(){return new Range();} toString(){return '';}
   };
 }
 
@@ -22085,9 +25021,13 @@ const _documentMembers = Object.freeze(Object.fromEntries([
   }],
   ['dispatchDomEvent', function(event, authorDispatch) { return _domEventDispatch(this, event, authorDispatch); }],
   ['checkVisibility', Element.prototype.checkVisibility],
+  ['removeElement', Element.prototype.remove],
+  ['setOuterHTML', Object.getOwnPropertyDescriptor(Element.prototype, 'outerHTML').set],
   ['elementAssignedSlot', Object.getOwnPropertyDescriptor(Element.prototype, 'assignedSlot').get],
   ['textAssignedSlot', Object.getOwnPropertyDescriptor(Text.prototype, 'assignedSlot').get],
   ['childNodes', Object.getOwnPropertyDescriptor(Node.prototype, 'childNodes').get],
+  ['children', Object.getOwnPropertyDescriptor(Element.prototype, 'children').get],
+  ['fragmentElementById', DocumentFragment.prototype.getElementById],
   ['elementStyle', function() { return _elementStyle(this); }],
   ['selectOptions', _selectOptionsMember],
   ['formOwner', _formOwnerMember],
@@ -22937,6 +25877,7 @@ if (typeof globalThis.__obscura_snapshot_compile === 'function') {
     _shadowRootForHost, _wrapEl, _domLink, _isNodeIndex, _elementNodeList, _htmlAttrName, _noteDomMutation,
     _preInsertNode, _requireNodeArgument, _isDomNode, _hasMutationObservers,
     _elementClassFor, _newParsedElement, _elementChildFromEdge, _elementChildren,
+    _elementChildrenSnapshot, _LiveCollectionTarget.at, _LiveCollectionTarget.read, _liveCollectionHandler.get,
     _collectionFromIds, _wrapElementWithClass, _htmlCollectionProxy.get, _nativeHTMLCollection, _domTextContent,
     Object.getOwnPropertyDescriptor(Element.prototype, "children").get,
     Object.getOwnPropertyDescriptor(Element.prototype, "firstElementChild").get,

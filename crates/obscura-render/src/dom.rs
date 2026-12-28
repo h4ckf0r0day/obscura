@@ -14,10 +14,11 @@ use taffy::prelude::*;
 
 use crate::{Rect, to_taffy_style};
 
+const CLASSIC_SCROLLBAR_GUTTER: f32 = 15.0;
+
 pub(crate) fn initial_containing_block(viewport: (f32, f32), root_gutters: u8) -> Rect {
     // Classic stable gutters reduce percentage bases, while vw/media queries
     // retain the full viewport. Both edges also shift the layout origin.
-    const CLASSIC_SCROLLBAR_GUTTER: f32 = 15.0;
     let root_gutters = root_gutters.min(2);
     Rect {
         x: if root_gutters == 2 { CLASSIC_SCROLLBAR_GUTTER } else { 0.0 },
@@ -333,10 +334,21 @@ impl OverflowClip {
 
 /// Per-element border boxes after layout, in viewport coordinates.
 pub struct DomLayout {
+    pub(crate) collapsed: crate::collapsed::Registry,
+    #[cfg(feature = "paint")]
+    pub(crate) table_underlays: HashMap<NodeId, crate::table_layers::Layer>,
+    /// Table decoration belongs to the grid, while CSSOM includes its captions.
+    #[cfg(feature = "paint")]
+    pub(crate) captioned_grids: HashMap<NodeId, Rect>,
+    #[cfg(feature = "paint")]
+    pub(crate) fieldset_legends: HashMap<NodeId, NodeId>,
     pub rects: HashMap<NodeId, Rect>,
     /// Native grid track extents beyond the content box, including unoccupied
     /// tracks. Only element scroll containers expose these through CSSOM.
     grid_overflow: HashMap<NodeId, Rect>,
+    /// Final CSS grid tracks before pixel rounding, excluding gutters.
+    #[cfg(feature = "paint")]
+    pub(crate) grid_tracks: HashMap<NodeId, [Box<[f32]>; 2]>,
     /// Per-line border-box fragments for ordinary non-replaced inline
     /// elements. `rects` retains their union for `getBoundingClientRect()`;
     /// this list is the source for background/border painting and
@@ -1452,18 +1464,33 @@ impl DomLayout {
             let (Some(local), Some(visual_padding)) = (local, visual_padding) else {
                 continue;
             };
+            // Ancestors need the visual overflow above, but scrollWidth and
+            // scrollHeight are measured in this box's own CSS coordinates.
+            // Inverting an AABB is exact only when the transform preserves
+            // or swaps the axes (scales, reflections and quarter turns).
+            let (local, padding) = if affine_coordinate_space[id.index()] {
+                let m = self.transforms[&id];
+                let aligned = (m.b.abs() <= f32::EPSILON && m.c.abs() <= f32::EPSILON)
+                    || (m.a.abs() <= f32::EPSILON && m.d.abs() <= f32::EPSILON);
+                match m.inverse() {
+                    Some(inverse) if aligned => (inverse.map_rect(local), inverse.map_rect(visual_padding)),
+                    _ => (local, visual_padding),
+                }
+            } else {
+                (local, visual_padding)
+            };
             let mut content = (
-                (local.x + local.width - visual_padding.x).max(visual_padding.width),
-                (local.y + local.height - visual_padding.y).max(visual_padding.height),
+                (local.x + local.width - padding.x).max(padding.width),
+                (local.y + local.height - padding.y).max(padding.height),
             );
             // Scroll containers include trailing end padding in their
             // scrolling area. Visible/clip boxes expose descendant overflow
             // but, matching Chromium, do not append that trailing padding.
             if let Some(style) = style.filter(|style| style.overflow_scroll_container) {
-                if content.0 > visual_padding.width {
+                if content.0 > padding.width {
                     content.0 += style.padding.right;
                 }
-                if content.1 > visual_padding.height {
+                if content.1 > padding.height {
                     content.1 += style.padding.bottom;
                 }
             }
@@ -2171,6 +2198,22 @@ fn sync_positioned_pseudo_percentage_padding(
     }
 }
 
+struct TableRows {
+    minimums: Vec<Option<f32>>,
+    /// (first row, row count, minimum block size), in visual group order.
+    group_minimums: Vec<(usize, usize, f32)>,
+    has_intrinsic_tables: bool,
+    has_fixed_percentage_table: bool,
+    percentages: HashMap<taffy::NodeId, Vec<CellPercentage>>,
+}
+
+struct CellPercentage {
+    child: taffy::NodeId,
+    height: taffy::Dimension,
+    max_height: taffy::Dimension,
+    needs_cell_growth: bool,
+}
+
 /// Registry of cosmic-text inline formatting contexts created during the
 /// taffy-tree build: `whole` holds single-leaf containers keyed by the
 /// container's own DOM id, `runs` holds anonymous inline-run leaves keyed by
@@ -2178,6 +2221,11 @@ fn sync_positioned_pseudo_percentage_padding(
 /// rects are captured separately; see `compute_absolute_rects`).
 #[derive(Default)]
 struct IfcRegistry {
+    #[cfg(feature = "paint")]
+    fieldset_legends: HashMap<NodeId, NodeId>,
+    collapsed: crate::collapsed::Registry,
+    #[cfg(feature = "paint")]
+    table_underlays: HashMap<NodeId, crate::table_layers::Layer>,
     whole: HashMap<NodeId, usize>,
     runs: HashMap<NodeId, Vec<usize>>,
     word_items: HashMap<NodeId, Vec<usize>>,
@@ -2197,7 +2245,9 @@ struct IfcRegistry {
     /// Minimum row heights per table grid node, one entry per source row.
     /// The post-width row-sizing pass combines these with each cell's final
     /// content height and pins the tracks before vertical alignment.
-    table_rows: HashMap<taffy::NodeId, Vec<Option<f32>>>,
+    table_rows: HashMap<taffy::NodeId, TableRows>,
+    /// Anonymous caption wrapper to its inner table grid.
+    caption_wrappers: HashMap<taffy::NodeId, taffy::NodeId>,
     /// Floats whose direct block parent does not establish a block formatting
     /// context and whose exclusion can therefore continue through later
     /// descendant blocks of the same BFC. The first layout pass gives these
@@ -2210,6 +2260,8 @@ struct IfcRegistry {
     /// float context can shorten the line while retaining the block's full
     /// border-box width.
     float_aware_blocks: HashSet<NodeId>,
+    /// Inline SVGs whose preferred width needs a definite flex item first.
+    cyclic_svg_widths: HashSet<NodeId>,
     /// CSS multi-column containers built as a row of anonymous block
     /// fragmentainers. All in-flow boxes start in the first fragmentainer so
     /// the preliminary layout measures them at the final column width; the
@@ -2226,6 +2278,8 @@ struct FixedTableColumn {
 }
 
 struct MulticolBuild {
+    trim_trailing_margins: bool,
+    sequential_container: Option<taffy::NodeId>,
     columns: Vec<taffy::NodeId>,
     children: Vec<taffy::NodeId>,
 }
@@ -2512,7 +2566,23 @@ fn apply_presentational_hints(node: &obscura_dom::tree::Node, style: &mut crate:
     if let Some(bgcolor) = node.get_attribute("bgcolor") {
         crate::style::apply_inline(style, &format!("background-color: {}", bgcolor));
     }
-    if let Some(width) = node.get_attribute("width") {
+    // The canvas bitmap establishes intrinsic dimensions. An authored
+    // CSS size can still transfer through the ratio to the opposite axis.
+    let canvas = node.as_element().is_some_and(|name| name.local.as_ref() == "canvas");
+    if canvas {
+        let dimension = |axis: &str, fallback: u32| {
+            node.get_attribute(axis)
+                .and_then(|value| value.trim().parse::<u32>().ok())
+                .unwrap_or(fallback) as f32
+        };
+        let width = dimension("width", 300);
+        let height = dimension("height", 150);
+        let bitmap = crate::ReplacedIntrinsic::from_dimensions(width, height);
+        style.replaced_intrinsic = Some(bitmap);
+        style.intrinsic_size = Some((width, height));
+        style.aspect_ratio = bitmap.ratio;
+        style.aspect_ratio_is_intrinsic = bitmap.ratio.is_some();
+    } else if let Some(width) = node.get_attribute("width") {
         if width.chars().all(|c| c.is_ascii_digit()) {
             crate::style::apply_inline(style, &format!("width: {}px", width));
         } else {
@@ -2530,7 +2600,7 @@ fn apply_presentational_hints(node: &obscura_dom::tree::Node, style: &mut crate:
             crate::style::apply_inline(style, &format!("border-spacing: {}px", cellspacing));
         }
     }
-    if let Some(height) = node.get_attribute("height") {
+    if let Some(height) = node.get_attribute("height").filter(|_| !canvas) {
         if height.chars().all(|c| c.is_ascii_digit()) {
             crate::style::apply_inline(style, &format!("height: {}px", height));
         } else {
@@ -2687,7 +2757,9 @@ impl LayoutPasses {
             || style.after_pseudo.is_some()
             || style.before_content.is_some()
             || style.after_content.is_some();
-        self.named_grid |= style.grid_areas.is_some()
+        self.named_grid |= style.grid_template_columns_subgrid
+            || style.grid_template_rows_subgrid
+            || style.grid_areas.is_some()
             || style.grid_col_line_names.is_some()
             || style.grid_row_line_names.is_some();
         if let Some(node) = tree.borrow_node(id) {
@@ -2773,6 +2845,22 @@ fn cascade_node_style(
                 .filter(|value| value.is_finite() && *value >= 0.0);
         }
         let mut style = crate::style::ua_style(elem.local.as_ref());
+        if elem.local.as_ref() == "select"
+            && node.get_attribute("multiple").is_none()
+            && !node.get_attribute("size")
+                .and_then(|value| value.parse::<usize>().ok())
+                .is_some_and(|size| size > 1)
+        {
+            // Keep the listbox defaults separate from the closed menu's native insets.
+            style.native_dropdown = Some(true);
+            style.padding = crate::Edges::default();
+            style.color = Some([0, 0, 0, 255]);
+        }
+        if elem.ns.as_ref() == "http://www.w3.org/1998/Math/MathML" {
+            style.is_mathml = true;
+            style.math_display = true;
+            style.display = crate::Display::Inline;
+        }
         style.is_replaced_box = crate::inline::is_replaced(elem.local.as_ref());
         style.has_replaced_sizing = crate::inline::has_replaced_sizing(elem.local.as_ref())
             || (elem.local.as_ref() == "input"
@@ -2823,6 +2911,9 @@ fn cascade_node_style(
                 };
             }
         }
+        if quirks_mode && elem.local.as_ref() == "textarea" {
+            style.box_sizing = crate::BoxSizing::BorderBox;
+        }
         if quirks_mode && elem.local.as_ref() == "form" {
             // Legacy HTML/quirks rendering keeps one em after forms. Standards
             // mode does not; Hacker News and many old document templates omit
@@ -2835,29 +2926,62 @@ fn cascade_node_style(
                 .unwrap_or("text")
                 .trim()
                 .to_ascii_lowercase();
-            if quirks_mode {
+            if quirks_mode
+                || matches!(
+                    input_type.as_str(),
+                    "checkbox" | "radio" | "search" | "button" | "submit" | "reset" | "color"
+                )
+            {
                 style.box_sizing = crate::BoxSizing::BorderBox;
             }
+            if matches!(
+                input_type.as_str(),
+                "checkbox" | "radio" | "range" | "file" | "image"
+            ) {
+                style.padding = crate::Edges::default();
+                style.border = crate::Edges::default();
+                style.border_model = Default::default();
+                style.border_color = None;
+            }
             match input_type.as_str() {
+                "time" | "date" | "datetime-local" | "month" | "week" => {
+                    style.font_family = Some("monospace".to_string());
+                    style.padding = crate::Edges {
+                        left: 1.0,
+                        ..Default::default()
+                    };
+                }
                 "checkbox" | "radio" => {
+                    let radio = input_type == "radio";
                     style.margin = crate::Edges {
                         top: 3.0,
                         right: 3.0,
-                        bottom: 3.0,
-                        left: 4.0,
+                        bottom: if radio { 0.0 } else { 3.0 },
+                        left: if radio { 5.0 } else { 4.0 },
                     };
-                    style.padding = crate::Edges::default();
-                    style.border = crate::Edges::default();
                 }
-                "range" | "color" => {
+                "range" => {
                     style.margin = crate::Edges {
                         top: 2.0,
                         right: 2.0,
                         bottom: 2.0,
                         left: 2.0,
                     };
-                    style.padding = crate::Edges::default();
-                    style.border = crate::Edges::default();
+                }
+                "color" => {
+                    style.width = crate::Dimension::Px(50.0);
+                    style.height = crate::Dimension::Px(27.0);
+                    style.border_model.specified_widths = crate::Sides::all(1.0);
+                    style.border = crate::Edges {
+                        top: 1.0,
+                        right: 1.0,
+                        bottom: 1.0,
+                        left: 1.0,
+                    };
+                }
+                "submit" | "reset" | "button" => {
+                    style.padding.left = 6.0;
+                    style.padding.right = 6.0;
                 }
                 _ => {}
             }
@@ -5720,6 +5844,10 @@ fn layout_dom_once(
 
     let mut rects = HashMap::with_capacity(styles.len());
     let mut grid_overflow = HashMap::new();
+    #[cfg(feature = "paint")]
+    let mut captioned_grids = HashMap::new();
+    #[cfg(feature = "paint")]
+    let mut grid_tracks = HashMap::new();
     let mut inline_fragments = HashMap::new();
     let mut text_runs = HashMap::new();
     // Final absolute rects of anonymous inline-run leaves, keyed by the
@@ -5740,6 +5868,8 @@ fn layout_dom_once(
             is_inline_block: bool,
             flow_root: bool,
             is_table_box: bool,
+            math_display: bool,
+            table_has_height: bool,
             is_table_cell_box: bool,
             table_row_display: Option<crate::TableRowDisplay>,
             color: Option<[u8; 4]>,
@@ -5753,6 +5883,7 @@ fn layout_dom_once(
             letter_spacing_non_normal: bool,
             container_type: crate::ContainerType,
             containment: u8,
+            contain_intrinsic: Option<[crate::ContainedSize; 2]>,
             container_names: Vec<String>,
             text_align: Option<taffy::AlignItems>,
             text_indent: crate::Dimension,
@@ -5770,6 +5901,8 @@ fn layout_dom_once(
             italic: bool,
             box_sizing: crate::BoxSizing,
             border_collapse: bool,
+            caption_below: bool,
+            vertical_writing: bool,
             table_vertical_align: Option<crate::VerticalAlign>,
             overflow_x: u8,
             overflow_y: u8,
@@ -5804,6 +5937,8 @@ fn layout_dom_once(
                     is_inline_block: false,
                     flow_root: false,
                     is_table_box: false,
+                    math_display: false,
+                    table_has_height: false,
                     is_table_cell_box: false,
                     table_row_display: None,
                     color: None,
@@ -5817,6 +5952,7 @@ fn layout_dom_once(
                     letter_spacing_non_normal: false,
                     container_type: crate::ContainerType::Normal,
                     containment: 0,
+                    contain_intrinsic: None,
                     container_names: Vec::new(),
                     text_align: None,
                     text_indent: crate::Dimension::Px(0.0),
@@ -5835,6 +5971,8 @@ fn layout_dom_once(
                     italic: false,
                     box_sizing: crate::BoxSizing::ContentBox,
                     border_collapse: false,
+                    caption_below: false,
+                    vertical_writing: false,
                     table_vertical_align: None,
                     overflow_x: 0,
                     overflow_y: 0,
@@ -5963,6 +6101,7 @@ fn layout_dom_once(
                     inh.is_inline_block = style.is_inline_block;
                     inh.flow_root = style.flow_root;
                     inh.is_table_box = style.is_table_box;
+                    inh.math_display = style.math_display;
                     inh.is_table_cell_box = style.is_table_cell_box;
                     inh.table_row_display = style.table_row_display;
                     inh.color = style.color.or(inh.color);
@@ -5988,6 +6127,7 @@ fn layout_dom_once(
                     }
                     inh.container_type = style.container_type;
                     inh.containment = style.containment;
+                    inh.contain_intrinsic = style.contain_intrinsic.as_deref().copied();
                     inh.container_names.clone_from(&style.container_names);
                     if let Some(align) = style.text_align {
                         inh.text_align = Some(align);
@@ -6026,6 +6166,10 @@ fn layout_dom_once(
                         inh.italic = value;
                     }
                     inh.box_sizing = style.box_sizing;
+                    inh.vertical_writing = style.vertical_writing.unwrap_or(inh.vertical_writing);
+                    if let Some(value) = style.caption_below {
+                        inh.caption_below = value;
+                    }
                     if let Some(value) = style.border_collapse {
                         inh.border_collapse = value;
                     }
@@ -6043,6 +6187,12 @@ fn layout_dom_once(
                         }
                     }
                     (inh.overflow_x, inh.overflow_y) = crate::style::computed_overflow_axes(style);
+                    if style.is_table_box {
+                        inh.table_has_height = matches!(style.height, crate::Dimension::Px(_));
+                    } else if style.is_table_cell_box && inh.table_has_height {
+                        // The table pass determines the cell's final percentage basis.
+                        child_cb_height_deferred |= style.height == crate::Dimension::Auto;
+                    }
                     child_cb_height_deferred |= inh.cb_height_deferred
                         && matches!(style.height, crate::Dimension::Percent(_));
                     child_cb_height_definite = !child_cb_height_deferred && matches!(
@@ -6098,6 +6248,32 @@ fn layout_dom_once(
                 push_children(&mut queue, id, inh);
                 continue;
             }
+            // Grid items use their grid area and positioned boxes use the inset
+            // rectangle. Neither can be inferred from the DOM parent's height.
+            let stretch_edges = current_style.and_then(|style| {
+                if style.block_stretch == [false; 3] || !inh.cb_height_definite
+                    || style.ignores_used_box_sizes() || style.display_contents
+                    || matches!(style.position, Some(taffy::Position::Absolute))
+                {
+                    return None;
+                }
+                let parent = rendered_parent(tree, id).and_then(|id| styles.get(&id))?;
+                if parent.display == crate::Display::Grid || parent.display_contents {
+                    return None;
+                }
+                let collapsible = parent.display == crate::Display::Block
+                    && !establishes_block_formatting_context(parent)
+                    && is_in_flow_block_level(style);
+                let node = tree.borrow_node(id)?;
+                Some((
+                    collapsible && node.prev_sibling.is_none()
+                        && parent.padding.top == 0.0 && parent.border.top == 0.0
+                        && parent.padding_percent[0].is_none(),
+                    collapsible && node.next_sibling.is_none()
+                        && parent.padding.bottom == 0.0 && parent.border.bottom == 0.0
+                        && parent.padding_percent[2].is_none(),
+                ))
+            });
             let inherited_grid_auto_tracks = current_style.and_then(|style| {
                 (style.grid_auto_columns_inherit || style.grid_auto_rows_inherit).then(|| {
                     rendered_parent(tree, id)
@@ -6142,6 +6318,7 @@ fn layout_dom_once(
                     style.is_inline_block = inh.is_inline_block;
                     style.flow_root = inh.flow_root;
                     style.is_table_box = inh.is_table_box;
+                    style.math_display = style.is_mathml && inh.math_display;
                     style.is_table_cell_box = inh.is_table_cell_box;
                     style.table_row_display = inh.table_row_display;
                     // Reconstruct the internal cell-content wrapper only when
@@ -6163,6 +6340,7 @@ fn layout_dom_once(
                 inh.is_inline_block = style.is_inline_block;
                 inh.flow_root = style.flow_root;
                 inh.is_table_box = style.is_table_box;
+                inh.math_display = style.math_display;
                 inh.is_table_cell_box = style.is_table_cell_box;
                 inh.table_row_display = style.table_row_display;
                 match style.color {
@@ -6195,6 +6373,8 @@ fn layout_dom_once(
                 // OWN computed font-size; resolve every relative length now.
                 let em_px = style.font_size.unwrap_or(parent_fs);
                 crate::style::set_grid_calc_context(style, em_px, root_fs, vw, vh);
+                #[cfg(feature = "paint")]
+                crate::style::position::resolve(style, em_px, root_fs, vw, vh);
                 if let Some(expression) = style.letter_spacing_expression.as_deref() {
                     style.letter_spacing = crate::style::resolve_contextual_length(
                         expression, em_px, root_fs, vw, vh, em_px,
@@ -6226,6 +6406,20 @@ fn layout_dom_once(
                 if style.container_type_inherit {
                     style.container_type = inh.container_type;
                 }
+                if let Some(sizes) = style.contain_intrinsic.as_deref_mut() {
+                    use crate::ContainedSize;
+                    for (index, axis) in sizes.iter_mut().enumerate() {
+                        *axis = match *axis {
+                            ContainedSize::Inherit => inh.contain_intrinsic.unwrap_or_default()[index],
+                            ContainedSize::Fallback { length, auto } => ContainedSize::Fallback {
+                                length: length.resolve(em_px, root_fs, vw, vh),
+                                auto,
+                            },
+                            ContainedSize::None => ContainedSize::None,
+                        };
+                    }
+                }
+                inh.contain_intrinsic = style.contain_intrinsic.as_deref().copied();
                 if style.containment == crate::CONTAIN_INHERIT {
                     style.containment = inh.containment;
                     style.containing_block_triggers &= !crate::CB_TRIGGER_CONTAIN;
@@ -6357,6 +6551,12 @@ fn layout_dom_once(
                     && !matches!(style.position, Some(taffy::Position::Absolute))
                 {
                     style.height = crate::Dimension::Auto;
+                }
+                if style.is_table_box {
+                    inh.table_has_height = matches!(style.height, crate::Dimension::Px(_));
+                } else if style.is_table_cell_box && inh.table_has_height {
+                    // The table pass determines the cell's final percentage basis.
+                    child_cb_height_deferred |= style.height == crate::Dimension::Auto;
                 }
                 child_cb_height_deferred |= inh.cb_height_deferred
                     && matches!(style.height, crate::Dimension::Percent(_));
@@ -6520,6 +6720,12 @@ fn layout_dom_once(
                     style.box_sizing = inh.box_sizing;
                 }
                 inh.box_sizing = style.box_sizing;
+                inh.vertical_writing = style.vertical_writing.unwrap_or(inh.vertical_writing);
+                style.vertical_writing = Some(inh.vertical_writing);
+                match style.caption_below {
+                    Some(value) => inh.caption_below = value,
+                    None => style.caption_below = Some(inh.caption_below),
+                }
                 match style.border_collapse {
                     Some(value) => inh.border_collapse = value,
                     None => style.border_collapse = Some(inh.border_collapse),
@@ -6598,6 +6804,39 @@ fn layout_dom_once(
                             2 => style.margin.bottom = px,
                             _ => style.margin.left = px,
                         }
+                    }
+                }
+
+                if let Some((collapse_top, collapse_bottom)) = stretch_edges {
+                    let mut height = inh.cb_height;
+                    if !collapse_top && !style.margin_auto[0] {
+                        height -= style.margin.top;
+                    }
+                    if !collapse_bottom && !style.margin_auto[2] {
+                        height -= style.margin.bottom;
+                    }
+                    // The margin box fills the containing block regardless of
+                    // box-sizing. Taffy adds these edges back for content-box.
+                    let edges = style.border.top + style.border.bottom
+                        + style.padding_percent[0].map_or(style.padding.top, |p| p * cb_w)
+                        + style.padding_percent[2].map_or(style.padding.bottom, |p| p * cb_w);
+                    let used = crate::Dimension::Px(if style.box_sizing == crate::BoxSizing::ContentBox {
+                        (height - edges).max(0.0)
+                    } else {
+                        height.max(edges)
+                    });
+                    if style.block_stretch[0] {
+                        style.height = used;
+                        if !child_cb_height_deferred {
+                            child_cb_height_definite = true;
+                            definite_height_nodes.insert(id);
+                        }
+                    }
+                    if style.block_stretch[1] {
+                        style.min_height = used;
+                    }
+                    if style.block_stretch[2] {
+                        style.max_height = used;
                     }
                 }
 
@@ -6948,6 +7187,7 @@ fn layout_dom_once(
                 let element = node.as_element()?;
                 (element.local.as_ref() == "button"
                     && style.width == crate::Dimension::Auto
+                    && !absolute_control_stretch(style).0
                     && container_auto_inline_size(tree, id, style, &styles)
                         != ContainerAutoInlineSize::StretchedGridItem)
                     .then(|| {
@@ -7099,9 +7339,20 @@ fn layout_dom_once(
                     .and_then(|value| value.parse::<usize>().ok())
                     .filter(|&value| value > 1)
                     .unwrap_or(1) as f32;
-                let intrinsic_width = label_width + horizontal_edges;
+                let insets = style.dropdown_insets();
+                let intrinsic_width = label_width.ceil() + horizontal_edges + insets.left + insets.right;
+                let line_height = if style.native_dropdown.is_some() {
+                    // A closed select fits the font box without the face's line gap.
+                    #[cfg(feature = "paint")]
+                    let height = engine.inline_font_box_height(style);
+                    #[cfg(not(feature = "paint"))]
+                    let height = crate::inline::control_line_height(style);
+                    height
+                } else {
+                    crate::inline::used_line_height(style)
+                };
                 let intrinsic_height =
-                    crate::inline::used_line_height(style).max(1.0) * rows + vertical_edges;
+                    line_height.max(1.0) * rows + vertical_edges + insets.top + insets.bottom;
                 assign_native_control_size(
                     style,
                     native_control_grid_stretch
@@ -7117,13 +7368,8 @@ fn layout_dom_once(
                 continue;
             }
             if element.local.as_ref() == "textarea" {
-                // A native textarea's intrinsic border box comes from the
-                // rows/cols content attributes (HTML defaults 2 and 20), not
-                // from its text content: an empty textarea is still a
-                // visible, clickable control (Chromium cols=20 rows=2 ->
-                // 168x36, rows=8 -> 126 tall). Per-column width is the
-                // fixed-pitch average advance calibrated to Chromium's
-                // control metrics; per-row height is the normal line height.
+                // Columns reserve inline space and rows reserve block space.
+                // Map the content box before adding the physical padding and borders.
                 let rows = node
                     .get_attribute("rows")
                     .and_then(|value| value.trim().parse::<usize>().ok())
@@ -7134,7 +7380,6 @@ fn layout_dom_once(
                     .and_then(|value| value.trim().parse::<usize>().ok())
                     .filter(|&value| value > 0)
                     .unwrap_or(20) as f32;
-                let font_size = style.font_size.unwrap_or(13.333_333).max(1.0);
                 let horizontal_edges = style.padding.left
                     + style.padding.right
                     + style.border.left
@@ -7143,9 +7388,18 @@ fn layout_dom_once(
                     + style.padding.bottom
                     + style.border.top
                     + style.border.bottom;
-                let intrinsic_width = cols * font_size * 0.6075 + horizontal_edges;
-                let intrinsic_height =
-                    crate::inline::used_line_height(style).max(1.0) * rows + vertical_edges;
+                let vertical = style.vertical_writing == Some(true);
+                let (overflow_x, overflow_y) = style.computed_overflow_names();
+                let block_overflow = if vertical { overflow_x } else { overflow_y };
+                let gutter = match block_overflow {
+                    "hidden" | "clip" => 0.0,
+                    _ => style.control_scrollbar_width.map_or(CLASSIC_SCROLLBAR_GUTTER, f32::from),
+                };
+                let inline = crate::inline::textarea_columns_width(style, cols) + gutter;
+                let block = crate::inline::used_line_height(style).max(1.0) * rows;
+                let (width, height) = if vertical { (block, inline) } else { (inline, block) };
+                let intrinsic_width = width + horizontal_edges;
+                let intrinsic_height = height + vertical_edges;
                 assign_native_control_size(
                     style,
                     native_control_grid_stretch
@@ -7178,38 +7432,94 @@ fn layout_dom_once(
                 style.padding.left + style.padding.right + style.border.left + style.border.right;
             let vertical_edges =
                 style.padding.top + style.padding.bottom + style.border.top + style.border.bottom;
-            let default_height = crate::inline::used_line_height(style).max(1.0) + vertical_edges;
-
+            let line_height = crate::inline::used_line_height(style).max(1.0);
+            let normal_height = crate::inline::control_line_height(style).max(1.0);
+            let measure = |text: &str| {
+                text_width(
+                    text,
+                    font_size,
+                    crate::style::used_font_weight(style) >= 600,
+                    style.font_family.as_deref(),
+                    style.letter_spacing.unwrap_or(0.0),
+                    style.word_spacing.unwrap_or(0.0),
+                )
+            };
             let (intrinsic_width, intrinsic_height) = match input_type.as_str() {
+                "time" | "date" | "datetime-local" | "month" | "week" => {
+                    // Approximate the English editor by digit cells, fixed segment
+                    // gutters and a one-em picker. The size attribute is ignored.
+                    let digit = measure("0");
+                    let (columns, gutters) = match input_type.as_str() {
+                        "time" => (8.0, 22.0),
+                        "date" => (12.0, 11.0),
+                        "datetime-local" => (22.0, 17.0),
+                        "month" => (16.0, 9.0),
+                        _ => (15.0, 9.0),
+                    };
+                    let mut width = digit * columns + gutters + font_size;
+                    if matches!(input_type.as_str(), "time" | "datetime-local") {
+                        let step = node
+                            .get_attribute("step")
+                            .and_then(|s| s.trim().parse::<f32>().ok())
+                            .filter(|n| n.is_finite() && *n > 0.0)
+                            .unwrap_or(60.0);
+                        let time = node.get_attribute("value").unwrap_or_default();
+                        if step % 60.0 != 0.0 || time.matches(':').count() >= 2 {
+                            width += 3.0 * digit + 2.0;
+                            if step.fract() != 0.0 || time.contains('.') {
+                                width += 4.0 * digit + 2.0;
+                            }
+                        }
+                    }
+                    let min_height: f32 = if input_type == "time" { 20.0 } else { 14.0 };
+                    (
+                        width.round() + horizontal_edges,
+                        min_height.max(line_height.max(normal_height) + 2.0) + vertical_edges,
+                    )
+                }
                 "checkbox" | "radio" => (13.0, 13.0),
-                "range" => (129.0, 16.0),
-                "color" => (50.0, 27.0),
-                "file" => (253.0, default_height.max(22.0)),
+                "range" => (129.0 + horizontal_edges, 16.0 + vertical_edges),
+                "color" => (50.0, 10.0 + vertical_edges),
+                "file" => {
+                    // The file selector includes a native button and a slot
+                    // for the file name. Both sit inside the input's own edges.
+                    let width = (34.0 * measure("0")).ceil();
+                    (
+                        width + horizontal_edges,
+                        line_height.max(normal_height + 6.0) + vertical_edges,
+                    )
+                }
                 "submit" | "reset" | "button" => {
                     let fallback = match input_type.as_str() {
                         "reset" => "Reset",
                         "button" => "",
-                        _ => "Submit Query",
+                        _ => "Submit",
                     };
                     let label = node.get_attribute("value").unwrap_or(fallback);
                     (
-                        (label.chars().count() as f32 * font_size * 0.55
-                            + font_size * 1.5
-                            + horizontal_edges)
-                            .max(20.0),
-                        default_height,
+                        measure(label).max(0.0) + horizontal_edges,
+                        normal_height + vertical_edges,
                     )
                 }
                 "image" => (horizontal_edges, vertical_edges),
                 _ => {
-                    let size = node
-                        .get_attribute("size")
-                        .and_then(|value| value.parse::<u32>().ok())
-                        .filter(|&value| value > 0)
-                        .unwrap_or(20) as f32;
+                    // The size attribute applies to text editors, not spinboxes.
+                    let columns = if input_type == "number" {
+                        20
+                    } else {
+                        node.get_attribute("size")
+                            .and_then(|value| value.trim().parse::<u32>().ok())
+                            .filter(|&value| value > 0)
+                            .unwrap_or(20)
+                    };
+                    let editor_height = if line_height <= font_size {
+                        normal_height
+                    } else {
+                        line_height
+                    };
                     (
-                        size * font_size * 0.6 + font_size * 0.675 + horizontal_edges,
-                        default_height,
+                        crate::inline::text_input_width(style, columns as f32) + horizontal_edges,
+                        editor_height + vertical_edges,
                     )
                 }
             };
@@ -7240,16 +7550,23 @@ fn layout_dom_once(
 
         // CSS Display blockification changes only the outer display. Preserve
         // the inner Flex/Grid mode of inline-flex/grid items.
-        let item_parents: Vec<NodeId> = styles
+        let item_parents: Vec<_> = styles
             .iter()
             .filter(|(_, s)| {
                 s.display == crate::Display::Grid
                     || (s.display == crate::Display::Flex && !s.internal_flex_container)
             })
-            .map(|(&id, _)| id)
+            .map(|(&id, style)| {
+                let row = style.display == crate::Display::Flex
+                    && !matches!(
+                        style.flex_direction,
+                        Some(taffy::FlexDirection::Column | taffy::FlexDirection::ColumnReverse)
+                    );
+                (id, row)
+            })
             .collect();
-        for pid in item_parents {
-            blockify_layout_children(tree, pid, &mut styles);
+        for (pid, row) in item_parents {
+            blockify_layout_children(tree, pid, row, &mut styles);
         }
 
         // In an auto-height column flex container, a zero flex basis still
@@ -7355,8 +7672,9 @@ fn layout_dom_once(
             }
         }
 
-        let deferred_cyclic_inline_sizes =
-            defer_cyclic_flex_inline_sizes(tree, &mut styles, root_fs, vw, vh);
+        let deferred_cyclic_inline_sizes = defer_cyclic_flex_inline_sizes(
+            tree, &mut styles, root_fs, vw, vh, &mut ifc_items.cyclic_svg_widths,
+        );
 
         if let Some(taffy_root) = build(
             tree,
@@ -7546,7 +7864,7 @@ fn layout_dom_once(
                             if ncols == 0 {
                                 continue;
                             }
-                            let inline_outer_edges = table_inline_outer_edges(table_style);
+                            let inline_outer_edges = table_inline_outer_edges(table_style, ifc_items.collapsed.tables.get(&dom));
                             let (horizontal_spacing, _) = table_spacing(table_style);
                             let mut used_outer = match table_style.width {
                                 crate::Dimension::Px(width)
@@ -7609,7 +7927,7 @@ fn layout_dom_once(
                         if matches!(width_style, crate::Dimension::Percent(_)) {
                             continue;
                         }
-                        let inline_outer_edges = table_inline_outer_edges(table_style);
+                        let inline_outer_edges = table_inline_outer_edges(table_style, ifc_items.collapsed.tables.get(&dom));
                         let specified_outer = match width_style {
                             crate::Dimension::Px(w)
                                 if table_style.box_sizing == crate::BoxSizing::ContentBox =>
@@ -7629,8 +7947,36 @@ fn layout_dom_once(
                         // The grid may miss fixed descendants nested inside
                         // flex or absolute boxes. Keep their width as a floor
                         // even when no min-content probe is needed.
-                        let definite_floor =
+                        let mut definite_floor =
                             max_definite_table_content_width(tree, dom, &styles).unwrap_or(0.0);
+                        // An isolated intrinsic probe has no percentage basis. Resolve
+                        // the table minimum before distributing columns, or the grid
+                        // can grow around tracks that retain their intrinsic widths.
+                        if let crate::Dimension::Percent(fraction) = table_style.min_width {
+                            if let Some(basis) = reliable_table_containing_width(
+                                tree,
+                                dom,
+                                &styles,
+                                initial_cb_width,
+                            ) {
+                                let edges =
+                                    if table_style.box_sizing == crate::BoxSizing::ContentBox {
+                                        inline_outer_edges
+                                    } else {
+                                        0.0
+                                    };
+                                definite_floor = definite_floor.max(basis * fraction + edges);
+                            }
+                        }
+                        // A fixed-layout percentage table in a cell has an
+                        // unbounded preferred width while its basis is cyclic.
+                        // Resolve it at the next depth against the allocated track.
+                        if width_style == crate::Dimension::Auto
+                            && table_style.max_width == crate::Dimension::Auto
+                            && ifc_items.table_rows[&tnode].has_fixed_percentage_table
+                        {
+                            definite_floor = definite_floor.max(available_outer);
+                        }
                         let (mut used_outer, auto_limit) = table_used_outer_width(
                             specified_outer,
                             available_outer,
@@ -8118,6 +8464,15 @@ fn layout_dom_once(
                 &words,
                 &mut rects,
                 &mut grid_overflow,
+                #[cfg(feature = "paint")]
+                &mut |id, columns: &[f32], rows: &[f32]| {
+                    // Tables use a synthetic Taffy grid, not a CSS grid.
+                    if styles.get(&id).is_some_and(|style| {
+                        style.display == crate::Display::Grid && !style.is_table_box
+                    }) {
+                        grid_tracks.insert(id, [Box::from(columns), Box::from(rows)]);
+                    }
+                },
                 &mut text_runs,
                 &mut anon_rects,
                 &generated_nodes,
@@ -8125,6 +8480,18 @@ fn layout_dom_once(
             );
             inline_fragments = synthesize_ordinary_inline_fragments(&mut rects, &styles, &engine);
             synthesize_row_rects(tree, &styles, &mut rects);
+            for (&wrapper, &grid) in &ifc_items.caption_wrappers {
+                let Some(&dom) = id_map.get(&grid) else { continue };
+                let Some(rect) = rects.get_mut(&dom) else { continue };
+                let (Ok(inner), Ok(outer)) = (taffy_tree.layout(grid), taffy_tree.layout(wrapper))
+                else { continue };
+                #[cfg(feature = "paint")]
+                captioned_grids.insert(dom, *rect);
+                rect.x -= inner.location.x;
+                rect.y -= inner.location.y;
+                rect.width = outer.size.width;
+                rect.height = outer.size.height;
+            }
         }
     }
     sync_positioned_pseudo_percentage_padding(&rects, &mut styles);
@@ -8159,8 +8526,12 @@ fn layout_dom_once(
     #[cfg(feature = "paint")]
     for (nid, &idx) in &ifc_items.whole {
         if let (Some(rect), Some(style)) = (rects.get(nid), styles.get(nid)) {
-            let mut origin = crate::inline::content_origin(rect, style);
-            let cw = crate::inline::content_width(rect, style);
+            let border = ifc_items.collapsed.cells.get(nid).unwrap_or(&style.border);
+            let mut origin = (
+                rect.x + border.left + style.padding.left,
+                rect.y + border.top + style.padding.top,
+            );
+            let cw = (rect.width - border.left - border.right - style.padding.left - style.padding.right).max(0.0);
             // A table cell stretched taller than its text (row height from a
             // neighbor) aligns its content per vertical-align; the pure-text
             // leaf path has no inner box to align, so shift the pinned origin
@@ -8172,8 +8543,8 @@ fn layout_dom_once(
                 let content_h = rect.height
                     - style.padding.top
                     - style.padding.bottom
-                    - style.border.top
-                    - style.border.bottom;
+                    - border.top
+                    - border.bottom;
                 let free = (content_h - th).max(0.0);
                 origin.1 += if va == crate::VerticalAlign::Middle {
                     free / 2.0
@@ -8319,10 +8690,20 @@ fn layout_dom_once(
         })
         .collect();
 
+    ifc_items.collapsed.finish(&rects);
     (
         DomLayout {
+            collapsed: ifc_items.collapsed,
+            #[cfg(feature = "paint")]
+            table_underlays: ifc_items.table_underlays,
+            #[cfg(feature = "paint")]
+            captioned_grids,
+            #[cfg(feature = "paint")]
+            fieldset_legends: ifc_items.fieldset_legends,
             rects,
             grid_overflow,
+            #[cfg(feature = "paint")]
+            grid_tracks,
             inline_fragments,
             styles,
             custom_properties,
@@ -8797,6 +9178,120 @@ fn effective_grid_child_style_mut<'a>(
     }
 }
 
+/// Definite tracks cannot grow in response to a subgrid's contents. Copy
+/// the spanned tracks before laying out descendants, in parent-first order.
+fn inherit_fixed_grid_tracks(
+    tree: &DomTree,
+    id: NodeId,
+    styles: &mut HashMap<NodeId, crate::LayoutStyle>,
+) {
+    let Some(parent_id) = tree.borrow_node(id).and_then(|node| node.parent) else {
+        return;
+    };
+    let Some(parent) = styles.get(&parent_id) else { return };
+    let child = &styles[&id];
+    if parent.display != crate::Display::Grid
+        || child.position == Some(taffy::Position::Absolute)
+        || parent.direction != child.direction
+    {
+        return;
+    }
+    let fixed_edges = |a: usize, b: usize| {
+        [a, b].into_iter().all(|side| {
+            !child.margin_auto[side]
+                && child.margin_percent[side].is_none()
+                && child.padding_percent[side].is_none()
+        })
+    };
+    let columns = (child.grid_template_columns_subgrid
+        && child.direction != Some(taffy::Direction::Rtl)
+        && fixed_edges(1, 3)).then(|| {
+        fixed_subgrid_axis(
+            &parent.grid_template_columns,
+            child.grid_column.as_ref()?,
+            parent.column_gap.unwrap_or_default(),
+            child.column_gap,
+            child.margin.left + child.padding.left + child.border.left,
+            child.margin.right + child.padding.right + child.border.right,
+        )
+    }).flatten();
+    let rows = (child.grid_template_rows_subgrid && fixed_edges(0, 2)).then(|| {
+        fixed_subgrid_axis(
+            &parent.grid_template_rows,
+            child.grid_row.as_ref()?,
+            parent.row_gap.unwrap_or_default(),
+            child.row_gap,
+            child.margin.top + child.padding.top + child.border.top,
+            child.margin.bottom + child.padding.bottom + child.border.bottom,
+        )
+    }).flatten();
+    let Some(child) = styles.get_mut(&id) else { return };
+    if let Some((tracks, gap)) = columns {
+        child.grid_template_columns = fixed_grid_tracks(&tracks);
+        child.column_gap = Some(gap);
+    }
+    if let Some((tracks, gap)) = rows {
+        child.grid_template_rows = fixed_grid_tracks(&tracks);
+        child.row_gap = Some(gap);
+    }
+}
+
+fn fixed_subgrid_axis(
+    tracks: &[taffy::GridTemplateComponent<String>],
+    placement: &taffy::Line<taffy::GridPlacement>,
+    parent_gap: f32,
+    child_gap: Option<f32>,
+    start_edge: f32,
+    end_edge: f32,
+) -> Option<(Vec<f32>, f32)> {
+    use taffy::GridPlacement::{Auto, Line, Span};
+    // Bound per-child work and decline unexpanded repeat components.
+    if tracks.len() > 256
+        || tracks.iter().any(|t| !matches!(t, taffy::GridTemplateComponent::Single(_)))
+    {
+        return None;
+    }
+    let line = |value: i16| {
+        let n = i32::from(value);
+        usize::try_from(if n < 0 { tracks.len() as i32 + n + 1 } else { n - 1 }).ok()
+    };
+    let (start, end) = match (&placement.start, &placement.end) {
+        (Line(a), Line(b)) => (line(a.as_i16())?, line(b.as_i16())?),
+        (Line(a), Span(n)) => {
+            let start = line(a.as_i16())?;
+            (start, start + usize::from(*n))
+        }
+        (Span(n), Line(b)) => {
+            let end = line(b.as_i16())?;
+            (end.checked_sub(usize::from(*n))?, end)
+        }
+        (Line(a), Auto) => {
+            let start = line(a.as_i16())?;
+            (start, start + 1)
+        }
+        _ => return None,
+    };
+    let slice = tracks.get(start..end)?;
+    let gap = child_gap.unwrap_or(parent_gap);
+    let mut sizes = Vec::with_capacity(slice.len());
+    for (i, track) in slice.iter().enumerate() {
+        let taffy::GridTemplateComponent::Single(size) = track else { return None };
+        let mut value = size.min.definite_value(None, |_, _| unreachable!())?;
+        if size.max.definite_value(None, |_, _| unreachable!())? != value {
+            return None;
+        }
+        // Keep each internal gap centered on the corresponding parent gap.
+        let half = (parent_gap - gap) * 0.5;
+        value += if i == 0 { -start_edge } else { half };
+        value += if i + 1 == slice.len() { -end_edge } else { half };
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
+        sizes.push(value);
+    }
+    (!sizes.is_empty()).then_some((sizes, gap))
+}
+
 /// Walk the tree; for each `display: grid` element that declares
 /// `grid-template-areas`, resolve each box child's `grid-area` name to a taffy
 /// line placement. `display:contents` wrappers are transparent here for the
@@ -8810,6 +9305,12 @@ fn resolve_grid_areas(
     while let Some(id) = stack.pop() {
         for cid in tree.children(id) {
             stack.push(cid);
+        }
+        if styles.get(&id).is_some_and(|s| {
+            s.display == crate::Display::Grid
+                && (s.grid_template_columns_subgrid || s.grid_template_rows_subgrid)
+        }) {
+            inherit_fixed_grid_tracks(tree, id, styles);
         }
         let (areas, col_lines, row_lines) = match styles.get(&id) {
             Some(s) if s.display == crate::Display::Grid => (
@@ -9351,6 +9852,7 @@ fn compute_absolute_rects(
     words: &HashMap<taffy::NodeId, (NodeId, String)>,
     rects: &mut HashMap<NodeId, Rect>,
     grid_overflow: &mut HashMap<NodeId, Rect>,
+    #[cfg(feature = "paint")] record_grid: &mut impl FnMut(NodeId, &[f32], &[f32]),
     text_runs: &mut HashMap<NodeId, Vec<(Rect, String)>>,
     anon_rects: &mut HashMap<usize, Rect>,
     generated_nodes: &HashMap<taffy::NodeId, usize>,
@@ -9369,6 +9871,8 @@ fn compute_absolute_rects(
         if let Some(dom_id) = id_map.get(&taffy_id) {
             rects.insert(*dom_id, rect);
             if let taffy::tree::DetailedLayoutInfo::Grid(info) = taffy_tree.detailed_layout_info(taffy_id) {
+                #[cfg(feature = "paint")]
+                record_grid(*dom_id, &info.columns.sizes, &info.rows.sizes);
                 let right = info.columns.end_offset;
                 let bottom = info.rows.end_offset;
                 if right + layout.padding.right > layout.size.width - layout.border.right
@@ -9406,6 +9910,8 @@ fn compute_absolute_rects(
                     words,
                     rects,
                     grid_overflow,
+                    #[cfg(feature = "paint")]
+                    record_grid,
                     text_runs,
                     anon_rects,
                     generated_nodes,
@@ -9826,7 +10332,20 @@ fn apply_table_row_geometry(
     ifc_items: &IfcRegistry,
 ) -> bool {
     let mut changed = false;
-    for (&table_node, row_minimums) in &ifc_items.table_rows {
+    // Use the grid's negotiated border-box width for auto-sized tables,
+    // without letting a caption enter the grid's track calculations.
+    for (&wrapper, &grid) in &ifc_items.caption_wrappers {
+        let width = taffy_tree.unrounded_layout(grid).size.width;
+        if taffy_tree.unrounded_layout(wrapper).size.width != width {
+            if let Ok(current) = taffy_tree.style(wrapper) {
+                let mut outer = current.clone();
+                outer.size.width = length(width);
+                changed |= taffy_tree.set_style(wrapper, outer).is_ok();
+            }
+        }
+    }
+    for (&table_node, table) in &ifc_items.table_rows {
+        let row_minimums = &table.minimums;
         let nrows = row_minimums.len();
         if nrows == 0 {
             continue;
@@ -9856,19 +10375,54 @@ fn apply_table_row_geometry(
                 + layout.padding.bottom
                 + layout.border.top
                 + layout.border.bottom;
-            // Taffy's content_size is the furthest content/child overflow in
-            // border-box coordinates (an empty padded cell reports its padding
-            // extent), so it is already the right natural border-box floor.
+            // Leaf measurements include padding but exclude borders. Use the
+            // actual grid item's border, including fractional collapsed shares.
+            // Containers report child overflow in border-box coordinates.
             let mut natural = layout.content_size.height.max(edges);
+            let zero = taffy::style::LengthPercentage::length(0.0);
+            if (cell_style.border.top != zero || cell_style.border.bottom != zero)
+                && taffy::TraversePartialTree::child_count(&*taffy_tree, cell) == 0
+            {
+                let leaf = taffy_tree.unrounded_layout(cell);
+                natural = leaf.content_size.height.max(leaf.padding.top + leaf.padding.bottom)
+                    + leaf.border.top
+                    + leaf.border.bottom;
+            }
+            // Scroll overflow ignores zero-area rectangles. A shrink-wrapped
+            // table with zero inline size still occupies space in normal flow.
+            if table.has_intrinsic_tables {
+                for index in 0..taffy::TraversePartialTree::child_count(&*taffy_tree, cell) {
+                    let Ok(child) = taffy_tree.child_at_index(cell, index) else {
+                        continue;
+                    };
+                    let Ok(inner) = taffy_tree.layout(child) else {
+                        continue;
+                    };
+                    if inner.size.width == 0.0
+                        && inner.size.height > 0.0
+                        && id_map
+                            .get(&child)
+                            .and_then(|id| styles.get(id))
+                            .is_some_and(|style| {
+                                style.is_table_box && is_in_flow_block_level(style)
+                            })
+                    {
+                        natural = natural.max(
+                            inner.location.y
+                                + inner.size.height
+                                + inner.margin.bottom
+                                + layout.padding.bottom
+                                + layout.border.bottom,
+                        );
+                    }
+                }
+            }
             if let Some(dom_id) = id_map.get(&cell) {
                 if let Some(style) = styles.get(dom_id) {
                     if let crate::Dimension::Px(height) = style.height {
                         let specified = if style.box_sizing == crate::BoxSizing::ContentBox {
-                            height
-                                + style.padding.top
-                                + style.padding.bottom
-                                + style.border.top
-                                + style.border.bottom
+                            let border = ifc_items.collapsed.cells.get(dom_id).unwrap_or(&style.border);
+                            height + style.padding.top + style.padding.bottom + border.top + border.bottom
                         } else {
                             height
                         };
@@ -9897,13 +10451,13 @@ fn apply_table_row_geometry(
             })
             .unwrap_or((0.0, false));
 
-        // A rowspan contributes only the shortfall beyond the rows and gaps
-        // it spans. Prefer unstyled rows; when they already have content,
-        // distribute proportionally, matching the table row-group algorithm.
-        for &(_, row, span, natural) in &cells {
-            if span <= 1 {
-                continue;
-            }
+        // Apply each group minimum after its spanning cells. Both cover
+        // just their own rows and internal spacing, and contribute only the
+        // shortfall left after sizing those rows to fit their content.
+        let rowspans = cells.iter().filter_map(|&(_, row, span, natural)| {
+            (span > 1).then_some((row, span, natural))
+        });
+        for (row, span, natural) in rowspans.chain(table.group_minimums.iter().copied()) {
             let end = row + span;
             let current: f32 =
                 row_heights[row..end].iter().sum::<f32>() + row_gap * span.saturating_sub(1) as f32;
@@ -9930,18 +10484,24 @@ fn apply_table_row_geometry(
 
         // A definite table height distributes surplus into rows; an auto
         // table must not preserve stale free space from the generic grid pass.
+        let mut row_floor = None;
         if table_has_height {
             if let Ok(table_layout) = taffy_tree.layout(table_node) {
-                let track_target = (table_layout.size.height
-                    - table_layout.padding.top
-                    - table_layout.padding.bottom
-                    - table_layout.border.top
-                    - table_layout.border.bottom
-                    - row_gap * nrows.saturating_sub(1) as f32)
-                    .max(0.0);
+                // Outer border-spacing is already included in layout padding.
+                let edges = table_layout.padding.top
+                    + table_layout.padding.bottom
+                    + table_layout.border.top
+                    + table_layout.border.bottom;
+                let gaps = row_gap * nrows.saturating_sub(1) as f32;
+                let track_target = (table_layout.size.height - edges - gaps).max(0.0);
                 let current: f32 = row_heights.iter().sum();
                 let extra = track_target - current;
-                if extra > 0.0 {
+                if current + gaps + edges > table_layout.size.height {
+                    // The declared height of a table is a minimum. Grow its
+                    // own box along with the rows so subsequent siblings
+                    // start below the last cell, even in a fixed-height grid.
+                    row_floor = Some((current + gaps, edges));
+                } else if extra > 0.0 {
                     let mut targets: Vec<usize> = (0..nrows)
                         .filter(|&index| row_minimums[index].is_none())
                         .collect();
@@ -9963,6 +10523,21 @@ fn apply_table_row_geometry(
 
         if let Ok(current) = taffy_tree.style(table_node) {
             let mut fixed = current.clone();
+            if let Some((content, edges)) = row_floor {
+                let needed = match fixed.box_sizing {
+                    taffy::BoxSizing::BorderBox => content + edges,
+                    taffy::BoxSizing::ContentBox => content,
+                };
+                // Keep a percentage minimum relative to its original basis.
+                // The table's own size here is always a definite length.
+                if fixed.min_size.height.is_auto() {
+                    fixed.min_size.height = taffy::Dimension::length(needed);
+                } else if let Some(min) = fixed.min_size.height.into_option() {
+                    fixed.min_size.height = taffy::Dimension::length(min.max(needed));
+                } else if let Some(height) = fixed.size.height.into_option() {
+                    fixed.size.height = taffy::Dimension::length(height.max(needed));
+                }
+            }
             fixed.grid_template_rows = row_heights
                 .iter()
                 .map(|height| {
@@ -9979,7 +10554,22 @@ fn apply_table_row_geometry(
         // A CSS height on a cell is a row minimum, not a smaller final cell
         // box. Once the tracks are pinned, restore auto block-size so every
         // cell stretches to its complete (possibly spanned) grid area.
-        for (cell, _, _, _) in cells {
+        for (cell, row, span, natural) in cells {
+            if let Some(items) = table.percentages.get(&cell) {
+                let used = row_heights[row..row + span].iter().sum::<f32>()
+                    + row_gap * span.saturating_sub(1) as f32;
+                for item in items {
+                    // An auto-height cell in a definite table supplies a
+                    // percentage basis only if it grew beyond its contents.
+                    if item.needs_cell_growth && used <= natural { continue; }
+                    if let Ok(current) = taffy_tree.style(item.child) {
+                        let mut resolved = current.clone();
+                        resolved.size.height = item.height;
+                        resolved.max_size.height = item.max_height;
+                        changed |= taffy_tree.set_style(item.child, resolved).is_ok();
+                    }
+                }
+            }
             if let Ok(current) = taffy_tree.style(cell) {
                 // set_style invalidates the cell's cached layout even if the
                 // style is identical. Most cells already stretch by default.
@@ -10009,6 +10599,33 @@ fn apply_multicol_balance(taffy_tree: &mut TaffyTree<usize>, multicol: &[Multico
     for set in multicol {
         let column_count = set.columns.len();
         if column_count < 2 || set.children.is_empty() {
+            continue;
+        }
+        if let Some(container) = set.sequential_container {
+            let Ok(layout) = taffy_tree.layout(container) else { continue };
+            let height = (layout.size.height - layout.padding.top - layout.padding.bottom
+                - layout.border.top - layout.border.bottom).max(0.0);
+            // Unforced column breaks discard the trailing margin. It still
+            // separates adjacent boxes inside the same column.
+            let mut start = 0;
+            let mut column = 0;
+            let mut used = 0.0;
+            for (index, child) in set.children.iter().enumerate() {
+                let Ok(layout) = taffy_tree.layout(*child) else { continue };
+                let block = layout.size.height + layout.margin.top;
+                let trailing = layout.margin.bottom;
+                if index > start && column + 1 < column_count && used + block > height {
+                    let _ = taffy_tree.set_children(set.columns[column], &set.children[start..index]);
+                    column += 1;
+                    start = index;
+                    used = 0.0;
+                }
+                used += block + trailing;
+            }
+            if column > 0 {
+                let _ = taffy_tree.set_children(set.columns[column], &set.children[start..]);
+                changed = true;
+            }
             continue;
         }
         let weights: Vec<f32> = set
@@ -10068,7 +10685,33 @@ fn apply_multicol_balance(taffy_tree: &mut TaffyTree<usize>, multicol: &[Multico
         }
         ranges.reverse();
 
+        // A soft column break can consume a trailing margin. Keep the
+        // uninterrupted flow's average as a floor and fit all border boxes.
+        // Only constrain anonymous columns so child margins remain intact.
+        let balanced_height = set.trim_trailing_margins.then(|| {
+            let mut natural = 0.0;
+            let mut tallest = 0.0f32;
+            for range in &ranges {
+                let mut extent = 0.0;
+                for &child in &set.children[range.clone()] {
+                    let layout = taffy_tree.unrounded_layout(child);
+                    extent += layout.size.height;
+                    tallest = tallest.max(extent);
+                    extent += layout.margin.bottom;
+                }
+                natural += extent;
+            }
+            tallest.max(natural / column_count as f32)
+        });
+
         for (index, column) in set.columns.iter().enumerate() {
+            if let Some(limit) = balanced_height {
+                if let Ok(style) = taffy_tree.style(*column) {
+                    let mut capped = style.clone();
+                    capped.max_size.height = taffy::Dimension::length(limit);
+                    let _ = taffy_tree.set_style(*column, capped);
+                }
+            }
             let children = ranges
                 .get(index)
                 .map(|range| &set.children[range.clone()])
@@ -10493,7 +11136,7 @@ fn has_inline_content(
             return false;
         };
         match &node.data {
-            obscura_dom::tree::NodeData::Text { contents } => !contents.trim().is_empty(),
+            obscura_dom::tree::NodeData::Text { contents } => !contents.trim_ascii().is_empty(),
             _ => styles
                 .get(&cid)
                 .map(|s| {
@@ -10538,6 +11181,7 @@ fn is_in_flow_block_level(style: &crate::LayoutStyle) -> bool {
 fn blockify_layout_children(
     tree: &DomTree,
     parent: NodeId,
+    row_flex: bool,
     styles: &mut HashMap<NodeId, crate::LayoutStyle>,
 ) {
     for child in rendered_children(tree, parent) {
@@ -10553,8 +11197,12 @@ fn blockify_layout_children(
                     crate::blockify_outer_display(pseudo);
                 }
             }
-            blockify_layout_children(tree, child, styles);
+            blockify_layout_children(tree, child, row_flex, styles);
         } else if let Some(style) = styles.get_mut(&child) {
+            style.row_flex_media = row_flex
+                && style.has_replaced_sizing
+                && style.position != Some(taffy::Position::Absolute)
+                && style.min_width == crate::Dimension::Auto;
             crate::blockify_outer_display(style);
         }
     }
@@ -10772,7 +11420,7 @@ fn build_flex_grid_children(
     effective_children.retain(|child| match child {
         EffectiveGridChild::Dom(node) => {
             tree.borrow_node(*node).is_some_and(|node| node.is_element())
-                || !tree.text_content(*node).trim().is_empty()
+                || !tree.text_content(*node).trim_ascii().is_empty()
         }
         EffectiveGridChild::Generated { .. } => true,
     });
@@ -10869,6 +11517,7 @@ fn is_flattenable_inline(
         && style.background_color.is_none()
         && style.background_image.is_none()
         && style.mask_image.is_none()
+        && style.gradient_mask.is_none()
         && style.border == crate::Edges::default()
         && style.position.is_none()
         && !style.overflow_hidden
@@ -10903,7 +11552,7 @@ fn build_text_words(
     let mut display_text = String::new();
     let mut in_space = false;
     for c in contents.chars() {
-        if c.is_whitespace() {
+        if c.is_ascii_whitespace() {
             if !in_space {
                 display_text.push(' ');
                 in_space = true;
@@ -10980,7 +11629,7 @@ fn build_shaped_word_leaves(
 ) -> Vec<taffy::NodeId> {
     let mut leaves = Vec::new();
     for token in tokenize_with_spaces(text) {
-        if token.trim().is_empty() {
+        if token.trim_ascii().is_empty() {
             continue;
         }
         // A token normally retains one trailing collapsed space. Shape it as
@@ -11074,7 +11723,7 @@ fn build_word_leaves(
             // height, so it never adds a spurious blank row when it lands
             // between block-level siblings (e.g. formatting whitespace
             // around a run of now-collapsed, display:none list items).
-            let height = if token.trim().is_empty() {
+            let height = if token.trim_ascii().is_empty() {
                 0.0
             } else {
                 line_height.max(0.0)
@@ -11145,6 +11794,7 @@ fn pseudo_requires_generated_box(style: &crate::LayoutStyle, content: Option<&st
         || style.background_conic_gradient.is_some()
         || style.background_image.is_some()
         || style.mask_image.is_some()
+        || style.gradient_mask.is_some()
         || style.box_shadow.is_some()
         || !style.border_model.radii.is_zero()
         || style.overflow_hidden
@@ -11211,6 +11861,11 @@ fn build_in_flow_pseudo(
     } else {
         taffy_tree.new_with_children(taffy_style, &children).ok()?
     };
+    if pseudo.float.is_some() && ifc_items.float_aware_blocks.contains(&host) {
+        // Generated floats in a block that shares the parent's float
+        // context must narrow adjacent lines without taking a row.
+        set_native_float_clear(taffy_tree, node, pseudo, true);
+    }
     ifc_items
         .generated
         .push(GeneratedBoxBuild { host, kind, node });
@@ -11394,6 +12049,7 @@ fn reliable_normal_flow_content_width(
         || matches!(style.position, Some(taffy::Position::Absolute))
         || style.is_inline_block
         || style.width_fit_content
+        || style.width_intrinsic.is_some()
         || style.size_expressions[0].is_some()
     {
         return None;
@@ -11478,6 +12134,7 @@ fn reliable_declared_content_width(
     }
     let style = styles.get(&id)?;
     if style.width_fit_content
+        || style.width_intrinsic.is_some()
         || style.size_expressions[0].is_some()
         || style.size_expressions[2].is_some()
         || style.size_expressions[4].is_some()
@@ -11586,7 +12243,7 @@ fn reliable_ratio_only_available_width(
     Some((containing_width - image.margin.left - image.margin.right - horizontal_edges).max(0.0))
 }
 
-fn reliable_table_available_width(
+fn reliable_table_containing_width(
     tree: &DomTree,
     id: NodeId,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
@@ -11622,11 +12279,22 @@ fn reliable_table_available_width(
         }
         _ => initial_cb_width,
     };
+    Some(containing_width)
+}
+
+fn reliable_table_available_width(
+    tree: &DomTree,
+    id: NodeId,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    initial_cb_width: f32,
+) -> Option<f32> {
+    let table_style = styles.get(&id)?;
+    let containing_width = reliable_table_containing_width(tree, id, styles, initial_cb_width)?;
     Some((containing_width - table_style.margin.left - table_style.margin.right).max(0.0))
 }
 
-/// Resolve the `width: fit-content` keyword after the containing inline space
-/// is known.
+/// Resolve intrinsic preferred widths after the containing inline space is known.
+/// Only fit-content clamps its measurement against the available space.
 ///
 /// Blink's shrink-to-fit helper and Gecko's `ShrinkISizeToFit` use the CSS
 /// intrinsic-size formula:
@@ -11656,15 +12324,16 @@ where
         margin: f32,
         inline_edges: f32,
         content_box: bool,
+        intrinsic: Option<crate::IntrinsicWidth>,
     }
 
     // Snapshot every containing-space input before intrinsic subtree
     // measurements overwrite cached node layouts.
-    let candidates: Vec<Candidate> = id_map
+    let mut candidates: Vec<Candidate> = id_map
         .iter()
         .filter_map(|(&node, &dom)| {
             let style = styles.get(&dom)?;
-            if !style.width_fit_content || style.ignores_used_box_sizes() {
+            if (!style.width_fit_content && style.width_intrinsic.is_none()) || style.ignores_used_box_sizes() {
                 return None;
             }
             let layout = taffy_tree.layout(node).ok()?;
@@ -11743,28 +12412,32 @@ where
                 margin,
                 inline_edges,
                 content_box: style.box_sizing == crate::BoxSizing::ContentBox,
+                intrinsic: style.width_intrinsic,
             })
         })
         .collect();
 
+    // Resolve a descendant's preferred width before measuring its ancestors.
+    // The preliminary available widths above remain fixed throughout this pass.
+    candidates.sort_by_cached_key(|candidate| {
+        let depth = std::iter::successors(taffy_tree.parent(candidate.node), |&id| {
+            taffy_tree.parent(id)
+        }).count();
+        (std::cmp::Reverse(depth), u64::from(candidate.node))
+    });
     let mut changed = false;
     for candidate in candidates {
-        let Some(min_content) = intrinsic_width(
-            taffy_tree,
-            candidate.node,
-            taffy::AvailableSpace::MinContent,
-        ) else {
-            continue;
+        let mut measure = |width| intrinsic_width(taffy_tree, candidate.node, width);
+        let used_outer = match candidate.intrinsic {
+            Some(crate::IntrinsicWidth::MinContent) => measure(taffy::AvailableSpace::MinContent),
+            Some(crate::IntrinsicWidth::MaxContent) => measure(taffy::AvailableSpace::MaxContent),
+            None => {
+                let Some(min) = measure(taffy::AvailableSpace::MinContent) else { continue };
+                let fill = (candidate.available - candidate.margin).max(0.0);
+                measure(taffy::AvailableSpace::MaxContent).map(|max| min.max(max.min(fill)))
+            }
         };
-        let Some(max_content) = intrinsic_width(
-            taffy_tree,
-            candidate.node,
-            taffy::AvailableSpace::MaxContent,
-        ) else {
-            continue;
-        };
-        let fill = (candidate.available - candidate.margin).max(0.0);
-        let used_outer = min_content.max(max_content.min(fill));
+        let Some(used_outer) = used_outer else { continue };
         let declaration = if candidate.content_box {
             (used_outer - candidate.inline_edges).max(0.0)
         } else {
@@ -11798,8 +12471,13 @@ fn table_row_display(tree: &DomTree, id: NodeId, styles: &HashMap<NodeId, crate:
 
 /// Collect rows with the exclusive end of their originating group. Rowspans
 /// never cross a group boundary; rowspan=0 means the rest of that group.
-fn collect_table_rows(tree: &DomTree, id: NodeId, styles: &HashMap<NodeId, crate::LayoutStyle>,
-    rows: &mut Vec<(NodeId, usize)>) {
+fn collect_table_rows(
+    tree: &DomTree,
+    id: NodeId,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    rows: &mut Vec<(NodeId, usize)>,
+    group_minimums: &mut Vec<(usize, usize, f32)>,
+) {
     use crate::TableRowDisplay::{Row, Header, Footer};
     let mut direct_start: Option<usize> = None;
     let children = rendered_children(tree, id);
@@ -11834,6 +12512,11 @@ fn collect_table_rows(tree: &DomTree, id: NodeId, styles: &HashMap<NodeId, crate
                     }
                 }
                 let end = rows.len();
+                if let Some(crate::Dimension::Px(height)) = styles.get(&cid).map(|s| s.height) {
+                    if end > start && height > 0.0 {
+                        group_minimums.push((start, end - start, height));
+                    }
+                }
                 for entry in &mut rows[start..end] {
                     entry.1 = end;
                 }
@@ -11862,10 +12545,14 @@ fn table_spacing(style: &crate::LayoutStyle) -> (f32, f32) {
 /// Horizontal non-track area in the table's border box, excluding the gaps
 /// *between* columns: authored border/padding plus one border-spacing unit at
 /// each outer edge.
-fn table_inline_outer_edges(style: &crate::LayoutStyle) -> f32 {
+fn table_inline_outer_edges(
+    style: &crate::LayoutStyle,
+    table: Option<&crate::collapsed::Table>,
+) -> f32 {
     let (spacing, _) = table_spacing(style);
-    style.border.left
-        + style.border.right
+    let border = table.map_or(style.border, |table| table.outer);
+    border.left
+        + border.right
         + style.padding.left
         + style.padding.right
         + spacing * 2.0
@@ -12200,8 +12887,9 @@ fn build_table(
             .is_some_and(|element| element.local.as_ref() == "table")
     });
     let mut rows: Vec<(NodeId, usize)> = Vec::new();
+    let mut group_minimums = Vec::new();
     let authored_row_children = if native_html_table {
-        collect_table_rows(tree, id, styles, &mut rows);
+        collect_table_rows(tree, id, styles, &mut rows, &mut group_minimums);
         if rows.is_empty() { return None; }
         None
     } else {
@@ -12237,7 +12925,7 @@ fn build_table(
                 }
             });
             if !valid { return None; }
-            collect_table_rows(tree, id, styles, &mut rows);
+            collect_table_rows(tree, id, styles, &mut rows, &mut group_minimums);
             if rows.is_empty() { return None; }
             None
         }
@@ -12261,6 +12949,7 @@ fn build_table(
     const MAX_ROWS: usize = 10000;
     if rows.len() > MAX_ROWS {
         rows.truncate(MAX_ROWS);
+        group_minimums.retain(|&(start, count, _)| start + count <= MAX_ROWS);
     }
     let nrows = rows.len();
 
@@ -12349,7 +13038,14 @@ fn build_table(
         return None;
     }
 
+    if native_html_table && style.border_collapse == Some(true) {
+        let _ = ifc_items.collapsed.prepare(tree, id, &rows, ncols, &placed, styles);
+    }
+
     // Build each cell and pin it to its grid area.
+    let mut percentages = HashMap::new();
+    let mut has_intrinsic_tables = false;
+    let mut has_fixed_percentage_table = false;
     let mut children: Vec<taffy::NodeId> = Vec::with_capacity(placed.len());
     for (cid, r, c, rs, cs) in &placed {
         let Some(cell_node) = build(
@@ -12357,8 +13053,89 @@ fn build_table(
         ) else {
             continue;
         };
+        // Resolving a percentage against the cell's minimum too early can
+        // hide the child's intrinsic height behind an overflow clip. A
+        // scrollable percentage-height box can instead shrink to its scrollport.
+        for index in 0..taffy::TraversePartialTree::child_count(&*taffy_tree, cell_node) {
+            let Ok(child) = taffy_tree.child_at_index(cell_node, index) else { continue };
+            // A captioned nested table exposes an anonymous wrapper to the
+            // cell. Its inner grid owns the table style and intrinsic sizing.
+            let child = ifc_items.caption_wrappers.get(&child).copied().unwrap_or(child);
+            let Some(item) = id_map.get(&child).and_then(|id| styles.get(id)) else { continue };
+            let percent = matches!(item.height, crate::Dimension::Percent(_));
+            let capped = matches!(item.max_height, crate::Dimension::Percent(_));
+            if item.float.is_some() || item.position == Some(taffy::Position::Absolute) {
+                continue;
+            }
+            if item.is_table_box {
+                if ifc_items.table_rows.contains_key(&child) {
+                    has_fixed_percentage_table |= item.table_layout_fixed
+                        && matches!(item.width, crate::Dimension::Percent(value) if value > 0.0);
+                    continue;
+                }
+                has_intrinsic_tables |= item.width == crate::Dimension::Auto;
+            }
+            if !(percent || capped) {
+                continue;
+            }
+            let Some(cell) = styles.get(cid) else { continue };
+            if item.has_replaced_sizing {
+                // Replaced content contributes to the row before any excess
+                // table height is distributed. Use the specified cell content
+                // height, even when the final row is taller.
+                if let (crate::Dimension::Px(height), crate::Dimension::Percent(fraction)) =
+                    (cell.height, item.height)
+                {
+                    let edges = if cell.box_sizing == crate::BoxSizing::BorderBox {
+                        cell.padding.top + cell.padding.bottom + cell.border.top + cell.border.bottom
+                    } else {
+                        0.0
+                    };
+                    if let Ok(current) = taffy_tree.style(child) {
+                        let mut resolved = current.clone();
+                        resolved.size.height = Dimension::length((height - edges).max(0.0) * fraction);
+                        // The measurement callback also reports intrinsic dimensions
+                        // during final layout. A scaled leaf cannot spill that intrinsic
+                        // height into its parent and inflate the row a second time.
+                        if resolved.overflow.y == taffy::style::Overflow::Visible {
+                            resolved.overflow.y = taffy::style::Overflow::Clip;
+                        }
+                        if item.min_height == crate::Dimension::Auto {
+                            resolved.min_size.height = Dimension::length(0.0);
+                        }
+                        let _ = taffy_tree.set_style(child, resolved);
+                    }
+                }
+                continue;
+            }
+            let cell_height = matches!(cell.height, crate::Dimension::Px(_));
+            let definite = cell_height || matches!(style.height, crate::Dimension::Px(_));
+            let scrollable = matches!(item.computed_overflow_names().1, "auto" | "scroll");
+            let Ok(current) = taffy_tree.style(child) else { continue };
+            let mut measured = current.clone();
+            if definite {
+                percentages.entry(cell_node).or_insert_with(Vec::new).push(CellPercentage {
+                    child,
+                    height: current.size.height,
+                    max_height: current.max_size.height,
+                    needs_cell_growth: !cell_height,
+                });
+            }
+            if percent {
+                measured.size.height = if scrollable && definite {
+                    Dimension::length(0.0)
+                } else {
+                    Dimension::auto()
+                };
+            }
+            if capped { measured.max_size.height = Dimension::auto(); }
+            let _ = taffy_tree.set_style(child, measured);
+        }
         if let Ok(cur) = taffy_tree.style(cell_node) {
             let mut cstyle = cur.clone();
+            if let Some(&border) = ifc_items.collapsed.cells.get(cid) {
+                cstyle.border = crate::rect_lp(border);
+            }
             cstyle.grid_row = taffy::Line {
                 start: line((*r as i16) + 1),
                 end: span(*rs as u16),
@@ -12443,37 +13220,66 @@ fn build_table(
     };
     // <col> elements (direct or under <colgroup>), each spanning `span` columns.
     let mut next_col = 0usize;
-    let mut col_elems: Vec<NodeId> = Vec::new();
+    let mut col_elems = Vec::new();
+    let mut captions = Vec::new();
     for cid in tree.children(id) {
         match tree
             .borrow_node(cid)
             .and_then(|n| n.as_element().map(|e| e.local.to_string()))
             .as_deref()
         {
-            Some("col") => col_elems.push(cid),
+            Some("caption") if native_html_table => {
+                if let Some(caption) = styles.get(&cid).filter(|s| {
+                    s.display != crate::Display::None && s.position != Some(taffy::Position::Absolute)
+                }) {
+                    if let Some(node) = build(
+                        tree, cid, taffy_tree, id_map, words, engine, ifc_items, styles,
+                    ) {
+                        captions.push((node, caption.caption_below.unwrap_or(false)));
+                    }
+                }
+            }
+            Some("col") => col_elems.push((None, Some(cid))),
             Some("colgroup") => {
+                let start = col_elems.len();
                 for gc in tree.children(cid) {
                     if tree
                         .borrow_node(gc)
                         .and_then(|n| n.as_element().map(|e| e.local.as_ref() == "col"))
                         .unwrap_or(false)
                     {
-                        col_elems.push(gc);
+                        col_elems.push((Some(cid), Some(gc)));
                     }
+                }
+                if col_elems.len() == start {
+                    col_elems.push((Some(cid), None));
                 }
             }
             _ => {}
         }
     }
-    for col_el in &col_elems {
-        let span = tree
-            .borrow_node(*col_el)
-            .and_then(|n| {
-                n.get_attribute("span")
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-            })
-            .unwrap_or(1)
-            .clamp(1, MAX_SPAN);
+    let col_span = |id| span_attr(id, "span").clamp(1, MAX_SPAN);
+    #[cfg(feature = "paint")]
+    if native_html_table
+        && !col_elems.is_empty()
+        && style.border_collapse != Some(true)
+        && style.vertical_writing != Some(true)
+    {
+        let _ = crate::table_layers::collect(
+            tree,
+            id,
+            styles,
+            &mut ifc_items.table_underlays,
+            &col_elems,
+            col_span,
+            &rows,
+            ncols,
+            &placed,
+        );
+    }
+    for (_, column) in &col_elems {
+        let Some(col_el) = column else { continue };
+        let span = col_span(*col_el);
         let (px, pct) = style_width(*col_el);
         let (fixed_px, fixed_pct) = fixed_style_width(*col_el);
         for _ in 0..span {
@@ -12505,7 +13311,8 @@ fn build_table(
         // receive a particular cell's box edges.
         if let (Some(w), Some(s)) = (px, styles.get(cid)) {
             if s.box_sizing == crate::BoxSizing::ContentBox {
-                px = Some(w + s.padding.left + s.padding.right + s.border.left + s.border.right);
+                let border = ifc_items.collapsed.cells.get(cid).unwrap_or(&s.border);
+                px = Some(w + s.padding.left + s.padding.right + border.left + border.right);
             }
         }
         if let Some(w) = px {
@@ -12535,7 +13342,8 @@ fn build_table(
             let edges = cell_style
                 .filter(|cell| cell.box_sizing == crate::BoxSizing::ContentBox)
                 .map(|cell| {
-                    cell.padding.left + cell.padding.right + cell.border.left + cell.border.right
+                    let border = ifc_items.collapsed.cells.get(cid).unwrap_or(&cell.border);
+                    cell.padding.left + cell.padding.right + border.left + border.right
                 })
                 .unwrap_or(0.0);
             let outer_length = px.unwrap_or(0.0) + edges;
@@ -12612,6 +13420,9 @@ fn build_table(
     // layout padding while leaving the computed CSS padding unchanged.
     let (horizontal_spacing, vertical_spacing) = table_spacing(style);
     let mut grid_style = style.clone();
+    if let Some(table) = ifc_items.collapsed.tables.get(&id) {
+        grid_style.border = table.outer;
+    }
     grid_style.padding.left += horizontal_spacing;
     grid_style.padding.right += horizontal_spacing;
     grid_style.padding.top += vertical_spacing;
@@ -12630,14 +13441,72 @@ fn build_table(
         width: length(horizontal_spacing),
         height: length(vertical_spacing),
     };
+    // Keep spacing, borders, height and row sizing on the grid. Only the
+    // anonymous outer block participates in flow alongside the table's peers.
+    let wrapper = (!captions.is_empty()).then(|| {
+        let mut outer = taffy::Style {
+            display: Display::Block,
+            direction: tstyle.direction,
+            ..Default::default()
+        };
+        std::mem::swap(&mut outer.margin, &mut tstyle.margin);
+        std::mem::swap(&mut outer.position, &mut tstyle.position);
+        std::mem::swap(&mut outer.inset, &mut tstyle.inset);
+        // The wrapper is the parent's grid or flex item. The inner table
+        // keeps its own grid tracks, but has no item placement within a block.
+        std::mem::swap(&mut outer.grid_column, &mut tstyle.grid_column);
+        std::mem::swap(&mut outer.grid_row, &mut tstyle.grid_row);
+        std::mem::swap(&mut outer.justify_self, &mut tstyle.justify_self);
+        std::mem::swap(&mut outer.align_self, &mut tstyle.align_self);
+        std::mem::swap(&mut outer.flex_grow, &mut tstyle.flex_grow);
+        std::mem::swap(&mut outer.flex_shrink, &mut tstyle.flex_shrink);
+        std::mem::swap(&mut outer.flex_basis, &mut tstyle.flex_basis);
+        match style.width {
+            crate::Dimension::Percent(_) => {
+                outer.size.width = tstyle.size.width;
+                tstyle.size.width = Dimension::percent(1.0);
+                // These percentages share the authored width's containing
+                // block. Applying them to the grid would resolve them twice.
+                if matches!(style.min_width, crate::Dimension::Percent(_)) {
+                    std::mem::swap(&mut outer.min_size.width, &mut tstyle.min_size.width);
+                }
+                if matches!(style.max_width, crate::Dimension::Percent(_)) {
+                    std::mem::swap(&mut outer.max_size.width, &mut tstyle.max_size.width);
+                }
+            }
+            crate::Dimension::Px(w) if style.box_sizing == crate::BoxSizing::BorderBox => {
+                outer.size.width = length(w);
+            }
+            _ => {}
+        }
+        outer
+    });
     let table_node = taffy_tree.new_with_children(tstyle, &children).ok()?;
     id_map.insert(table_node, id);
-    ifc_items.table_rows.insert(table_node, row_min);
+    ifc_items.table_rows.insert(
+        table_node,
+        TableRows {
+            minimums: row_min,
+            group_minimums,
+            percentages,
+            has_intrinsic_tables,
+            has_fixed_percentage_table,
+        },
+    );
     if fixed_layout {
         ifc_items.fixed_table_cols.insert(table_node, fixed_columns);
     }
     if col_px.iter().any(Option::is_some) || col_pct.iter().any(Option::is_some) {
         ifc_items.table_cols.insert(table_node, (col_px, col_pct));
+    }
+    if let Some(outer) = wrapper {
+        let mut blocks = Vec::with_capacity(captions.len() + 1);
+        blocks.extend(captions.iter().filter_map(|&(node, below)| (!below).then_some(node)));
+        blocks.push(table_node);
+        blocks.extend(captions.iter().filter_map(|&(node, below)| below.then_some(node)));
+        let wrapper = taffy_tree.new_with_children(outer, &blocks).ok()?;
+        ifc_items.caption_wrappers.insert(wrapper, table_node);
+        return Some(wrapper);
     }
     Some(table_node)
 }
@@ -12763,6 +13632,30 @@ fn native_control_percentage_uses_intrinsic(node: &obscura_dom::tree::Node) -> b
     }
 }
 
+/// Opposing insets can resolve a positioned control's auto size. Leave that
+/// axis for the containing block to size after margins and constraints are known.
+fn absolute_control_stretch(style: &crate::LayoutStyle) -> (bool, bool) {
+    if style.position != Some(taffy::Position::Absolute) || style.aspect_ratio.is_some() {
+        return (false, false);
+    }
+    let stretches = |alignment: Option<taffy::AlignSelf>| {
+        alignment.is_none_or(|value| {
+            matches!(
+                value.keyword(),
+                taffy::AlignItemsKeyword::Normal | taffy::AlignItemsKeyword::Stretch
+            )
+        })
+    };
+    (
+        style.inset[1].is_some()
+            && style.inset[3].is_some()
+            && !style.width_fit_content
+            && style.width_intrinsic.is_none()
+            && stretches(style.justify_self),
+        style.inset[0].is_some() && style.inset[2].is_some() && stretches(style.align_self),
+    )
+}
+
 /// Assign a native control's intrinsic border-box size to its auto axes.
 /// The intrinsic figures are border boxes (Chromium's control metrics), so
 /// a content-box control receives the content part. An authored width or
@@ -12792,7 +13685,8 @@ fn assign_native_control_size(
             (intrinsic_height - vertical_edges).max(0.0),
         ));
     }
-    if style.width == crate::Dimension::Auto && !stretch_inline {
+    let (fill_inline, fill_block) = absolute_control_stretch(style);
+    if style.width == crate::Dimension::Auto && !stretch_inline && !fill_inline {
         let declared = if content_box {
             (intrinsic_width - horizontal_edges).max(0.0)
         } else {
@@ -12800,7 +13694,7 @@ fn assign_native_control_size(
         };
         style.width = crate::Dimension::Px(declared);
     }
-    if style.height == crate::Dimension::Auto && !stretch_block {
+    if style.height == crate::Dimension::Auto && !stretch_block && !fill_block {
         let declared = if content_box {
             (intrinsic_height - vertical_edges).max(0.0)
         } else {
@@ -12927,8 +13821,7 @@ fn container_auto_block_size(
 ///
 /// The default contain-intrinsic-size is zero. Fill-available block boxes keep
 /// their normal auto inline size, which is already descendant-independent.
-/// Shrink-to-fit boxes instead receive a zero intrinsic inline size, and a
-/// `size` container with auto block-size receives a zero intrinsic block size.
+/// Shrink-to-fit axes use the fallback content size, independent of box-sizing.
 /// Descendants remain in the layout tree and may visibly overflow; size
 /// containment is not paint containment and must not clip them.
 fn apply_container_size_containment(
@@ -12943,6 +13836,21 @@ fn apply_container_size_containment(
         return;
     }
 
+    let fallback = |axis: usize| {
+        let Some(crate::ContainedSize::Fallback { length: crate::Dimension::Px(px), .. }) =
+            style.contain_intrinsic.as_ref().map(|sizes| sizes[axis])
+        else {
+            return taffy::Dimension::length(0.0);
+        };
+        let edges = if style.box_sizing != crate::BoxSizing::BorderBox {
+            0.0
+        } else if axis == 0 {
+            style.padding.left + style.padding.right + style.border.left + style.border.right
+        } else {
+            style.padding.top + style.padding.bottom + style.border.top + style.border.bottom
+        };
+        taffy::Dimension::length(px + edges)
+    };
     if matches!(style.min_width, crate::Dimension::Auto) {
         taffy_style.min_size.width = taffy::Dimension::length(0.0);
     }
@@ -12951,7 +13859,7 @@ fn apply_container_size_containment(
     if matches!(style.width, crate::Dimension::Auto) && !ratio_transfers_inline_size {
         match container_auto_inline_size(tree, id, style, styles) {
             ContainerAutoInlineSize::Intrinsic => {
-                taffy_style.size.width = taffy::Dimension::length(0.0);
+                taffy_style.size.width = fallback(0);
             }
             ContainerAutoInlineSize::StretchedGridItem => {
                 taffy_style.intrinsic_size_containment.width = true;
@@ -12969,7 +13877,7 @@ fn apply_container_size_containment(
         if matches!(style.height, crate::Dimension::Auto) && !ratio_transfers_block_size {
             match container_auto_block_size(tree, id, style, styles) {
                 ContainerAutoBlockSize::Intrinsic => {
-                    taffy_style.size.height = taffy::Dimension::length(0.0);
+                    taffy_style.size.height = fallback(1);
                 }
                 ContainerAutoBlockSize::StretchedGridItem => {
                     taffy_style.intrinsic_size_containment.height = true;
@@ -13030,7 +13938,7 @@ fn definite_row_flex_intrinsic_width(
             let node = tree.borrow_node(child)?;
             if matches!(
                 &node.data,
-                obscura_dom::tree::NodeData::Text { contents } if contents.trim().is_empty()
+                obscura_dom::tree::NodeData::Text { contents } if contents.trim_ascii().is_empty()
             ) {
                 continue;
             }
@@ -13093,6 +14001,7 @@ fn defer_cyclic_flex_inline_sizes(
     root_fs: f32,
     vw: f32,
     vh: f32,
+    cyclic_svg_widths: &mut HashSet<NodeId>,
 ) -> Vec<DeferredCyclicInlineSize> {
     let candidates: Vec<(NodeId, usize, DeferredCyclicInlineSource)> = styles
         .iter()
@@ -13184,6 +14093,11 @@ fn defer_cyclic_flex_inline_sizes(
         let Some(intrinsic) = intrinsic else {
             continue;
         };
+        let auto_flex_container = slot == 0 && styles.get(&flex_item).is_some_and(|item| {
+            item.width == crate::Dimension::Auto
+                && item.display == crate::Display::Flex
+                && !item.internal_flex_container
+        });
         let definite_row_width = (slot == 0
             && matches!(source, DeferredCyclicInlineSource::Percent(_)))
         .then(|| definite_row_flex_intrinsic_width(tree, id, styles))
@@ -13196,6 +14110,26 @@ fn defer_cyclic_flex_inline_sizes(
             // preserving text and native control intrinsic contributions.
             let intrinsic = crate::Dimension::Px(definite_row_width.unwrap_or(intrinsic).max(0.0));
             match slot {
+                // A viewBox gives an inline SVG a ratio without a natural
+                // width. Let its measured leaf contribute the default object
+                // size before the percentage resolves. Preserve percentage
+                // provenance so min-content can still shrink below that size.
+                0 if auto_flex_container
+                    && style.aspect_ratio_is_intrinsic
+                    && !style.aspect_ratio_is_mapped
+                    && style.replaced_intrinsic.is_none()
+                    && style.height == crate::Dimension::Auto
+                    && style.position != Some(taffy::Position::Absolute)
+                    && rendered_parent(tree, id) == Some(flex_item)
+                    && tree.borrow_node(id).is_some_and(|node| {
+                        node.as_element().is_some_and(|name| name.local.as_ref() == "svg")
+                    }) =>
+                {
+                    cyclic_svg_widths.insert(id);
+                    if matches!(source, DeferredCyclicInlineSource::Expression(_)) {
+                        style.width = crate::Dimension::Auto;
+                    }
+                }
                 0 => style.width = if definite_row_width.is_some()
                     || (style.is_table_box && style.table_layout_fixed)
                     || style.replaced_intrinsic.is_some() || style.has_replaced_sizing
@@ -13652,7 +14586,7 @@ fn build(
 
     if matches!(_name.local.as_ref(), "input" | "select" | "textarea") {
         if let Some((width, height)) = style.intrinsic_size {
-            let context = engine.register_native_control(width, height, style);
+            let context = engine.register_independent_axes(width, height, style);
             let leaf = taffy_tree.new_leaf_with_context(taffy_style, context).ok()?;
             id_map.insert(leaf, id);
             return Some(leaf);
@@ -13680,7 +14614,9 @@ fn build(
             // only equivalent for an in-flow grid item at exactly 100%; an
             // abs-pos SVG or a smaller percentage must keep its containing-
             // block-relative authored size.
-            if matches!(style.width, crate::Dimension::Percent(percent) if percent == 1.0)
+            if ifc_items.cyclic_svg_widths.contains(&id) {
+                taffy_style.size.width = taffy::Dimension::auto();
+            } else if matches!(style.width, crate::Dimension::Percent(percent) if percent == 1.0)
                 && matches!(style.height, crate::Dimension::Auto)
                 && is_in_flow_grid_item(tree, id, style, styles)
             {
@@ -13714,13 +14650,33 @@ fn build(
     // A loaded poster supplies `<video>`'s replaced-content dimensions before
     // decoded video metadata exists. Only use HTML's 300x150 fallback when no
     // poster intrinsic is available.
-    if !(_name.local.as_ref() == "video" && style.replaced_intrinsic.is_some()) {
+    if !(matches!(_name.local.as_ref(), "video" | "canvas") && style.replaced_intrinsic.is_some()) {
         if let Some((width, height)) = crate::inline::default_replaced_intrinsic_size(
             _name.local.as_ref(),
             has_controls,
             has_embed_source,
         ) {
-            let context = engine.register_replaced(width, height, style);
+            // A frame or a video awaiting metadata has default dimensions
+            // but no natural aspect ratio. Keep its auto axes independent.
+            let context = if matches!(_name.local.as_ref(), "video" | "iframe")
+                && style.aspect_ratio.is_none()
+            {
+                if style.width == crate::Dimension::Auto && is_in_flow_block_level(style) {
+                    if let Some(parent) = rendered_parent(tree, id).and_then(|id| styles.get(&id)) {
+                        // Request an intrinsic width instead of the block
+                        // layout default that fills the containing block.
+                        if parent.display == crate::Display::Block
+                            && style.justify_self.or(parent.justify_items)
+                                .unwrap_or(taffy::AlignSelf::NORMAL) == taffy::AlignSelf::NORMAL
+                        {
+                            taffy_style.justify_self = Some(taffy::AlignSelf::START);
+                        }
+                    }
+                }
+                engine.register_independent_axes(width, height, style)
+            } else {
+                engine.register_replaced(width, height, style)
+            };
             let leaf = taffy_tree
                 .new_leaf_with_context(taffy_style, context)
                 .ok()?;
@@ -13733,12 +14689,41 @@ fn build(
     // width. Its intrinsic dimensions participate in an auto-sized ancestor's
     // max-content measurement; once the percentage axis becomes definite, the
     // measure callback derives the other axis through the intrinsic ratio.
-    if matches!(_name.local.as_ref(), "img" | "video") {
+    if matches!(_name.local.as_ref(), "img" | "video" | "canvas") {
         if let Some(intrinsic) = style.replaced_intrinsic.or_else(|| {
             style
                 .intrinsic_size
                 .map(|(width, height)| crate::ReplacedIntrinsic::from_dimensions(width, height))
         }) {
+            let intrinsic = if _name.local.as_ref() == "canvas" {
+                let width = intrinsic.width.unwrap_or(300.0);
+                let height = intrinsic.height.unwrap_or(150.0);
+                if width == 0.0 || height == 0.0 {
+                    // A zero bitmap dimension is valid. The default object
+                    // size is only a fallback for absent dimensions.
+                    if style.width == crate::Dimension::Auto {
+                        taffy_style.size.width = taffy::Dimension::length(width);
+                    }
+                    if style.height == crate::Dimension::Auto {
+                        taffy_style.size.height = taffy::Dimension::length(height);
+                    }
+                    let context = engine.register_independent_axes(width, height, style);
+                    let leaf = taffy_tree.new_leaf_with_context(taffy_style, context).ok()?;
+                    id_map.insert(leaf, id);
+                    return Some(leaf);
+                }
+                if let Some(ratio) = style.aspect_ratio.filter(|ratio| {
+                    !style.aspect_ratio_is_intrinsic && ratio.is_finite() && *ratio > 0.0
+                        && style.width == crate::Dimension::Auto
+                        && style.height == crate::Dimension::Auto
+                }) {
+                    crate::ReplacedIntrinsic::from_dimensions(width, width / ratio)
+                } else {
+                    intrinsic
+                }
+            } else {
+                intrinsic
+            };
             let (width, height) = intrinsic.natural_size().unwrap_or((300.0, 150.0));
             let intrinsic_ratio = intrinsic.ratio.unwrap_or(2.0);
             let preferred_ratio = style
@@ -13938,7 +14923,7 @@ fn build(
         dom_children = flat;
         dom_children.retain(|&cid| {
             tree.borrow_node(cid).map_or(false, |n| n.is_element())
-                || !tree.text_content(cid).trim().is_empty()
+                || !tree.text_content(cid).trim_ascii().is_empty()
         });
         // Flex and grid placement consume the order-modified document order.
         // Rust's stable sort preserves source order for equal values, exactly
@@ -13960,7 +14945,7 @@ fn build(
         if !has_inline_ish_content {
             dom_children.retain(|&cid| {
                 tree.with_node(cid, |node| node.is_element()).unwrap_or(false)
-                    || !tree.text_content(cid).trim().is_empty()
+                    || !tree.text_content(cid).trim_ascii().is_empty()
             });
         }
         // A float nested directly in a transparent inline wrapper (the common
@@ -14011,8 +14996,28 @@ fn build(
                 s.float.is_some() && s.display != crate::Display::None
             })
         });
-    let native_float_band =
-        has_float_child && can_use_native_float_band(tree, style, &dom_children, styles);
+    // A float followed by a shaped run needs a new available width on
+    // each line. Let the text measure callback see the float context.
+    let trailing_run = if has_float_child
+        && !(style.float.is_some() && style.width == crate::Dimension::Auto)
+        && style.before_pseudo.is_none()
+        && style.after_pseudo.is_none()
+        && style.white_space.unwrap_or_default() == crate::WhiteSpace::Normal
+    {
+        dom_children.iter().position(|cid| {
+            styles.get(cid).is_some_and(|s| s.float.is_some() && s.display != crate::Display::None)
+        }).and_then(|index| {
+            let (prefix, run) = dom_children.split_at(index + 1);
+            if run.is_empty() || !can_use_native_float_band(tree, style, prefix, styles, true) {
+                return None;
+            }
+            engine.try_build_run(tree, id, run, styles).map(|item| (prefix, item))
+        })
+    } else {
+        None
+    };
+    let native_float_band = trailing_run.is_some()
+        || (has_float_child && can_use_native_float_band(tree, style, &dom_children, styles, false));
     let has_in_flow_block_child = dom_children
         .iter()
         .any(|cid| styles.get(cid).map_or(false, is_in_flow_block_level));
@@ -14114,18 +15119,26 @@ fn build(
     }
 
     let mut child_ids: Vec<taffy::NodeId> = if native_float_band {
-        build_children_with_native_float_band(
+        let mut children = build_children_with_native_float_band(
             tree,
             id,
             style,
-            &dom_children,
+            trailing_run.map_or(dom_children.as_slice(), |(prefix, _)| prefix),
             taffy_tree,
             id_map,
             words,
             engine,
             ifc_items,
             styles,
-        )
+        );
+        if let Some((_, item)) = trailing_run {
+            let mut run_style = run_leaf_style();
+            run_style.display = taffy::Display::Block;
+            let leaf = taffy_tree.new_leaf_with_context(run_style, item).ok()?;
+            ifc_items.runs.entry(id).or_default().push(item);
+            children.push(leaf);
+        }
+        children
     } else if has_float_child {
         build_children_with_float_zone(
             tree,
@@ -14195,7 +15208,16 @@ fn build(
                 .get(child)
                 .and_then(|dom_id| styles.get(dom_id))
                 .map_or(false, |child_style| {
-                    child_style.display == crate::Display::Block
+                    // A table without a grid uses the cell's intrinsic flex
+                    // alignment. Real grids need the available width snapshot
+                    // before their separate table sizing pass.
+                    let intrinsic_table = is_internal_table_cell
+                        && child_style.is_table_box
+                        && !ifc_items.table_rows.contains_key(child);
+                    !intrinsic_table
+                        && !child_style.has_replaced_sizing
+                        && (child_style.display == crate::Display::Block
+                            || (is_internal_table_cell && is_in_flow_block_level(child_style)))
                         && child_style.width == crate::Dimension::Auto
                         && child_style.float.is_none()
                         && !matches!(child_style.position, Some(taffy::Position::Absolute))
@@ -14211,28 +15233,92 @@ fn build(
         }
     }
 
+    if _name.local.as_ref() == "fieldset"
+        && _name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
+        && matches!(style.display, crate::Display::Block | crate::Display::Flex)
+        && style.height == crate::Dimension::Auto
+        && style.column_count.is_none()
+        && style.vertical_writing != Some(true)
+        && style.padding_percent[0].is_none()
+    {
+        let legend = child_ids.first().and_then(|child| id_map.get(child)).copied();
+        if let Some(legend) = legend.filter(|&legend| {
+            styles.get(&legend).is_some_and(|s| {
+                s.display == crate::Display::Block && s.float.is_none()
+                    && s.position != Some(taffy::Position::Absolute)
+            }) && tree.with_node(legend, |node| {
+                node.as_element().is_some_and(|tag| tag.local.as_ref() == "legend")
+                    && node.parent == Some(id)
+            }).unwrap_or(false)
+        }) {
+            // The rendered legend shrink-wraps at inline-start. The remaining
+            // children share the fieldset's inner formatting context, including
+            // its flex alignment and gaps. Top padding starts below the legend.
+            let mut row = taffy::Style {
+                display: taffy::Display::Flex,
+                direction: taffy_style.direction,
+                align_items: Some(taffy::AlignItems::CENTER),
+                ..Default::default()
+            };
+            row.min_size.height = length(style.border.top);
+            let header = taffy_tree.new_with_children(row, &child_ids[..1]).ok()?;
+            let mut content = taffy::Style {
+                display: taffy_style.display,
+                direction: taffy_style.direction,
+                item_is_flow_root: true,
+                flex_direction: taffy_style.flex_direction,
+                flex_wrap: taffy_style.flex_wrap,
+                align_items: taffy_style.align_items,
+                align_content: taffy_style.align_content,
+                justify_content: taffy_style.justify_content,
+                gap: taffy_style.gap,
+                ..Default::default()
+            };
+            content.padding.top = taffy_style.padding.top;
+            let body = taffy_tree.new_with_children(content, &child_ids[1..]).ok()?;
+            taffy_style.display = taffy::Display::Block;
+            taffy_style.padding.top = length(0.0_f32);
+            taffy_style.border.top = length(0.0_f32);
+            child_ids.clear();
+            child_ids.extend([header, body]);
+            #[cfg(feature = "paint")]
+            ifc_items.fieldset_legends.insert(id, legend);
+        }
+    }
+
     let multicol_count = style
         .column_count
         .filter(|count| *count > 1)
         .map(usize::from);
-    // Box-level balancing is sound only when every generated direct box is an
-    // authored atomic fragment. Ordinary prose needs line-level fragmentation;
-    // pretending its paragraph boxes are columns would be worse than the
-    // current single-column fallback. This gate intentionally makes
-    // `break-inside:avoid` the capability boundary until inline fragment
-    // continuations exist.
-    let atomic_multicol_children = !child_ids.is_empty()
-        && child_ids.iter().all(|child| {
-            id_map
-                .get(child)
-                .and_then(|dom_id| styles.get(dom_id))
-                .map_or(false, |child_style| {
-                    child_style.break_inside_avoid
-                        && child_style.float.is_none()
-                        && !matches!(child_style.position, Some(taffy::Position::Absolute))
-                })
+    let leading_span = multicol_count.is_some()
+        && child_ids.len() > 1
+        && style.height == crate::Dimension::Auto
+        && id_map
+            .get(&child_ids[0])
+            .and_then(|id| styles.get(id))
+            .is_some_and(|s| {
+                s.column_span_all
+                    && s.display == crate::Display::Block
+                    && s.float.is_none()
+                    && s.position != Some(taffy::Position::Absolute)
+            });
+    let eligible = multicol_count.filter(|&count| {
+        !child_ids.is_empty() && child_ids[usize::from(leading_span)..].iter().all(|node| {
+            let Some(&dom_id) = id_map.get(node) else { return false };
+            let Some(child) = styles.get(&dom_id) else { return false };
+            !child.column_span_all && child.float.is_none()
+                && child.position != Some(taffy::Position::Absolute)
+                && (child.break_inside_avoid
+                    || short_column_text(style, count, child, ifc_items.whole.get(&dom_id), engine))
+        })
+    });
+    let taffy_id = if let Some(column_count) = eligible {
+        let spanning = leading_span.then(|| {
+            let outer = std::mem::take(&mut taffy_style);
+            taffy_style.gap = outer.gap;
+            taffy_style.direction = outer.direction;
+            (outer, child_ids.remove(0))
         });
-    let taffy_id = if let Some(column_count) = multicol_count.filter(|_| atomic_multicol_children) {
         // A multicol container keeps its ordinary outer/block box, but its
         // inner formatting context is a horizontal sequence of equal-width
         // fragmentainers. Taffy does not expose CSS fragmentation, so build
@@ -14269,11 +15355,42 @@ fn build(
             columns.push(taffy_tree.new_leaf(column_style.clone()).ok()?);
         }
         let multicol = taffy_tree.new_with_children(taffy_style, &columns).ok()?;
+        let mut has_gap = false;
+        let trim_trailing_margins = style.height == crate::Dimension::Auto
+            && style.min_height == crate::Dimension::Auto
+            && style.max_height == crate::Dimension::Auto
+            && style.size_expressions[1].is_none()
+            && style.vertical_writing != Some(true)
+            && child_ids.len() > column_count
+            && child_ids.iter().all(|node| {
+                let Some(&dom_id) = id_map.get(node) else { return false };
+                let Some(child) = styles.get(&dom_id) else { return false };
+                has_gap |= child.margin.bottom > 0.0;
+                child.display == crate::Display::Block
+                    && !child.column_break_before
+                    && !child.column_break_after
+                    && child.margin.top == 0.0
+                    && child.margin.bottom >= 0.0
+                    && !has_deferred_or_auto_margin(child)
+                    && child.margin_percent.iter().all(Option::is_none)
+                    && (matches!(child.height, crate::Dimension::Px(_))
+                        || (child.height == crate::Dimension::Auto
+                            && ifc_items.whole.contains_key(&dom_id)))
+                    && child.size_expressions[1].is_none()
+            })
+            && has_gap;
         ifc_items.multicol.push(MulticolBuild {
+            trim_trailing_margins,
             columns,
             children: child_ids,
+            sequential_container: (style.column_fill_auto
+                && matches!(style.height, crate::Dimension::Px(_))).then_some(multicol),
         });
-        multicol
+        if let Some((outer, heading)) = spanning {
+            taffy_tree.new_with_children(outer, &[heading, multicol]).ok()?
+        } else {
+            multicol
+        }
     } else if child_ids.is_empty() {
         taffy_tree.new_leaf(taffy_style).ok()?
     } else {
@@ -14281,6 +15398,63 @@ fn build(
     };
     id_map.insert(taffy_id, id);
     Some(taffy_id)
+}
+
+/// With the default two widows and two orphans there is no legal internal
+/// break in a one-, two- or three-line paragraph. Use the same shaped width
+/// as the column rather than estimating line count from text length.
+fn short_column_text(
+    parent: &crate::LayoutStyle,
+    count: usize,
+    child: &crate::LayoutStyle,
+    item: Option<&usize>,
+    engine: &mut crate::inline::TextEngine,
+) -> bool {
+    let (Some(&idx), crate::Dimension::Px(width)) = (item, parent.width) else { return false };
+    if parent.display != crate::Display::Block
+        || parent.min_width != crate::Dimension::Auto
+        || parent.max_width != crate::Dimension::Auto
+        || parent.size_expressions[0].is_some()
+        || parent.column_gap_expression.is_some()
+        || parent.padding != crate::Edges::default()
+        || parent.border != crate::Edges::default()
+        || parent.padding_percent.iter().any(Option::is_some)
+        || parent.padding_expressions.iter().any(Option::is_some)
+        || (parent.height != crate::Dimension::Auto
+            && !(parent.column_fill_auto && matches!(parent.height, crate::Dimension::Px(_))))
+        || child.display != crate::Display::Block
+        || child.width != crate::Dimension::Auto
+        || child.height != crate::Dimension::Auto
+        || child.min_width != crate::Dimension::Auto
+        || child.max_width != crate::Dimension::Auto
+        || child.size_expressions.iter().any(Option::is_some)
+        || child.width_fit_content
+        || child.width_intrinsic.is_some()
+        || child.padding != crate::Edges::default()
+        || child.padding_percent.iter().any(Option::is_some)
+        || child.padding_expressions.iter().any(Option::is_some)
+        || child.border != crate::Edges::default()
+        || child.margin.left != 0.0
+        || child.margin.right != 0.0
+        || child.margin_percent.iter().any(Option::is_some)
+        || has_deferred_or_auto_margin(child)
+    {
+        return false;
+    }
+    let gap = parent.column_gap.or(parent.font_size).unwrap_or(16.0);
+    let width = (width - gap * (count - 1) as f32) / count as f32;
+    if width <= 0.0 {
+        return false;
+    }
+    let size = engine.measure_taffy(
+        idx,
+        taffy::Size { width: Some(width), height: None },
+        taffy::Size {
+            width: taffy::AvailableSpace::Definite(width),
+            height: taffy::AvailableSpace::MaxContent,
+        },
+    );
+    size.height > 0.0 && size.height <= engine.selected_line_height(child) * 3.0 + 0.01
 }
 
 fn inline_wrapper_float(
@@ -14507,7 +15681,7 @@ fn build_mixed_block(
                 let is_whitespace_text = |cid: NodeId| {
                     tree.borrow_node(cid).map_or(false, |node| {
                         matches!(node.data, obscura_dom::tree::NodeData::Text { .. })
-                            && tree.text_content(cid).trim().is_empty()
+                            && tree.text_content(cid).trim_ascii().is_empty()
                     })
                 };
                 let start = run
@@ -14526,9 +15700,15 @@ fn build_mixed_block(
                 // pseudo-content word leaves must share its lines.
                 if !join_before && !join_after {
                     if let Some(item) = engine.try_build_run(tree, id, run, styles) {
-                        let leaf = taffy_tree
-                            .new_leaf_with_context(run_leaf_style(), item)
-                            .ok()?;
+                        let mut run_style = run_leaf_style();
+                        if style.white_space.unwrap_or_default() == crate::WhiteSpace::Normal
+                            && ifc_items.float_aware_blocks.contains(&id)
+                        {
+                            // A shaped run shares its block's float context. Narrow
+                            // each intersecting line, keeping the block full width.
+                            run_style.display = taffy::Display::Block;
+                        }
+                        let leaf = taffy_tree.new_leaf_with_context(run_style, item).ok()?;
                         ifc_items.runs.entry(id).or_default().push(item);
                         child_ids.push(leaf);
                         continue;
@@ -14611,8 +15791,71 @@ fn build_mixed_block(
                     // Whitespace-only run between blocks: no anonymous box.
                     continue;
                 }
+                let mut run_style = run_wrapper_style(style, has_text_strut);
+                #[cfg(feature = "paint")]
+                if has_text_strut || !tree.is_quirks() {
+                    if has_text_strut
+                        && !tree.is_quirks()
+                        && !join_before
+                        && !join_after
+                        && atoms.len() > 1
+                        && align_checkable_with_text(
+                            tree, run, &atoms, style, taffy_tree, id_map, styles, engine,
+                        ).is_some()
+                    {
+                        run_style.align_items = Some(taffy::AlignItems::FLEX_END);
+                    }
+                    let baseline_image = atoms.len() == 1
+                        && !tree.is_quirks()
+                        && style.vertical_writing != Some(true)
+                        && id_map.get(&atoms[0]).is_some_and(|id| {
+                            styles.get(id).is_some_and(|s| {
+                                s.display == crate::Display::Inline
+                                    && s.is_replaced_box
+                                    && s.vertical_align.is_none()
+                                    && s.align_self.is_none()
+                                    && s.float.is_none()
+                                    && (s.has_replaced_sizing || tree.with_node(*id, |node| {
+                                        node.as_element().is_some_and(|e| e.local.as_ref() == "svg")
+                                    }).unwrap_or(false))
+                            })
+                        });
+                    if baseline_image {
+                        // A replaced inline's baseline is its bottom margin
+                        // edge. Reserve the strut's descent below it, even
+                        // when its height is known only after flex sizing.
+                        let (baseline, line) = inline_strut(style, engine);
+                        run_style.min_size.height = length(line.max(0.0));
+                        run_style.padding.bottom = length((line - baseline).max(0.0));
+                        run_style.flex_wrap = taffy::FlexWrap::NoWrap;
+                        run_style.align_items = Some(taffy::AlignItems::FLEX_END);
+                    } else {
+                        let aligned = atoms.len() > 1
+                            && !tree.is_quirks()
+                            && !join_before
+                            && !join_after
+                            && matches!(style.width, crate::Dimension::Px(_))
+                            && tree.may_contain_element_named(&"textarea".into())
+                            && align_inline_controls(
+                                tree, id, &atoms, taffy_tree, id_map, words, styles, ifc_items, engine,
+                            ).is_some();
+                        if !aligned {
+                            align_short_inline_atoms(&atoms, style, taffy_tree, id_map, styles, engine);
+                        }
+                    }
+                }
+                if atoms.len() == 1
+                    && style.white_space.unwrap_or_default() == crate::WhiteSpace::Normal
+                    && ifc_items.float_aware_blocks.contains(&id)
+                {
+                    if let Some(width) = id_map.get(&atoms[0]).and_then(|id| styles.get(id))
+                        .and_then(atomic_line_width)
+                    {
+                        run_style.float_fit_width = width;
+                    }
+                }
                 let wrapper = taffy_tree
-                    .new_with_children(run_wrapper_style(style, has_text_strut), &atoms)
+                    .new_with_children(run_style, &atoms)
                     .ok()?;
                 child_ids.push(wrapper);
             }
@@ -14661,6 +15904,7 @@ fn needs_column_flex_text_fit_content_cap(
         || style.float.is_some()
         || matches!(style.position, Some(taffy::Position::Absolute))
         || style.aspect_ratio.is_some()
+        || style.width_intrinsic.is_some()
         || !matches!(
             (style.width, style.min_width, style.max_width),
             (
@@ -14697,7 +15941,7 @@ fn needs_column_flex_text_fit_content_cap(
             matches!(
                 &node.data,
                 obscura_dom::tree::NodeData::Text { contents }
-                    if !contents.trim().is_empty()
+                    if !contents.trim_ascii().is_empty()
             )
         })
     });
@@ -14773,6 +16017,7 @@ fn inline_wraps_only_in_flow_blocks(
     };
     if style.display != crate::Display::Inline
         || style.is_inline_block
+        || style.is_replaced_box
         || style.before_pseudo.is_some()
         || style.after_pseudo.is_some()
         || style.float.is_some()
@@ -14790,7 +16035,7 @@ fn inline_wraps_only_in_flow_blocks(
             continue;
         };
         if let obscura_dom::tree::NodeData::Text { contents } = &node.data {
-            if !contents.trim().is_empty() {
+            if !contents.trim_ascii().is_empty() {
                 return false;
             }
             continue;
@@ -14868,6 +16113,296 @@ fn run_leaf_style() -> taffy::Style {
         },
         ..Default::default()
     }
+}
+
+#[cfg(feature = "paint")]
+fn inline_strut(parent: &crate::LayoutStyle, engine: &crate::inline::TextEngine) -> (f32, f32) {
+    let (ascent, descent) = engine.inline_font_box_metrics(parent);
+    let line = engine.selected_line_height(parent);
+    (ascent + ((line - ascent - descent) / 2.0).floor(), line)
+}
+
+/// A textarea aligns at its bottom edge. A button containing a single line
+/// of text aligns at the label's baseline. Only share a strut if the whole
+/// run has a known width and fits without wrapping.
+#[cfg(feature = "paint")]
+#[allow(clippy::too_many_arguments)]
+fn align_inline_controls(
+    tree: &DomTree,
+    parent: NodeId,
+    atoms: &[taffy::NodeId],
+    taffy_tree: &mut TaffyTree<usize>,
+    id_map: &HashMap<taffy::NodeId, NodeId>,
+    words: &HashMap<taffy::NodeId, (NodeId, String)>,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    ifc_items: &IfcRegistry,
+    engine: &mut crate::inline::TextEngine,
+) -> Option<()> {
+    let block = styles.get(&parent)?;
+    let crate::Dimension::Px(mut available) = block.width else {
+        return None;
+    };
+    if block.vertical_writing == Some(true)
+        || block.max_width != crate::Dimension::Auto
+        || block.column_count.is_some()
+        || block.size_expressions.iter().any(Option::is_some)
+        || ifc_items.float_aware_blocks.contains(&parent)
+        || rendered_parent(tree, parent)
+            .and_then(|id| styles.get(&id))
+            .is_some_and(|s| {
+                s.display_contents
+                    || matches!(s.display, crate::Display::Flex | crate::Display::Grid)
+            })
+    {
+        return None;
+    }
+    if block.box_sizing == crate::BoxSizing::BorderBox {
+        if block.padding_percent.iter().any(Option::is_some)
+            || block.padding_expressions.iter().any(Option::is_some)
+        {
+            return None;
+        }
+        available -=
+            block.padding.left + block.padding.right + block.border.left + block.border.right;
+    }
+    let mut controls = Vec::new();
+    let mut has_textarea = false;
+    let mut has_button = false;
+    for &atom in atoms {
+        let current = taffy_tree.style(atom).ok()?;
+        if words.get(&atom).is_some_and(|(_, word)| word == " ") {
+            available -= current.size.width.into_option()?;
+            continue;
+        }
+        let id = *id_map.get(&atom)?;
+        let node = tree.borrow_node(id)?;
+        let name = node.as_element()?.local.as_ref();
+        if !matches!(name, "textarea" | "button") {
+            return None;
+        }
+        let style = styles.get(&id)?;
+        if style.vertical_align.is_some()
+            || style.display != crate::Display::Inline
+            || style.size_expressions.iter().any(Option::is_some)
+            || style.vertical_writing == Some(true)
+            || style.aspect_ratio.is_some()
+            || style.margin.left < 0.0
+            || style.margin.right < 0.0
+            || current.align_self.is_some()
+            || current.min_size.height != taffy::Dimension::auto()
+            || current.max_size.height != taffy::Dimension::auto()
+            || current.margin.top != taffy::LengthPercentageAuto::length(0.0)
+            || current.margin.bottom != taffy::LengthPercentageAuto::length(0.0)
+            || [0, 2].iter().any(|&i| {
+                style.padding_percent[i].is_some() || style.padding_expressions[i].is_some()
+            })
+        {
+            return None;
+        }
+        let outer = atomic_line_width(style)?;
+        available -= outer;
+        let top = style.padding.top + style.border.top;
+        let bottom = style.padding.bottom + style.border.bottom;
+        let (ascent, descent) = if name == "textarea" {
+            has_textarea = true;
+            let h = current.size.height.into_option()?;
+            let height = if style.box_sizing == crate::BoxSizing::ContentBox {
+                h + top + bottom
+            } else {
+                h.max(top + bottom)
+            };
+            (height, 0.0)
+        } else {
+            has_button = true;
+            if !current.size.height.is_auto()
+                || tree
+                    .children(id)
+                    .iter()
+                    .any(|&child| tree.with_node(child, |n| n.is_element()).unwrap_or(false))
+            {
+                return None;
+            }
+            let item = *ifc_items.whole.get(&id)?;
+            let width = outer
+                - style.margin.left
+                - style.margin.right
+                - style.padding.left
+                - style.padding.right
+                - style.border.left
+                - style.border.right;
+            let (baseline, line) = inline_strut(style, engine);
+            if width <= 0.0 || (engine.measure(item, Some(width)).1 - line).abs() > 0.01 {
+                return None;
+            }
+            (top + baseline, bottom + line - baseline)
+        };
+        controls.push((atom, ascent, descent));
+    }
+    if !has_textarea || !has_button || available < 0.0 {
+        return None;
+    }
+    let (baseline, line) = inline_strut(block, engine);
+    let mut above = baseline;
+    let mut below = line - baseline;
+    for &(_, ascent, descent) in &controls {
+        above = above.max(ascent);
+        below = below.max(descent);
+    }
+    for (atom, ascent, descent) in controls {
+        let mut adjusted = taffy_tree.style(atom).ok()?.clone();
+        adjusted.margin.top = length(above - ascent);
+        adjusted.margin.bottom = length(below - descent);
+        taffy_tree.set_style(atom, adjusted).ok()?;
+    }
+    Some(())
+}
+
+/// Empty inline-blocks and replaced elements use their bottom margin edge
+/// as a baseline. Give short atoms the parent's strut on each flex line,
+/// including wrapped lines with no text leaf to supply the line height.
+#[cfg(feature = "paint")]
+fn align_short_inline_atoms(
+    atoms: &[taffy::NodeId],
+    parent: &crate::LayoutStyle,
+    taffy_tree: &mut TaffyTree<usize>,
+    id_map: &HashMap<taffy::NodeId, NodeId>,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    engine: &crate::inline::TextEngine,
+) {
+    let mut strut = None;
+    for &atom in atoms {
+        let Some(style) = id_map.get(&atom).and_then(|id| styles.get(id)) else {
+            continue;
+        };
+        let crate::Dimension::Px(height) = style.height else {
+            continue;
+        };
+        if height <= 0.0
+            || style.vertical_align.is_some()
+            || !(style.has_replaced_sizing
+                || (style.is_inline_block
+                    && !style.is_replaced_box
+                    && style.display == crate::Display::Inline
+                    && taffy::TraversePartialTree::child_count(&*taffy_tree, atom) == 0))
+        {
+            continue;
+        }
+        let Ok(current) = taffy_tree.style(atom) else {
+            continue;
+        };
+        // Only a definite, unconstrained border box has a known baseline
+        // before flex layout. Keep authored margins and alignment intact.
+        if current.size.height != taffy::Dimension::length(height)
+            || current.min_size.height != taffy::Dimension::auto()
+            || current.max_size.height != taffy::Dimension::auto()
+            || current.align_self.is_some()
+            || current.margin.top != taffy::LengthPercentageAuto::length(0.0)
+            || current.margin.bottom != taffy::LengthPercentageAuto::length(0.0)
+            || current.padding.top != taffy::LengthPercentage::length(0.0)
+            || current.padding.bottom != taffy::LengthPercentage::length(0.0)
+            || current.border.top != taffy::LengthPercentage::length(0.0)
+            || current.border.bottom != taffy::LengthPercentage::length(0.0)
+        {
+            continue;
+        }
+        let (baseline, line) = *strut.get_or_insert_with(|| inline_strut(parent, engine));
+        if height <= baseline && baseline <= line {
+            let mut adjusted = current.clone();
+            adjusted.margin.top = length(baseline - height);
+            adjusted.margin.bottom = length(line - baseline);
+            let _ = taffy_tree.set_style(atom, adjusted);
+        }
+    }
+}
+
+/// Checkbox and radio baselines are at the bottom border edge. The text
+/// supplies a minimum ascent and descent. End-align the word leaves so a
+/// tall control moves the text down on its own line, even in a wrapped run.
+#[cfg(feature = "paint")]
+#[allow(clippy::too_many_arguments)]
+fn align_checkable_with_text(
+    tree: &DomTree,
+    run: &[NodeId],
+    atoms: &[taffy::NodeId],
+    parent: &crate::LayoutStyle,
+    taffy_tree: &mut TaffyTree<usize>,
+    id_map: &HashMap<taffy::NodeId, NodeId>,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    engine: &crate::inline::TextEngine,
+) -> Option<()> {
+    let &[first, last] = run else { return None };
+    let (id, atom) = if tree.borrow_node(first)?.is_text() {
+        (last, *atoms.last()?)
+    } else if tree.borrow_node(last)?.is_text() {
+        (first, *atoms.first()?)
+    } else {
+        return None;
+    };
+    let node = tree.borrow_node(id)?;
+    if node.as_element()?.local.as_ref() != "input" || *id_map.get(&atom)? != id {
+        return None;
+    }
+    let kind = node.get_attribute("type")?.trim();
+    if !kind.eq_ignore_ascii_case("checkbox") && !kind.eq_ignore_ascii_case("radio") {
+        return None;
+    }
+    let style = styles.get(&id)?;
+    let current = taffy_tree.style(atom).ok()?;
+    let height = current.size.height.into_option()?;
+    if parent.vertical_writing == Some(true)
+        || style.box_sizing != crate::BoxSizing::BorderBox
+        || style.vertical_align.is_some()
+        || style.float.is_some()
+        || current.align_self.is_some()
+        || !current.min_size.height.is_auto()
+        || !current.max_size.height.is_auto()
+        || current.margin.top != length(style.margin.top)
+        || current.margin.bottom != length(style.margin.bottom)
+        || style.margin.top < 0.0
+        || style.margin.bottom < 0.0
+        || style.padding_percent[0].is_some()
+        || style.padding_percent[2].is_some()
+        || height
+            < style.padding.top + style.border.top + style.padding.bottom + style.border.bottom
+    {
+        return None;
+    }
+    let (baseline, line) = inline_strut(parent, engine);
+    if style.margin.bottom > line - baseline {
+        return None;
+    }
+    let mut aligned = current.clone();
+    aligned.margin.top = length(style.margin.top.max(baseline - height));
+    aligned.margin.bottom = length(line - baseline);
+    taffy_tree.set_style(atom, aligned).ok()
+}
+
+/// Only fixed outer widths can be compared with a float slot before layout.
+/// Let flexible widths and mixed runs keep their ordinary layout.
+fn atomic_line_width(style: &crate::LayoutStyle) -> Option<f32> {
+    let crate::Dimension::Px(width) = style.width else { return None };
+    if !(style.is_inline_block || style.is_replaced_box)
+        || style.float.is_some()
+        || style.position == Some(taffy::Position::Absolute)
+        || style.min_width != crate::Dimension::Auto
+        || style.max_width != crate::Dimension::Auto
+        || style.size_expressions[0].is_some()
+        || has_deferred_or_auto_margin(style)
+        || [1, 3].iter().any(|&i| {
+            style.margin_percent[i].is_some()
+                || style.padding_percent[i].is_some()
+                || style.padding_expressions[i].is_some()
+        })
+    {
+        return None;
+    }
+    let edges = style.padding.left + style.padding.right + style.border.left + style.border.right;
+    let outer = match style.box_sizing {
+        crate::BoxSizing::ContentBox => width + edges,
+        crate::BoxSizing::BorderBox => width.max(edges),
+        crate::BoxSizing::Inherit => return None,
+    };
+    Some((outer + style.margin.left + style.margin.right).max(0.0))
 }
 
 /// Style for an anonymous inline-run wrapper: a full-width block-level box
@@ -15201,14 +16736,14 @@ fn is_structural_native_float_pseudo(style: &crate::LayoutStyle) -> bool {
 
 /// Native taffy floats are currently sound for a deliberately small structural
 /// subset: a flat block band made from boxed direct floats, boxed block flow,
-/// and empty generated/direct clearance boxes. Text nodes directly in the
-/// parent, transparent wrappers, independent formatting contexts, and tables
-/// retain the synthetic float-zone path.
+/// and empty generated/direct clearance boxes. A trailing inline run may
+/// join the band if every node folds into a single measured text leaf.
 fn can_use_native_float_band(
     tree: &DomTree,
     parent_style: &crate::LayoutStyle,
     dom_children: &[NodeId],
     styles: &HashMap<NodeId, crate::LayoutStyle>,
+    has_trailing_run: bool,
 ) -> bool {
     if parent_style.display != crate::Display::Block
         || parent_style.internal_flex_container
@@ -15349,7 +16884,7 @@ fn can_use_native_float_band(
     // distinct taffy-side representation, so they are not an escape signal.
     let parent_is_native_bfc =
         parent_style.overflow_scroll_container && !parent_style.overflow_propagated_to_viewport;
-    saw_float && (saw_flow_after_floats || saw_clear_after_floats || parent_is_native_bfc)
+    saw_float && (has_trailing_run || saw_flow_after_floats || saw_clear_after_floats || parent_is_native_bfc)
 }
 
 fn set_native_float_clear(
@@ -16193,6 +17728,136 @@ mod tests {
 
     #[cfg(feature = "paint")]
     #[test]
+    fn cyclic_svg_width_resolves_after_sizing_the_flex_item() {
+        for (width, wrapper, outer, inner, height) in [
+            ("100%", "", 300.0, 300.0, 100.0),
+            ("min(100%,305px)", "", 300.0, 300.0, 100.0),
+            ("50%", "", 300.0, 150.0, 50.0),
+            ("calc(50% + 10px)", "", 300.0, 160.0, 53.0),
+            ("100%", "width:160px", 160.0, 160.0, 53.0),
+            ("100%", "flex-basis:120px", 120.0, 120.0, 40.0),
+        ] {
+            let tree = parse_html(&format!(
+                r#"<!doctype html><body style="margin:0">
+                <div style="display:flex;width:800px">
+                  <div id="wrap" style="display:inline-flex;{wrapper}">
+                    <svg id="art" viewBox="0 0 300 100"
+                         style="display:block;width:{width};height:auto"></svg>
+                  </div>
+                </div>"#
+            ));
+            let laid = layout_dom(&tree, (900.0, 300.0));
+            let wrap = laid.rects[&tree.get_element_by_id("wrap").unwrap()];
+            let art = laid.rects[&tree.get_element_by_id("art").unwrap()];
+            assert_eq!((wrap.width, art.width, art.height), (outer, inner, height), "{width} {wrapper}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn replaced_row_flex_minimum_uses_intrinsic_width_and_resolved_caps() {
+        for (css, width, height) in [
+            ("width:30%", 180.0, 90.0),
+            ("width:calc(10% + 50px)", 110.0, 55.0),
+            ("width:min(180px,100%)", 180.0, 90.0),
+            ("width:300px", 240.0, 120.0),
+            ("width:100%", 240.0, 120.0),
+            ("max-width:20%", 120.0, 60.0),
+            ("width:80%;height:30px", 60.0, 30.0),
+            ("width:30%;min-width:0", 50.0, 25.0),
+            ("width:100%;overflow:hidden", 50.0, 25.0),
+        ] {
+            let tree = parse_html(&format!(
+                r#"<!doctype html>
+                <div style="display:flex;align-items:start;width:600px">
+                  <img id="media" style="{css}">
+                  <div style="flex:none;width:550px"></div>
+                </div>"#
+            ));
+            let id = tree.get_element_by_id("media").unwrap();
+            let images = HashMap::from([(id, (240.0, 120.0))]);
+            let laid = layout_dom_with_images(&tree, (800.0, 300.0), &images);
+            let rect = laid.rects[&id];
+            assert_eq!((rect.width, rect.height), (width, height), "{css}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn replaced_row_flex_minimum_respects_transparent_wrappers() {
+        for tag in ["video", "iframe"] {
+            let tree = parse_html(&format!(
+                r#"<!doctype html>
+                <div style="display:flex;align-items:start;width:600px">
+                  <div style="display:contents">
+                    <{tag} id="media" style="width:30%;border:0"></{tag}>
+                  </div>
+                  <div style="flex:none;width:550px"></div>
+                </div>"#
+            ));
+            let laid = layout_dom(&tree, (800.0, 300.0));
+            let rect = laid.rects[&tree.get_element_by_id("media").unwrap()];
+            assert_eq!((rect.width, rect.height), (180.0, 150.0), "{tag}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn canvas_bitmap_dimensions_supply_intrinsics_without_pinning_css_axes() {
+        for (attrs, css, width, height) in [
+            ("", "aspect-ratio:3", 300.0, 100.0),
+            ("width=100 height=50", "aspect-ratio:3", 100.0, 33.0),
+            ("width=100 height=50", "width:40%", 240.0, 120.0),
+            ("width=240", "height:100px", 160.0, 100.0),
+            ("height=80", "width:40%", 240.0, 64.0),
+        ] {
+            for display in ["block", "grid"] {
+                let tree = parse_html(&format!(r#"<!doctype html>
+                    <div style="display:{display};width:600px">
+                      <canvas id="bitmap" {attrs} style="display:block;{css}"></canvas>
+                    </div>"#));
+                let laid = layout_dom(&tree, (800.0, 300.0));
+                let rect = laid.rects[&tree.get_element_by_id("bitmap").unwrap()];
+                assert_eq!((rect.width, rect.height), (width, height), "{display} {attrs} {css}");
+            }
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn block_ratio_constraints_respect_definite_axes_and_authored_bounds() {
+        for (css, width, height) in [
+            ("aspect-ratio:1;max-height:30px", 30.0, 30.0),
+            ("aspect-ratio:1;max-height:30px;width:100%", 300.0, 30.0),
+            ("aspect-ratio:1;max-height:30px;width:200px", 200.0, 30.0),
+            ("aspect-ratio:10;min-height:60px", 600.0, 60.0),
+            ("aspect-ratio:10;min-height:60px;max-width:400px", 400.0, 60.0),
+            ("aspect-ratio:10;min-height:60px;max-width:100px", 100.0, 60.0),
+            ("aspect-ratio:1;max-height:30px;min-width:50px", 50.0, 30.0),
+            ("aspect-ratio:2;min-height:60px;width:70px", 70.0, 60.0),
+            ("aspect-ratio:2;height:70px;max-height:50px", 100.0, 50.0),
+            ("aspect-ratio:2;height:100%;max-height:30px", 60.0, 30.0),
+            ("aspect-ratio:2;width:100%;max-height:50%", 300.0, 40.0),
+            ("aspect-ratio:2;width:100%;max-width:120px", 120.0, 60.0),
+            ("aspect-ratio:2;height:40px;max-width:30px", 30.0, 40.0),
+            ("aspect-ratio:2;height:40px;min-width:120px", 120.0, 40.0),
+            ("aspect-ratio:2;min-width:50px;max-height:10px;padding:10px", 70.0, 30.0),
+            ("aspect-ratio:2;width:150px;max-height:60px;padding:10px 5px", 160.0, 80.0),
+            ("aspect-ratio:1;max-height:30px;padding:5px;box-sizing:border-box", 30.0, 30.0),
+        ] {
+            for content in ["", "<div style='height:1px'></div>"] {
+                let tree = parse_html(&format!(
+                    "<!doctype html><main style='width:300px;height:80px'>                     <div id='item' style='{css}'>{content}</div></main>"
+                ));
+                let layout = layout_dom(&tree, (800.0, 600.0));
+                let rect = layout.rects[&tree.get_element_by_id("item").unwrap()];
+                assert_eq!((rect.width, rect.height), (width, height), "{css} {content}");
+            }
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
     fn malformed_doctype_uses_parser_quirks_in_layout_and_cold_style_reads() {
         let tree = parse_html("<!doctype legacy><input id=subject>");
         assert!(tree.is_quirks());
@@ -16698,6 +18363,23 @@ mod tests {
         assert_eq!(scroll.node_content_size[clipped.index()], Some((200.0, 100.0)));
         let grid_scroll = scroll.containers.iter().find(|c| c.node == Some(grid)).unwrap();
         assert_eq!(grid_scroll.max_offset, (0.0, 200.0));
+    }
+
+    #[test]
+    fn scroll_extents_remain_local_under_axis_aligned_transforms() {
+        for transform in ["scale(1.5, 2)", "rotate(90deg)", "scale(-1, 1)"] {
+            let tree = parse_html(&format!(r#"<style>body {{margin:0}}</style>
+                <div id="box" style="width:100px;height:40px;overflow:hidden;
+                    transform-origin:0 0;transform:{transform}">
+                    <div style="width:160px;height:280px"></div>
+                </div>"#));
+            let viewport = (400.0, 400.0);
+            let laid = layout_dom(&tree, viewport);
+            let scroll = laid.scroll_tree(&tree, viewport, viewport, &HashSet::new());
+            let id = tree.get_element_by_id("box").unwrap();
+            let (w, h) = scroll.node_content_size[id.index()].unwrap();
+            assert!((w - 160.0).abs() < 0.01 && (h - 280.0).abs() < 0.01, "{transform}: {w} x {h}");
+        }
     }
 
     #[test]
@@ -17823,6 +19505,125 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "paint")]
+    #[test]
+    fn table_cell_does_not_stretch_intrinsic_canvas_width() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                #table { display:table; width:100px }
+                #cell { display:table-cell }
+                canvas { display:block; height:100% }
+            </style>
+            <div id="table"><div id="cell">
+                <canvas id="bitmap" width="10" height="77"></canvas>
+            </div></div>"#,
+        );
+        let laid = layout_dom(&tree, (600.0, 900.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect("cell").width, rect("cell").height), (100.0, 77.0));
+        assert_eq!((rect("bitmap").width, rect("bitmap").height), (10.0, 77.0));
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn replaced_row_flex_minimum_keeps_auto_width_ratio_transfer() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                div { display:flex; height:100px }
+                video, iframe { aspect-ratio:2; border:0 }
+            </style>
+            <div><video id="video"></video><iframe id="frame"></iframe></div>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 300.0));
+        for id in ["video", "frame"] {
+            let rect = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!((rect.width, rect.height), (200.0, 100.0), "{id}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn tall_inline_image_keeps_descent_before_following_block() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                 body{margin:0;font:16px/18px Arial}
+                 img{padding:3px;border:2px solid}
+                 p{margin:0;height:10px}
+               </style><main id="line"><img id="img" width="80" height="40"><p id="after"></p></main>"#,
+        );
+        let laid = layout_dom(&tree, (400.0, 200.0));
+        let rect = |name| laid.rects[&tree.get_element_by_id(name).unwrap()];
+        assert_eq!((rect("img").y, rect("img").height), (0.0, 50.0));
+        assert_eq!(rect("after").y, 54.0);
+        assert_eq!(rect("line").height, 64.0);
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn inline_svg_uses_viewbox_ratio_and_parent_baseline() {
+        let tree = parse_html(
+            r#"<!doctype html><style>body{margin:0;font:18px/1.4 Arial}</style>
+               <main id="line"><svg id="icon" width="120" viewBox="0 0 60 24">
+                 <rect width="60" height="24"/>
+               </svg></main>"#,
+        );
+        let laid = layout_dom(&tree, (400.0, 200.0));
+        let rect = |name| laid.rects[&tree.get_element_by_id(name).unwrap()];
+        assert_eq!((rect("icon").width, rect("icon").height), (120.0, 48.0));
+        assert_eq!(rect("line").height, 55.0);
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn image_descent_does_not_apply_to_bottom_alignment_or_block_svg() {
+        let tree = parse_html(
+            r#"<!doctype html><style>body{margin:0;font:16px/18px Arial}</style>
+               <div id="a"><img style="vertical-align:bottom" width="80" height="36"></div>
+               <div id="b"><svg style="display:block" width="80" height="36"
+                 viewBox="0 0 80 36"></svg></div>"#,
+        );
+        let laid = layout_dom(&tree, (400.0, 200.0));
+        let rect = |name| laid.rects[&tree.get_element_by_id(name).unwrap()];
+        assert_eq!(rect("a").height, 36.0);
+        assert_eq!(rect("b").height, 36.0);
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn quirks_image_only_line_omits_parent_strut() {
+        let tree = parse_html(
+            r#"<style>body{margin:0;font:16px/18px Arial}</style>
+            <div id="line"><img id="image" width="20" height="10"></div>"#,
+        );
+        assert!(tree.is_quirks());
+        let laid = layout_dom(&tree, (400.0, 200.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("line").height, 10.0);
+        assert_eq!(rect("image").y, 0.0);
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn short_inline_atoms_keep_the_parent_strut_on_wrapped_lines() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { margin:0; font:16px/18px Arial }
+                div { width:60px }
+                i { display:inline-block; width:35px; height:10px }
+            </style>
+            <div id="line"><i id="first"></i><img id="second" width=35 height=8></div>
+            <div id="taller" style="line-height:30px"><i id="last"></i></div>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 200.0));
+        let rect = |name| laid.rects[&tree.get_element_by_id(name).unwrap()];
+        let line = rect("line");
+        assert_eq!(line.height, 36.0);
+        assert_eq!(rect("first").y - line.y, 4.0);
+        assert_eq!(rect("second").y - line.y, 24.0);
+        assert_eq!(rect("taller").height, 30.0);
+        assert_eq!(rect("last").y - rect("taller").y, 10.0);
+    }
+
     #[test]
     fn inline_atomic_vertical_align_controls_cross_axis_placement() {
         let tree = parse_html(
@@ -17885,6 +19686,142 @@ mod tests {
     }
 
     #[test]
+    fn grid_stretched_width_sets_preferred_row_space() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                html,body{margin:0}
+                body{width:360px}
+                section{display:grid;aspect-ratio:2/1;grid-template-rows:1fr 1fr}
+                section>div{height:240px}
+                section>.short{height:32px}
+                #free,#padded,#fixed{grid-template-rows:minmax(0,1fr) minmax(0,1fr)}
+                #zero{min-height:0}
+                #clip{overflow:hidden}
+                #padded{padding:12px}
+                #fixed{height:120px}
+            </style>
+            <section id="free"><div></div><div class="short" id="second"></div></section>
+            <section id="natural"><div></div><div class="short"></div></section>
+            <section id="zero"><div></div><div class="short"></div></section>
+            <section id="clip"><div></div><div class="short"></div></section>
+            <section id="padded"><div></div><div class="short"></div></section>
+            <section id="fixed"><div></div><div class="short"></div></section>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 1200.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        for (id, height) in [
+            ("free", 180.0), ("natural", 272.0), ("zero", 180.0),
+            ("clip", 180.0), ("padded", 192.0), ("fixed", 120.0),
+        ] {
+            assert!((rect(id).height - height).abs() < 0.01, "{id}: {:?}", rect(id));
+        }
+        assert!((rect("second").y - rect("free").y - 90.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn block_justify_self_sizes_and_places_the_margin_box() {
+        let tree = parse_html(
+            r#"<style>
+                html,body{margin:0}
+                section{width:320px;padding:10px}
+                section>div{width:100px;height:24px;justify-self:center}
+                #fit{width:auto;justify-self:end;padding:0 8px;margin-right:16px}
+                #fit>div{width:96px;height:18px}
+                #margin{margin-right:auto;justify-self:end}
+                #safe{width:340px;justify-self:safe center}
+                #wide{width:340px}
+                #rtl{direction:rtl}
+                #end{justify-self:end}
+            </style>
+            <section><div id="center"></div><div id="fit"><div></div></div>
+                <div id="margin"></div><div id="wide"></div><div id="safe"></div></section>
+            <section id="rtl"><div id="end"></div></section>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        for (id, x, width) in [
+            ("center", 120.0, 100.0), ("fit", 202.0, 112.0), ("margin", 10.0, 100.0),
+            ("wide", 0.0, 340.0), ("safe", 10.0, 340.0), ("end", 10.0, 100.0),
+        ] {
+            let rect = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert!((rect.x - x).abs() < 0.01 && (rect.width - width).abs() < 0.01, "{id}: {rect:?}");
+        }
+    }
+
+    #[test]
+    fn absolute_controls_fill_only_axes_with_opposing_insets() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+            html,body{margin:0}
+            section{position:relative;width:320px;height:100px}
+            section>*{position:absolute;inset:10px 20px 15px 30px;margin:0}
+            #button{display:flex;margin:5px}
+            #fixed{width:40px;height:24px;box-sizing:border-box}
+            #horizontal{bottom:auto}
+            #vertical{right:auto}
+            #center{place-self:center}
+            #capped{max-width:90px;box-sizing:border-box}
+        </style><section>
+            <input id="field"><select id="list"><option>One</option></select>
+            <textarea id="area">Text</textarea><input type="checkbox" id="check">
+            <button id="button">Label</button><input id="fixed">
+            <input type="range" id="horizontal"><input type="range" id="vertical">
+            <input type="range" id="center"><input id="capped">
+        </section>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        for (id, x, y, width, height) in [
+            ("field", 30.0, 10.0, 270.0, 75.0),
+            ("list", 30.0, 10.0, 270.0, 75.0),
+            ("area", 30.0, 10.0, 270.0, 75.0),
+            ("check", 30.0, 10.0, 270.0, 75.0),
+            ("button", 35.0, 15.0, 260.0, 65.0),
+            ("fixed", 30.0, 10.0, 40.0, 24.0),
+            ("horizontal", 30.0, 10.0, 270.0, 16.0),
+            ("vertical", 30.0, 10.0, 129.0, 75.0),
+            ("center", 100.5, 39.5, 129.0, 16.0),
+            ("capped", 30.0, 10.0, 90.0, 75.0),
+        ] {
+            let r = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert!(
+                (r.x - x).abs() <= 0.51
+                    && (r.y - y).abs() <= 0.51
+                    && (r.width - width).abs() < 0.01
+                    && (r.height - height).abs() < 0.01,
+                "{id}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn absolute_self_alignment_uses_the_inset_rectangle() {
+        let tree = parse_html(
+            r#"<style>
+                html,body{margin:0}
+                section{position:relative;width:400px;height:240px}
+                section>div{position:absolute;inset:20px 40px;place-self:center}
+                #fit{padding:8px}
+                #fit>div{width:144px;height:64px}
+                #end{place-self:end;width:100px;height:60px}
+                #fill{place-self:stretch}
+                #single{right:auto;bottom:auto;width:90px;height:60px}
+                #oversized{inset:0;width:440px;height:300px}
+            </style>
+            <section><div id="fit"><div></div></div><div id="end"></div>
+                <div id="fill"></div><div id="single"></div><div id="oversized"></div></section>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        for (id, x, y, width, height) in [
+            ("fit", 120.0, 80.0, 160.0, 80.0), ("end", 260.0, 160.0, 100.0, 60.0),
+            ("fill", 40.0, 20.0, 320.0, 200.0), ("single", 40.0, 20.0, 90.0, 60.0),
+            ("oversized", 0.0, 0.0, 440.0, 300.0),
+        ] {
+            let rect = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert!((rect.x - x).abs() < 0.01 && (rect.y - y).abs() < 0.01 &&
+                (rect.width - width).abs() < 0.01 && (rect.height - height).abs() < 0.01, "{id}: {rect:?}");
+        }
+    }
+
+    #[test]
     fn overflowing_grid_item_auto_margins_use_safe_logical_start() {
         let tree = parse_html(
             r#"<style>
@@ -17932,6 +19869,50 @@ mod tests {
                 (item.x - grid.x - expected_x).abs() < 0.01,
                 "{item_id} incorrectly used the in-flow auto-margin fallback: grid={grid:?} item={item:?}"
             );
+        }
+    }
+
+    #[test]
+    fn intrinsic_width_resolves_descendants_before_ancestors() {
+        let tree = parse_html(
+            r#"<style>
+                html,body{margin:0}
+                #outer{width:min-content}
+                #inner{display:flex;flex-wrap:wrap;width:max-content;gap:10px}
+                #inner>div{width:120px;height:20px}
+            </style>
+            <div id="outer"><div id="inner"><div></div><div></div></div></div>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        for id in ["outer", "inner"] {
+            let rect = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert!((rect.width - 250.0).abs() < 0.01, "{id}: {rect:?}");
+        }
+    }
+
+    #[test]
+    fn intrinsic_inline_size_measures_the_flex_container_and_resets_in_cascade() {
+        let tree = parse_html(
+            r#"<style>
+                html,body{margin:0}
+                section{width:520px}
+                section>div{display:flex;gap:14px;padding:8px;width:min-content}
+                i{display:block;width:130px;height:30px}
+                #max{box-sizing:border-box;inline-size:max-content}
+                #reset{inline-size:auto}
+                #fixed{width:300px;padding:0}
+            </style>
+            <section>
+              <div id="min"><i></i><i></i></div>
+              <div id="max"><i></i><i></i></div>
+              <div id="reset"><i></i><i></i></div>
+              <div id="fixed"><i></i><i></i></div>
+            </section>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        for (id, width) in [("min", 290.0), ("max", 290.0), ("reset", 520.0), ("fixed", 300.0)] {
+            let rect = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert!((rect.width - width).abs() < 0.01, "{id}: {rect:?}");
         }
     }
 
@@ -18062,6 +20043,72 @@ mod tests {
     }
 
     #[test]
+    fn prefixed_block_stretch_obeys_constraints_and_cascade() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+            html,body{margin:0}
+            section{height:90px;padding:4px}
+            #fill{height:-webkit-fill-available}
+            #child{height:50%}
+            #min{height:25px;min-block-size:-webkit-fill-available}
+            #max{height:200px;max-height:-webkit-fill-available}
+            #override{block-size:-webkit-fill-available;height:21px}
+            #natural{height:-webkit-fill-available}
+        </style>
+        <section><div id="fill"><div id="child"></div></div></section>
+        <section><div id="min"></div></section>
+        <section><div id="max"></div></section>
+        <section><div id="override"></div></section>
+        <div><div id="natural"><div style="height:32px"></div></div></div>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        for (id, height) in [
+            ("fill", 90.0),
+            ("child", 45.0),
+            ("min", 90.0),
+            ("max", 90.0),
+            ("override", 21.0),
+            ("natural", 32.0),
+        ] {
+            let r = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert!((r.height - height).abs() < 0.01, "{id}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn stretch_fills_a_definite_block_margin_box() {
+        let tree = parse_html(r#"<!doctype html><style>
+            html,body{margin:0}
+            section{box-sizing:border-box;height:180px;padding:10px}
+            section>div{height:stretch;margin:8px 0;padding:5px;border:2px solid}
+            #border{box-sizing:border-box}
+            #logical{height:auto;block-size:stretch}
+            #min{height:20px;min-block-size:stretch}
+            #max{height:240px;max-height:stretch}
+            #clamp{max-height:72px}
+            #override{block-size:stretch;height:24px}
+            #auto{height:auto}
+            #child{height:50%}
+            #leaf{height:13px}
+        </style>
+        <section><div id="border"></div></section>
+        <section><div id="logical"><div id="child"></div></div></section>
+        <section><div id="min"></div></section>
+        <section><div id="max"></div></section>
+        <section><div id="clamp"></div></section>
+        <section><div id="override"></div></section>
+        <section id="auto"><div id="natural"><div id="leaf"></div></div></section>"#);
+        let laid = layout_dom(&tree, (800.0, 1500.0));
+        for (id, height) in [
+            ("border", 144.0), ("logical", 144.0), ("child", 65.0), ("min", 144.0),
+            ("max", 144.0), ("clamp", 86.0), ("override", 38.0), ("natural", 27.0),
+        ] {
+            let rect = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert!((rect.height - height).abs() < 0.01, "{id}: {rect:?}");
+        }
+    }
+
+    #[test]
     fn flexed_block_size_preserves_descendant_percentages() {
         let tree = parse_html(
             r#"<style>
@@ -18091,6 +20138,39 @@ mod tests {
             "ordinary indefinite blocks must remain content-sized");
         assert_eq!(rect("fixed-math").height, 32.0,
             "explicit fixed heights retain their numeric basis for CSS math");
+    }
+
+    #[test]
+    fn contain_intrinsic_content_size_and_cascade() {
+        let tree = parse_html(r#"<style>
+            body{width:560px;margin:0;contain-intrinsic-size:80px 72px}
+            article{contain:size;contain-intrinsic-size:160px 112px;padding:14px;border:2px solid;font-size:20px}
+            #atomic{display:inline-block;box-sizing:border-box}
+            #relative{contain-intrinsic-size:1em auto 3em}
+            #long{contain-intrinsic-height:2em}
+            #invalid{contain-intrinsic-size:22px -1px;contain-intrinsic-size:auto}
+            #fixed{width:133px;height:77px}
+            #reset{contain-intrinsic-size:none}
+            #inherited{contain-intrinsic-size:inherit}
+            #free{contain:none}
+            #overflow, #free div{height:156px}
+            </style><article id=fill><div id=overflow></div></article>
+            <article id=atomic></article><article id=relative></article>
+            <article id=long></article><article id=invalid></article>
+            <article id=fixed></article><article id=reset></article>
+            <article id=inherited></article><article id=free><div></div></article>"#);
+        let laid = layout_dom(&tree, (800.0, 800.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("fill").width, 560.0);
+        assert_eq!(rect("atomic").width, 192.0);
+        assert_eq!(rect("fixed").width, 165.0);
+        for (id, height) in [
+            ("fill", 144.0), ("overflow", 156.0), ("atomic", 144.0),
+            ("relative", 92.0), ("long", 72.0), ("invalid", 144.0),
+            ("fixed", 109.0), ("reset", 32.0), ("inherited", 104.0), ("free", 188.0),
+        ] {
+            assert_eq!(rect(id).height, height, "{id}");
+        }
     }
 
     #[test]
@@ -18215,6 +20295,174 @@ mod tests {
             (container.height - 150.0).abs() < 0.01,
             "one float band must be as tall as its tallest float: {container:?}"
         );
+    }
+
+    #[test]
+    fn flow_root_contains_floats_without_leaking_into_siblings() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                .row { display:flow-root; width:300px; margin-bottom:3px }
+                .left { float:left; width:100px; height:40px }
+                .short { height:18px }
+            </style>
+            <div class="row" id="first"><div class="left"></div><div class="short"></div></div>
+            <div class="row" id="second"><div class="left" id="float"></div></div>
+            <div id="after" class="short"></div>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 300.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("first").height, 40.0);
+        assert_eq!(rect("second").height, 40.0);
+        assert_eq!((rect("float").x, rect("float").y), (0.0, 43.0));
+        assert_eq!(rect("after").y, 86.0);
+    }
+
+    #[test]
+    fn flow_root_keeps_child_margins_inside_the_box() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                #root { display:flow-root; width:100px }
+                #wide { margin:12px 0 8px; width:160px; height:20px }
+            </style><div id="root"><div id="wide"></div></div>"#,
+        );
+        let laid = layout_dom(&tree, (400.0, 300.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect("root").y, rect("root").height), (0.0, 40.0));
+        assert_eq!((rect("wide").y, rect("wide").width), (12.0, 160.0));
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn wrapping_atom_retries_a_float_slot_without_moving_nowrap() {
+        for (side, whitespace, width, x, below) in [
+            ("left", "normal", 250, 0.0, true),
+            ("right", "normal", 250, 0.0, true),
+            ("left", "nowrap", 250, 100.0, false),
+            ("left", "normal", 196, 100.0, false),
+        ] {
+            let tree = parse_html(&format!(r#"<!doctype html>
+                <style>
+                    html,body {{ margin:0;font:16px/18px Arial }}
+                    #box {{ width:300px }}
+                    i {{ float:{side};width:100px;height:40px }}
+                    #line {{ white-space:{whitespace} }}
+                    input {{ border:0;padding:1px 2px;width:{width}px;box-sizing:content-box }}
+                </style>
+                <div id="box"><i></i><div id="line"><input id="field"></div></div>
+                <div id="next" style="height:10px"></div>"#));
+            let laid = layout_dom(&tree, (800.0, 300.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("field").x, x, "{side} {whitespace} {width}");
+            assert_eq!(rect("field").y >= 40.0, below);
+            assert_eq!(rect("next").y >= 40.0, below);
+            assert_eq!(rect("line").width, 300.0);
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn generated_float_shares_the_paragraphs_float_context() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                 body,p{margin:0;font:16px/20px Arial}
+                 main{width:320px}aside{float:left;width:70px;height:60px}
+                 p::before{content:"New";float:right;padding:10px}
+                 footer{clear:both;height:10px}
+               </style><main><aside></aside><p id="copy">Short text</p>
+               <footer id="next"></footer></main>"#,
+        );
+        let laid = layout_dom(&tree, (360.0, 180.0));
+        let copy = tree.get_element_by_id("copy").unwrap();
+        let badge = laid.generated_boxes.iter()
+            .find(|b| b.host == copy && b.kind == GeneratedBoxKind::Before)
+            .unwrap().rect;
+        assert!(badge.x > 240.0 && (badge.x + badge.width - 320.0).abs() <= 1.0);
+        assert_eq!((badge.y, badge.height), (0.0, 40.0));
+        assert_eq!(laid.rects[&copy].height, 20.0);
+        assert_eq!(laid.rects[&tree.get_element_by_id("next").unwrap()].y, 60.0);
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn paragraph_beside_float_recovers_full_line_width_below_it() {
+        for (side, start) in [("left", 100.0), ("right", 0.0)] {
+            let tree = parse_html(&format!(
+                r#"<!doctype html><style>
+                    html,body,p {{ margin:0 }}
+                    main {{ width:200px;font:16px/20px monospace }}
+                    aside {{ float:{side};width:92px;margin-right:8px;height:40px }}
+                </style><main><aside></aside><p id="copy"><span id="first">aaaa</span> bbbb cccc dddd <span id="below">eeee</span> ffff gggg hhhh</p><footer id="next">End</footer></main>"#
+            ));
+            let laid = layout_dom(&tree, (400.0, 200.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            let copy = rect("copy");
+            assert_eq!((copy.x, copy.width, copy.height), (0.0, 200.0, 60.0), "{side}");
+            assert!((rect("first").x - start).abs() < 0.01, "{side}");
+            assert!(rect("below").x.abs() < 0.01, "{side}");
+            assert!((rect("below").y - rect("first").y - 40.0).abs() < 0.01, "{side}");
+            assert_eq!(rect("next").y, 60.0, "{side}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn direct_inline_run_clears_a_float_only_if_the_first_word_cannot_fit() {
+        for side in ["left", "right"] {
+            for (text, below) in [("fit", false), ("WWWWWWWWWWWWW", true), ("WWWWWWWWWWWWWW", true)] {
+                let tree = parse_html(&format!(r#"<!doctype html>
+                    <style>
+                        html,body {{ margin:0 }}
+                        #box {{ display:flow-root;width:300px;font:16px/20px Arial }}
+                        i {{ float:{side};width:200px;height:40px }}
+                    </style>
+                    <div id="box"><i></i><span id="run">{text}</span></div>"#));
+                let laid = layout_dom(&tree, (800.0, 300.0));
+                let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+                let x = if below || side == "right" { 0.0 } else { 200.0 };
+                assert!((rect("run").x - x).abs() < 1.0, "{side} {text}");
+                assert_eq!(rect("box").height, if below { 60.0 } else { 40.0 }, "{side} {text}");
+            }
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn direct_inline_run_break_clears_only_the_specified_float_side() {
+        for (side, clear, next) in [
+            ("left", "left", 50.0), ("left", "right", 20.0),
+            ("right", "left", 20.0), ("right", "both", 50.0),
+        ] {
+            let tree = parse_html(&format!(r#"<!doctype html>
+                <style>
+                    #box {{ display:flow-root;width:300px;font:16px/20px Arial }}
+                    i {{ float:{side};width:200px;height:50px }}
+                </style>
+                <div id="box"><i></i><span id="a">fit</span><br style="clear:{clear}"><span id="b">more</span></div>"#));
+            let laid = layout_dom(&tree, (800.0, 300.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("b").y - rect("a").y, next, "{side} {clear}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn direct_inline_run_retries_a_later_word_below_a_float() {
+        let tree = parse_html(r#"<!doctype html>
+            <style>
+                html,body { margin:0 }
+                #box { width:300px;font:16px/20px Arial }
+                i { float:left;width:200px;height:50px }
+            </style>
+            <div id="box"><i></i><span id="lead">fit</span> <span id="tail"
+                style="white-space:nowrap">some rather long text</span></div>"#);
+        let laid = layout_dom(&tree, (800.0, 300.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert!((rect("lead").x - 200.0).abs() < 1.0);
+        assert!(rect("tail").x.abs() < 1.0);
+        assert!((rect("tail").y - rect("lead").y - 50.0).abs() < 1.0);
+        assert_eq!(rect("box").height, 70.0);
     }
 
     #[test]
@@ -21027,6 +23275,33 @@ mod tests {
     }
 
     #[test]
+    fn balanced_columns_fit_border_boxes_and_keep_the_natural_average() {
+        let tree = parse_html(
+            r#"<style>
+              body { margin:0 }
+              main { columns:2; width:210px; column-gap:10px }
+              div { height:40px; margin-bottom:12px; break-inside:avoid }
+              #average div:last-child { height:20px }
+              #forced div:nth-child(2) { break-before:column }
+              #fixed { height:125px }
+            </style>
+            <main id="soft"><div></div><div></div><div id="last"></div></main>
+            <main id="average"><div></div><div></div><div></div><div></div></main>
+            <main id="forced"><div></div><div></div><div></div></main>
+            <main id="fixed"><div></div><div></div><div></div></main>"#,
+        );
+        let laid = layout_dom(&tree, (500.0, 600.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("soft").height, 92.0);
+        assert_eq!(rect("average").y, rect("soft").y + 92.0);
+        assert_eq!(rect("average").height, 94.0);
+        assert_eq!(rect("forced").height, 104.0);
+        assert_eq!(rect("fixed").height, 125.0);
+        let last = tree.get_element_by_id("last").unwrap();
+        assert_eq!(laid.styles[&last].margin.bottom, 12.0);
+    }
+
+    #[test]
     fn multicol_balances_atomic_blocks_like_chromium() {
         // Chromium 140 geometry for this reduction is a 630x300 container,
         // 190px columns at x=0/220/440, and a 2/3/3 source-order partition.
@@ -21130,6 +23405,38 @@ mod tests {
             (800.0, 400.0),
             "a stale preliminary static position must not create scrolling overflow"
         );
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn short_columns_keep_leading_spanner_and_reject_long_prose() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+               body{margin:0;font:16px/20px Arial}main{columns:2;width:260px;column-gap:20px}
+               p,h2{margin:0}h2{column-span:all;font:20px/30px Arial}
+               </style><main><h2 id="title">Travel</h2><p id="a">A<br>B</p><p id="b">C<br>D</p></main>
+               <main><p id="long">One<br>Two<br>Three<br>Four</p><p>Five</p></main>"#,
+        );
+        let laid = layout_dom(&tree, (500.0, 400.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("title").width, 260.0);
+        assert_eq!((rect("a").y, rect("a").width), (30.0, 120.0));
+        assert_eq!((rect("b").x, rect("b").y), (140.0, 30.0));
+        assert_eq!(rect("long").width, 260.0);
+    }
+
+    #[test]
+    fn columns_auto_fill_follow_definite_content_height() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+               body{margin:0}main{columns:2;width:260px;column-gap:20px;height:90px;column-fill:auto}
+               div{height:25px;margin-bottom:6px;break-inside:avoid}
+               </style><main><div></div><div></div><div id="third"></div><div id="last"></div></main>"#,
+        );
+        let laid = layout_dom(&tree, (500.0, 400.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect("third").x, rect("third").y), (0.0, 62.0));
+        assert_eq!((rect("last").x, rect("last").y), (140.0, 0.0));
     }
 
     #[test]
@@ -21766,6 +24073,240 @@ mod tests {
 
     #[cfg(feature = "paint")]
     #[test]
+    fn table_percentage_minimum_sizes_tracks_before_distribution() {
+        for (css, width, first, rest) in [
+            ("", 260.0, 65.0, 195.0),
+            ("box-sizing:border-box;padding:8px", 260.0, 61.0, 183.0),
+            ("padding:8px", 276.0, 65.0, 195.0),
+        ] {
+            let tree = parse_html(&format!(
+                r#"<!doctype html>
+                <div style="width:260px">
+                  <div id="table" style="display:table;margin-left:-20px;min-width:100%;{css}">
+                    <div id="first" style="display:table-cell;width:25%">A</div>
+                    <div id="rest" style="display:table-cell;width:75%">B</div>
+                  </div>
+                </div>"#
+            ));
+            let laid = layout_dom(&tree, (800.0, 300.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("table").width, width, "{css}");
+            assert_eq!(rect("first").width, first, "{css}");
+            assert_eq!(rect("rest").width, rest, "{css}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn captioned_percentage_table_clamps_width_against_parent() {
+        for layout in ["auto", "fixed"] {
+            for (width, expected) in [
+                ("width:50%;min-width:75%", 300.0),
+                ("width:80%;max-width:60%", 240.0),
+            ] {
+                let tree = parse_html(&format!(
+                    r#"<!doctype html><div style="width:400px">
+                      <table id="table" style="table-layout:{layout};border-spacing:0;{width}">
+                        <caption id="caption">Routes</caption>
+                        <tr><td id="cell" style="padding:0">A</td></tr>
+                      </table>
+                    </div>"#
+                ));
+                let laid = layout_dom(&tree, (800.0, 300.0));
+                for id in ["table", "caption", "cell"] {
+                    let rect = laid.rects[&tree.get_element_by_id(id).unwrap()];
+                    assert_eq!(rect.width, expected, "{layout} {width} {id}");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn captioned_fixed_percentage_descendant_uses_final_track() {
+        let tree = parse_html(
+            r#"<!doctype html>
+               <div style="width:280px">
+                 <div id="outer" style="display:table">
+                   <div id="cell" style="display:table-cell;padding-left:10px">
+                     <table id="inner" style="table-layout:fixed;width:50%;border-spacing:0">
+                       <caption id="caption">Trips</caption>
+                       <tr><td id="subcell" style="padding:0">A</td></tr>
+                     </table>
+                   </div>
+                 </div>
+               </div>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 300.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("outer").width, 280.0);
+        assert_eq!(rect("cell").width, 280.0);
+        assert_eq!(rect("inner").width, 135.0);
+        assert_eq!(rect("caption").width, 135.0);
+        assert_eq!(rect("subcell").width, 135.0);
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn table_fixed_percentage_descendant_uses_final_track() {
+        for (percent, inside) in [(50, 135.0), (100, 270.0)] {
+            let tree = parse_html(&format!(
+                r#"<!doctype html>
+                <div style="width:260px">
+                  <div id="outer" style="display:table;margin-left:-20px">
+                    <div id="cell" style="display:table-cell;padding-left:10px">
+                      <div id="inner" style="display:table;table-layout:fixed;width:{percent}%">
+                        <div id="subcell" style="display:table-cell">A</div>
+                      </div>
+                    </div>
+                  </div>
+                </div>"#
+            ));
+            let laid = layout_dom(&tree, (800.0, 300.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("outer").width, 280.0);
+            assert_eq!(rect("cell").width, 280.0);
+            assert_eq!(rect("inner").width, inside);
+            assert_eq!(rect("subcell").width, inside);
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn table_zero_width_child_contributes_to_row_height() {
+        for (height, expected) in [("auto", 66.0), ("120px", 120.0)] {
+            let tree = parse_html(&format!(
+                r#"<!doctype html>
+                <div style="display:table;width:110px;height:{height}">
+                  <div id="cell" style="display:table-cell;height:20px;vertical-align:top">
+                    <div id="inner" style="display:table;height:100%">
+                      <div style="height:66px"></div>
+                    </div>
+                  </div>
+                </div>"#
+            ));
+            let laid = layout_dom(&tree, (800.0, 300.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("cell").height, expected, "{height}");
+            assert_eq!(rect("inner").height, expected, "{height}");
+            assert_eq!(rect("inner").width, 0.0, "{height}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn definite_table_height_is_a_minimum_for_rows_and_following_flow() {
+        for (height, expected) in [(50, 160.0), (220, 220.0)] {
+            let tree = parse_html(&format!(r#"<!doctype html>
+                <style>html,body {{ margin:0 }}</style>
+                <div id="table" style="display:table;width:180px;height:{height}px">
+                  <div id="cell" style="display:table-cell;height:160px;vertical-align:top">
+                    <div id="child" style="height:50%"></div>
+                  </div>
+                </div>
+                <div id="after" style="height:12px"></div>"#));
+            let laid = layout_dom(&tree, (800.0, 600.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("table").height, expected);
+            assert_eq!(rect("cell").height, expected);
+            assert_eq!(rect("child").height, expected / 2.0);
+            assert_eq!(rect("after").y, rect("table").y + expected);
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn table_row_floor_includes_inner_and_outer_spacing_once() {
+        for sizing in ["content-box", "border-box"] {
+            let tree = parse_html(&format!(r#"<!doctype html>
+                <style>
+                    html,body {{ margin:0 }}
+                    table {{ width:180px;height:20px;box-sizing:{sizing};
+                            border:2px solid;padding:3px;border-spacing:0 4px }}
+                    td {{ border:0;padding:0 }}
+                </style>
+                <table id="table">
+                    <tr><td id="first" style="height:40px"></td></tr>
+                    <tr><td id="last" style="height:60px"></td></tr>
+                </table>
+                <div id="after" style="height:12px"></div>"#));
+            let laid = layout_dom(&tree, (800.0, 600.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("table").height, 122.0, "{sizing}");
+            assert_eq!(rect("last").y - rect("first").y, 44.0, "{sizing}");
+            assert_eq!(rect("after").y, rect("table").y + 122.0, "{sizing}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn table_percentage_children_use_the_final_row_height() {
+        for (css, row, child) in [
+            ("height:50%;overflow:hidden", 64.0, 32.0),
+            ("height:100%;overflow:clip", 64.0, 64.0),
+            ("height:100%;overflow:auto", 20.0, 20.0),
+            ("max-height:50%;overflow:auto", 64.0, 32.0),
+            ("height:100%;display:flex", 64.0, 64.0),
+        ] {
+            let tree = parse_html(&format!(r#"<!doctype html>
+                <table style="border-spacing:0;width:110px"><tr>
+                  <td id="cell" style="height:20px;padding:0;vertical-align:top">
+                    <div id="child" style="{css}"><div style="height:64px"></div></div>
+                  </td>
+                </tr></table>"#));
+            let laid = layout_dom(&tree, (800.0, 300.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("cell").height, row, "{css}");
+            assert_eq!(rect("child").height, child, "{css}");
+            assert_eq!(rect("child").width, 110.0, "{css}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn table_percentage_frame_uses_cell_content_height_before_distribution() {
+        for (table, height, row, expected) in [
+            ("120px", 0, 120.0, 0.0),
+            ("120px", 40, 120.0, 15.0),
+            ("120px", 70, 120.0, 30.0),
+            ("auto", 40, 40.0, 15.0),
+        ] {
+            let tree = parse_html(&format!(r#"<!doctype html>
+                <div style="display:table;width:110px;height:{table}">
+                  <div id="cell" style="display:table-cell;vertical-align:top;height:{height}px;box-sizing:border-box;padding:5px">
+                    <iframe id="frame" style="display:block;border:0;width:20px;height:50%"></iframe>
+                  </div>
+                </div>"#));
+            let laid = layout_dom(&tree, (800.0, 300.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("cell").height, row);
+            assert_eq!(rect("frame").height, expected);
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn auto_height_cells_resolve_percentages_only_when_the_table_stretches_them() {
+        for (height, sibling, expected) in [
+            ("auto", 120, 64.0),
+            ("64px", 0, 64.0),
+            ("120px", 0, 60.0),
+            ("20px", 90, 45.0),
+        ] {
+            let tree = parse_html(&format!(r#"<!doctype html>
+                <style>td {{ padding:0; vertical-align:top }}</style>
+                <table style="border-spacing:0;width:110px;height:{height}"><tr>
+                  <td><div id="child" style="height:50%;overflow:hidden"><div style="height:64px"></div></div></td>
+                  <td style="height:{sibling}px"></td>
+                </tr></table>"#));
+            let laid = layout_dom(&tree, (800.0, 300.0));
+            let child = tree.get_element_by_id("child").unwrap();
+            assert_eq!(laid.rects[&child].height, expected, "{height} {sibling}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
     fn auto_table_keeps_intrinsic_width_and_stretches_auto_height_cells() {
         for available in [50, 180] {
             let tree = parse_html(&format!(
@@ -21791,6 +24332,124 @@ mod tests {
     }
 
     #[cfg(feature = "paint")]
+    #[test]
+    fn captioned_table_retains_explicit_grid_placement_and_alignment() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+               body{margin:0}
+               main{display:grid;grid-template-columns:100px 200px;grid-template-rows:60px 100px}
+               table{grid-column:2 / 3;grid-row:2 / 3;justify-self:end;align-self:end;
+                     width:80px;border-spacing:0;table-layout:fixed}
+               caption{height:10px}td{padding:0;height:20px}
+               </style><main><table id="t"><caption id="c"></caption>
+               <tr><td id="a"></td></tr></table></main>"#,
+        );
+        let laid = layout_dom(&tree, (400.0, 300.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect("t").x, rect("t").y), (220.0, 130.0));
+        assert_eq!((rect("c").x, rect("c").y), (220.0, 130.0));
+        assert_eq!((rect("a").x, rect("a").y), (220.0, 140.0));
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn captioned_table_aligns_with_its_caption_as_one_flex_item() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+               body{margin:0}main{display:flex;height:100px;align-items:flex-start}
+               table{width:80px;border-spacing:0;align-self:flex-end}
+               caption{height:10px;caption-side:bottom}td{padding:0;height:20px}
+               </style><main><table id="t"><caption id="c"></caption>
+               <tr><td id="a"></td></tr></table></main>"#,
+        );
+        let laid = layout_dom(&tree, (400.0, 300.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect("t").y, rect("t").height), (70.0, 30.0));
+        assert_eq!((rect("a").y, rect("c").y), (70.0, 90.0));
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn table_captions_wrap_grid_without_changing_cell_tracks() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+               body{margin:0;caption-side:bottom}table{width:240px;border-spacing:4px;table-layout:fixed}
+               td{padding:0;height:30px}caption{height:20px}#top{caption-side:top}
+               </style>
+               <table id="t"><caption id="low"></caption><caption id="top"></caption>
+               <tr><td id="a"></td><td id="b"></td></tr></table>
+               <div id="next" style="height:12px"></div>"#,
+        );
+        let laid = layout_dom(&tree, (400.0, 300.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect("top").y, rect("top").width), (0.0, 240.0));
+        assert_eq!((rect("a").x, rect("a").y, rect("a").width), (4.0, 24.0, 114.0));
+        assert_eq!((rect("b").x, rect("b").width), (122.0, 114.0));
+        assert_eq!((rect("low").y, rect("low").width), (58.0, 240.0));
+        assert_eq!((rect("t").height, rect("next").y), (78.0, 78.0));
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn shaped_caption_uses_full_grid_width_and_hidden_caption_takes_no_space() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+               body{margin:0}table{width:50%;border-spacing:0}
+               caption{font:18px/24px Arial;padding:6px}td{padding:0;height:20px}
+               </style><table id="t"><caption id="c">Destinations</caption>
+               <caption id="hidden" style="display:none">Omitted</caption>
+               <tr><td id="a"></td></tr></table>"#,
+        );
+        let laid = layout_dom(&tree, (500.0, 300.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect("c").width, rect("c").height), (250.0, 36.0));
+        assert_eq!((rect("a").y, rect("t").height), (36.0, 56.0));
+        assert!(!laid.rects.contains_key(&tree.get_element_by_id("hidden").unwrap()));
+    }
+
+    #[test]
+    fn table_group_height_respects_rowspans_spacing_and_adjacent_groups() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body{margin:0}table{width:200px;table-layout:fixed;border-spacing:0 4px}
+                td{padding:0}#body{height:104px}#body tr{height:20px}
+            </style>
+            <table id="table">
+                <thead><tr style="height:16px"><td colspan="2"></td></tr></thead>
+                <tbody id="body"><tr><td id="span" rowspan="2"></td><td id="first"></td></tr>
+                    <tr><td id="second"></td></tr></tbody>
+                <tbody style="height:10px"><tr style="height:40px"><td id="last" colspan="2"></td></tr></tbody>
+            </table><div id="after" style="height:8px"></div>"#,
+        );
+        let laid = layout_dom(&tree, (500.0, 400.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect("body").y, rect("body").height), (24.0, 104.0));
+        assert_eq!(rect("span").height, 104.0);
+        assert_eq!(rect("first").height, 50.0);
+        assert_eq!((rect("second").y, rect("second").height), (78.0, 50.0));
+        assert_eq!((rect("last").y, rect("last").height), (132.0, 40.0));
+        assert_eq!((rect("table").height, rect("after").y), (176.0, 176.0));
+    }
+
+    #[test]
+    fn table_group_height_excludes_hidden_rows_and_empty_groups() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                table{width:150px;border-collapse:collapse}td{height:12px;padding:0}
+            </style>
+            <table id="table"><tbody style="height:90px"></tbody>
+                <tbody style="height:60px"><tr style="display:none"><td></td></tr>
+                    <tr><td id="only"></td></tr></tbody>
+                <tfoot style="height:24px"><tr><td id="foot"></td></tr></tfoot>
+            </table>"#,
+        );
+        let laid = layout_dom(&tree, (500.0, 400.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("only").height, 60.0);
+        assert_eq!(rect("foot").height, 24.0);
+        assert_eq!(rect("table").height, 84.0);
+    }
+
     #[test]
     fn table_rowspans_expire_per_column_and_at_group_boundaries() {
         let tree = parse_html(
@@ -23095,6 +25754,171 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "paint")]
+    #[test]
+    fn native_temporal_inputs_reserve_segments_and_honor_author_sizes() {
+        let tree = parse_html(
+            r#"<!doctype html><style>input { display:block }</style>
+            <input id="time" type="time">
+            <input id="date" type="date" size="2">
+            <input id="combined" type="datetime-local">
+            <input id="month" type="month">
+            <input id="week" type="week">
+            <input id="seconds" type="time" step="1">
+            <input id="fraction" type="time" step="0.1">
+            <input id="sized" type="date" style="width:100px;height:34px">"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        for (id, width, height) in [
+            ("time", 104.0, 24.0),
+            ("date", 125.0, 21.0),
+            ("combined", 211.0, 21.0),
+            ("month", 155.0, 21.0),
+            ("week", 147.0, 21.0),
+            ("seconds", 130.0, 24.0),
+            ("fraction", 164.0, 24.0),
+            ("sized", 105.0, 38.0),
+        ] {
+            let rect = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert!((rect.width - width).abs() <= 1.0, "{id}: {rect:?}");
+            assert_eq!(rect.height, height, "{id}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn native_input_metrics_respect_type_and_author_geometry() {
+        let tree = parse_html(
+            r#"<!doctype html>
+            <style>input, select { display:block }</style>
+            <input id="text" style="line-height:10px">
+            <input id="short" type="email" size="5">
+            <input id="number" type="number" size="5">
+            <input id="search" type="search" style="width:100px">
+            <input id="search-content" type="search" style="width:100px;box-sizing:content-box">
+            <input id="line" style="line-height:30px">
+            <input id="range" type="range" style="padding:10px">
+            <input id="color" type="color">
+            <input id="color-custom" type="color" style="width:110px;height:34px">
+            <input id="file" type="file" style="width:100px">
+            <input id="empty" type="button" value="">
+            <select id="select" style="line-height:30px"></select>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 800.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        for (id, width, height) in [
+            ("text", 185.0, 21.0),
+            ("short", 65.0, 21.0),
+            ("number", 185.0, 21.0),
+            ("search", 100.0, 21.0),
+            ("search-content", 108.0, 21.0),
+            ("line", 185.0, 36.0),
+            ("range", 149.0, 36.0),
+            ("color", 50.0, 27.0),
+            ("color-custom", 110.0, 34.0),
+            ("file", 100.0, 21.0),
+            ("empty", 16.0, 21.0),
+            ("select", 22.0, 19.0),
+        ] {
+            let r = rect(id);
+            assert_eq!((r.width, r.height), (width, height), "{id}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn native_button_inputs_measure_the_visible_label() {
+        let tree = parse_html(
+            r#"<!doctype html>
+            <style>input { display:block;line-height:30px }</style>
+            <input id="submit" type="submit">
+            <input id="reset" type="reset">
+            <input id="explicit" type="submit" value="">
+            <input id="custom" type="button" value="abc">
+            <input id="large" type="submit" style="font:20px/20px Arial">
+            <input id="bare" type="submit" style="font:20px/24px Arial;padding:0;border:0">"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 800.0));
+        for (id, width, height) in [
+            ("submit", 57.48, 21.0),
+            ("reset", 50.83, 21.0),
+            ("explicit", 16.0, 21.0),
+            ("custom", 37.5, 21.0),
+            ("large", 78.25, 29.0),
+            ("bare", 62.25, 23.0),
+        ] {
+            let r = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert!(
+                (r.width - width).abs() <= 1.0 && (r.height - height).abs() <= 1.0,
+                "{id}: {r:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn checkable_controls_share_the_text_baseline_and_descent() {
+        for kind in ["checkbox", "radio"] {
+            let tree = parse_html(&format!(
+                r#"<!doctype html><style>
+                    body {{ margin:0; font:18px/1.4 Arial }}
+                    label {{ display:block }}
+                    input {{ font:18px Arial; padding:6px }}
+                    #large {{ width:22px; height:22px }}
+                    #top {{ vertical-align:top }}
+                </style>
+                <label id="first"><input id="small" type="{kind}"> One</label>
+                <label id="second"><input id="large" type="{kind}"> Two</label>
+                <label id="third">Three <input id="last" type="{kind}"></label>
+                <label id="fourth"><input id="top" type="{kind}"> Four</label>"#
+            ));
+            let laid = layout_dom(&tree, (400.0, 240.0));
+            let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            let offset = |id, host| rect(id).y - rect(host).y;
+            assert_eq!(offset("small", "first"), 5.0, "{kind}");
+            assert_eq!(offset("large", "second"), 3.0, "{kind}");
+            assert_eq!(offset("last", "third"), 5.0, "{kind}");
+            assert_eq!(offset("top", "fourth"), 3.0, "{kind}");
+            assert!((rect("first").height - 25.2).abs() < 1.0, "{kind}");
+            assert!((rect("second").height - 32.2).abs() < 1.0, "{kind}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn closed_select_keeps_native_insets_separate_from_css_padding() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                select { display:block; font:18px Arial; padding:6px }
+                #plain, #minimal { appearance:none }
+                #minimal { padding:10px 26px; border:0 }
+                #fixed { width:245px }
+            </style>
+            <select id="native"><option>Standard</option></select>
+            <select id="plain"><option>Standard</option></select>
+            <select id="minimal"><option>Standard</option></select>
+            <select id="fixed"><option>Standard</option></select>
+            <select id="reset" style="appearance:none;appearance:auto"><option>Standard</option></select>
+            <select id="list" size="2"><option>Standard</option></select>
+            <select id="multiple" multiple><option>Standard</option></select>"#,
+        );
+        let laid = layout_dom(&tree, (600.0, 500.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        let plain = rect("plain");
+        assert_eq!(plain.height, 34.0);
+        for id in ["native", "reset"] {
+            assert_eq!(rect(id).width, plain.width + 20.0);
+            assert_eq!(rect(id).height, 36.0);
+        }
+        assert_eq!(rect("minimal").width, plain.width + 38.0);
+        assert_eq!(rect("minimal").height, 40.0);
+        assert_eq!(rect("fixed").width, 245.0);
+        assert_eq!(rect("fixed").height, 36.0);
+        for id in ["list", "multiple"] {
+            assert_eq!(rect(id).width, plain.width);
+        }
+    }
+
     #[test]
     fn native_select_sizes_for_its_widest_option() {
         let tree = parse_html(
@@ -23636,11 +26460,136 @@ mod tests {
         assert!(width("keep") > width("normal"));
     }
 
+    #[cfg(feature = "paint")]
+    #[test]
+    fn inline_controls_align_the_button_label_with_the_textarea_bottom() {
+        for (border, y, height) in [(2, 116.0, 143.0), (0, 118.0, 141.0)] {
+            let tree = parse_html(&format!(
+                r#"<!doctype html><style>
+                body {{margin:26px;font:18px/1.4 Arial}}
+                main {{padding:16px;width:492px}}
+                textarea,button {{font:18px Arial;padding:6px}}
+                button {{border:{border}px solid}}
+                </style>
+                <main id="host"><textarea id="field" rows="4" cols="22">A note</textarea> <button id="action">Send</button></main>"#
+            ));
+            let laid = layout_dom(&tree, (640.0, 420.0));
+            let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("field").y, 42.0);
+            assert_eq!(rect("field").height, 98.0);
+            assert_eq!(rect("action").y, y);
+            assert_eq!(rect("action").height, 33.0 + 2.0 * border as f32);
+            assert_eq!(rect("host").height, height);
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn inline_controls_preserve_explicit_alignment_and_line_breaks() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+            div {width:300px}
+            textarea,button {font:18px Arial;padding:6px}
+            textarea {width:100px;height:90px}
+            button {border:0}
+            #top button {vertical-align:top}
+            #narrow {width:120px}
+            </style>
+            <div id="top"><textarea id="first"></textarea> <button id="second">Go</button></div>
+            <div id="narrow"><textarea id="third"></textarea> <button id="fourth">Go</button></div>"#,
+        );
+        let laid = layout_dom(&tree, (640.0, 420.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("first").y, rect("second").y);
+        let gap = rect("fourth").y - (rect("third").y + rect("third").height);
+        assert!((0.0..=12.0).contains(&gap), "wrapped button gap {gap}");
+    }
+
+    #[test]
+    fn textarea_intrinsic_sizes_follow_the_writing_axes() {
+        for mode in ["horizontal-tb", "vertical-lr", "vertical-rl", "sideways-lr", "sideways-rl"] {
+            let tree = parse_html(&format!(
+                r#"<!doctype html><style>
+                body {{ writing-mode:{mode} }}
+                textarea {{ display:block; font:14px/20px monospace; padding:1px 6px; border:0 }}
+                </style>
+                <textarea id="plain" rows="2" cols="10"></textarea>
+                <textarea id="taller" rows="3" cols="10"></textarea>
+                <textarea id="wider" rows="2" cols="12"></textarea>
+                <textarea id="fixed" style="width:80px;height:100px"></textarea>
+                <textarea id="reset" rows="2" cols="10" style="writing-mode:horizontal-tb"></textarea>"#
+            ));
+            let laid = layout_dom(&tree, (800.0, 800.0));
+            let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            let horizontal = mode == "horizontal-tb";
+            let axes = |id| {
+                let box_rect = rect(id);
+                if horizontal {
+                    (box_rect.width, box_rect.height)
+                } else {
+                    (box_rect.height, box_rect.width)
+                }
+            };
+            let (inline, block) = axes("plain");
+            assert_eq!(block, if horizontal { 42.0 } else { 52.0 }, "{mode}");
+            assert_eq!(axes("taller"), (inline, block + 20.0), "{mode}");
+            assert_eq!(axes("wider").1, block, "{mode}");
+            assert!(axes("wider").0 > inline, "{mode}");
+            assert_eq!(rect("fixed").width, 92.0);
+            assert_eq!(rect("fixed").height, 102.0);
+            assert_eq!(rect("reset").height, 42.0);
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn textarea_columns_use_the_selected_font_average_advance() {
+        let tree = parse_html(
+            r#"<!doctype html><style>textarea{display:block}</style>
+            <textarea id="regular" style="font:16px Arial"></textarea>
+            <textarea id="editor" style="font:18px Arial;padding:6px" rows="4" cols="22"></textarea>
+            <textarea id="vertical" style="writing-mode:vertical-rl;font:18px Arial;padding:6px;overflow-x:hidden" rows="4" cols="22"></textarea>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 800.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("regular").width, 207.0);
+        assert_eq!(rect("editor").width, 259.0);
+        assert_eq!(rect("editor").height, 98.0);
+        assert_eq!(rect("vertical").width, 98.0);
+        assert_eq!(rect("vertical").height, 244.0);
+    }
+
+    #[test]
+    fn textarea_intrinsic_scrollbar_and_content_box_sizing() {
+        let tree = parse_html(
+            r#"<!doctype html><style>textarea{display:block}</style>
+            <textarea id="standard"></textarea>
+            <textarea id="thin" style="scrollbar-width:thin"></textarea>
+            <textarea id="hidden" style="overflow:hidden"></textarea>
+            <textarea id="none" style="scrollbar-width:none"></textarea>
+            <textarea id="small" cols="5"></textarea>
+            <textarea id="large" style="font:20px monospace"></textarea>
+            <textarea id="author" style="width:100px"></textarea>
+            <textarea id="border" style="width:100px;box-sizing:border-box"></textarea>"#,
+        );
+        let laid = layout_dom(&tree, (600.0, 600.0));
+        for (id, width) in [
+            ("standard", 182.0),
+            ("thin", 177.0),
+            ("hidden", 167.0),
+            ("none", 167.0),
+            ("small", 62.0),
+            ("large", 262.0),
+            ("author", 106.0),
+            ("border", 100.0),
+        ] {
+            let rect = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect.width, width, "{id}");
+        }
+    }
+
     #[test]
     fn textarea_intrinsic_box_comes_from_rows_and_cols() {
-        // #685: an empty textarea must keep a real control box instead of
-        // laying out as a plain block. Chromium calibrates cols=20/rows=2 to
-        // a 168x36 border box with one 15px control line per row.
         let tree = parse_html(
             r#"<style>html, body { margin: 0 }</style>
             <div><textarea id="plain"></textarea></div>
@@ -23652,11 +26601,11 @@ mod tests {
         let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
 
         let plain = rect("plain");
-        assert!((plain.width - 168.0).abs() < 0.5, "{}", plain.width);
+        assert!((plain.width - 182.0).abs() < 0.5, "{}", plain.width);
         assert!((plain.height - 36.0).abs() < 0.5, "{}", plain.height);
 
         let rows8 = rect("rows8");
-        assert!((rows8.width - 168.0).abs() < 0.5);
+        assert!((rows8.width - 182.0).abs() < 0.5);
         assert!((rows8.height - 126.0).abs() < 0.5, "{}", rows8.height);
 
         // Author height wins over the rows-derived intrinsic height, and the

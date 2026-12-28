@@ -46,7 +46,15 @@ where
             // A preferred ratio only supplies an automatic axis. Once both
             // authored axes resolve, including percentages with definite
             // bases, it must not raise the used height or transfer constraints.
-            let aspect_ratio = if resolved_size.width.is_some() && resolved_size.height.is_some() {
+            // A block parent can resolve both axes after transferring
+            // constraints. Reapplying the ratio here could inflate the leaf
+            // beyond an authored max-height or stretch a definite width.
+            let resolved_block = known_dimensions.width.is_some()
+                && known_dimensions.height.is_some()
+                && inputs.vertical_margins_are_collapsible == crate::geometry::Line::TRUE
+                && style.is_block()
+                && !style.is_compressible_replaced();
+            let aspect_ratio = if resolved_block || (resolved_size.width.is_some() && resolved_size.height.is_some()) {
                 None
             } else {
                 style.aspect_ratio()

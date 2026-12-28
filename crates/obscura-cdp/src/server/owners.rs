@@ -66,7 +66,9 @@ pub(super) enum Transfer {
 
 struct FirstSpare {
     target: Option<String>,
-    ready: tokio::sync::oneshot::Receiver<bool>,
+    // On-listen preparation owns the initial restore. Later speculative
+    // prepares must confirm that they acquired a spare startup slot.
+    ready: Option<tokio::sync::oneshot::Receiver<bool>>,
 }
 
 pub(super) struct Owner {
@@ -96,7 +98,7 @@ impl Owner {
         let (tx, rx) = tokio::sync::oneshot::channel();
         if self.peer.send(Transfer::Prepare(Some(tx))).is_ok() {
             self.started = true;
-            self.first_target = Some(FirstSpare { target: None, ready: rx });
+            self.first_target = Some(FirstSpare { target: None, ready: Some(rx) });
         }
     }
 
@@ -106,7 +108,14 @@ impl Owner {
         }
         self.request_first_spare();
         if let Some(first) = &mut self.first_target {
-            first.target.get_or_insert_with(|| page.id.clone());
+            if first.target.is_none() {
+                first.target = Some(page.id.clone());
+                if !page.context.stealth {
+                    // Build the shared client during target setup without making a request.
+                    let client = page.http_client.clone();
+                    tokio::spawn(async move { let _ = client.request_client().await; });
+                }
+            }
         }
     }
 
@@ -145,7 +154,8 @@ impl Owner {
             return false;
         }
         if let Some(mut first) = initial {
-            // Never delay the first HTTP request behind a pending restore.
+            // Queue behind the listener's initial restore instead of starting
+            // a second isolate that would contend for the same startup lock.
             // Setup commands may have initialized JS on the blank target.
             // Park that realm under the same rules as a later navigation.
             let can_park = match page.js.as_ref() {
@@ -154,7 +164,7 @@ impl Owner {
             };
             return first.target.as_ref() == Some(&page.id) && can_park
                 && page.url.as_ref().is_some_and(|url| url.as_str() == "about:blank")
-                && matches!(first.ready.try_recv(), Ok(true));
+                && first.ready.as_mut().is_none_or(|ready| matches!(ready.try_recv(), Ok(true)));
         }
         page.js.as_ref().is_some_and(|js| js.can_park_for_navigation())
     }
@@ -171,20 +181,25 @@ impl Owner {
         }
     }
 
-    async fn run(mut self, mut active: Option<Session>, shutdown: Arc<Notify>) {
+    async fn run(
+        mut self,
+        mut active: Option<Session>,
+        shutdown: Arc<Notify>,
+        mut spare: Option<WaitingJsRuntime>,
+    ) {
         // deno_unsync expects every task spawned by a page to stay on this thread.
         assert_eq!(
             tokio::runtime::Handle::current().runtime_flavor(),
             tokio::runtime::RuntimeFlavor::CurrentThread
         );
         let mut parked: Option<ParkedDocument> = None;
-        let mut spare = None;
         loop {
             if let Some(session) = active.take() {
                 let Some((session, command)) = Box::pin(super::drive_session(
                     session,
                     shutdown.clone(),
                     Some(&mut self),
+                    None,
                 ))
                 .await
                 else {
@@ -310,9 +325,75 @@ impl Drop for PeerGuard {
     }
 }
 
-pub(super) async fn run_pair(session: Session, shutdown: Arc<Notify>, route: Route) {
-    let early = std::env::var("OBSCURA_EARLY_PREPARE").as_deref() == Ok("1");
-    run_pair_with_policy(session, shutdown, route, early).await;
+// The runtime stays on its original executor. A server may give its first
+// connection this thread while the snapshot is still being restored.
+pub(super) struct PeerThread {
+    attach: tokio::sync::oneshot::Sender<(Owner, Arc<Notify>)>,
+    started: tokio::sync::oneshot::Receiver<()>,
+    first: Option<FirstSpare>,
+    guard: PeerGuard,
+}
+
+impl PeerThread {
+    pub(super) fn on_listen() -> Option<(Self, Permit)> {
+        if std::env::var("OBSCURA_PREPARE_ON_LISTEN").as_deref() != Ok("1")
+            || std::env::var("OBSCURA_EARLY_PREPARE").as_deref() != Ok("1")
+            || std::env::var("OBSCURA_ISOLATE_STARTUP_CONCURRENCY").ok()
+                .and_then(|n| n.trim().parse::<usize>().ok()) == Some(1)
+        {
+            return None;
+        }
+        let permit = Permit::acquire()?;
+        Some((Self::spawn(true)?, permit))
+    }
+
+    fn spawn(prewarm: bool) -> Option<Self> {
+        let (attach, owner) = tokio::sync::oneshot::channel::<(Owner, Arc<Notify>)>();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (ready, started) = tokio::sync::oneshot::channel::<()>();
+        let thread = thread::Builder::new()
+            .name("obscura-cdp-spare".into())
+            .stack_size(CDP_CONN_STACK_BYTES)
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(rt) => rt,
+                    Err(error) => {
+                        tracing::error!("spare runtime build failed: {error}");
+                        return;
+                    }
+                };
+                if ready.send(()).is_err() {
+                    return;
+                }
+                tokio::task::LocalSet::new().block_on(&rt, async move {
+                    let spare = prewarm.then(WaitingJsRuntime::prepare);
+                    tokio::select! {
+                        _ = stopped => {}
+                        _ = async {
+                            if let Ok((peer, shutdown)) = owner.await {
+                                peer.run(None, shutdown, spare).await;
+                            }
+                        } => {}
+                    }
+                });
+            }).ok()?;
+        Some(Self {
+            attach,
+            started,
+            first: prewarm.then_some(FirstSpare { target: None, ready: None }),
+            guard: PeerGuard { stop: Some(stop), thread: Some(thread) },
+        })
+    }
+}
+
+pub(super) async fn run_pair(
+    session: Session,
+    shutdown: Arc<Notify>,
+    route: Route,
+    warm: Option<PeerThread>,
+) {
+    let early = warm.is_some() || std::env::var("OBSCURA_EARLY_PREPARE").as_deref() == Ok("1");
+    run_pair_with_policy(session, shutdown, route, early, warm).await;
 }
 
 async fn run_pair_with_policy(
@@ -320,10 +401,16 @@ async fn run_pair_with_policy(
     shutdown: Arc<Notify>,
     route: Route,
     early_prepare: bool,
+    warm: Option<PeerThread>,
 ) {
+    let Some(PeerThread { attach, started, first, guard: _guard }) =
+        warm.or_else(|| PeerThread::spawn(false))
+    else {
+        super::drive_session(session, shutdown, None, None).await;
+        return;
+    };
     let (to_peer, peer_inbox) = mpsc::unbounded_channel();
     let (to_main, main_inbox) = mpsc::unbounded_channel();
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let peer = Owner {
         peer: to_main,
         inbox: peer_inbox,
@@ -332,58 +419,21 @@ async fn run_pair_with_policy(
         early_prepare,
         first_target: None,
     };
-    let peer_shutdown = shutdown.clone();
-    let (ready, started) = tokio::sync::oneshot::channel::<()>();
-    let thread = thread::Builder::new()
-        .name("obscura-cdp-spare".into())
-        .stack_size(CDP_CONN_STACK_BYTES)
-        .spawn(move || {
-            // The op driver requires a dedicated current-thread executor.
-            // Handle::block_on of the other owner would still spawn there.
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(error) => {
-                    tracing::error!("spare runtime build failed: {error}");
-                    return;
-                }
-            };
-            let local = tokio::task::LocalSet::new();
-            if ready.send(()).is_err() {
-                return;
-            }
-            local.block_on(&rt, async move {
-                tokio::select! {
-                    _ = stopped => {}
-                    _ = peer.run(None, peer_shutdown) => {}
-                }
-            });
-        });
-    let Ok(thread) = thread else {
-        super::drive_session(session, shutdown, None).await;
-        return;
-    };
-    let _guard = PeerGuard {
-        stop: Some(stop),
-        thread: Some(thread),
-    };
-    if started.await.is_err() {
-        super::drive_session(session, shutdown, None).await;
+    if started.await.is_err() || attach.send((peer, shutdown.clone())).is_err() {
+        super::drive_session(session, shutdown, None, None).await;
         return;
     }
     let main = Owner {
         peer: to_peer,
         inbox: main_inbox,
         route,
-        started: false,
+        started: first.is_some(),
         early_prepare,
-        first_target: None,
+        first_target: first,
     };
     tokio::select! {
         _ = shutdown.notified() => {}
-        _ = main.run(Some(session), shutdown.clone()) => {}
+        _ = main.run(Some(session), shutdown.clone(), None) => {}
     }
 }
 
@@ -465,15 +515,26 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn parallel_owner_handoff_restores_failed_request_and_keeps_session() {
-        check_handoff(false).await;
+        check_handoff(false, false).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn parallel_owner_early_prepare_preserves_rollback_and_session() {
-        check_handoff(true).await;
+        check_handoff(true, false).await;
     }
 
-    async fn check_handoff(early_prepare: bool) {
+    #[tokio::test(flavor = "current_thread")]
+    async fn listening_peer_serves_first_navigation_and_rolls_back() {
+        check_handoff(true, true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unclaimed_peer_stops_with_listener() {
+        let peer = PeerThread::spawn(true).unwrap();
+        drop(peer);
+    }
+
+    async fn check_handoff(early_prepare: bool, prewarm: bool) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let http = tokio::spawn(async move {
@@ -509,8 +570,16 @@ mod tests {
             session.ctx.attach_session("driver".into(), target);
             let initial = thread::current().id();
             let route = Arc::new(Mutex::new(initial));
+            let warm = if prewarm {
+                let mut thread = PeerThread::spawn(true).unwrap();
+                let first = thread.first.as_mut().unwrap();
+                first.target = Some(session.ctx.pages[0].id.clone());
+                Some(thread)
+            } else {
+                None
+            };
             let task = tokio::task::spawn_local(run_pair_with_policy(
-                session, Arc::new(Notify::new()), route.clone(), early_prepare,
+                session, Arc::new(Notify::new()), route.clone(), early_prepare, warm,
             ));
             tx.send(ServerMessage::NewConnection { reply_tx: reply_tx.clone() }).unwrap();
             replies.recv().await.unwrap();
@@ -539,7 +608,7 @@ mod tests {
                 let state = next(id+1).await;
                 assert_eq!(state["result"]["result"]["value"],
                     ["/one,1,1", "/two,1,2", "/two,2,2", "/three,1,3"][i], "{state}");
-                assert_eq!(*route.lock().unwrap() == initial, i == 0 || i == 3);
+                assert_eq!(*route.lock().unwrap() == initial, (i == 0 || i == 3) != prewarm);
             }
             drop(tx);
             tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();

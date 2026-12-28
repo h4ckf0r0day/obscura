@@ -25,6 +25,9 @@ pub use border::{
     ResolvedBorderRadii, Sides,
 };
 
+mod collapsed;
+#[cfg(feature = "paint")]
+mod table_layers;
 pub mod dom;
 pub use dom::{
     layout_dom, layout_dom_with_images, layout_dom_with_resources, AttributeStyleMutation,
@@ -107,7 +110,7 @@ pub use table_viewport::{
 pub use tiny_skia::Pixmap;
 #[cfg(feature = "paint")]
 pub use paint::{
-    FontFaceCandidate, selected_font_face_groups,
+    FontFaceCandidate, has_document_font_sources, selected_font_face_groups,
     image_intrinsic_dimensions, image_rgba8, paint_dom, paint_dom_scrolled,
     paint_dom_scrolled_at_animation_time,
     paint_dom_scrolled_at_animation_time_with_surface_color_and_resources,
@@ -188,7 +191,7 @@ pub mod inline {
             Self::default()
         }
 
-        pub(crate) fn register_native_control(
+        pub(crate) fn register_independent_axes(
             &mut self, width: f32, height: f32, style: &crate::LayoutStyle,
         ) -> usize {
             let index = self.controls.len();
@@ -286,6 +289,20 @@ pub mod inline {
         pub(crate) fn measure_word(&mut self, _idx: usize) -> (f32, f32) {
             (0.0, 0.0)
         }
+    }
+
+    pub(crate) fn control_line_height(style: &crate::LayoutStyle) -> f32 {
+        (style.font_size.unwrap_or(13.333_333) * 1.125).round()
+    }
+
+    pub(crate) fn textarea_columns_width(style: &crate::LayoutStyle, columns: f32) -> f32 {
+        let font_size = style.font_size.unwrap_or(13.333_333).max(1.0);
+        (columns * font_size * 0.6).round() + 1.0
+    }
+
+    pub(crate) fn text_input_width(style: &crate::LayoutStyle, columns: f32) -> f32 {
+        let font_size = style.font_size.unwrap_or(13.333_333).max(1.0);
+        (font_size * (columns * 0.6 + 1.25)).round()
     }
 
     pub(crate) fn used_line_height(style: &crate::LayoutStyle) -> f32 {
@@ -713,6 +730,13 @@ pub enum ContainerType {
     Size,
 }
 
+/// The intrinsic measurement requested by a non-fitting preferred width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntrinsicWidth {
+    MinContent,
+    MaxContent,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum Dimension {
     #[default]
@@ -838,6 +862,15 @@ pub struct BackgroundPosition {
     pub y: BackgroundPositionAxis,
 }
 
+/// How a repeating axis fits the background positioning area.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BackgroundTileFit {
+    #[default]
+    Natural,
+    Space,
+    Round,
+}
+
 /// Box used to establish a background layer's positioning area.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum BackgroundOrigin {
@@ -878,7 +911,28 @@ pub enum ClipPathFillRule {
     Evenodd,
 }
 
-/// The supported CSS basic-shape clip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ClipRadius {
+    ClosestSide,
+    FarthestSide,
+    Length(Dimension),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum BasicClipShape {
+    Inset {
+        offsets: Sides<Dimension>,
+        radii: BorderRadii,
+    },
+    Oval {
+        center: (Dimension, Dimension),
+        rx: ClipRadius,
+        /// A circle has one radius, measured against the normalized diagonal.
+        ry: Option<ClipRadius>,
+    },
+}
+
+/// A CSS polygon clip.
 ///
 /// Coordinates retain their CSS length/percentage unit until paint, where
 /// percentages resolve independently against the border box width and height.
@@ -917,6 +971,22 @@ pub enum BackgroundGradientLayer {
         center: (f32, f32),
         stops: Vec<([u8; 4], Option<f32>)>,
     },
+}
+
+/// Geometry that depends on the final background tile, in layer order.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum GradientGeometry {
+    LinearCorner,
+    Radial(RadialGradientGeometry, Vec<Option<String>>),
+}
+
+impl GradientGeometry {
+    fn radial(&self) -> Option<RadialGradientGeometry> {
+        match self {
+            Self::Radial(geometry, _) => Some(*geometry),
+            Self::LinearCorner => None,
+        }
+    }
 }
 
 /// Parsed ending-shape geometry for one CSS radial gradient.
@@ -1009,6 +1079,14 @@ pub(crate) struct WaapiSampleState {
     pub opacity_fast_path: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) enum ContainedSize {
+    #[default]
+    None,
+    Inherit,
+    Fallback { length: Dimension, auto: bool },
+}
+
 /// The subset of CSS that influences box layout. Expanded in later phases.
 #[derive(Debug, Clone, Default)]
 pub struct LayoutStyle {
@@ -1022,6 +1100,9 @@ pub struct LayoutStyle {
     /// until the parent's computed outer/inner display is known. The DOM
     /// top-down pass copies that provenance and then clears this marker.
     pub(crate) display_inherit: bool,
+    /// Only MathML elements retain the math inner display type at computed-value time.
+    pub(crate) is_mathml: bool,
+    pub(crate) math_display: bool,
     /// Inline outer display before absolute-position blockification. Retained
     /// styles need this provenance to reconstruct the hypothetical static box.
     pub(crate) static_position_inline: bool,
@@ -1042,6 +1123,8 @@ pub struct LayoutStyle {
     pub(crate) container_type_inherit: bool,
     /// Explicit `contain` flags, independent of size-query eligibility.
     pub(crate) containment: u8,
+    /// Physical width and height fallbacks for size-contained content.
+    pub(crate) contain_intrinsic: Option<Box<[ContainedSize; 2]>>,
     /// Computed CSS `container-name`; empty represents `none` (not inherited).
     pub container_names: Vec<String>,
     /// The specified `container-name` value was CSS-wide `inherit`.
@@ -1080,6 +1163,10 @@ pub struct LayoutStyle {
     /// so `width` remains `Auto` while the DOM layout convergence pass applies
     /// the CSS shrink-to-fit formula from min/max-content measurements.
     pub width_fit_content: bool,
+    /// An exact intrinsic width uses a single measurement, independent of available space.
+    pub width_intrinsic: Option<IntrinsicWidth>,
+    /// Preferred, minimum and maximum block sizes that fill the margin box.
+    pub(crate) block_stretch: [bool; 3],
     pub height: Dimension,
     /// Which box edge `width`/`height` and min/max sizes describe. CSS starts
     /// at `content-box`; many modern reset sheets opt into `border-box`.
@@ -1140,6 +1227,9 @@ pub struct LayoutStyle {
     /// as buttons are atomic inline boxes but still use ordinary grid `normal`
     /// stretch behavior in Chromium and Gecko.
     pub(crate) has_replaced_sizing: bool,
+    /// Direct media items use their intrinsic contribution for the
+    /// automatic minimum in a row flex container.
+    pub(crate) row_flex_media: bool,
     pub margin: Edges,
     /// Which margin sides are `auto` (top, right, bottom, left). `margin: 0
     /// auto` / `margin-inline: auto` centering needs a real Auto margin, which
@@ -1187,10 +1277,14 @@ pub struct LayoutStyle {
     /// outlines never contribute to box geometry.
     pub outline: OutlineModel,
     /// `clip-path: polygon(...)`, resolved against the final border box at
-    /// paint time. `None` is the computed `none` value.
+    /// paint time. Other basic shapes are stored separately.
     pub clip_path: Option<ClipPathPolygon>,
+    pub(crate) basic_clip_shape: Option<Box<BasicClipShape>>,
     /// RGBA for the paint step. Parsed always (cheap), used only with `paint`.
     pub background_color: Option<[u8; 4]>,
+    /// Color syntax that cannot be recovered from quantized raster channels.
+    #[cfg(feature = "paint")]
+    pub(crate) color_syntax: Option<Box<style::ColorSyntax>>,
     /// `linear-gradient(...)` background: (angle in degrees clockwise from 12
     /// o'clock per CSS, list of (rgba, optional 0..1 stop position)). Modern
     /// hero sections use gradients heavily; without this they paint white.
@@ -1210,9 +1304,8 @@ pub struct LayoutStyle {
     /// Every parsed gradient in authored background-layer order. The legacy
     /// single-kind fields above remain populated for mask/text fast paths.
     pub background_gradient_layers: Vec<BackgroundGradientLayer>,
-    /// One entry per `background_gradient_layers` item. Radial entries carry
-    /// their authored ending shape; non-radial entries are `None`.
-    pub(crate) background_gradient_layer_radial_geometries: Vec<Option<RadialGradientGeometry>>,
+    /// One entry per `background_gradient_layers` item.
+    pub(crate) background_gradient_layer_geometry: Vec<Option<GradientGeometry>>,
     /// The first `url(...)` reference from `background`/`background-image`
     /// (gradients and repeat keywords in the same shorthand are ignored: we
     /// paint the referenced image, not the gradient layer).
@@ -1234,6 +1327,8 @@ pub struct LayoutStyle {
     /// Explicit `(repeat-x, repeat-y)` choice. `None` is the CSS initial
     /// `repeat` in both axes.
     pub background_repeat: Option<(bool, bool)>,
+    /// Horizontal and vertical fit policies for repeating tiles.
+    pub background_tile_fit: [BackgroundTileFit; 2],
     /// Geometry longhands retained independently: gradients and images are
     /// authored in `background-origin`, while `background-clip` only limits
     /// which portion becomes visible.
@@ -1252,6 +1347,8 @@ pub struct LayoutStyle {
     /// `background-color`/`color` instead of carrying its own colors). Without
     /// this, every such icon paints as a solid filled square.
     pub mask_image: Option<String>,
+    /// CSS gradient masks apply to the finished subtree via their alpha channel.
+    pub(crate) gradient_mask: Option<std::sync::Arc<style::GradientMask>>,
     /// Explicit `mask-size` / `-webkit-mask-size` in CSS px.
     pub mask_size: Option<(f32, f32)>,
     /// Explicit `(repeat-x, repeat-y)` choice. `None` retains the CSS default
@@ -1365,10 +1462,10 @@ pub struct LayoutStyle {
     /// non-inherited, so only the keyword copies the parent's computed list.
     pub(crate) grid_auto_columns_inherit: bool,
     pub(crate) grid_auto_rows_inherit: bool,
-    /// `grid-template-columns: subgrid`. Taffy has no native subgrid track
-    /// component, so `dom` resolves the safe full-span column subset after
-    /// measuring the non-subgridded ancestor's intrinsic track contributions.
+    /// Subgrid axes inherit definite tracks before layout. Intrinsic
+    /// full-span columns require a second pass after measuring descendants.
     pub grid_template_columns_subgrid: bool,
+    pub grid_template_rows_subgrid: bool,
     pub grid_auto_flow: Option<taffy::GridAutoFlow>,
     pub grid_areas: Option<Vec<Vec<String>>>,
     pub grid_area_name: Option<String>,
@@ -1402,6 +1499,13 @@ pub struct LayoutStyle {
     // bounded balancing pass then distributes them in column-major order.
     // `None` is the initial `auto` column count.
     pub column_count: Option<u16>,
+    /// A leading spanning block precedes the first row of columns.
+    pub(crate) column_span_all: bool,
+    /// Use sequential fill in a column set with a definite block size.
+    pub(crate) column_fill_auto: bool,
+    /// Forced column boundaries are not soft fragmentation opportunities.
+    pub(crate) column_break_before: bool,
+    pub(crate) column_break_after: bool,
     /// `break-inside: avoid` makes this box an atomic balancing unit. The
     /// current box-level multicol implementation cannot fragment the inside
     /// of a child yet, but retaining the computed value makes that limitation
@@ -1420,6 +1524,10 @@ pub struct LayoutStyle {
     /// is still approximate, but collapsed tables must at minimum contribute
     /// no border-spacing to their geometry.
     pub border_collapse: Option<bool>,
+    /// Inherited CSS caption-side. None inherits the ancestor's value.
+    pub(crate) caption_below: Option<bool>,
+    /// Track inherited flow orientation so horizontal-only painters can opt out.
+    pub(crate) vertical_writing: Option<bool>,
 
     // Positioning. `position: absolute|fixed` takes the box out of normal flow.
     pub position: Option<taffy::Position>,
@@ -1465,6 +1573,10 @@ pub struct LayoutStyle {
     /// gutters reduce the initial containing block even when the scrollbar
     /// itself is visually hidden in a headless screenshot.
     pub scrollbar_gutters: u8,
+    /// Classic scrollbar width override used for intrinsic control sizing.
+    pub(crate) control_scrollbar_width: Option<u8>,
+    /// Only closed selects have a dropdown. CSS appearance controls its decoration.
+    pub(crate) native_dropdown: Option<bool>,
 
     /// `float: left|right`. True CSS float needs per-line reflow around the
     /// float's shape, which taffy's block/flex/grid modes do not do; see
@@ -1485,6 +1597,7 @@ pub struct LayoutStyle {
     /// `opacity`, own (non-inherited) value in 0.0-1.0. `None` means the
     /// default of 1.0.
     pub opacity: Option<f32>,
+    pub(crate) color_filters: Option<std::sync::Arc<style::ColorFilters>>,
     /// First CSS animation name and its timing contract. The stylesheet
     /// sampler contributes animated opacity after normal declarations and
     /// before author `!important`, matching the animation cascade origin.
@@ -1669,11 +1782,9 @@ pub struct LayoutStyle {
     /// Authored `transform-origin`, unresolved so percentages use the final
     /// border-box dimensions. `None` is the CSS initial value, 50% 50%.
     pub transform_origin: Option<(Dimension, Dimension)>,
-    /// `box-shadow` (first layer only). Painted behind the element's own
-    /// background/border box: cards, buttons, menus, and modals across the
-    /// modern web rely on it for depth, and without it those elements paint
-    /// flat. See [`BoxShadow`] and `paint::paint_box_shadow`.
+    /// First authored shadow. Keep the common single-layer case inline.
     pub box_shadow: Option<BoxShadow>,
+    pub(crate) additional_box_shadows: Option<std::sync::Arc<Vec<BoxShadow>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1790,6 +1901,32 @@ pub(crate) const CB_TRIGGER_ROTATE: u16 = 1 << 8;
 pub(crate) const CB_TRIGGER_SCALE: u16 = 1 << 9;
 
 impl LayoutStyle {
+    /// The native label inset and disclosure gutter are inside the CSS content box.
+    pub(crate) fn dropdown_insets(&self) -> Edges {
+        if self.native_dropdown != Some(true) {
+            return Edges::default();
+        }
+        let (left, right) = if self.direction == Some(taffy::Direction::Rtl) {
+            (16.0, 4.0)
+        } else {
+            (4.0, 16.0)
+        };
+        Edges { left, right, top: 1.0, bottom: 1.0 }
+    }
+
+    /// Shadows in CSS declaration order, front to back within each paint phase.
+    pub fn box_shadows(&self) -> impl DoubleEndedIterator<Item = &BoxShadow> {
+        self.box_shadow.iter().chain(
+            self.additional_box_shadows.iter().flat_map(|layers| layers.iter()),
+        )
+    }
+
+    #[cfg(feature = "paint")]
+    pub(crate) fn has_clip_path(&self) -> bool {
+        self.clip_path.is_some() || self.basic_clip_shape.is_some()
+    }
+
+
     /// Whether CSS box sizes compute normally but do not apply to this box's
     /// used geometry. The display value here is post-blockification, so roots,
     /// flex/grid items, floats, and out-of-flow boxes retain applicable sizes.
@@ -1866,8 +2003,7 @@ pub enum BoxSizing {
 /// One `box-shadow` layer. Offsets, blur, and spread are in CSS px; `color` is
 /// the resolved RGBA (falling back to the element's text color, per CSS
 /// `currentColor`, when the value omits a color); `inset` distinguishes an
-/// inner shadow from the default outer (drop) shadow. Only the first layer of a
-/// comma-separated list is modeled.
+/// inner shadow from the default outer (drop) shadow.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoxShadow {
     pub offset_x: f32,
@@ -2681,6 +2817,7 @@ fn read_node(tree: &TaffyTree, id: NodeId) -> NodeRect {
 pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
     let mut s = Style::DEFAULT;
     s.direction = style.direction.unwrap_or(taffy::Direction::Ltr);
+    s.item_is_flow_root = style.flow_root;
     s.item_is_replaced = style.has_replaced_sizing;
     s.item_aspect_ratio_is_intrinsic = style.aspect_ratio_is_intrinsic;
     s.box_sizing = match style.box_sizing {

@@ -29,6 +29,8 @@ use serde::Deserialize;
 use crate::import_map::ImportMap;
 use crate::write_stream::DocumentWriteStream;
 
+mod sync_fetch;
+
 pub type InterceptCallback = Arc<
     Mutex<
         Option<Box<dyn Fn(String, String, String) -> Option<(u16, String, String)> + Send + Sync>>,
@@ -181,9 +183,26 @@ pub(crate) struct CanvasBackingSurface {
 pub(crate) type CanvasPixels = JsBuffer;
 
 #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TrackedGlObject {
+    Texture(u32),
+    Framebuffer(u32),
+    Sync(u32),
+}
+
+#[cfg(all(feature = "native-webgl", target_os = "linux"))]
 pub(crate) enum CanvasPixels {
     JavaScript(JsBuffer),
-    Native { bytes: Vec<u8>, session: Option<obscura_webgl::Session>, presentation: Option<(bool, bool, bool)>, resize_pending: bool, composited: std::cell::Cell<bool>, dirty: bool },
+    Native {
+        bytes: Vec<u8>,
+        session: Option<obscura_webgl::Session>,
+        presentation: Option<(bool, bool, bool)>,
+        resize_pending: bool,
+        composited: std::cell::Cell<bool>,
+        dirty: bool,
+        gl_handles: HashMap<TrackedGlObject, v8::Weak<v8::Object>>,
+        gl_last_pressure_gc: Option<std::time::Instant>,
+    },
 }
 
 #[cfg(all(feature = "native-webgl", target_os = "linux"))]
@@ -660,6 +679,8 @@ pub struct ObscuraState {
     #[cfg(feature = "render")]
     pub prepared_render: Option<obscura_render::PreparedRender>,
     #[cfg(feature = "render")]
+    canvas_text_cache: Option<Box<CanvasTextCache>>,
+    #[cfg(feature = "render")]
     table_geometry: Option<Box<CachedTableGeometry>>,
     /// CSS media type selected for the next retained layout. Live pages use
     /// screen; PDF export switches to print for one synchronous capture and
@@ -693,7 +714,7 @@ pub struct ObscuraState {
     /// relayout of the same document reuses it without refetching.
     #[cfg(feature = "render")]
     pub render_resources: obscura_render::RenderResourceCache,
-    #[cfg(feature = "native-webgl")]
+    #[cfg(feature = "render")]
     pub(crate) webgl_image_provenance: HashMap<(String, ImageRequestProfile), WebGlImageProvenance>,
     /// Cancellation handle and waiters sharing an HTMLImageElement request. The key keeps
     /// navigation identity and request credentials separate so neither stale
@@ -843,6 +864,7 @@ impl ObscuraState {
         {
             self.animation_candidate_sample = None;
             self.table_geometry = None;
+            self.canvas_text_cache = None;
         }
         self.current_script = None;
         if let Some(cache) = self.form_cache_buffer.as_mut() {
@@ -861,7 +883,10 @@ impl ObscuraState {
     pub(crate) fn take_dom(&mut self) -> Option<DomTree> {
         let dom = self.dom.take()?;
         #[cfg(feature = "render")]
-        { self.table_geometry = None; }
+        {
+            self.table_geometry = None;
+            self.canvas_text_cache = None;
+        }
         self.current_script = None;
         #[cfg(all(feature = "native-webgl", target_os = "linux"))]
         self.discard_native_canvases();
@@ -971,6 +996,8 @@ impl ObscuraState {
             #[cfg(feature = "render")]
             prepared_render: None,
             #[cfg(feature = "render")]
+            canvas_text_cache: None,
+            #[cfg(feature = "render")]
             table_geometry: None,
             #[cfg(feature = "render")]
             render_media: obscura_render::CssMediaType::Screen,
@@ -989,7 +1016,7 @@ impl ObscuraState {
             pending_style_mutations: Vec::new(),
             #[cfg(feature = "render")]
             render_resources: obscura_render::RenderResourceCache::default(),
-            #[cfg(feature = "native-webgl")]
+            #[cfg(feature = "render")]
             webgl_image_provenance: HashMap::new(),
             #[cfg(feature = "render")]
             render_image_in_flight: HashMap::new(),
@@ -2659,6 +2686,52 @@ fn op_execute_classic_script<'s, 'i>(
     Ok(())
 }
 
+/// A worker script that fails to parse never starts. Runtime throws, including
+/// SyntaxErrors from eval or JSON.parse, instead reach the worker's error event.
+/// Keep V8's throw location here, before JS catches the value. Primitives have
+/// no stack and an Error's public stack can be overwritten by the script.
+#[op2(reentrant)]
+fn op_worker_invoke<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    receiver: v8::Local<'s, v8::Object>,
+    callback: v8::Local<'s, v8::Function>,
+    input: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    // The initial invocation takes source text, later invocations a MessageEvent.
+    // Return null for a load failure, undefined for success, or the exception
+    // and its one-based coordinates for a runtime failure.
+    let failed = v8::null(scope).into();
+    let done = v8::undefined(scope).into();
+    let Some(context) = receiver.get_creation_context(scope) else { return failed; };
+    let scope = &mut v8::ContextScope::new(scope, context);
+    v8::tc_scope!(let scope, scope);
+    if let Ok(source) = v8::Local::<v8::String>::try_from(input) {
+        // Compile without running the script in the enclosing page. Direct
+        // eval in the callback retains the worker's own scope and directives.
+        if v8::Script::compile(scope, source, None).is_none() {
+            if scope.has_terminated() { let _ = scope.rethrow(); }
+            return failed;
+        }
+    }
+    if callback.call(scope, receiver.into(), &[input]).is_some() {
+        return done;
+    }
+    if scope.has_terminated() {
+        let _ = scope.rethrow();
+        return done;
+    }
+    let Some(error) = scope.exception() else { return done; };
+    let (line, column) = scope.message().and_then(|message| {
+        let line = message.get_line_number(scope)?;
+        let column = message.get_start_column().checked_add(1)?;
+        Some((line as u32, column as u32))
+    }).unwrap_or_default();
+    scope.reset();
+    let line = v8::Integer::new_from_unsigned(scope, line);
+    let column = v8::Integer::new_from_unsigned(scope, column);
+    v8::Array::new_with_elements(scope, &[error, line.into(), column.into()]).into()
+}
+
 /// Atomically claim an executable script.  A false result means the node was
 /// created inert by an HTML-string API or has already been prepared once.
 #[op2(fast)]
@@ -3061,6 +3134,40 @@ fn op_dom_element_children(
     })).unwrap_or(-1)
 }
 
+/// Return IDs followed by interface codes in native Uint32Array order.
+/// The caller wraps the snapshot only after releasing the DOM borrow.
+#[op2]
+#[arraybuffer]
+fn op_dom_element_snapshot(
+    state: &OpState,
+    frame_id: u32,
+    parent: u32,
+    children: bool,
+    #[string] selector: &str,
+) -> Vec<u8> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let Ok(gs) = shared.try_borrow() else { return Vec::new() };
+        let Some(dom) = gs.dom.as_ref() else { return Vec::new() };
+        let ids = if children {
+            let mut ids = dom.children(NodeId::new(parent));
+            ids.retain(|&id| dom.with_node(id, |node| node.is_element()).unwrap_or(false));
+            ids
+        } else {
+            dom.query_selector_all(selector).unwrap_or_default()
+        };
+        let mut out = Vec::with_capacity(ids.len() * 8);
+        for id in &ids {
+            out.extend_from_slice(&id.raw().to_ne_bytes());
+        }
+        for id in ids {
+            let code = dom.with_node(id, html_wrapper_class).unwrap_or(0);
+            out.extend_from_slice(&code.to_ne_bytes());
+        }
+        out
+    })).unwrap_or_default()
+}
+
 /// Read live links without serializing command arguments or allocating a list.
 #[op2(fast)]
 fn op_dom_link(state: &OpState, nid: u32, link: u32, frame_id: u32) -> i32 {
@@ -3362,13 +3469,24 @@ fn op_dom_plain_subtree(state: &OpState, nid: u32, frame_id: u32) -> bool {
     })
 }
 
-/// `op_dom`'s "text_content" without the JSON round trip.
+/// Copy a leaf directly into the V8 string without an intermediate Rust string.
 #[op2]
-#[string]
-fn op_dom_text_content(state: &OpState, nid: u32, frame_id: u32) -> String {
+fn op_dom_text_content<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &OpState,
+    nid: u32,
+    frame_id: u32,
+) -> Result<v8::Local<'s, v8::Value>, deno_error::JsErrorBox> {
     let shared = frame_state(state, frame_id);
     let gs = shared.borrow();
-    gs.dom.as_ref().map(|dom| dom.text_content(NodeId::new(nid))).unwrap_or_default()
+    let Some(dom) = gs.dom.as_ref() else {
+        return Ok(v8::String::empty(scope).into());
+    };
+    dom.with_text_content(NodeId::new(nid), |text| v8::String::new(scope, &text))
+        .map(Into::into)
+        .ok_or_else(|| deno_error::JsErrorBox::type_error(
+            "failed to allocate string; buffer exceeds maximum length",
+        ))
 }
 
 /// `op_dom`'s "contains".
@@ -3640,28 +3758,26 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             let root = NodeId::new(arg1.parse().unwrap_or(u32::MAX));
             let mut names = Vec::new();
             let mut seen = HashSet::new();
-            for node in std::iter::once(root).chain(dom.descendants(root)) {
-                dom.with_node(node, |node| {
-                    for name in window_named_attributes(node).into_iter().flatten() {
-                        if seen.insert(name.to_string()) { names.push(name.to_string()); }
-                    }
-                });
-            }
+            dom.all_in_subtree(root, |node| {
+                for name in window_named_attributes(node).into_iter().flatten() {
+                    if seen.insert(name.to_string()) { names.push(name.to_string()); }
+                }
+                true
+            });
             serde_json::to_string(&names).unwrap_or_else(|_| "[]".into())
         }
         "window_named_candidates" => {
             if arg1.is_empty() { return "[]".into(); }
             let mut matches = Vec::new();
-            for node_id in dom.descendants(dom.document()) {
-                dom.with_node(node_id, |node| {
-                    let names = window_named_attributes(node);
-                    if names.contains(&Some(arg1.as_str())) {
-                        let named_frame = names[1] == Some(arg1.as_str())
-                            && node.as_element().is_some_and(|tag| tag.local.as_ref() == "iframe");
-                        matches.push((node_id.index(), named_frame));
-                    }
-                });
-            }
+            dom.all_in_subtree(dom.document(), |node| {
+                let names = window_named_attributes(node);
+                if names.contains(&Some(arg1.as_str())) {
+                    let named_frame = names[1] == Some(arg1.as_str())
+                        && node.as_element().is_some_and(|tag| tag.local.as_ref() == "iframe");
+                    matches.push((node.id.index(), named_frame));
+                }
+                true
+            });
             serde_json::to_string(&matches).unwrap_or_else(|_| "[]".into())
         }
         "document_node_id" => dom.document().index().to_string(),
@@ -3758,6 +3874,16 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         "get_element_by_id" => dom.document_element_by_id(&arg1)
             .map(|id| id.index().to_string())
             .unwrap_or("-1".into()),
+        "get_element_by_id_scoped" => {
+            // A fragment or detached document has its own tree order. Compare
+            // literal IDs, including characters that cannot appear in CSS strings.
+            let Ok(root) = arg1.parse::<u32>() else { return "-1".into() };
+            dom.descendants_iter(NodeId::new(root))
+                .find(|&id| dom.with_node(id, |node| {
+                    node.get_attribute_ns("", "id") == Some(arg2.as_str())
+                }).unwrap_or(false))
+                .map_or_else(|| "-1".into(), |id| id.index().to_string())
+        }
         "query_selector" => dom
             .query_selector(&arg1)
             .ok()
@@ -5411,6 +5537,13 @@ async fn intercept_redirect_hop(
     }
 }
 
+// One sequence for all scripted requests, including blocking XHR, so the
+// CDP completion event and retained bytes use a unique request ID.
+fn next_fetch_request_id() -> String {
+    static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+    format!("fetch-{}", NEXT_REQUEST_ID.fetch_add(1, AtomicOrdering::Relaxed))
+}
+
 #[op2]
 #[string]
 async fn op_fetch_url(
@@ -5603,8 +5736,7 @@ async fn fetch_url_inner(
         // Allocate once, before interception. CDP must use this identity for
         // the request start, completion and retained response body.
         // The CDP resolver map spans pages and navigations on a connection.
-        static NEXT_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let request_id = format!("fetch-{}", NEXT_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let request_id = next_fetch_request_id();
         let raw_intercept_tx = gs.intercept_tx.clone();
         let intercept_enabled = gs.intercept_enabled;
         let intercept_url_patterns = gs.intercept_url_patterns.clone();
@@ -6061,6 +6193,14 @@ async fn fetch_url_inner(
 
         if !current_body.is_empty() {
             req = req.body(current_body.clone());
+        } else if matches!(current_method.as_str(), "POST" | "PUT")
+            && !current_headers.keys().any(|name| {
+                name.eq_ignore_ascii_case("content-length")
+                    || name.eq_ignore_ascii_case("transfer-encoding")
+            })
+        {
+            // Frame this hop only. A redirect may switch the request to GET.
+            req = req.header(reqwest::header::CONTENT_LENGTH, 0);
         }
 
         let resp = {
@@ -10215,6 +10355,261 @@ fn op_set_dynamic_fonts(state: &OpState, #[string] registrations: &str, frame_id
     true
 }
 
+#[cfg(feature = "render")]
+#[deno_core::op2]
+#[buffer]
+fn op_canvas_image_pixels(state: &OpState, nid: u32, frame_id: u32) -> Vec<u8> {
+    use anyhow::{Context as _, ensure};
+    let read = || -> anyhow::Result<Vec<u8>> {
+        // A retired frame must never resolve its node IDs against the page.
+        let shared = if frame_id == 0 {
+            state.borrow::<SharedState>().clone()
+        } else {
+            state.try_borrow::<Rc<RefCell<RealmStates>>>()
+                .and_then(|registry| registry.borrow().by_frame_id(frame_id))
+                .context("graphics realm was retired")?
+        };
+        let gs = shared.try_borrow()?;
+        let node = NodeId::new(nid);
+        let dom = gs.dom.as_ref().context("no image document")?;
+        ensure!(dom.get_node(node).is_some_and(|node| node.as_element()
+            .is_some_and(|element| element.local.as_ref() == "img"
+                && element.ns.as_ref() == "http://www.w3.org/1999/xhtml")), "not an image");
+        let base = document_base_url(&gs);
+        let (src, _, known, dimensions) = gs.render_resources
+            .cached_image_element_metadata(dom, node, gs.viewport, base.as_deref())
+            .context("no selected image")?;
+        ensure!(known && dimensions.is_some(), "image has not loaded");
+        let profile = image_request_profile(dom, node);
+        let bytes = gs.render_resources.cached_image_bytes(&src, profile)
+            .context("image bytes are unavailable")?;
+        if !webgl_image_origin_clean(&gs, node, &bytes) {
+            let mut error = u32::MAX.to_le_bytes().to_vec();
+            error.extend_from_slice(&1_u32.to_le_bytes());
+            return Ok(error);
+        }
+        let (width, height) = obscura_render::image_intrinsic_dimensions(&bytes)
+            .context("image dimensions are unavailable")?;
+        ensure!(width <= 4096. && height <= 4096., "image exceeds texture dimensions");
+        if width as u64 * height as u64 * 4 > 8 * 1024 * 1024 {
+            let mut error = u32::MAX.to_le_bytes().to_vec();
+            error.extend_from_slice(&3_u32.to_le_bytes());
+            return Ok(error);
+        }
+        let (width, height, pixels) = obscura_render::image_rgba8(&bytes, 8 * 1024 * 1024)
+            .context("image cannot be decoded within texture limits")?;
+        let mut output = Vec::with_capacity(8 + pixels.len());
+        output.extend_from_slice(&width.to_le_bytes());
+        output.extend_from_slice(&height.to_le_bytes());
+        output.extend_from_slice(&pixels);
+        Ok(output)
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .ok().and_then(Result::ok).unwrap_or_default()
+}
+
+#[cfg(feature = "render")]
+#[op2]
+#[string]
+fn op_canvas_font(
+    state: &OpState,
+    #[string] font: &str,
+    em: f64,
+    rem: f64,
+    width: f64,
+    height: f64,
+    #[string] inherited: &str,
+    frame_id: u32,
+) -> String {
+    let units = if inherited.is_empty() {
+        None
+    } else {
+        let shared = frame_state(state, frame_id);
+        let mut state = shared.borrow_mut();
+        let _ = ensure_prepared_render(&mut state);
+        state.prepared_render.as_mut().and_then(|render| render.canvas_font_units(inherited))
+    };
+    obscura_render::style::canvas_font(
+        font,
+        em as f32,
+        rem as f32,
+        (width as f32, height as f32),
+        units,
+    )
+    .unwrap_or_default()
+}
+
+#[cfg(feature = "render")]
+struct CanvasTextCache {
+    document: u64,
+    mutation: u64,
+    stylesheets: u64,
+    viewport: (f32, f32),
+    media: obscura_render::CssMediaType,
+    base_url: Option<String>,
+    unstyled: bool,
+    has_sources: Option<bool>,
+    bundled: obscura_render::inline::canvas_text::BundledCanvas,
+    engine: Option<obscura_render::inline::TextEngine>,
+}
+
+/// A connected canvas may inherit direction and select document fonts. Only
+/// bypass layout when the absence of both sources of styling is provable.
+/// Detached canvases still consult the document's font sources.
+#[cfg(feature = "render")]
+fn canvas_run_without_layout(
+    state: &mut ObscuraState,
+    node: NodeId,
+    font: &str,
+    text: &str,
+    draw: bool,
+    spacing: [(f32, u8); 2],
+) -> Option<obscura_render::inline::canvas_text::GlyphRun> {
+    let tree = state.dom.as_ref()?;
+    let connected = tree.is_connected(node);
+    if !text.is_ascii() || !state.dynamic_fonts.is_empty()
+        || (connected && state.prepared_render.is_some())
+    {
+        return None;
+    }
+    let document = state.document_generation;
+    let mutation = tree.mutation_generation();
+    let stylesheets = tree.external_stylesheet_generation();
+    let viewport = state.viewport;
+    let media = state.render_media;
+    let base_url = document_base_url(state);
+    let fresh = state.canvas_text_cache.as_ref().is_some_and(|cached| {
+        cached.document == document && cached.mutation == mutation
+            && cached.stylesheets == stylesheets
+            && cached.viewport == viewport && cached.media == media && cached.base_url == base_url
+    });
+    if !fresh {
+        // Bound the negative check even for documents with no CSS at all.
+        let mut remaining = 256;
+        let unstyled = stylesheets == 0 && !tree.has_shadow_roots()
+            && tree.all_in_subtree(tree.document(), |n| {
+                remaining -= 1;
+                remaining >= 0 && n.as_element().is_none_or(|tag| {
+                    !matches!(tag.local.as_ref(), "style" | "link" | "bdi" | "bdo" | "svg")
+                        && n.get_attribute("dir").is_none() && n.get_attribute("style").is_none()
+                })
+            });
+        let (bundled, engine) = state.canvas_text_cache.take()
+            .filter(|cache| cache.document == document)
+            .map(|cache| (cache.bundled, cache.engine))
+            .unwrap_or_default();
+        state.canvas_text_cache = Some(Box::new(CanvasTextCache {
+            document, mutation, stylesheets, viewport, media, base_url, unstyled,
+            has_sources: unstyled.then_some(false), bundled, engine,
+        }));
+    }
+    let cache = state.canvas_text_cache.as_mut()?;
+    if connected && !cache.unstyled {
+        return None;
+    }
+    if *cache.has_sources.get_or_insert_with(|| {
+        obscura_render::has_document_font_sources(tree, viewport, media, cache.base_url.as_deref())
+    }) {
+        return None;
+    }
+    if spacing[0].0 == 0.0 && spacing[1].0 == 0.0 {
+        if let Some(run) = cache.bundled.glyph_run(font, text, draw) {
+            return Some(run);
+        }
+    }
+    if connected {
+        return None;
+    }
+    let engine = cache.engine.get_or_insert_with(obscura_render::inline::TextEngine::new);
+    Some(engine.canvas_glyph_run_spaced(font, text, draw, spacing))
+}
+
+/// Measurement and painting share font selection and the same inherited
+/// alignment adjustment. Both callers validate the scratch length first.
+#[cfg(feature = "render")]
+fn canvas_shape_text(
+    state: &mut ObscuraState,
+    node: NodeId,
+    font: &str,
+    text: &str,
+    values: &mut [f32],
+    inherited_align: &str,
+    draw: bool,
+) -> obscura_render::inline::canvas_text::GlyphRun {
+    let spacing = [(values[12], values[13] as u8), (values[14], values[15] as u8)];
+    if let Some(run) = canvas_run_without_layout(state, node, font, text, draw, spacing) {
+        return run;
+    }
+    let _ = ensure_prepared_render(state);
+    if let Some(prepared) = state.prepared_render.as_mut() {
+        if matches!(inherited_align, "start" | "end") && prepared.canvas_is_rtl(node) {
+            values[0] = 1.0 - values[0];
+        }
+        prepared.canvas_glyph_run_spaced(font, text, draw, spacing)
+    } else {
+        obscura_render::inline::TextEngine::new().canvas_glyph_run_spaced(font, text, draw, spacing)
+    }
+}
+
+/// Write the twelve CSS-pixel metrics directly into the caller's storage.
+/// A measurement needs no returned coverage buffer.
+#[cfg(feature = "render")]
+#[op2(fast)]
+fn op_canvas_measure_text(
+    state: &OpState,
+    #[string] font: &str,
+    #[string] text: &str,
+    #[string] baseline: &str,
+    #[buffer] values: &mut [f32],
+    nid: u32,
+    #[string] inherited_align: &str,
+    frame_id: u32,
+) {
+    if values.len() != 16 {
+        return;
+    }
+    let shared = frame_state(state, frame_id);
+    let run = canvas_shape_text(
+        &mut shared.borrow_mut(), NodeId::new(nid), font, text, values, inherited_align, false,
+    );
+    let anchor = run.anchor(values[0], baseline);
+    values[..12].copy_from_slice(&run.metrics(anchor));
+}
+
+/// Return coverage and write its cropped device-pixel rectangle to values.
+#[cfg(feature = "render")]
+#[op2]
+#[buffer]
+fn op_canvas_glyph_run(
+    state: &OpState,
+    #[string] font: &str,
+    #[string] text: &str,
+    #[string] baseline: &str,
+    #[buffer] values: &mut [f32],
+    nid: u32,
+    #[string] inherited_align: &str,
+    frame_id: u32,
+) -> Vec<u8> {
+    if values.len() != 16 {
+        return Vec::new();
+    }
+    let shared = frame_state(state, frame_id);
+    let run = canvas_shape_text(
+        &mut shared.borrow_mut(), NodeId::new(nid), font, text, values, inherited_align, true,
+    );
+    let anchor = run.anchor(values[0], baseline);
+    let canvas = (values[3] as u32, values[4] as u32);
+    let matrix = [values[5], values[6], values[7], values[8], values[9], values[10]];
+    let Some(mask) = run.rasterize(anchor, matrix, values[1], values[2], canvas) else {
+        values[..4].fill(0.0);
+        return Vec::new();
+    };
+    values[..4].copy_from_slice(&[
+        mask.x as f32, mask.y as f32, mask.width as f32, mask.height as f32,
+    ]);
+    mask.alpha
+}
+
 /// Retain the JavaScript-owned Canvas2D pixel buffer without copying it. A
 /// canvas resize supplies a new fixed backing store and atomically replaces
 /// the previous surface for the same DOM node.
@@ -10438,6 +10833,7 @@ pub fn build_extension() -> Extension {
         op_dom_html_class(),
         op_dom_element_edge(),
         op_dom_element_children(),
+        op_dom_element_snapshot(),
         op_dom_next_element(),
         op_dom_create_node(),
         op_dom_build_batch(),
@@ -10452,6 +10848,7 @@ pub fn build_extension() -> Extension {
         op_create_select_allocator(),
         op_script_mark_started(),
         op_execute_classic_script(),
+        op_worker_invoke(),
         op_script_try_start(),
         op_shadow_attach(),
         op_shadow_root_info(),
@@ -10467,6 +10864,7 @@ pub fn build_extension() -> Extension {
         op_console_msg(),
         op_report_browser_exception(),
         op_fetch_url(),
+        sync_fetch::op_fetch_url_sync(),
         op_fetch_cancel_handle(),
         op_abort_signal_state(),
         op_fetch_body(),
@@ -10531,6 +10929,10 @@ pub fn build_extension() -> Extension {
         op_set_dynamic_fonts(),
         op_load_font_face(),
         op_selected_font_faces(),
+        op_canvas_font(),
+        op_canvas_measure_text(),
+        op_canvas_glyph_run(),
+        op_canvas_image_pixels(),
         op_canvas_register_surface(),
         op_canvas_paint_damage(),
         op_image_metadata(),
@@ -10542,6 +10944,8 @@ pub fn build_extension() -> Extension {
         op_layout_hit_test(),
         op_layout_caret(),
         op_layout_caret_rect(),
+        op_layout_range_rects(),
+        op_svg_shape_bounds(),
         op_resize_observer_measurements(),
         op_intersection_observer_measurements(),
         op_computed_style(),
@@ -11185,7 +11589,7 @@ pub(crate) fn image_request_profile(dom: &DomTree, node_id: NodeId) -> ImageRequ
     }
 }
 
-#[cfg(feature = "native-webgl")]
+#[cfg(feature = "render")]
 pub(crate) struct WebGlImageProvenance {
     bytes: std::sync::Weak<[u8]>,
     document_generation: u64,
@@ -11195,7 +11599,7 @@ pub(crate) struct WebGlImageProvenance {
 /// Only the exact successful response bytes carry an origin-clean decision.
 /// Cache eviction, replacement, a different request profile, or a new document
 /// must not inherit the previous response's permission to expose pixels.
-#[cfg(feature = "native-webgl")]
+#[cfg(feature = "render")]
 pub(crate) fn webgl_image_origin_clean(
     state: &ObscuraState,
     node: NodeId,
@@ -11216,7 +11620,7 @@ pub(crate) fn webgl_image_origin_clean(
     })
 }
 
-#[cfg(feature = "native-webgl")]
+#[cfg(feature = "render")]
 fn record_webgl_image_provenance(
     state: &mut ObscuraState,
     url: String,
@@ -11236,7 +11640,7 @@ fn record_webgl_image_provenance(
     }
 }
 
-#[cfg(all(test, feature = "native-webgl"))]
+#[cfg(all(test, feature = "render"))]
 #[test]
 fn webgl_image_provenance_cannot_transfer_to_replaced_bytes_documents_or_frames() {
     let mut state = ObscuraState::new();
@@ -11510,10 +11914,7 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
     page_in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let _page_in_flight = PageImageInFlightGuard(page_in_flight);
 
-    #[cfg(feature = "native-webgl")]
-    let webgl_origin = if std::env::var("OBSCURA_WEBGL_ENABLE").as_deref() == Ok("1") {
-        resource_request.initiator.as_ref().map(url::Url::origin)
-    } else { None };
+    let webgl_origin = resource_request.initiator.as_ref().map(url::Url::origin);
     let parsed_url = url::Url::parse(&selected_url).ok();
     let fetch = async { if blocked || parsed_url.is_none() {
         (None, None)
@@ -11534,7 +11935,6 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
             });
         }
     }
-    #[cfg(feature = "native-webgl")]
     let webgl_origin_clean = webgl_origin.as_ref().map(|origin| {
         // CORS-mode transport validates each response, including redirects.
         request_profile != ImageRequestProfile::NoCorsInclude || (
@@ -11557,12 +11957,10 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
                 Some(bytes) => {
                     if obscura_render::image_intrinsic_dimensions(&bytes).is_some() {
                         let bytes: Arc<[u8]> = Arc::from(bytes);
-                        #[cfg(feature = "native-webgl")]
                         let provenance = webgl_origin_clean.map(|clean| (Arc::downgrade(&bytes), clean));
                         gs.render_resources.seed_image_shared_for_request(
                             selected_url.clone(), request_profile, bytes, image_request_generation,
                         );
-                        #[cfg(feature = "native-webgl")]
                         if let Some((bytes, clean)) = provenance {
                             record_webgl_image_provenance(&mut gs, selected_url.clone(), request_profile, bytes, clean);
                         }
@@ -11987,6 +12385,39 @@ fn op_layout_caret_rect(state: &OpState, #[string] nid: String, offset: u32, fra
         let rect = gs.prepared_render.as_ref()?.caret_rect(gs.dom.as_ref()?, scroll, node, offset as usize)?;
         Some(serde_json::json!({"x": rect.x, "y": rect.y,
             "width": rect.width, "height": rect.height}).to_string())
+    })).ok().flatten().unwrap_or_default()
+}
+
+#[cfg(feature = "render")]
+#[op2]
+#[string]
+fn op_svg_shape_bounds(state: &OpState, nid: u32, frame_id: u32) -> String {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let mut gs = shared.borrow_mut();
+        sample_live_document_animations(&mut gs);
+        ensure_prepared_geometry(&mut gs)?;
+        let rect = gs.prepared_render.as_ref()?.svg_shape_bounds(gs.dom.as_ref()?, NodeId::new(nid))?;
+        serde_json::to_string(&[rect.x, rect.y, rect.width, rect.height]).ok()
+    })).ok().flatten().unwrap_or_default()
+}
+
+#[cfg(feature = "render")]
+#[op2]
+#[string]
+fn op_layout_range_rects(
+    state: &OpState, start: u32, from: u32, end: u32, to: u32, frame_id: u32,
+) -> String {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let mut gs = shared.borrow_mut();
+        sample_live_document_animations(&mut gs);
+        ensure_resolved_scroll_for_geometry(&mut gs)?;
+        let (_, scroll) = gs.resolved_scroll.as_ref()?;
+        let rects = gs.prepared_render.as_ref()?.range_rects(gs.dom.as_ref()?, scroll,
+            (NodeId::new(start), from as usize), (NodeId::new(end), to as usize));
+        let values: Vec<_> = rects.iter().map(|r| [r.x, r.y, r.width, r.height]).collect();
+        serde_json::to_string(&values).ok()
     })).ok().flatten().unwrap_or_default()
 }
 
@@ -12581,7 +13012,10 @@ fn op_check_visibility(
 /// two-argument `CSS.supports()` overload a single native call.
 #[cfg(feature = "render")]
 #[op2(fast)]
-fn op_css_supports(#[string] name: &str, #[string] value: &str) -> bool {
+fn op_css_supports(#[string] name: &str, #[string] value: &str, assignment: bool) -> bool {
+    if assignment && name == "background-image" {
+        return !obscura_render::style::invalid_gradient(value);
+    }
     obscura_render::style::supports_declaration(name, value)
 }
 

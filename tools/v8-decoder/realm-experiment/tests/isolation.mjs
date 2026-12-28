@@ -9,6 +9,8 @@ import {realpathSync} from 'node:fs';
 import {resolve} from 'node:path';
 
 const args=process.argv.slice(2);
+const limit=Number(process.env.OBSCURA_TEST_REALM_LIMIT ?? 8);
+assert([8,12,16].includes(limit),'Unsupported document limit');
 const mode=args.includes('--probe')?'probe':'full';
 const controlOnly=args.includes('--control-only');
 const binaries=args.filter(a=>!a.startsWith('--'));
@@ -18,7 +20,7 @@ assert(controlOnly?binaries.length<=1:binaries.length>=1&&binaries.length<=2,
 const candidate=controlOnly?null:resolve(binaries[0]);
 const control=resolve((controlOnly?binaries[0]:binaries[1])||'./control');
 if(candidate)assert.notEqual(realpathSync(candidate),realpathSync(control),'use a distinct control');
-const full=mode==='full', count=10;
+const full=mode==='full', count=full?10:limit+2;
 const timeout=5000;
 
 async function poll(fn,label,limit=timeout){
@@ -204,7 +206,7 @@ async function exercise(binary,role){
     phase='launch';
     const temp=await listen((_,r)=>r.end());const port=String(temp.address().port);await stop(temp);
     const env={...process.env,OBSCURA_PARALLEL_RUNTIME:'0',OBSCURA_EARLY_PREPARE:'0',OBSCURA_CDP_COMMAND_TIMEOUT_MS:'500'};
-    if(role==='candidate'){env.OBSCURA_REALM_TRACE='1';env.OBSCURA_REALM_LIMIT='8'}
+    if(role==='candidate'){env.OBSCURA_REALM_TRACE='1';env.OBSCURA_REALM_LIMIT=String(limit)}
     else {delete env.OBSCURA_REALM_TRACE;delete env.OBSCURA_REALM_LIMIT}
     proc=spawn(binary,['serve','--allow-private-network','--port',port],{env,detached:true,stdio:['ignore','ignore','pipe']});
     proc.on('error',e=>{issue=e});proc.stderr.on('data',s=>{stderr+=s.toString()});
@@ -315,9 +317,9 @@ async function exercise(binary,role){
     if(role==='candidate'){
       phase='restore evidence';
       assert(generations.length>0,'candidate never confirmed restoration');
-      assert(generations.every(n=>n>=2&&n<=8),'invalid generation');
+      assert(generations.every(n=>n>=2&&n<=limit),'invalid generation');
       assert(generations.every((n,i)=>n===2||n===generations[i-1]+1),'invalid restoration sequence');
-      if(args.includes('--require-all'))assert.deepEqual(generations,[2,3,4,5,6,7,8,2],'unexpected fallback or incorrect rotation');
+      if(args.includes('--require-all'))assert.deepEqual(generations,Array.from({length:limit},(_,i)=>2+i%(limit-1)),'unexpected fallback or incorrect rotation');
     }else assert.deepEqual(generations,[]);
     return {ok:true,role,binary,mode,rows,generations,fallbacks:Array.from(stderr.matchAll(/OBSCURA_REALM_FALLBACK (\S+)/g),m=>m[1]),hits,requests};
   }catch(e){
@@ -337,8 +339,8 @@ const runs=[];
 try{
   runs.push(await exercise(control,'control'));
   if(candidate)runs.push(await exercise(candidate,'candidate'));
-  console.log(JSON.stringify({ok:true,mode,runs},null,2));
+  console.log(JSON.stringify({ok:true,mode,limit,runs},null,2));
 }catch(e){
-  console.log(JSON.stringify({ok:false,mode,runs,error:e.stack,...e.evidence},null,2));
+  console.log(JSON.stringify({ok:false,mode,limit,runs,error:e.stack,...e.evidence},null,2));
   process.exitCode=1;
 }

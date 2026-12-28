@@ -3393,7 +3393,7 @@ impl Page {
         // parser-discovered script before running page code so React/Next
         // hydration can move or hoist those nodes without appendChild
         // executing them a second time.
-        if let Some(js) = &mut self.js {
+        if let Some(js) = self.js.as_mut().filter(|_| !all_scripts.is_empty()) {
             let ids = all_scripts
                 .iter()
                 .map(|script| script.nid.to_string())
@@ -5207,7 +5207,7 @@ impl Page {
                         urls.extend(css_resource_urls(css, &base_url));
                     }
                 };
-                for id in dom.descendants(dom.document()) {
+                for id in dom.descendants_iter(dom.document()) {
                     // Read in place: `get_node` clones the node, and this
                     // scan visits every node of the document on each warmup.
                     let Some((is_style, inline_style, use_href)) = dom.with_node(id, |node| {
