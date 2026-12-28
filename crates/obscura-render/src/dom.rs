@@ -1452,18 +1452,33 @@ impl DomLayout {
             let (Some(local), Some(visual_padding)) = (local, visual_padding) else {
                 continue;
             };
+            // Ancestors need the visual overflow above, but scrollWidth and
+            // scrollHeight are measured in this box's own CSS coordinates.
+            // Inverting an AABB is exact only when the transform preserves
+            // or swaps the axes (scales, reflections and quarter turns).
+            let (local, padding) = if affine_coordinate_space[id.index()] {
+                let m = self.transforms[&id];
+                let aligned = (m.b.abs() <= f32::EPSILON && m.c.abs() <= f32::EPSILON)
+                    || (m.a.abs() <= f32::EPSILON && m.d.abs() <= f32::EPSILON);
+                match m.inverse() {
+                    Some(inverse) if aligned => (inverse.map_rect(local), inverse.map_rect(visual_padding)),
+                    _ => (local, visual_padding),
+                }
+            } else {
+                (local, visual_padding)
+            };
             let mut content = (
-                (local.x + local.width - visual_padding.x).max(visual_padding.width),
-                (local.y + local.height - visual_padding.y).max(visual_padding.height),
+                (local.x + local.width - padding.x).max(padding.width),
+                (local.y + local.height - padding.y).max(padding.height),
             );
             // Scroll containers include trailing end padding in their
             // scrolling area. Visible/clip boxes expose descendant overflow
             // but, matching Chromium, do not append that trailing padding.
             if let Some(style) = style.filter(|style| style.overflow_scroll_container) {
-                if content.0 > visual_padding.width {
+                if content.0 > padding.width {
                     content.0 += style.padding.right;
                 }
-                if content.1 > visual_padding.height {
+                if content.1 > padding.height {
                     content.1 += style.padding.bottom;
                 }
             }
@@ -16702,6 +16717,23 @@ mod tests {
         assert_eq!(scroll.node_content_size[clipped.index()], Some((200.0, 100.0)));
         let grid_scroll = scroll.containers.iter().find(|c| c.node == Some(grid)).unwrap();
         assert_eq!(grid_scroll.max_offset, (0.0, 200.0));
+    }
+
+    #[test]
+    fn scroll_extents_remain_local_under_axis_aligned_transforms() {
+        for transform in ["scale(1.5, 2)", "rotate(90deg)", "scale(-1, 1)"] {
+            let tree = parse_html(&format!(r#"<style>body {{margin:0}}</style>
+                <div id="box" style="width:100px;height:40px;overflow:hidden;
+                    transform-origin:0 0;transform:{transform}">
+                    <div style="width:160px;height:280px"></div>
+                </div>"#));
+            let viewport = (400.0, 400.0);
+            let laid = layout_dom(&tree, viewport);
+            let scroll = laid.scroll_tree(&tree, viewport, viewport, &HashSet::new());
+            let id = tree.get_element_by_id("box").unwrap();
+            let (w, h) = scroll.node_content_size[id.index()].unwrap();
+            assert!((w - 160.0).abs() < 0.01 && (h - 280.0).abs() < 0.01, "{transform}: {w} x {h}");
+        }
     }
 
     #[test]

@@ -2144,10 +2144,23 @@ impl PreparedRender {
             {
                 continue;
             }
-            let Some(rect) = self.viewport_rect_with_scroll(id, scroll) else {
+            let Some(rect) = self.layout.rects.get(&id) else {
                 continue;
             };
-            if x < rect.x || x >= rect.x + rect.width || y < rect.y || y >= rect.y + rect.height {
+            // The transformed bounding rectangle covers unpainted corners
+            // after rotation or skew. Undo viewport movement before mapping
+            // into the local border box, as for embedded document input.
+            let (dx, dy) = scroll.movement_for(id);
+            let (local_x, local_y) = match self.layout.transforms.get(&id) {
+                Some(transform) => {
+                    let Some(inverse) = transform.inverse() else { continue; };
+                    inverse.map_point(x - dx, y - dy)
+                }
+                None => (x - dx, y - dy),
+            };
+            if !(local_x >= rect.x && local_x < rect.x + rect.width
+                && local_y >= rect.y && local_y < rect.y + rect.height)
+            {
                 continue;
             }
             if scroll
@@ -13624,6 +13637,35 @@ mod tests {
     use crate::dom::layout_dom_with_web_fonts;
     use obscura_dom::tree::ShadowRootMode;
     use obscura_dom::tree_sink::parse_html;
+
+    #[test]
+    fn rotated_hit_geometry_excludes_empty_corners_before_and_after_scroll() {
+        let tree = parse_html(r#"<style>
+            body {margin:0;height:500px}
+            #under {position:absolute;left:0;top:100px;width:100px;height:100px}
+            #over {position:absolute;left:30px;top:130px;width:40px;height:40px;
+                   transform:rotate(45deg);transform-origin:50% 50%;z-index:2}
+        </style><div id="under"></div><div id="over"></div>"#);
+        let mut cache = RenderResourceCache::default();
+        let prepared = prepare_dom(&tree, (120.0, 200.0), None, &mut cache).unwrap();
+        let under = tree.get_element_by_id("under").unwrap();
+        let over = tree.get_element_by_id("over").unwrap();
+        for dy in [0.0, 100.0] {
+            let scroll = prepared.resolve_scroll_state(&tree, (0.0, dy), &HashMap::new());
+            let bounds = prepared.viewport_rect_with_scroll(over, &scroll).unwrap();
+            let radius = 20.0 * std::f32::consts::SQRT_2;
+            assert!((bounds.x - (50.0 - radius)).abs() < 0.01);
+            assert!((bounds.y - (150.0 - dy - radius)).abs() < 0.01);
+            assert!((bounds.width - 2.0 * radius).abs() < 0.01);
+            assert!((bounds.height - 2.0 * radius).abs() < 0.01);
+            for (x, y, expected) in [
+                (50.0, 150.0, over), (50.0, 123.0, over), (23.0, 150.0, over),
+                (24.0, 124.0, under), (76.0, 176.0, under),
+            ] {
+                assert_eq!(prepared.hit_test(&tree, &scroll, x, y - dy), Some(expected));
+            }
+        }
+    }
 
     #[test]
     fn hit_testing_excludes_bottom_and_right_box_edges() {
