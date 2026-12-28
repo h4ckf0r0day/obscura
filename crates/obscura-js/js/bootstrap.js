@@ -2804,7 +2804,7 @@ function _eventTargetRemove(target, type, callback, options) {
   if (byType.size === 0) _eventTargetListeners.delete(target);
   _eventTargetListenerChanged.get(target)?.();
 }
-function _eventTargetDispatch(target, event, authorDispatch = false) {
+function _eventTargetDispatch(target, event, authorDispatch = false, invoke = null) {
   if (!event || typeof event.type === "undefined") {
     throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
   }
@@ -2845,7 +2845,8 @@ function _eventTargetDispatch(target, event, authorDispatch = false) {
       if (entry.once) _eventTargetRemove(target, event.type, entry.callback, entry.capture);
       const callback = entry.callback;
       try {
-        if (typeof callback === "function") callback.call(target, event);
+        if (invoke) invoke(callback, target, event);
+        else if (typeof callback === "function") callback.call(target, event);
         else callback.handleEvent.call(callback, event);
       } catch (error) {
         console.error(error);
@@ -13729,7 +13730,20 @@ globalThis.KeyboardEvent = class extends Event {
 };
 globalThis.FocusEvent = class extends Event { constructor(t,o={}) { super(t,o);this.relatedTarget=o.relatedTarget||null; } };
 globalThis.InputEvent = class extends Event { constructor(t,o={}) { super(t,o);this.data=o.data||null;this.inputType=o.inputType||""; } };
-globalThis.ErrorEvent = class extends Event { constructor(t,o={}) { super(t,o);this.message=o.message||"";this.error=o.error||null; } };
+globalThis.ErrorEvent = class ErrorEvent extends Event {
+  constructor(type, init = {}) {
+    if (!arguments.length) throw new TypeError('ErrorEvent requires a type');
+    init = init ?? {};
+    super(type, init);
+    const {message = '', filename = '', error = null} = init;
+    this.message = String(message);
+    this.filename = String(filename);
+    this.lineno = init.lineno >>> 0;
+    this.colno = init.colno >>> 0;
+    this.error = error;
+  }
+};
+Object.defineProperty(ErrorEvent.prototype, Symbol.toStringTag, {value:'ErrorEvent', configurable:true});
 const _browserErrorEvent = globalThis.ErrorEvent;
 __obscuraCore.setReportExceptionCallback(error => {
   // deno_core's default reporter terminates execution, discarding the rest of
@@ -13971,7 +13985,7 @@ globalThis.PopStateEvent = class extends Event {
   }
 };
 globalThis.HashChangeEvent = class extends Event {};
-globalThis.MessageEvent = class extends Event {
+globalThis.MessageEvent = class MessageEvent extends Event {
   constructor(t,o={}) {
     super(t,o);
     this.data = Object.prototype.hasOwnProperty.call(o, "data") ? o.data : null;
@@ -13981,6 +13995,7 @@ globalThis.MessageEvent = class extends Event {
     this.ports = Array.isArray(o.ports) ? o.ports.slice() : [];
   }
 };
+Object.defineProperty(MessageEvent.prototype, Symbol.toStringTag, {value:'MessageEvent', configurable:true});
 globalThis.ProgressEvent = class ProgressEvent extends Event {
   constructor(type, init) {
     super(type, init || {});
