@@ -25,6 +25,29 @@ pub struct ParkedDocument {
 }
 
 impl Page {
+    /// Offer the pristine startup isolate to this navigation. Its final URL,
+    /// proxy, timing and client are installed by the ordinary response path.
+    #[doc(hidden)]
+    pub fn offer_startup_runtime(&mut self, standby: &mut Option<Box<WaitingJsRuntime>>) -> bool {
+        if self.navigation_standby.is_some() || self.intercept_enabled
+            || self.http_client.active_requests() != 0
+            || !self.url.as_ref().is_some_and(|url| url.as_str() == "about:blank")
+            || self.with_dom(|_| ()).is_none()
+            || self.js.as_ref().is_some_and(|js| !js.can_park_for_navigation())
+        {
+            return false;
+        }
+        self.navigation_standby = standby.take();
+        self.navigation_standby.is_some()
+    }
+
+    /// A failed or cancelled navigation must not leave an unbound isolate
+    /// available to a later command that did not pass the startup checks.
+    #[doc(hidden)]
+    pub fn discard_startup_runtime(&mut self) {
+        self.navigation_standby = None;
+    }
+
     /// Only call for a validated cross-document navigation. No page script or
     /// timer is run on the destination until the response has been accepted.
     pub fn park_for_navigation(mut self) -> (NavigationSeed, ParkedDocument) {

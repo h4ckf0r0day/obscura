@@ -145,7 +145,7 @@ static HEAP_STARTUP: std::sync::OnceLock<HeapStartup> = std::sync::OnceLock::new
 /// frees it when the last of them is disposed. A page that navigates disposes
 /// its isolate before creating the next, so a process with one page rebuilt
 /// that heap from the snapshot on every navigation. One idle runtime on a
-/// parked thread holds a reference, so every later isolate reuses it.
+/// dedicated thread holds a reference, so every later isolate reuses it.
 ///
 /// Idempotent, and returns at once: the runtime is created on its own thread.
 pub fn retain_read_only_heap() {
@@ -155,18 +155,22 @@ pub fn retain_read_only_heap() {
             .name("obscura-v8-keepalive".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
-                let _runtime = match std::panic::catch_unwind(ObscuraJsRuntime::new) {
-                    Ok(runtime) => runtime,
-                    Err(panic) => {
-                        // The waiter must not hang or announce a broken server.
-                        let _ = HEAP_STARTUP.set(HeapStartup::Failed);
-                        std::panic::resume_unwind(panic);
-                    }
-                };
-                let _ = HEAP_STARTUP.set(HeapStartup::Retained);
-                // Never dropped: the thread parks until the process exits.
-                loop {
-                    std::thread::park();
+                // Drive delayed V8 tasks on this thread. Creating the anchor
+                // outside Tokio would start a second, otherwise idle worker.
+                let startup = std::panic::catch_unwind(|| {
+                    let driver = tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .build()
+                        .expect("V8 keepalive runtime");
+                    driver.block_on(async {
+                        let _anchor = ObscuraJsRuntime::new();
+                        let _ = HEAP_STARTUP.set(HeapStartup::Retained);
+                        std::future::pending::<()>().await;
+                    });
+                });
+                if let Err(panic) = startup {
+                    let _ = HEAP_STARTUP.set(HeapStartup::Failed);
+                    std::panic::resume_unwind(panic);
                 }
             });
         if let Err(error) = spawned {
