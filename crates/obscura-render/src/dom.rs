@@ -14,10 +14,11 @@ use taffy::prelude::*;
 
 use crate::{Rect, to_taffy_style};
 
+const CLASSIC_SCROLLBAR_GUTTER: f32 = 15.0;
+
 pub(crate) fn initial_containing_block(viewport: (f32, f32), root_gutters: u8) -> Rect {
     // Classic stable gutters reduce percentage bases, while vw/media queries
     // retain the full viewport. Both edges also shift the layout origin.
-    const CLASSIC_SCROLLBAR_GUTTER: f32 = 15.0;
     let root_gutters = root_gutters.min(2);
     Rect {
         x: if root_gutters == 2 { CLASSIC_SCROLLBAR_GUTTER } else { 0.0 },
@@ -2842,6 +2843,22 @@ fn cascade_node_style(
                 .filter(|value| value.is_finite() && *value >= 0.0);
         }
         let mut style = crate::style::ua_style(elem.local.as_ref());
+        if elem.local.as_ref() == "select"
+            && node.get_attribute("multiple").is_none()
+            && !node.get_attribute("size")
+                .and_then(|value| value.parse::<usize>().ok())
+                .is_some_and(|size| size > 1)
+        {
+            // Keep the listbox defaults separate from the closed menu's native insets.
+            style.native_dropdown = Some(true);
+            style.padding = crate::Edges::default();
+            style.color = Some([0, 0, 0, 255]);
+        }
+        if elem.ns.as_ref() == "http://www.w3.org/1998/Math/MathML" {
+            style.is_mathml = true;
+            style.math_display = true;
+            style.display = crate::Display::Inline;
+        }
         style.is_replaced_box = crate::inline::is_replaced(elem.local.as_ref());
         style.has_replaced_sizing = crate::inline::has_replaced_sizing(elem.local.as_ref())
             || (elem.local.as_ref() == "input"
@@ -2892,6 +2909,9 @@ fn cascade_node_style(
                 };
             }
         }
+        if quirks_mode && elem.local.as_ref() == "textarea" {
+            style.box_sizing = crate::BoxSizing::BorderBox;
+        }
         if quirks_mode && elem.local.as_ref() == "form" {
             // Legacy HTML/quirks rendering keeps one em after forms. Standards
             // mode does not; Hacker News and many old document templates omit
@@ -2904,29 +2924,62 @@ fn cascade_node_style(
                 .unwrap_or("text")
                 .trim()
                 .to_ascii_lowercase();
-            if quirks_mode {
+            if quirks_mode
+                || matches!(
+                    input_type.as_str(),
+                    "checkbox" | "radio" | "search" | "button" | "submit" | "reset" | "color"
+                )
+            {
                 style.box_sizing = crate::BoxSizing::BorderBox;
             }
+            if matches!(
+                input_type.as_str(),
+                "checkbox" | "radio" | "range" | "file" | "image"
+            ) {
+                style.padding = crate::Edges::default();
+                style.border = crate::Edges::default();
+                style.border_model = Default::default();
+                style.border_color = None;
+            }
             match input_type.as_str() {
+                "time" | "date" | "datetime-local" | "month" | "week" => {
+                    style.font_family = Some("monospace".to_string());
+                    style.padding = crate::Edges {
+                        left: 1.0,
+                        ..Default::default()
+                    };
+                }
                 "checkbox" | "radio" => {
+                    let radio = input_type == "radio";
                     style.margin = crate::Edges {
                         top: 3.0,
                         right: 3.0,
-                        bottom: 3.0,
-                        left: 4.0,
+                        bottom: if radio { 0.0 } else { 3.0 },
+                        left: if radio { 5.0 } else { 4.0 },
                     };
-                    style.padding = crate::Edges::default();
-                    style.border = crate::Edges::default();
                 }
-                "range" | "color" => {
+                "range" => {
                     style.margin = crate::Edges {
                         top: 2.0,
                         right: 2.0,
                         bottom: 2.0,
                         left: 2.0,
                     };
-                    style.padding = crate::Edges::default();
-                    style.border = crate::Edges::default();
+                }
+                "color" => {
+                    style.width = crate::Dimension::Px(50.0);
+                    style.height = crate::Dimension::Px(27.0);
+                    style.border_model.specified_widths = crate::Sides::all(1.0);
+                    style.border = crate::Edges {
+                        top: 1.0,
+                        right: 1.0,
+                        bottom: 1.0,
+                        left: 1.0,
+                    };
+                }
+                "submit" | "reset" | "button" => {
+                    style.padding.left = 6.0;
+                    style.padding.right = 6.0;
                 }
                 _ => {}
             }
@@ -7132,6 +7185,7 @@ fn layout_dom_once(
                 let element = node.as_element()?;
                 (element.local.as_ref() == "button"
                     && style.width == crate::Dimension::Auto
+                    && !absolute_control_stretch(style).0
                     && container_auto_inline_size(tree, id, style, &styles)
                         != ContainerAutoInlineSize::StretchedGridItem)
                     .then(|| {
@@ -7283,9 +7337,20 @@ fn layout_dom_once(
                     .and_then(|value| value.parse::<usize>().ok())
                     .filter(|&value| value > 1)
                     .unwrap_or(1) as f32;
-                let intrinsic_width = label_width + horizontal_edges;
+                let insets = style.dropdown_insets();
+                let intrinsic_width = label_width.ceil() + horizontal_edges + insets.left + insets.right;
+                let line_height = if style.native_dropdown.is_some() {
+                    // A closed select fits the font box without the face's line gap.
+                    #[cfg(feature = "paint")]
+                    let height = engine.inline_font_box_height(style);
+                    #[cfg(not(feature = "paint"))]
+                    let height = crate::inline::control_line_height(style);
+                    height
+                } else {
+                    crate::inline::used_line_height(style)
+                };
                 let intrinsic_height =
-                    crate::inline::used_line_height(style).max(1.0) * rows + vertical_edges;
+                    line_height.max(1.0) * rows + vertical_edges + insets.top + insets.bottom;
                 assign_native_control_size(
                     style,
                     native_control_grid_stretch
@@ -7301,13 +7366,8 @@ fn layout_dom_once(
                 continue;
             }
             if element.local.as_ref() == "textarea" {
-                // A native textarea's intrinsic border box comes from the
-                // rows/cols content attributes (HTML defaults 2 and 20), not
-                // from its text content: an empty textarea is still a
-                // visible, clickable control (Chromium cols=20 rows=2 ->
-                // 168x36, rows=8 -> 126 tall). Per-column width is the
-                // fixed-pitch average advance calibrated to Chromium's
-                // control metrics; per-row height is the normal line height.
+                // Columns reserve inline space and rows reserve block space.
+                // Map the content box before adding the physical padding and borders.
                 let rows = node
                     .get_attribute("rows")
                     .and_then(|value| value.trim().parse::<usize>().ok())
@@ -7318,7 +7378,6 @@ fn layout_dom_once(
                     .and_then(|value| value.trim().parse::<usize>().ok())
                     .filter(|&value| value > 0)
                     .unwrap_or(20) as f32;
-                let font_size = style.font_size.unwrap_or(13.333_333).max(1.0);
                 let horizontal_edges = style.padding.left
                     + style.padding.right
                     + style.border.left
@@ -7327,9 +7386,18 @@ fn layout_dom_once(
                     + style.padding.bottom
                     + style.border.top
                     + style.border.bottom;
-                let intrinsic_width = cols * font_size * 0.6075 + horizontal_edges;
-                let intrinsic_height =
-                    crate::inline::used_line_height(style).max(1.0) * rows + vertical_edges;
+                let vertical = style.vertical_writing == Some(true);
+                let (overflow_x, overflow_y) = style.computed_overflow_names();
+                let block_overflow = if vertical { overflow_x } else { overflow_y };
+                let gutter = match block_overflow {
+                    "hidden" | "clip" => 0.0,
+                    _ => style.control_scrollbar_width.map_or(CLASSIC_SCROLLBAR_GUTTER, f32::from),
+                };
+                let inline = crate::inline::textarea_columns_width(style, cols) + gutter;
+                let block = crate::inline::used_line_height(style).max(1.0) * rows;
+                let (width, height) = if vertical { (block, inline) } else { (inline, block) };
+                let intrinsic_width = width + horizontal_edges;
+                let intrinsic_height = height + vertical_edges;
                 assign_native_control_size(
                     style,
                     native_control_grid_stretch
@@ -7362,38 +7430,94 @@ fn layout_dom_once(
                 style.padding.left + style.padding.right + style.border.left + style.border.right;
             let vertical_edges =
                 style.padding.top + style.padding.bottom + style.border.top + style.border.bottom;
-            let default_height = crate::inline::used_line_height(style).max(1.0) + vertical_edges;
-
+            let line_height = crate::inline::used_line_height(style).max(1.0);
+            let normal_height = crate::inline::control_line_height(style).max(1.0);
+            let measure = |text: &str| {
+                text_width(
+                    text,
+                    font_size,
+                    crate::style::used_font_weight(style) >= 600,
+                    style.font_family.as_deref(),
+                    style.letter_spacing.unwrap_or(0.0),
+                    style.word_spacing.unwrap_or(0.0),
+                )
+            };
             let (intrinsic_width, intrinsic_height) = match input_type.as_str() {
+                "time" | "date" | "datetime-local" | "month" | "week" => {
+                    // Approximate the English editor by digit cells, fixed segment
+                    // gutters and a one-em picker. The size attribute is ignored.
+                    let digit = measure("0");
+                    let (columns, gutters) = match input_type.as_str() {
+                        "time" => (8.0, 22.0),
+                        "date" => (12.0, 11.0),
+                        "datetime-local" => (22.0, 17.0),
+                        "month" => (16.0, 9.0),
+                        _ => (15.0, 9.0),
+                    };
+                    let mut width = digit * columns + gutters + font_size;
+                    if matches!(input_type.as_str(), "time" | "datetime-local") {
+                        let step = node
+                            .get_attribute("step")
+                            .and_then(|s| s.trim().parse::<f32>().ok())
+                            .filter(|n| n.is_finite() && *n > 0.0)
+                            .unwrap_or(60.0);
+                        let time = node.get_attribute("value").unwrap_or_default();
+                        if step % 60.0 != 0.0 || time.matches(':').count() >= 2 {
+                            width += 3.0 * digit + 2.0;
+                            if step.fract() != 0.0 || time.contains('.') {
+                                width += 4.0 * digit + 2.0;
+                            }
+                        }
+                    }
+                    let min_height: f32 = if input_type == "time" { 20.0 } else { 14.0 };
+                    (
+                        width.round() + horizontal_edges,
+                        min_height.max(line_height.max(normal_height) + 2.0) + vertical_edges,
+                    )
+                }
                 "checkbox" | "radio" => (13.0, 13.0),
-                "range" => (129.0, 16.0),
-                "color" => (50.0, 27.0),
-                "file" => (253.0, default_height.max(22.0)),
+                "range" => (129.0 + horizontal_edges, 16.0 + vertical_edges),
+                "color" => (50.0, 10.0 + vertical_edges),
+                "file" => {
+                    // The file selector includes a native button and a slot
+                    // for the file name. Both sit inside the input's own edges.
+                    let width = (34.0 * measure("0")).ceil();
+                    (
+                        width + horizontal_edges,
+                        line_height.max(normal_height + 6.0) + vertical_edges,
+                    )
+                }
                 "submit" | "reset" | "button" => {
                     let fallback = match input_type.as_str() {
                         "reset" => "Reset",
                         "button" => "",
-                        _ => "Submit Query",
+                        _ => "Submit",
                     };
                     let label = node.get_attribute("value").unwrap_or(fallback);
                     (
-                        (label.chars().count() as f32 * font_size * 0.55
-                            + font_size * 1.5
-                            + horizontal_edges)
-                            .max(20.0),
-                        default_height,
+                        measure(label).max(0.0) + horizontal_edges,
+                        normal_height + vertical_edges,
                     )
                 }
                 "image" => (horizontal_edges, vertical_edges),
                 _ => {
-                    let size = node
-                        .get_attribute("size")
-                        .and_then(|value| value.parse::<u32>().ok())
-                        .filter(|&value| value > 0)
-                        .unwrap_or(20) as f32;
+                    // The size attribute applies to text editors, not spinboxes.
+                    let columns = if input_type == "number" {
+                        20
+                    } else {
+                        node.get_attribute("size")
+                            .and_then(|value| value.trim().parse::<u32>().ok())
+                            .filter(|&value| value > 0)
+                            .unwrap_or(20)
+                    };
+                    let editor_height = if line_height <= font_size {
+                        normal_height
+                    } else {
+                        line_height
+                    };
                     (
-                        size * font_size * 0.6 + font_size * 0.675 + horizontal_edges,
-                        default_height,
+                        crate::inline::text_input_width(style, columns as f32) + horizontal_edges,
+                        editor_height + vertical_edges,
                     )
                 }
             };
@@ -13448,6 +13572,30 @@ fn native_control_percentage_uses_intrinsic(node: &obscura_dom::tree::Node) -> b
     }
 }
 
+/// Opposing insets can resolve a positioned control's auto size. Leave that
+/// axis for the containing block to size after margins and constraints are known.
+fn absolute_control_stretch(style: &crate::LayoutStyle) -> (bool, bool) {
+    if style.position != Some(taffy::Position::Absolute) || style.aspect_ratio.is_some() {
+        return (false, false);
+    }
+    let stretches = |alignment: Option<taffy::AlignSelf>| {
+        alignment.is_none_or(|value| {
+            matches!(
+                value.keyword(),
+                taffy::AlignItemsKeyword::Normal | taffy::AlignItemsKeyword::Stretch
+            )
+        })
+    };
+    (
+        style.inset[1].is_some()
+            && style.inset[3].is_some()
+            && !style.width_fit_content
+            && style.width_intrinsic.is_none()
+            && stretches(style.justify_self),
+        style.inset[0].is_some() && style.inset[2].is_some() && stretches(style.align_self),
+    )
+}
+
 /// Assign a native control's intrinsic border-box size to its auto axes.
 /// The intrinsic figures are border boxes (Chromium's control metrics), so
 /// a content-box control receives the content part. An authored width or
@@ -13477,7 +13625,8 @@ fn assign_native_control_size(
             (intrinsic_height - vertical_edges).max(0.0),
         ));
     }
-    if style.width == crate::Dimension::Auto && !stretch_inline {
+    let (fill_inline, fill_block) = absolute_control_stretch(style);
+    if style.width == crate::Dimension::Auto && !stretch_inline && !fill_inline {
         let declared = if content_box {
             (intrinsic_width - horizontal_edges).max(0.0)
         } else {
@@ -13485,7 +13634,7 @@ fn assign_native_control_size(
         };
         style.width = crate::Dimension::Px(declared);
     }
-    if style.height == crate::Dimension::Auto && !stretch_block {
+    if style.height == crate::Dimension::Auto && !stretch_block && !fill_block {
         let declared = if content_box {
             (intrinsic_height - vertical_edges).max(0.0)
         } else {
@@ -18867,6 +19016,142 @@ mod tests {
                 (first.y - second.y).abs() < 0.01 && (second.x - first.x - 100.0).abs() < 0.01,
                 "inner layout was destroyed: first={first:?} second={second:?}"
             );
+        }
+    }
+
+    #[test]
+    fn grid_stretched_width_sets_preferred_row_space() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                html,body{margin:0}
+                body{width:360px}
+                section{display:grid;aspect-ratio:2/1;grid-template-rows:1fr 1fr}
+                section>div{height:240px}
+                section>.short{height:32px}
+                #free,#padded,#fixed{grid-template-rows:minmax(0,1fr) minmax(0,1fr)}
+                #zero{min-height:0}
+                #clip{overflow:hidden}
+                #padded{padding:12px}
+                #fixed{height:120px}
+            </style>
+            <section id="free"><div></div><div class="short" id="second"></div></section>
+            <section id="natural"><div></div><div class="short"></div></section>
+            <section id="zero"><div></div><div class="short"></div></section>
+            <section id="clip"><div></div><div class="short"></div></section>
+            <section id="padded"><div></div><div class="short"></div></section>
+            <section id="fixed"><div></div><div class="short"></div></section>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 1200.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        for (id, height) in [
+            ("free", 180.0), ("natural", 272.0), ("zero", 180.0),
+            ("clip", 180.0), ("padded", 192.0), ("fixed", 120.0),
+        ] {
+            assert!((rect(id).height - height).abs() < 0.01, "{id}: {:?}", rect(id));
+        }
+        assert!((rect("second").y - rect("free").y - 90.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn block_justify_self_sizes_and_places_the_margin_box() {
+        let tree = parse_html(
+            r#"<style>
+                html,body{margin:0}
+                section{width:320px;padding:10px}
+                section>div{width:100px;height:24px;justify-self:center}
+                #fit{width:auto;justify-self:end;padding:0 8px;margin-right:16px}
+                #fit>div{width:96px;height:18px}
+                #margin{margin-right:auto;justify-self:end}
+                #safe{width:340px;justify-self:safe center}
+                #wide{width:340px}
+                #rtl{direction:rtl}
+                #end{justify-self:end}
+            </style>
+            <section><div id="center"></div><div id="fit"><div></div></div>
+                <div id="margin"></div><div id="wide"></div><div id="safe"></div></section>
+            <section id="rtl"><div id="end"></div></section>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        for (id, x, width) in [
+            ("center", 120.0, 100.0), ("fit", 202.0, 112.0), ("margin", 10.0, 100.0),
+            ("wide", 0.0, 340.0), ("safe", 10.0, 340.0), ("end", 10.0, 100.0),
+        ] {
+            let rect = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert!((rect.x - x).abs() < 0.01 && (rect.width - width).abs() < 0.01, "{id}: {rect:?}");
+        }
+    }
+
+    #[test]
+    fn absolute_controls_fill_only_axes_with_opposing_insets() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+            html,body{margin:0}
+            section{position:relative;width:320px;height:100px}
+            section>*{position:absolute;inset:10px 20px 15px 30px;margin:0}
+            #button{display:flex;margin:5px}
+            #fixed{width:40px;height:24px;box-sizing:border-box}
+            #horizontal{bottom:auto}
+            #vertical{right:auto}
+            #center{place-self:center}
+            #capped{max-width:90px;box-sizing:border-box}
+        </style><section>
+            <input id="field"><select id="list"><option>One</option></select>
+            <textarea id="area">Text</textarea><input type="checkbox" id="check">
+            <button id="button">Label</button><input id="fixed">
+            <input type="range" id="horizontal"><input type="range" id="vertical">
+            <input type="range" id="center"><input id="capped">
+        </section>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        for (id, x, y, width, height) in [
+            ("field", 30.0, 10.0, 270.0, 75.0),
+            ("list", 30.0, 10.0, 270.0, 75.0),
+            ("area", 30.0, 10.0, 270.0, 75.0),
+            ("check", 30.0, 10.0, 270.0, 75.0),
+            ("button", 35.0, 15.0, 260.0, 65.0),
+            ("fixed", 30.0, 10.0, 40.0, 24.0),
+            ("horizontal", 30.0, 10.0, 270.0, 16.0),
+            ("vertical", 30.0, 10.0, 129.0, 75.0),
+            ("center", 100.5, 39.5, 129.0, 16.0),
+            ("capped", 30.0, 10.0, 90.0, 75.0),
+        ] {
+            let r = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert!(
+                (r.x - x).abs() <= 0.51
+                    && (r.y - y).abs() <= 0.51
+                    && (r.width - width).abs() < 0.01
+                    && (r.height - height).abs() < 0.01,
+                "{id}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn absolute_self_alignment_uses_the_inset_rectangle() {
+        let tree = parse_html(
+            r#"<style>
+                html,body{margin:0}
+                section{position:relative;width:400px;height:240px}
+                section>div{position:absolute;inset:20px 40px;place-self:center}
+                #fit{padding:8px}
+                #fit>div{width:144px;height:64px}
+                #end{place-self:end;width:100px;height:60px}
+                #fill{place-self:stretch}
+                #single{right:auto;bottom:auto;width:90px;height:60px}
+                #oversized{inset:0;width:440px;height:300px}
+            </style>
+            <section><div id="fit"><div></div></div><div id="end"></div>
+                <div id="fill"></div><div id="single"></div><div id="oversized"></div></section>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        for (id, x, y, width, height) in [
+            ("fit", 120.0, 80.0, 160.0, 80.0), ("end", 260.0, 160.0, 100.0, 60.0),
+            ("fill", 40.0, 20.0, 320.0, 200.0), ("single", 40.0, 20.0, 90.0, 60.0),
+            ("oversized", 0.0, 0.0, 440.0, 300.0),
+        ] {
+            let rect = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert!((rect.x - x).abs() < 0.01 && (rect.y - y).abs() < 0.01 &&
+                (rect.width - width).abs() < 0.01 && (rect.height - height).abs() < 0.01, "{id}: {rect:?}");
         }
     }
 
@@ -24576,6 +24861,171 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "paint")]
+    #[test]
+    fn native_temporal_inputs_reserve_segments_and_honor_author_sizes() {
+        let tree = parse_html(
+            r#"<!doctype html><style>input { display:block }</style>
+            <input id="time" type="time">
+            <input id="date" type="date" size="2">
+            <input id="combined" type="datetime-local">
+            <input id="month" type="month">
+            <input id="week" type="week">
+            <input id="seconds" type="time" step="1">
+            <input id="fraction" type="time" step="0.1">
+            <input id="sized" type="date" style="width:100px;height:34px">"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        for (id, width, height) in [
+            ("time", 104.0, 24.0),
+            ("date", 125.0, 21.0),
+            ("combined", 211.0, 21.0),
+            ("month", 155.0, 21.0),
+            ("week", 147.0, 21.0),
+            ("seconds", 130.0, 24.0),
+            ("fraction", 164.0, 24.0),
+            ("sized", 105.0, 38.0),
+        ] {
+            let rect = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert!((rect.width - width).abs() <= 1.0, "{id}: {rect:?}");
+            assert_eq!(rect.height, height, "{id}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn native_input_metrics_respect_type_and_author_geometry() {
+        let tree = parse_html(
+            r#"<!doctype html>
+            <style>input, select { display:block }</style>
+            <input id="text" style="line-height:10px">
+            <input id="short" type="email" size="5">
+            <input id="number" type="number" size="5">
+            <input id="search" type="search" style="width:100px">
+            <input id="search-content" type="search" style="width:100px;box-sizing:content-box">
+            <input id="line" style="line-height:30px">
+            <input id="range" type="range" style="padding:10px">
+            <input id="color" type="color">
+            <input id="color-custom" type="color" style="width:110px;height:34px">
+            <input id="file" type="file" style="width:100px">
+            <input id="empty" type="button" value="">
+            <select id="select" style="line-height:30px"></select>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 800.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        for (id, width, height) in [
+            ("text", 185.0, 21.0),
+            ("short", 65.0, 21.0),
+            ("number", 185.0, 21.0),
+            ("search", 100.0, 21.0),
+            ("search-content", 108.0, 21.0),
+            ("line", 185.0, 36.0),
+            ("range", 149.0, 36.0),
+            ("color", 50.0, 27.0),
+            ("color-custom", 110.0, 34.0),
+            ("file", 100.0, 21.0),
+            ("empty", 16.0, 21.0),
+            ("select", 22.0, 19.0),
+        ] {
+            let r = rect(id);
+            assert_eq!((r.width, r.height), (width, height), "{id}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn native_button_inputs_measure_the_visible_label() {
+        let tree = parse_html(
+            r#"<!doctype html>
+            <style>input { display:block;line-height:30px }</style>
+            <input id="submit" type="submit">
+            <input id="reset" type="reset">
+            <input id="explicit" type="submit" value="">
+            <input id="custom" type="button" value="abc">
+            <input id="large" type="submit" style="font:20px/20px Arial">
+            <input id="bare" type="submit" style="font:20px/24px Arial;padding:0;border:0">"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 800.0));
+        for (id, width, height) in [
+            ("submit", 57.48, 21.0),
+            ("reset", 50.83, 21.0),
+            ("explicit", 16.0, 21.0),
+            ("custom", 37.5, 21.0),
+            ("large", 78.25, 29.0),
+            ("bare", 62.25, 23.0),
+        ] {
+            let r = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert!(
+                (r.width - width).abs() <= 1.0 && (r.height - height).abs() <= 1.0,
+                "{id}: {r:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn checkable_controls_share_the_text_baseline_and_descent() {
+        for kind in ["checkbox", "radio"] {
+            let tree = parse_html(&format!(
+                r#"<!doctype html><style>
+                    body {{ margin:0; font:18px/1.4 Arial }}
+                    label {{ display:block }}
+                    input {{ font:18px Arial; padding:6px }}
+                    #large {{ width:22px; height:22px }}
+                    #top {{ vertical-align:top }}
+                </style>
+                <label id="first"><input id="small" type="{kind}"> One</label>
+                <label id="second"><input id="large" type="{kind}"> Two</label>
+                <label id="third">Three <input id="last" type="{kind}"></label>
+                <label id="fourth"><input id="top" type="{kind}"> Four</label>"#
+            ));
+            let laid = layout_dom(&tree, (400.0, 240.0));
+            let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            let offset = |id, host| rect(id).y - rect(host).y;
+            assert_eq!(offset("small", "first"), 5.0, "{kind}");
+            assert_eq!(offset("large", "second"), 3.0, "{kind}");
+            assert_eq!(offset("last", "third"), 5.0, "{kind}");
+            assert_eq!(offset("top", "fourth"), 3.0, "{kind}");
+            assert!((rect("first").height - 25.2).abs() < 1.0, "{kind}");
+            assert!((rect("second").height - 32.2).abs() < 1.0, "{kind}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn closed_select_keeps_native_insets_separate_from_css_padding() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                select { display:block; font:18px Arial; padding:6px }
+                #plain, #minimal { appearance:none }
+                #minimal { padding:10px 26px; border:0 }
+                #fixed { width:245px }
+            </style>
+            <select id="native"><option>Standard</option></select>
+            <select id="plain"><option>Standard</option></select>
+            <select id="minimal"><option>Standard</option></select>
+            <select id="fixed"><option>Standard</option></select>
+            <select id="reset" style="appearance:none;appearance:auto"><option>Standard</option></select>
+            <select id="list" size="2"><option>Standard</option></select>
+            <select id="multiple" multiple><option>Standard</option></select>"#,
+        );
+        let laid = layout_dom(&tree, (600.0, 500.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        let plain = rect("plain");
+        assert_eq!(plain.height, 34.0);
+        for id in ["native", "reset"] {
+            assert_eq!(rect(id).width, plain.width + 20.0);
+            assert_eq!(rect(id).height, 36.0);
+        }
+        assert_eq!(rect("minimal").width, plain.width + 38.0);
+        assert_eq!(rect("minimal").height, 40.0);
+        assert_eq!(rect("fixed").width, 245.0);
+        assert_eq!(rect("fixed").height, 36.0);
+        for id in ["list", "multiple"] {
+            assert_eq!(rect(id).width, plain.width);
+        }
+    }
+
     #[test]
     fn native_select_sizes_for_its_widest_option() {
         let tree = parse_html(
@@ -25119,9 +25569,6 @@ mod tests {
 
     #[test]
     fn textarea_intrinsic_box_comes_from_rows_and_cols() {
-        // #685: an empty textarea must keep a real control box instead of
-        // laying out as a plain block. Chromium calibrates cols=20/rows=2 to
-        // a 168x36 border box with one 15px control line per row.
         let tree = parse_html(
             r#"<style>html, body { margin: 0 }</style>
             <div><textarea id="plain"></textarea></div>
@@ -25133,11 +25580,11 @@ mod tests {
         let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
 
         let plain = rect("plain");
-        assert!((plain.width - 168.0).abs() < 0.5, "{}", plain.width);
+        assert!((plain.width - 182.0).abs() < 0.5, "{}", plain.width);
         assert!((plain.height - 36.0).abs() < 0.5, "{}", plain.height);
 
         let rows8 = rect("rows8");
-        assert!((rows8.width - 168.0).abs() < 0.5);
+        assert!((rows8.width - 182.0).abs() < 0.5);
         assert!((rows8.height - 126.0).abs() < 0.5, "{}", rows8.height);
 
         // Author height wins over the rows-derived intrinsic height, and the
