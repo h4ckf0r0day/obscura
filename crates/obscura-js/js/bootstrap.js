@@ -17598,6 +17598,11 @@ class _LiveCollectionTarget {
     this.#source = source;
   }
   static at(target, index) {
+    // Only table collections store full snapshots keyed by the JS mutation epoch.
+    if (typeof target.#source === 'string' && target.#epoch === _domMutationEpoch) {
+      const rows = target.#elements;
+      return index < rows.length ? rows[index] : undefined;
+    }
     // Repeated access to one column only needs one wrapper per parent.
     // Switch to a full snapshot when iteration reaches another index.
     if (target.#source === _elementChildrenSnapshot &&
@@ -17615,6 +17620,7 @@ class _LiveCollectionTarget {
   }
   static read(target) {
     const source = target.#source;
+    if (typeof source === 'string' && target.#epoch === _domMutationEpoch) return target.#elements;
     if (source !== _elementChildrenSnapshot && typeof source === 'function') return source();
     const epoch = source === _elementChildrenSnapshot
       ? __obscuraCore.ops.op_dom_mutation_generation(_realmFrameId)
