@@ -160,24 +160,29 @@ fn annotate_frame_owners(page: &Page, parent_frame_id: u32, root: &mut Value) {
     }
 }
 
+fn child_list_event(page: &Page, dom: &DomTree, state: &mut DomDocument, parent: NodeId,
+    children: Vec<NodeId>, depth: u32, session_id: &Option<String>) -> CdpEvent {
+    let nodes = children.into_iter()
+        .map(|child| serialize_tree(dom, child, depth - 1, 0, Some((page, &mut *state))))
+        .collect();
+    state.children_sent.insert(parent, true);
+    CdpEvent {
+        method: "DOM.setChildNodes".into(),
+        params: Value::Object(serde_json::Map::from_iter([
+            ("parentId".into(), Value::from(state.offset + u64::from(parent.raw()))),
+            ("nodes".into(), Value::Array(nodes)),
+        ])),
+        session_id: session_id.clone(),
+    }
+}
+
 fn push_children(page: &Page, dom: &DomTree, state: &mut DomDocument, node: NodeId, depth: u32,
     session_id: &Option<String>, events: &mut Vec<CdpEvent>) {
     let mut pending = vec![(node, depth.min(MAX_SERIALIZE_DEPTH))];
     while let Some((parent, depth)) = pending.pop() {
         let Some(sent) = state.children_sent.get(&parent).copied() else { continue };
         if !sent {
-            let nodes = dom.children(parent).into_iter()
-                .map(|child| serialize_tree(dom, child, depth - 1, 0, Some((page, &mut *state))))
-                .collect();
-            state.children_sent.insert(parent, true);
-            events.push(CdpEvent {
-                method: "DOM.setChildNodes".into(),
-                params: Value::Object(serde_json::Map::from_iter([
-                    ("parentId".into(), Value::from(state.offset + u64::from(parent.raw()))),
-                    ("nodes".into(), Value::Array(nodes)),
-                ])),
-                session_id: session_id.clone(),
-            });
+            events.push(child_list_event(page, dom, state, parent, dom.children(parent), depth, session_id));
         } else if depth > 1 {
             pending.extend(dom.children(parent).into_iter().rev().map(|child| (child, depth - 1)));
         }
@@ -213,13 +218,13 @@ fn push_nodes(ctx: &mut CdpContext, session_id: &Option<String>, nodes: &[NodeId
             }
             for parent in path.into_iter().rev() {
                 if state.children_sent.get(&parent) == Some(&false) {
+                    let children = dom.children(parent);
                     let fold = parents.as_ref().is_some_and(|targets| {
-                        let children = dom.children(parent);
                         children.len() > 1 && children.len() <= targets.len()
                             && children.iter().all(|child| targets.contains(child))
                     });
                     let depth = if fold { 2 } else { 1 };
-                    push_children(page, dom, &mut state, parent, depth, session_id, &mut events);
+                    events.push(child_list_event(page, dom, &mut state, parent, children, depth, session_id));
                 }
             }
             if !state.children_sent.contains_key(&node) {
@@ -1067,14 +1072,24 @@ fn serialize_tree(dom: &DomTree, node_id: NodeId, max_depth: u32, current_depth:
         Some(v) => v,
         None => return json!(null),
     };
-    let root_expand = current_depth < max_depth && !root_children.is_empty();
+    if current_depth >= max_depth || root_children.is_empty() {
+        return root_value;
+    }
+    // One-level publications need no ancestor stack.
+    if current_depth + 1 == max_depth {
+        let mut value = root_value;
+        value["children"] = Value::Array(root_children.into_iter().map(|child| {
+            node_value(dom, child, false, &mut publication).map_or(Value::Null, |(value, _)| value)
+        }).collect());
+        return value;
+    }
     let mut stack = vec![Frame {
         value: root_value,
-        built: Vec::with_capacity(if root_expand { root_children.len() } else { 0 }),
+        built: Vec::with_capacity(root_children.len()),
         children: root_children,
         next: 0,
         depth: current_depth,
-        expand: root_expand,
+        expand: true,
     }];
 
     loop {
@@ -1254,6 +1269,38 @@ mod tests {
                 assert_eq!(list[1]["children"][0]["nodeId"], results["nodeIds"][1]);
             }
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn overlapping_search_ranges_publish_only_missing_paths() {
+        let mut ctx = CdpContext::new();
+        let page = ctx.create_page();
+        let session = Some(format!("{page}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), page);
+        let url = "data:text/html,<ul><li><a href='one'>first</a></li><li><a href='two'>second</a></li></ul>";
+        crate::domains::page::handle("navigate", &json!({"url":url}), &mut ctx, &session).await.unwrap();
+        handle("getDocument", &json!({"depth":3}), &mut ctx, &session).await.unwrap();
+        ctx.pending_events.clear();
+        let search = handle("performSearch", &json!({"query":"a[href]"}), &mut ctx, &session).await.unwrap();
+        let range = |end: u32| json!({"searchId":search["searchId"],"fromIndex":0,"toIndex":end});
+        let first = handle("getSearchResults", &range(1), &mut ctx, &session).await.unwrap();
+        assert_eq!(ctx.pending_events.len(), 2);
+        let second_parent = ctx.pending_events[0].params["nodes"][1]["nodeId"].clone();
+        ctx.pending_events.clear();
+
+        let both = handle("getSearchResults", &range(2), &mut ctx, &session).await.unwrap();
+        assert_eq!(both["nodeIds"][0], first["nodeIds"][0]);
+        assert_eq!(ctx.pending_events.len(), 1);
+        let event = &ctx.pending_events[0];
+        assert_eq!(event.params["parentId"], second_parent);
+        let link = &event.params["nodes"][0];
+        assert_eq!(link["nodeId"], both["nodeIds"][1]);
+        assert_eq!(link["attributes"], json!(["href", "two"]));
+        assert_eq!(link["childNodeCount"], 1);
+        assert!(link.get("children").is_none());
+        ctx.pending_events.clear();
+        assert_eq!(handle("getSearchResults", &range(2), &mut ctx, &session).await.unwrap(), both);
+        assert!(ctx.pending_events.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
