@@ -29,6 +29,8 @@ use serde::Deserialize;
 use crate::import_map::ImportMap;
 use crate::write_stream::DocumentWriteStream;
 
+mod sync_fetch;
+
 pub type InterceptCallback = Arc<
     Mutex<
         Option<Box<dyn Fn(String, String, String) -> Option<(u16, String, String)> + Send + Sync>>,
@@ -5518,6 +5520,13 @@ async fn intercept_redirect_hop(
     }
 }
 
+// One sequence for all scripted requests, including blocking XHR, so the
+// CDP completion event and retained bytes use a unique request ID.
+fn next_fetch_request_id() -> String {
+    static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+    format!("fetch-{}", NEXT_REQUEST_ID.fetch_add(1, AtomicOrdering::Relaxed))
+}
+
 #[op2]
 #[string]
 async fn op_fetch_url(
@@ -5710,8 +5719,7 @@ async fn fetch_url_inner(
         // Allocate once, before interception. CDP must use this identity for
         // the request start, completion and retained response body.
         // The CDP resolver map spans pages and navigations on a connection.
-        static NEXT_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let request_id = format!("fetch-{}", NEXT_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let request_id = next_fetch_request_id();
         let raw_intercept_tx = gs.intercept_tx.clone();
         let intercept_enabled = gs.intercept_enabled;
         let intercept_url_patterns = gs.intercept_url_patterns.clone();
@@ -10839,6 +10847,7 @@ pub fn build_extension() -> Extension {
         op_console_msg(),
         op_report_browser_exception(),
         op_fetch_url(),
+        sync_fetch::op_fetch_url_sync(),
         op_fetch_cancel_handle(),
         op_abort_signal_state(),
         op_fetch_body(),
