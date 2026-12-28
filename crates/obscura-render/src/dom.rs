@@ -4720,7 +4720,7 @@ impl NonGeometricStyleCache {
     pub fn supports(property: &str) -> bool {
         matches!(property, "display" | "float" | "clear" | "position" | "z-index"
             | "visibility" | "pointer-events" | "opacity" | "background-color"
-            | "background-origin" | "background-clip" | "color")
+            | "background-origin" | "background-clip" | "color" | "box-shadow")
     }
 
     pub fn new(
