@@ -19945,8 +19945,26 @@ function _canvasAppendRect(path, m, x, y, w, h) {
   _canvasPathPoint(path, m, 'L', x, bottom);
   path.push({t:'Z'});
 }
+const _zeroCanvasSpacing = Object.freeze({text:'0px', amount:0, unit:0});
+const _canvasSpacingUnits = Object.freeze({__proto__:null, px:1, in:96, cm:96/2.54, mm:96/25.4, q:96/101.6, pt:96/72, pc:16});
+function _canvasSpacing(value, previous) {
+  const match = /^([+-]?(?:\d*\.\d+|\d+)(?:e[+-]?\d+)?)(px|in|cm|mm|q|pt|pc|em|rem|ex|ch)$/i.exec(`${value}`);
+  if (!match) return previous;
+  const n = +match[1], suffix = match[2].toLowerCase();
+  const factor = _canvasSpacingUnits[suffix];
+  const amount = factor ? n * factor : n;
+  if (!(amount >= -3.4028234e38 && amount <= 3.4028234e38)) return previous;
+  // Resolve font-relative lengths at shaping time, including after a font change.
+  const unit = factor ? 0 : suffix === 'ex' ? 2 : suffix === 'ch' ? 3 : 1;
+  return {text:n + suffix, amount, unit};
+}
 class _Canvas2D {
+  get letterSpacing() { return this._letterSpacing.text; }
+  set letterSpacing(value) { this._letterSpacing = _canvasSpacing(value, this._letterSpacing); }
+  get wordSpacing() { return this._wordSpacing.text; }
+  set wordSpacing(value) { this._wordSpacing = _canvasSpacing(value, this._wordSpacing); }
   constructor(canvas) {
+    _canvasTextContexts.add(this);
     this.canvas = canvas;
     this._damageQueued = false;
     this._resizeFromCanvas();
@@ -20012,6 +20030,7 @@ class _Canvas2D {
     this.strokeStyle = '#000000';
     this.lineWidth = 1;
     this.font = '10px sans-serif';
+    this._letterSpacing = this._wordSpacing = _zeroCanvasSpacing;
     this.textAlign = 'start';
     this.textBaseline = 'alphabetic';
     this.direction = 'inherit';
@@ -20214,6 +20233,7 @@ class _Canvas2D {
     this._markPaintDamage();
   }
   fillText(text, x, y) {
+    if (_canvasGlyphRun) return _canvasPaintText(this, arguments, false);
     const paint = this._paintSpan(this.fillStyle);
     const fontSize = parseInt(this.font) || 10;
     const scale = Math.max(1, Math.round(fontSize / 10));
@@ -20235,8 +20255,27 @@ class _Canvas2D {
     }
     this._markPaintDamage();
   }
-  strokeText(text, x, y) { this.fillText(text, x, y); }
+  strokeText(text, x, y) {
+    if (_canvasGlyphRun) return _canvasPaintText(this, arguments, true);
+    this.fillText(text, x, y);
+  }
   measureText(t) {
+    if (_canvasMeasureText) {
+      if (!_canvasTextContexts.has(this)) throw new TypeError('Illegal invocation');
+      if (arguments.length < 1) throw new TypeError('Expected text');
+      const text = `${t}`;
+      const values = new Float32Array(16);
+      values[0] = _canvasTextAlignment(this);
+      values[12] = this._letterSpacing.amount;
+      values[13] = this._letterSpacing.unit;
+      values[14] = this._wordSpacing.amount;
+      values[15] = this._wordSpacing.unit;
+      _canvasMeasureText(this.font, text, this.textBaseline, values,
+        _canvasSurfaceNode(this.canvas)._nid, this.direction === 'inherit' ? this.textAlign : '', _realmFrameId);
+      const result = Object.create(_canvasTextMetrics.prototype);
+      _canvasTextValues.set(result, values);
+      return result;
+    }
     const fontSize = parseInt(this.font) || 10;
     const scale = Math.max(1, Math.round(fontSize / 10));
     return { width: String(t).length * 6 * scale, actualBoundingBoxAscent: 7*scale, actualBoundingBoxDescent: 2*scale };
@@ -20534,7 +20573,9 @@ class _Canvas2D {
   save() {
     this._stateStack.push({
       fillStyle:this.fillStyle, strokeStyle:this.strokeStyle, lineWidth:this.lineWidth,
-      font:this.font, textAlign:this.textAlign, textBaseline:this.textBaseline,
+      font:this.font, textAlign:this.textAlign, textBaseline:this.textBaseline, direction:this.direction,
+      _letterSpacing:this._letterSpacing, _wordSpacing:this._wordSpacing,
+      imageSmoothingEnabled:this.imageSmoothingEnabled,
       globalAlpha:this.globalAlpha, globalCompositeOperation:this.globalCompositeOperation,
       _clip:this._clip, _matrix:this._matrix,
     });
