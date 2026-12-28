@@ -2217,6 +2217,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn flush_and_finish_only_return_command_status() {
+        let batch = Batch {
+            width: 4096,
+            height: 4096,
+            commands: vec![Command::Flush, Command::Finish],
+        };
+        let mut wire = batch.encode().unwrap();
+        assert_eq!(&wire[14..], &[100, 101]);
+        assert_eq!(Batch::decode(&wire).unwrap(), batch);
+        assert_eq!(batch.readback_bytes().unwrap(), 0);
+        for command in &batch.commands {
+            assert_eq!(command.reply_bytes(batch.pixel_bytes().unwrap()), None);
+        }
+        wire.push(0);
+        assert!(Batch::decode(&wire).is_err());
+    }
+
+    #[test]
     fn stencil_commands_are_fixed_size_and_keep_native_validation() {
         let header = Batch { width: 1, height: 1, commands: vec![Command::GetError] }.encode().unwrap();
         for (opcode, words) in [(86, vec![0x0b90u32, 1]), (87, vec![u32::MAX]),
@@ -2361,6 +2379,41 @@ mod tests {
             wire.push(0);
             assert!(Batch::decode(&wire).is_err());
         }
+    }
+
+    #[test]
+    fn webgl2_uniform_commands_keep_shapes_and_lengths_bounded() {
+        for (opcode, command) in [
+            (102, Command::UniformUint {
+                program: 1, name: "u".into(), components: 2, value: vec![1, u32::MAX],
+            }),
+            (103, Command::UniformMatrixWebGL2 {
+                program: 1, name: "m".into(), columns: 2, rows: 3, transpose: true,
+                value: vec![0.5; 12],
+            }),
+        ] {
+            let batch = Batch { width: 1, height: 1, commands: vec![command] };
+            let wire = batch.encode().unwrap();
+            assert_eq!(wire[14], opcode);
+            assert_eq!(batch.readback_bytes().unwrap(), 0);
+            assert_eq!(Batch::decode(&wire).unwrap(), batch);
+            for end in 0..wire.len() {
+                assert!(Batch::decode(&wire[..end]).is_err());
+            }
+            // Header, opcode, program, name length and one-byte name.
+            let fields = 14 + 1 + 4 + 4 + 1;
+            let words = if opcode == 102 { 2 } else { 4 };
+            for i in 0..words {
+                let mut invalid = wire.clone();
+                let offset = fields + i * 4;
+                invalid[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+                assert!(Batch::decode(&invalid).is_err());
+            }
+        }
+        assert!(matrix_count_2(2, 3, 5).is_err());
+        assert!(matrix_count_2(1, 3, 3).is_err());
+        assert!(matrix_count_2(3, 5, 15).is_err());
+        assert!(matrix_count_2(2, 4, MAX_MATRIX_COMPONENTS + 8).is_err());
     }
 
     #[test]
@@ -2548,6 +2601,27 @@ mod tests {
                 invalid[offset..offset + 4].copy_from_slice(&u32::to_le_bytes(value));
             }
             assert!(Batch::decode(&invalid).is_err());
+        }
+    }
+    #[test]
+    fn validates_raster_state_and_program_commands() {
+        let mut batch = Batch { width: 1, height: 1, commands: vec![
+            Command::DepthRange(0.25, 0.75), Command::PolygonOffset(-2., 4.),
+            Command::LineWidth(1.), Command::Hint(0x8192, 0x1101),
+            Command::ValidateProgram(1), Command::SampleCoverage(0.5, true),
+        ] };
+        let mut wire = batch.encode().unwrap();
+        assert_eq!(Batch::decode(&wire).unwrap().encode().unwrap(), wire);
+        let end = wire.len();
+        wire[end - 4] = 2;
+        assert!(Batch::decode(&wire).is_err());
+        for invalid in [
+            Command::DepthRange(1., 0.), Command::PolygonOffset(f32::NAN, 0.),
+            Command::LineWidth(0.), Command::Hint(0x8192, 0),
+            Command::ValidateProgram(0), Command::SampleCoverage(f32::INFINITY, false),
+        ] {
+            batch.commands = vec![invalid];
+            assert!(batch.encode().is_err());
         }
     }
     #[test]
@@ -2859,6 +2933,100 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn cube_face_commands_are_bounded_and_round_trip() {
+        let mut batch = Batch {
+            width: 4,
+            height: 4,
+            commands: vec![
+                Command::BindCubeMap { unit: 2, id: 1 },
+                Command::CubeParameter { unit: 2, pname: 0x2801, value: 0x2600 },
+                Command::CubeAllocate { unit: 2, face: 0x851a, size: 4 },
+                Command::CubeImage { unit: 2, face: 0x8515, size: 2, data: vec![1; 16] },
+                Command::CubeSubImage {
+                    unit: 2, face: 0x8516, x: 0, y: 1, width: 2, height: 1, data: vec![3; 8],
+                },
+            ],
+        };
+        let wire = batch.encode().unwrap();
+        assert_eq!(Batch::decode(&wire).unwrap(), batch);
+        assert!(Batch::decode(&wire[..wire.len() - 1]).is_err());
+        batch.commands[3] = Command::CubeImage { unit: 2, face: 0x8515, size: 2, data: vec![1; 15] };
+        assert!(batch.encode().is_err());
+        batch.commands[3] = Command::CubeAllocate { unit: 2, face: 0x851b, size: 1 };
+        assert!(batch.encode().is_err());
+    }
+
+    #[test]
+    fn sync_commands_validate_names_flags_and_scalar_queries() {
+        let mut batch = Batch {
+            width: 1,
+            height: 1,
+            commands: vec![
+                Command::FenceSync(1),
+                Command::ClientWaitSync { id: 1, flags: 1 },
+                Command::WaitSync(1),
+                Command::GetSyncParameter { id: 1, pname: 0x9114 },
+                Command::DeleteSync(1),
+            ],
+        };
+        let wire = batch.encode().unwrap();
+        assert_eq!(Batch::decode(&wire).unwrap(), batch);
+        assert_eq!(batch.commands[1].reply_bytes(4), Some(4));
+        assert_eq!(batch.commands[3].reply_bytes(4), Some(4));
+        for invalid in [
+            Command::FenceSync(0),
+            Command::ClientWaitSync { id: 1, flags: 2 },
+            Command::GetSyncParameter { id: 1, pname: 0x9116 },
+        ] {
+            batch.commands[0] = invalid;
+            assert!(batch.encode().is_err());
+        }
+    }
+
+    #[test]
+    fn instanced_attributes_and_draws_round_trip_with_signed_limits() {
+        let batch = |instances| Batch {
+            width: 4,
+            height: 4,
+            commands: vec![
+                Command::CreateVertexArray(1),
+                Command::BindVertexArray(1),
+                Command::BindElementBuffer(1),
+                Command::BindElementBuffer(0),
+                Command::VertexAttribDivisor { index: 1, divisor: 3 },
+                Command::BindVertexArray(0),
+                Command::DeleteVertexArray(1),
+                Command::DrawArraysInstanced { mode: 4, first: 0, count: 3, instances },
+                Command::DrawElementsInstanced { buffer: 1, mode: 4, count: 3, kind: 0x1405, offset: 4, instances },
+            ],
+        };
+        let wire = batch(2).encode().unwrap();
+        assert_eq!(Batch::decode(&wire).unwrap(), batch(2));
+        assert!(Batch::decode(&wire[..wire.len() - 1]).is_err());
+        assert!(batch(u32::MAX).encode().is_err());
+    }
+
+    #[test]
+    fn uniform_query_checks_program_name_and_fixed_readback() {
+        let query = |program, name: &str| Batch {
+            width: 1,
+            height: 1,
+            commands: vec![Command::GetUniform {
+                program,
+                name: name.into(),
+            }],
+        };
+        let batch = query(1, "c[1]");
+        assert_eq!(batch.readback_bytes().unwrap(), 72);
+        let wire = batch.encode().unwrap();
+        assert_eq!(Batch::decode(&wire).unwrap(), batch);
+        assert!(Batch::decode(&wire[..wire.len() - 1]).is_err());
+        assert!(query(0, "c").encode().is_err());
+        assert!(query(1, "x\0y").encode().is_err());
+        assert!(query(1, &"a".repeat(257)).encode().is_err());
     }
 
     #[test]
@@ -3370,5 +3538,131 @@ mod tests {
         ] {
             assert!(batch.encode().is_err());
         }
+    }
+
+    #[test]
+    fn buffer_copy_wire_checks_both_ranges_and_generic_uploads() {
+        let copy = |src, read_target, dst, write_target, read_offset, write_offset, length| {
+            Command::CopyBufferSubData {
+                src, read_target, dst, write_target, read_offset, write_offset, length,
+            }
+        };
+        let max = MAX_BUFFER_BYTES as u32;
+        let mut batch = Batch {
+            width: 1, height: 1,
+            commands: vec![
+                copy(1, 0x8f36, 2, 0x8f37, 1, 0, max - 1),
+                Command::BufferDataTarget { id: 2, target: 0x8c8e, data: vec![5; 8] },
+                Command::GetBufferSubData { id: 2, target: 0x8f37, offset: 0, length: 8 },
+            ],
+        };
+        let wire = batch.encode().unwrap();
+        assert_eq!(wire[14], 114);
+        assert_eq!(wire[43], 115);
+        assert_eq!(Batch::decode(&wire).unwrap(), batch);
+        assert_eq!(batch.readback_bytes().unwrap(), 8);
+        for cut in 0..wire.len() {
+            assert!(Batch::decode(&wire[..cut]).is_err());
+        }
+        for invalid in [
+            copy(0, 0x8892, 2, 0x8f37, 0, 0, 1),
+            copy(1, 0x8f36, 0, 0x8892, 0, 0, 1),
+            copy(1, 0x8f36, 2, 0, 0, 0, 1),
+            copy(1, 0x8f36, 2, 0x8f37, max, 0, 1),
+            copy(1, 0x8f36, 2, 0x8f37, 0, u32::MAX, 1),
+            Command::BufferDataTarget { id: 1, target: 0x8f36, data: vec![0; MAX_BUFFER_BYTES + 1] },
+            Command::BufferDataTarget { id: 1, target: 0, data: vec![] },
+        ] {
+            batch.commands = vec![invalid];
+            assert!(batch.encode().is_err());
+        }
+    }
+
+    #[test]
+    fn buffer_readback_wire_bounds_the_entire_requested_range() {
+        let read = |id, target, offset, length| Command::GetBufferSubData { id, target, offset, length };
+        let max = MAX_BUFFER_BYTES as u32;
+        let mut batch = Batch {
+            width: 1, height: 1,
+            commands: vec![read(1, 0x8892, 0, max), read(2, 0x8893, max - 1, 1)],
+        };
+        let wire = batch.encode().unwrap();
+        assert_eq!(wire[14], 107);
+        assert_eq!(batch.readback_bytes().unwrap(), MAX_BUFFER_BYTES + 1);
+        assert_eq!(Batch::decode(&wire).unwrap(), batch);
+        for end in 0..wire.len() {
+            assert!(Batch::decode(&wire[..end]).is_err());
+        }
+        for invalid in [
+            read(0, 0x8892, 0, 1), read(1, 0, 0, 1), read(1, 0x8892, 1, max),
+            read(1, 0x8892, u32::MAX, 2), read(1, 0x8892, 0, u32::MAX),
+        ] {
+            batch.commands = vec![invalid];
+            assert!(batch.encode().is_err());
+        }
+    }
+
+    #[test]
+    fn uniform_blocks_bound_names_and_vector_replies() {
+        let mut batch = Batch {
+            width: 1, height: 1,
+            commands: vec![
+                Command::UniformIndex { program: 1, name: "Color".into(), block: true },
+                Command::UniformIndex { program: 1, name: "tint".into(), block: false },
+                Command::UniformProperty { program: 1, index: 0, pname: 0x8a3b, block: false },
+                Command::UniformProperty { program: 1, index: 0, pname: 0x8a43, block: true },
+                Command::UniformBlockBinding { program: 1, index: 0, binding: 3 },
+                Command::UniformBufferBase { index: 3, id: 2 },
+                Command::UniformBufferRange { index: 0, id: 2, offset: 256, size: 16 },
+                Command::BindTransferBuffer { target: 0x8f37, id: 0 },
+                Command::BufferDataTarget { id: 2, target: 0x8a11, data: vec![0;16] },
+            ],
+        };
+        let bytes = batch.encode().unwrap();
+        assert_eq!(Batch::decode(&bytes).unwrap(), batch);
+        assert_eq!(batch.readback_bytes().unwrap(), 4112);
+        assert!(Batch::decode(&bytes[..bytes.len() - 1]).is_err());
+        batch.commands = vec![Command::UniformBufferRange { index: 1, id: 2, offset: 0, size: 0 }];
+        assert!(batch.encode().is_err());
+        batch.commands = vec![Command::BindTransferBuffer { target: 0x8893, id: 0 }];
+        assert!(batch.encode().is_err());
+        batch.commands = vec![Command::UniformIndex { program: 1, name: "x".repeat(257), block: true }];
+        assert!(batch.encode().is_err());
+        batch.commands = vec![Command::UniformBlockBinding { program: 0, index: 0, binding: 0 }];
+        assert!(batch.encode().is_err());
+    }
+
+    #[test]
+    fn feedback_commands_bound_names_and_draw_buffer_counts() {
+        let mut batch = Batch {
+            width: 1,
+            height: 1,
+            commands: vec![
+                Command::TransformFeedbackVaryings {
+                    program: 1, mode: 0x8c8d, names: vec!["out_a".into(), "out_b".into()],
+                },
+                Command::CreateFeedback(1),
+                Command::BindFeedback(1),
+                Command::FeedbackBuffer { index: 0, id: 1 },
+                Command::IntegerPointer { index: 0, buffer: 2, size: 1, kind: 0x1405, stride: 4, offset: 0 },
+                Command::DrawBuffers(vec![0]),
+                Command::BeginFeedback(0),
+                Command::PauseFeedback,
+                Command::ResumeFeedback,
+                Command::EndFeedback,
+                Command::FeedbackVarying { program: 1, index: 0 },
+                Command::DeleteFeedback(1),
+            ],
+        };
+        let encoded = batch.encode().unwrap();
+        assert_eq!(Batch::decode(&encoded).unwrap(), batch);
+        assert_eq!(batch.readback_bytes().unwrap(), 268);
+        assert!(Batch::decode(&encoded[..encoded.len() - 1]).is_err());
+        for names in [vec![String::new(); 129], vec!["a".repeat(257)], vec!["a\0b".into()]] {
+            batch.commands = vec![Command::TransformFeedbackVaryings { program: 1, mode: 0x8c8c, names }];
+            assert!(batch.encode().is_err());
+        }
+        batch.commands = vec![Command::DrawBuffers(vec![0; 17])];
+        assert!(batch.encode().is_err());
     }
 }
