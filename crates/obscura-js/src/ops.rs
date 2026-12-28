@@ -3061,6 +3061,40 @@ fn op_dom_element_children(
     })).unwrap_or(-1)
 }
 
+/// Return IDs followed by interface codes in native Uint32Array order.
+/// The caller wraps the snapshot only after releasing the DOM borrow.
+#[op2]
+#[arraybuffer]
+fn op_dom_element_snapshot(
+    state: &OpState,
+    frame_id: u32,
+    parent: u32,
+    children: bool,
+    #[string] selector: &str,
+) -> Vec<u8> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let Ok(gs) = shared.try_borrow() else { return Vec::new() };
+        let Some(dom) = gs.dom.as_ref() else { return Vec::new() };
+        let ids = if children {
+            let mut ids = dom.children(NodeId::new(parent));
+            ids.retain(|&id| dom.with_node(id, |node| node.is_element()).unwrap_or(false));
+            ids
+        } else {
+            dom.query_selector_all(selector).unwrap_or_default()
+        };
+        let mut out = Vec::with_capacity(ids.len() * 8);
+        for id in &ids {
+            out.extend_from_slice(&id.raw().to_ne_bytes());
+        }
+        for id in ids {
+            let code = dom.with_node(id, html_wrapper_class).unwrap_or(0);
+            out.extend_from_slice(&code.to_ne_bytes());
+        }
+        out
+    })).unwrap_or_default()
+}
+
 /// Read live links without serializing command arguments or allocating a list.
 #[op2(fast)]
 fn op_dom_link(state: &OpState, nid: u32, link: u32, frame_id: u32) -> i32 {
@@ -3362,13 +3396,24 @@ fn op_dom_plain_subtree(state: &OpState, nid: u32, frame_id: u32) -> bool {
     })
 }
 
-/// `op_dom`'s "text_content" without the JSON round trip.
+/// Copy a leaf directly into the V8 string without an intermediate Rust string.
 #[op2]
-#[string]
-fn op_dom_text_content(state: &OpState, nid: u32, frame_id: u32) -> String {
+fn op_dom_text_content<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &OpState,
+    nid: u32,
+    frame_id: u32,
+) -> Result<v8::Local<'s, v8::Value>, deno_error::JsErrorBox> {
     let shared = frame_state(state, frame_id);
     let gs = shared.borrow();
-    gs.dom.as_ref().map(|dom| dom.text_content(NodeId::new(nid))).unwrap_or_default()
+    let Some(dom) = gs.dom.as_ref() else {
+        return Ok(v8::String::empty(scope).into());
+    };
+    dom.with_text_content(NodeId::new(nid), |text| v8::String::new(scope, &text))
+        .map(Into::into)
+        .ok_or_else(|| deno_error::JsErrorBox::type_error(
+            "failed to allocate string; buffer exceeds maximum length",
+        ))
 }
 
 /// `op_dom`'s "contains".
@@ -3640,28 +3685,26 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             let root = NodeId::new(arg1.parse().unwrap_or(u32::MAX));
             let mut names = Vec::new();
             let mut seen = HashSet::new();
-            for node in std::iter::once(root).chain(dom.descendants(root)) {
-                dom.with_node(node, |node| {
-                    for name in window_named_attributes(node).into_iter().flatten() {
-                        if seen.insert(name.to_string()) { names.push(name.to_string()); }
-                    }
-                });
-            }
+            dom.all_in_subtree(root, |node| {
+                for name in window_named_attributes(node).into_iter().flatten() {
+                    if seen.insert(name.to_string()) { names.push(name.to_string()); }
+                }
+                true
+            });
             serde_json::to_string(&names).unwrap_or_else(|_| "[]".into())
         }
         "window_named_candidates" => {
             if arg1.is_empty() { return "[]".into(); }
             let mut matches = Vec::new();
-            for node_id in dom.descendants(dom.document()) {
-                dom.with_node(node_id, |node| {
-                    let names = window_named_attributes(node);
-                    if names.contains(&Some(arg1.as_str())) {
-                        let named_frame = names[1] == Some(arg1.as_str())
-                            && node.as_element().is_some_and(|tag| tag.local.as_ref() == "iframe");
-                        matches.push((node_id.index(), named_frame));
-                    }
-                });
-            }
+            dom.all_in_subtree(dom.document(), |node| {
+                let names = window_named_attributes(node);
+                if names.contains(&Some(arg1.as_str())) {
+                    let named_frame = names[1] == Some(arg1.as_str())
+                        && node.as_element().is_some_and(|tag| tag.local.as_ref() == "iframe");
+                    matches.push((node.id.index(), named_frame));
+                }
+                true
+            });
             serde_json::to_string(&matches).unwrap_or_else(|_| "[]".into())
         }
         "document_node_id" => dom.document().index().to_string(),
@@ -3758,6 +3801,16 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         "get_element_by_id" => dom.document_element_by_id(&arg1)
             .map(|id| id.index().to_string())
             .unwrap_or("-1".into()),
+        "get_element_by_id_scoped" => {
+            // A fragment or detached document has its own tree order. Compare
+            // literal IDs, including characters that cannot appear in CSS strings.
+            let Ok(root) = arg1.parse::<u32>() else { return "-1".into() };
+            dom.descendants_iter(NodeId::new(root))
+                .find(|&id| dom.with_node(id, |node| {
+                    node.get_attribute_ns("", "id") == Some(arg2.as_str())
+                }).unwrap_or(false))
+                .map_or_else(|| "-1".into(), |id| id.index().to_string())
+        }
         "query_selector" => dom
             .query_selector(&arg1)
             .ok()
@@ -10438,6 +10491,7 @@ pub fn build_extension() -> Extension {
         op_dom_html_class(),
         op_dom_element_edge(),
         op_dom_element_children(),
+        op_dom_element_snapshot(),
         op_dom_next_element(),
         op_dom_create_node(),
         op_dom_build_batch(),
@@ -10542,6 +10596,8 @@ pub fn build_extension() -> Extension {
         op_layout_hit_test(),
         op_layout_caret(),
         op_layout_caret_rect(),
+        op_layout_range_rects(),
+        op_svg_shape_bounds(),
         op_resize_observer_measurements(),
         op_intersection_observer_measurements(),
         op_computed_style(),
@@ -11987,6 +12043,39 @@ fn op_layout_caret_rect(state: &OpState, #[string] nid: String, offset: u32, fra
         let rect = gs.prepared_render.as_ref()?.caret_rect(gs.dom.as_ref()?, scroll, node, offset as usize)?;
         Some(serde_json::json!({"x": rect.x, "y": rect.y,
             "width": rect.width, "height": rect.height}).to_string())
+    })).ok().flatten().unwrap_or_default()
+}
+
+#[cfg(feature = "render")]
+#[op2]
+#[string]
+fn op_svg_shape_bounds(state: &OpState, nid: u32, frame_id: u32) -> String {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let mut gs = shared.borrow_mut();
+        sample_live_document_animations(&mut gs);
+        ensure_prepared_geometry(&mut gs)?;
+        let rect = gs.prepared_render.as_ref()?.svg_shape_bounds(gs.dom.as_ref()?, NodeId::new(nid))?;
+        serde_json::to_string(&[rect.x, rect.y, rect.width, rect.height]).ok()
+    })).ok().flatten().unwrap_or_default()
+}
+
+#[cfg(feature = "render")]
+#[op2]
+#[string]
+fn op_layout_range_rects(
+    state: &OpState, start: u32, from: u32, end: u32, to: u32, frame_id: u32,
+) -> String {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let mut gs = shared.borrow_mut();
+        sample_live_document_animations(&mut gs);
+        ensure_resolved_scroll_for_geometry(&mut gs)?;
+        let (_, scroll) = gs.resolved_scroll.as_ref()?;
+        let rects = gs.prepared_render.as_ref()?.range_rects(gs.dom.as_ref()?, scroll,
+            (NodeId::new(start), from as usize), (NodeId::new(end), to as usize));
+        let values: Vec<_> = rects.iter().map(|r| [r.x, r.y, r.width, r.height]).collect();
+        serde_json::to_string(&values).ok()
     })).ok().flatten().unwrap_or_default()
 }
 

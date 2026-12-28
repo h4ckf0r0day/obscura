@@ -5571,7 +5571,7 @@ impl ObscuraJsRuntime {
                 }}
                 else if (t === 'object') {{
                     cn = (v.constructor && v.constructor.name) || 'Object';
-                    if ((cn === 'NodeList' || cn === 'DOMTokenList') &&
+                    if ((cn === 'NodeList' || cn === 'DOMTokenList' || cn === 'HTMLCollection') &&
                         (v.length | 0) === v.length) {{
                         st = 'array'; desc = cn + '(' + v.length + ')';
                     }} else {{ desc = cn; }}

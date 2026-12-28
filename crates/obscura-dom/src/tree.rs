@@ -2405,6 +2405,17 @@ impl DomTree {
     }
 
     pub fn text_content(&self, node_id: NodeId) -> String {
+        self.with_text_content(node_id, |text| text.into_owned())
+    }
+
+    /// Borrow leaf text for the duration of a read. The callback runs
+    /// while the tree is borrowed and must not mutate it.
+    pub fn with_text_content<R>(
+        &self,
+        node_id: NodeId,
+        read: impl FnOnce(std::borrow::Cow<'_, str>) -> R,
+    ) -> R {
+        use std::borrow::Cow;
         let inner = self.inner.borrow();
         // Per DOM spec, calling textContent ON a CharacterData node
         // (Text, Comment, ProcessingInstruction) returns its .data.
@@ -2414,24 +2425,24 @@ impl DomTree {
         // descent helper can keep its element-centric behavior.
         if let Some(Some(node)) = inner.nodes.get(node_id.index()) {
             match &node.data {
-                NodeData::Text { contents } => return contents.clone(),
-                NodeData::Comment { contents } => return contents.clone(),
-                NodeData::ProcessingInstruction { data, .. } => return data.clone(),
+                NodeData::Text { contents } => return read(Cow::Borrowed(contents)),
+                NodeData::Comment { contents } => return read(Cow::Borrowed(contents)),
+                NodeData::ProcessingInstruction { data, .. } => return read(Cow::Borrowed(data)),
                 _ => {}
             }
             // Empty elements and a single text child need no traversal stack.
-            let Some(first) = node.first_child else { return String::new() };
+            let Some(first) = node.first_child else { return read(Cow::Borrowed("")) };
             if node.last_child == Some(first) {
                 if let Some(Some(Node { data: NodeData::Text { contents }, .. })) =
                     inner.nodes.get(first.index())
                 {
-                    return contents.clone();
+                    return read(Cow::Borrowed(contents));
                 }
             }
         }
         let mut result = String::new();
         collect_text_inner(&inner, node_id, &mut result);
-        result
+        read(Cow::Owned(result))
     }
 
     pub fn append_text(&self, parent_id: NodeId, text: &str) {
@@ -3997,8 +4008,10 @@ mod tests {
         let t1 = tree.new_node(NodeData::Text { contents: "Hello ".into() });
         let t2 = tree.new_node(NodeData::Text { contents: "World".into() });
         tree.append_child(div, t1);
+        tree.with_text_content(div, |text| {
+            assert!(matches!(text, std::borrow::Cow::Borrowed("Hello ")));
+        });
         tree.append_child(div, t2);
-
         assert_eq!(tree.text_content(div), "Hello World");
     }
 

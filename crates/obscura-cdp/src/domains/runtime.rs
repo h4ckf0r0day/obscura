@@ -462,7 +462,7 @@ pub async fn handle(
                                 item.description = item.className + '(' + v.length + ')';\
                             }} else {{\
                                 item.className = (v.constructor && v.constructor.name) || 'Object';\
-                                if ((item.className === 'NodeList' || item.className === 'DOMTokenList') && typeof v.length === 'number') {{\
+                                if ((item.className === 'NodeList' || item.className === 'HTMLCollection' || item.className === 'DOMTokenList') && typeof v.length === 'number') {{\
                                     item.subtype = 'array';\
                                     item.description = item.className + '(' + v.length + ')';\
                                 }} else {{ item.description = item.className; }}\

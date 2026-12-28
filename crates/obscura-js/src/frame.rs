@@ -647,6 +647,27 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_element_remove_only_mutates_the_child_document() {
+        let mut parent = page("https://parent.example/",
+            "<html><body><main><div id='same'>Parent</div><span>Keep</span></main></body></html>");
+        let _frame = FrameRealm::new(&mut parent, 1, 0, "https://parent.example/frame",
+            "<html><body><main><div id='same'>Child</div><span>Keep</span></main></body></html>").unwrap();
+        assert_eq!(parent.evaluate(r#"(() => {
+            const doc = globalThis.__obscura_frameObjects[1].document;
+            const target = doc.getElementById('same');
+            const original = document.getElementById('same');
+            const trap = () => { throw new Error('author override invoked'); };
+            Object.defineProperty(target, 'parentNode', {get:trap});
+            target.remove = trap;
+            Element.prototype.remove.call(target);
+            Element.prototype.remove.call(target);
+            return [doc.getElementById('same') === null, doc.querySelector('main').textContent,
+                target.isConnected, target.ownerDocument === doc, original.isConnected,
+                document.getElementById('same') === original, document.querySelector('main').textContent];
+        })()"#).unwrap(), serde_json::json!([true, "Keep", false, true, true, true, "ParentKeep"]));
+    }
+
+    #[test]
     fn borrowed_select_and_option_methods_keep_the_owning_dom() {
         let mut parent = page("https://parent.example/",
             "<html><body><select id='parent'><option>Parent</option></select></body></html>");
