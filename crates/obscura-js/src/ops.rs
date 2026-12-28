@@ -11,7 +11,7 @@ use deno_core::OpState;
 use deno_core::{AsyncResult, CancelFuture, CancelHandle, Resource};
 use deno_core::op2;
 use deno_core::v8;
-use obscura_dom::tree::{AttachShadowError, ShadowRootMode};
+use obscura_dom::tree::{AttachShadowError, ShadowRootMode, SlotAssignmentMode};
 use obscura_dom::{DomTree, NodeData, NodeId};
 #[cfg(feature = "stealth")]
 use obscura_net::StealthHttpClient;
@@ -1974,6 +1974,15 @@ fn render_mutation_impact(
 ) -> RenderMutationImpact {
     let node = |value: &str| value.parse::<u32>().ok().map(NodeId::new);
     match cmd {
+        "slot_assign" => {
+            let Some(target) = node(arg1) else {
+                return RenderMutationImpact::default();
+            };
+            RenderMutationImpact {
+                connected: node_is_connected(dom, target),
+                actual_change: true,
+            }
+        }
         "set_form_value" | "set_form_checked" | "set_form_indeterminate" => {
             let Some(target) = node(arg1) else {
                 return RenderMutationImpact::default();
@@ -4036,6 +4045,34 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                     serde_json::to_string(&ids).unwrap_or("[]".into())
                 }
                 None => "null".into(),
+            }
+        }
+        "shadow_slot_assignment" => {
+            let nid = arg1.parse::<u32>().unwrap_or(u32::MAX);
+            let mode = if arg2 == "manual" {
+                SlotAssignmentMode::Manual
+            } else {
+                SlotAssignmentMode::Named
+            };
+            if dom.set_shadow_root_slot_assignment(NodeId::new(nid), mode) {
+                "ok".into()
+            } else {
+                String::new()
+            }
+        }
+        "slot_assign" => {
+            let slot_nid = arg1.parse::<u32>().unwrap_or(u32::MAX);
+            let nodes: Vec<NodeId> = if arg2.is_empty() {
+                Vec::new()
+            } else {
+                arg2.split(',')
+                    .filter_map(|s| s.parse::<u32>().ok().map(NodeId::new))
+                    .collect()
+            };
+            if dom.assign_slot_nodes(NodeId::new(slot_nid), &nodes) {
+                "ok".into()
+            } else {
+                String::new()
             }
         }
         "form_owner" => {
