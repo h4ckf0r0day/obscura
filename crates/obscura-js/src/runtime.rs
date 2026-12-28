@@ -1821,6 +1821,13 @@ impl ObscuraJsRuntime {
         self.state.borrow_mut().pending_history_traversal.take()
     }
 
+    /// Retire this document and keep only its session URL strings for the page.
+    #[doc(hidden)]
+    pub fn into_session_history_urls(self) -> Vec<String> {
+        let history = std::mem::take(&mut self.state.borrow_mut().session_history);
+        history.urls
+    }
+
     pub fn set_session_history(&self, urls: Vec<String>, document_start: usize, current: usize) {
         self.state.borrow_mut().session_history = crate::ops::SessionHistory {
             urls,
@@ -10546,6 +10553,17 @@ mod tests {
         assert_eq!(rt.state.borrow().session_history.urls, urls);
         rt.sync_session_history(&[], 0, 0);
         assert!(rt.state.borrow().session_history.urls.is_empty());
+    }
+
+    #[test]
+    fn retiring_document_moves_history_strings_without_copying() {
+        let rt = setup_runtime("<body></body>");
+        let urls = vec!["https://example.com/a".to_string(), "https://example.com/b".to_string()];
+        let first = urls[0].as_ptr();
+        rt.set_session_history(urls, 1, 1);
+        let moved = rt.into_session_history_urls();
+        assert_eq!(moved[0].as_ptr(), first);
+        assert_eq!(moved[1], "https://example.com/b");
     }
 
     #[test]
