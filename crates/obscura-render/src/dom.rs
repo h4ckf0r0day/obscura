@@ -22895,6 +22895,240 @@ mod tests {
 
     #[cfg(feature = "paint")]
     #[test]
+    fn table_percentage_minimum_sizes_tracks_before_distribution() {
+        for (css, width, first, rest) in [
+            ("", 260.0, 65.0, 195.0),
+            ("box-sizing:border-box;padding:8px", 260.0, 61.0, 183.0),
+            ("padding:8px", 276.0, 65.0, 195.0),
+        ] {
+            let tree = parse_html(&format!(
+                r#"<!doctype html>
+                <div style="width:260px">
+                  <div id="table" style="display:table;margin-left:-20px;min-width:100%;{css}">
+                    <div id="first" style="display:table-cell;width:25%">A</div>
+                    <div id="rest" style="display:table-cell;width:75%">B</div>
+                  </div>
+                </div>"#
+            ));
+            let laid = layout_dom(&tree, (800.0, 300.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("table").width, width, "{css}");
+            assert_eq!(rect("first").width, first, "{css}");
+            assert_eq!(rect("rest").width, rest, "{css}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn captioned_percentage_table_clamps_width_against_parent() {
+        for layout in ["auto", "fixed"] {
+            for (width, expected) in [
+                ("width:50%;min-width:75%", 300.0),
+                ("width:80%;max-width:60%", 240.0),
+            ] {
+                let tree = parse_html(&format!(
+                    r#"<!doctype html><div style="width:400px">
+                      <table id="table" style="table-layout:{layout};border-spacing:0;{width}">
+                        <caption id="caption">Routes</caption>
+                        <tr><td id="cell" style="padding:0">A</td></tr>
+                      </table>
+                    </div>"#
+                ));
+                let laid = layout_dom(&tree, (800.0, 300.0));
+                for id in ["table", "caption", "cell"] {
+                    let rect = laid.rects[&tree.get_element_by_id(id).unwrap()];
+                    assert_eq!(rect.width, expected, "{layout} {width} {id}");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn captioned_fixed_percentage_descendant_uses_final_track() {
+        let tree = parse_html(
+            r#"<!doctype html>
+               <div style="width:280px">
+                 <div id="outer" style="display:table">
+                   <div id="cell" style="display:table-cell;padding-left:10px">
+                     <table id="inner" style="table-layout:fixed;width:50%;border-spacing:0">
+                       <caption id="caption">Trips</caption>
+                       <tr><td id="subcell" style="padding:0">A</td></tr>
+                     </table>
+                   </div>
+                 </div>
+               </div>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 300.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("outer").width, 280.0);
+        assert_eq!(rect("cell").width, 280.0);
+        assert_eq!(rect("inner").width, 135.0);
+        assert_eq!(rect("caption").width, 135.0);
+        assert_eq!(rect("subcell").width, 135.0);
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn table_fixed_percentage_descendant_uses_final_track() {
+        for (percent, inside) in [(50, 135.0), (100, 270.0)] {
+            let tree = parse_html(&format!(
+                r#"<!doctype html>
+                <div style="width:260px">
+                  <div id="outer" style="display:table;margin-left:-20px">
+                    <div id="cell" style="display:table-cell;padding-left:10px">
+                      <div id="inner" style="display:table;table-layout:fixed;width:{percent}%">
+                        <div id="subcell" style="display:table-cell">A</div>
+                      </div>
+                    </div>
+                  </div>
+                </div>"#
+            ));
+            let laid = layout_dom(&tree, (800.0, 300.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("outer").width, 280.0);
+            assert_eq!(rect("cell").width, 280.0);
+            assert_eq!(rect("inner").width, inside);
+            assert_eq!(rect("subcell").width, inside);
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn table_zero_width_child_contributes_to_row_height() {
+        for (height, expected) in [("auto", 66.0), ("120px", 120.0)] {
+            let tree = parse_html(&format!(
+                r#"<!doctype html>
+                <div style="display:table;width:110px;height:{height}">
+                  <div id="cell" style="display:table-cell;height:20px;vertical-align:top">
+                    <div id="inner" style="display:table;height:100%">
+                      <div style="height:66px"></div>
+                    </div>
+                  </div>
+                </div>"#
+            ));
+            let laid = layout_dom(&tree, (800.0, 300.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("cell").height, expected, "{height}");
+            assert_eq!(rect("inner").height, expected, "{height}");
+            assert_eq!(rect("inner").width, 0.0, "{height}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn definite_table_height_is_a_minimum_for_rows_and_following_flow() {
+        for (height, expected) in [(50, 160.0), (220, 220.0)] {
+            let tree = parse_html(&format!(r#"<!doctype html>
+                <style>html,body {{ margin:0 }}</style>
+                <div id="table" style="display:table;width:180px;height:{height}px">
+                  <div id="cell" style="display:table-cell;height:160px;vertical-align:top">
+                    <div id="child" style="height:50%"></div>
+                  </div>
+                </div>
+                <div id="after" style="height:12px"></div>"#));
+            let laid = layout_dom(&tree, (800.0, 600.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("table").height, expected);
+            assert_eq!(rect("cell").height, expected);
+            assert_eq!(rect("child").height, expected / 2.0);
+            assert_eq!(rect("after").y, rect("table").y + expected);
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn table_row_floor_includes_inner_and_outer_spacing_once() {
+        for sizing in ["content-box", "border-box"] {
+            let tree = parse_html(&format!(r#"<!doctype html>
+                <style>
+                    html,body {{ margin:0 }}
+                    table {{ width:180px;height:20px;box-sizing:{sizing};
+                            border:2px solid;padding:3px;border-spacing:0 4px }}
+                    td {{ border:0;padding:0 }}
+                </style>
+                <table id="table">
+                    <tr><td id="first" style="height:40px"></td></tr>
+                    <tr><td id="last" style="height:60px"></td></tr>
+                </table>
+                <div id="after" style="height:12px"></div>"#));
+            let laid = layout_dom(&tree, (800.0, 600.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("table").height, 122.0, "{sizing}");
+            assert_eq!(rect("last").y - rect("first").y, 44.0, "{sizing}");
+            assert_eq!(rect("after").y, rect("table").y + 122.0, "{sizing}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn table_percentage_children_use_the_final_row_height() {
+        for (css, row, child) in [
+            ("height:50%;overflow:hidden", 64.0, 32.0),
+            ("height:100%;overflow:clip", 64.0, 64.0),
+            ("height:100%;overflow:auto", 20.0, 20.0),
+            ("max-height:50%;overflow:auto", 64.0, 32.0),
+            ("height:100%;display:flex", 64.0, 64.0),
+        ] {
+            let tree = parse_html(&format!(r#"<!doctype html>
+                <table style="border-spacing:0;width:110px"><tr>
+                  <td id="cell" style="height:20px;padding:0;vertical-align:top">
+                    <div id="child" style="{css}"><div style="height:64px"></div></div>
+                  </td>
+                </tr></table>"#));
+            let laid = layout_dom(&tree, (800.0, 300.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("cell").height, row, "{css}");
+            assert_eq!(rect("child").height, child, "{css}");
+            assert_eq!(rect("child").width, 110.0, "{css}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn table_percentage_frame_uses_cell_content_height_before_distribution() {
+        for (table, height, row, expected) in [
+            ("120px", 0, 120.0, 0.0),
+            ("120px", 40, 120.0, 15.0),
+            ("120px", 70, 120.0, 30.0),
+            ("auto", 40, 40.0, 15.0),
+        ] {
+            let tree = parse_html(&format!(r#"<!doctype html>
+                <div style="display:table;width:110px;height:{table}">
+                  <div id="cell" style="display:table-cell;vertical-align:top;height:{height}px;box-sizing:border-box;padding:5px">
+                    <iframe id="frame" style="display:block;border:0;width:20px;height:50%"></iframe>
+                  </div>
+                </div>"#));
+            let laid = layout_dom(&tree, (800.0, 300.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("cell").height, row);
+            assert_eq!(rect("frame").height, expected);
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn auto_height_cells_resolve_percentages_only_when_the_table_stretches_them() {
+        for (height, sibling, expected) in [
+            ("auto", 120, 64.0),
+            ("64px", 0, 64.0),
+            ("120px", 0, 60.0),
+            ("20px", 90, 45.0),
+        ] {
+            let tree = parse_html(&format!(r#"<!doctype html>
+                <style>td {{ padding:0; vertical-align:top }}</style>
+                <table style="border-spacing:0;width:110px;height:{height}"><tr>
+                  <td><div id="child" style="height:50%;overflow:hidden"><div style="height:64px"></div></div></td>
+                  <td style="height:{sibling}px"></td>
+                </tr></table>"#));
+            let laid = layout_dom(&tree, (800.0, 300.0));
+            let child = tree.get_element_by_id("child").unwrap();
+            assert_eq!(laid.rects[&child].height, expected, "{height} {sibling}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
     fn auto_table_keeps_intrinsic_width_and_stretches_auto_height_cells() {
         for available in [50, 180] {
             let tree = parse_html(&format!(
@@ -22920,6 +23154,124 @@ mod tests {
     }
 
     #[cfg(feature = "paint")]
+    #[test]
+    fn captioned_table_retains_explicit_grid_placement_and_alignment() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+               body{margin:0}
+               main{display:grid;grid-template-columns:100px 200px;grid-template-rows:60px 100px}
+               table{grid-column:2 / 3;grid-row:2 / 3;justify-self:end;align-self:end;
+                     width:80px;border-spacing:0;table-layout:fixed}
+               caption{height:10px}td{padding:0;height:20px}
+               </style><main><table id="t"><caption id="c"></caption>
+               <tr><td id="a"></td></tr></table></main>"#,
+        );
+        let laid = layout_dom(&tree, (400.0, 300.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect("t").x, rect("t").y), (220.0, 130.0));
+        assert_eq!((rect("c").x, rect("c").y), (220.0, 130.0));
+        assert_eq!((rect("a").x, rect("a").y), (220.0, 140.0));
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn captioned_table_aligns_with_its_caption_as_one_flex_item() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+               body{margin:0}main{display:flex;height:100px;align-items:flex-start}
+               table{width:80px;border-spacing:0;align-self:flex-end}
+               caption{height:10px;caption-side:bottom}td{padding:0;height:20px}
+               </style><main><table id="t"><caption id="c"></caption>
+               <tr><td id="a"></td></tr></table></main>"#,
+        );
+        let laid = layout_dom(&tree, (400.0, 300.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect("t").y, rect("t").height), (70.0, 30.0));
+        assert_eq!((rect("a").y, rect("c").y), (70.0, 90.0));
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn table_captions_wrap_grid_without_changing_cell_tracks() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+               body{margin:0;caption-side:bottom}table{width:240px;border-spacing:4px;table-layout:fixed}
+               td{padding:0;height:30px}caption{height:20px}#top{caption-side:top}
+               </style>
+               <table id="t"><caption id="low"></caption><caption id="top"></caption>
+               <tr><td id="a"></td><td id="b"></td></tr></table>
+               <div id="next" style="height:12px"></div>"#,
+        );
+        let laid = layout_dom(&tree, (400.0, 300.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect("top").y, rect("top").width), (0.0, 240.0));
+        assert_eq!((rect("a").x, rect("a").y, rect("a").width), (4.0, 24.0, 114.0));
+        assert_eq!((rect("b").x, rect("b").width), (122.0, 114.0));
+        assert_eq!((rect("low").y, rect("low").width), (58.0, 240.0));
+        assert_eq!((rect("t").height, rect("next").y), (78.0, 78.0));
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn shaped_caption_uses_full_grid_width_and_hidden_caption_takes_no_space() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+               body{margin:0}table{width:50%;border-spacing:0}
+               caption{font:18px/24px Arial;padding:6px}td{padding:0;height:20px}
+               </style><table id="t"><caption id="c">Destinations</caption>
+               <caption id="hidden" style="display:none">Omitted</caption>
+               <tr><td id="a"></td></tr></table>"#,
+        );
+        let laid = layout_dom(&tree, (500.0, 300.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect("c").width, rect("c").height), (250.0, 36.0));
+        assert_eq!((rect("a").y, rect("t").height), (36.0, 56.0));
+        assert!(!laid.rects.contains_key(&tree.get_element_by_id("hidden").unwrap()));
+    }
+
+    #[test]
+    fn table_group_height_respects_rowspans_spacing_and_adjacent_groups() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body{margin:0}table{width:200px;table-layout:fixed;border-spacing:0 4px}
+                td{padding:0}#body{height:104px}#body tr{height:20px}
+            </style>
+            <table id="table">
+                <thead><tr style="height:16px"><td colspan="2"></td></tr></thead>
+                <tbody id="body"><tr><td id="span" rowspan="2"></td><td id="first"></td></tr>
+                    <tr><td id="second"></td></tr></tbody>
+                <tbody style="height:10px"><tr style="height:40px"><td id="last" colspan="2"></td></tr></tbody>
+            </table><div id="after" style="height:8px"></div>"#,
+        );
+        let laid = layout_dom(&tree, (500.0, 400.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect("body").y, rect("body").height), (24.0, 104.0));
+        assert_eq!(rect("span").height, 104.0);
+        assert_eq!(rect("first").height, 50.0);
+        assert_eq!((rect("second").y, rect("second").height), (78.0, 50.0));
+        assert_eq!((rect("last").y, rect("last").height), (132.0, 40.0));
+        assert_eq!((rect("table").height, rect("after").y), (176.0, 176.0));
+    }
+
+    #[test]
+    fn table_group_height_excludes_hidden_rows_and_empty_groups() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                table{width:150px;border-collapse:collapse}td{height:12px;padding:0}
+            </style>
+            <table id="table"><tbody style="height:90px"></tbody>
+                <tbody style="height:60px"><tr style="display:none"><td></td></tr>
+                    <tr><td id="only"></td></tr></tbody>
+                <tfoot style="height:24px"><tr><td id="foot"></td></tr></tfoot>
+            </table>"#,
+        );
+        let laid = layout_dom(&tree, (500.0, 400.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("only").height, 60.0);
+        assert_eq!(rect("foot").height, 24.0);
+        assert_eq!(rect("table").height, 84.0);
+    }
+
     #[test]
     fn table_rowspans_expire_per_column_and_at_group_boundaries() {
         let tree = parse_html(
