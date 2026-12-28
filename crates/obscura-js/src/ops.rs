@@ -3362,13 +3362,24 @@ fn op_dom_plain_subtree(state: &OpState, nid: u32, frame_id: u32) -> bool {
     })
 }
 
-/// `op_dom`'s "text_content" without the JSON round trip.
+/// Copy a leaf directly into the V8 string without an intermediate Rust string.
 #[op2]
-#[string]
-fn op_dom_text_content(state: &OpState, nid: u32, frame_id: u32) -> String {
+fn op_dom_text_content<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &OpState,
+    nid: u32,
+    frame_id: u32,
+) -> Result<v8::Local<'s, v8::Value>, deno_error::JsErrorBox> {
     let shared = frame_state(state, frame_id);
     let gs = shared.borrow();
-    gs.dom.as_ref().map(|dom| dom.text_content(NodeId::new(nid))).unwrap_or_default()
+    let Some(dom) = gs.dom.as_ref() else {
+        return Ok(v8::String::empty(scope).into());
+    };
+    dom.with_text_content(NodeId::new(nid), |text| v8::String::new(scope, &text))
+        .map(Into::into)
+        .ok_or_else(|| deno_error::JsErrorBox::type_error(
+            "failed to allocate string; buffer exceeds maximum length",
+        ))
 }
 
 /// `op_dom`'s "contains".
@@ -3640,28 +3651,26 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             let root = NodeId::new(arg1.parse().unwrap_or(u32::MAX));
             let mut names = Vec::new();
             let mut seen = HashSet::new();
-            for node in std::iter::once(root).chain(dom.descendants(root)) {
-                dom.with_node(node, |node| {
-                    for name in window_named_attributes(node).into_iter().flatten() {
-                        if seen.insert(name.to_string()) { names.push(name.to_string()); }
-                    }
-                });
-            }
+            dom.all_in_subtree(root, |node| {
+                for name in window_named_attributes(node).into_iter().flatten() {
+                    if seen.insert(name.to_string()) { names.push(name.to_string()); }
+                }
+                true
+            });
             serde_json::to_string(&names).unwrap_or_else(|_| "[]".into())
         }
         "window_named_candidates" => {
             if arg1.is_empty() { return "[]".into(); }
             let mut matches = Vec::new();
-            for node_id in dom.descendants(dom.document()) {
-                dom.with_node(node_id, |node| {
-                    let names = window_named_attributes(node);
-                    if names.contains(&Some(arg1.as_str())) {
-                        let named_frame = names[1] == Some(arg1.as_str())
-                            && node.as_element().is_some_and(|tag| tag.local.as_ref() == "iframe");
-                        matches.push((node_id.index(), named_frame));
-                    }
-                });
-            }
+            dom.all_in_subtree(dom.document(), |node| {
+                let names = window_named_attributes(node);
+                if names.contains(&Some(arg1.as_str())) {
+                    let named_frame = names[1] == Some(arg1.as_str())
+                        && node.as_element().is_some_and(|tag| tag.local.as_ref() == "iframe");
+                    matches.push((node.id.index(), named_frame));
+                }
+                true
+            });
             serde_json::to_string(&matches).unwrap_or_else(|_| "[]".into())
         }
         "document_node_id" => dom.document().index().to_string(),
