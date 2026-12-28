@@ -15182,6 +15182,32 @@ function _structuredClone(value, seen, crossRealm = false) {
     throw new DOMException("Failed to execute 'structuredClone': MessagePort requires transfer.", "DataCloneError");
   }
   if (seen.has(value)) return seen.get(value);
+  const worker = crossRealm === _workerCloneMode;
+  if (worker) {
+    if (__obscuraCore.isProxy(value) || __obscuraCore.isPromise(value)
+        || __obscuraCore.isWeakMap(value) || __obscuraCore.isWeakSet(value)
+        || value instanceof Node || value instanceof EventTarget || value instanceof Event)
+      throw new DOMException('Object cannot be cloned.', 'DataCloneError');
+    if (ArrayBuffer.isView(value)) {
+      const kind = _workerViewKind(value);
+      const view = kind === undefined;
+      const slots = view ? _workerDataView : _workerTypedArray;
+      const buffer = _structuredClone(slots.buffer(value), seen, crossRealm);
+      const Constructor = view ? DataView : _workerTypedConstructors[kind];
+      const copy = new Constructor(buffer, slots.offset(value), slots.length(value));
+      seen.set(value, copy);
+      return copy;
+    }
+    if (__obscuraCore.isArrayBuffer(value)) {
+      // Copy the complete backing store once, even when the message contains
+      // multiple views or a view created in a different frame.
+      let copy;
+      try { copy = new Uint8Array(new Uint8Array(value)).buffer; }
+      catch { throw new DOMException('Detached ArrayBuffer.', 'DataCloneError'); }
+      seen.set(value, copy);
+      return copy;
+    }
+  }
   const tag = crossRealm ? Object.prototype.toString.call(value) : null;
   // Typed arrays: copy the underlying buffer slice. DataView has no .slice(),
   // so slice its buffer over the view's range and wrap a fresh view.
@@ -15249,7 +15275,7 @@ function _structuredClone(value, seen, crossRealm = false) {
   // own enumerable `__proto__` data prop (what JSON.parse('{"__proto__":...}')
   // yields) would otherwise hit the inherited __proto__ setter and reparent
   // the clone instead of copying the property.
-  const out = Array.isArray(value) ? [] : {};
+  const out = Array.isArray(value) ? (worker ? new Array(value.length) : []) : {};
   seen.set(value, out);
   for (const k in value) {
     if (Object.prototype.hasOwnProperty.call(value, k)) {
@@ -15269,6 +15295,7 @@ function _structuredClone(value, seen, crossRealm = false) {
       }
     }
   }
+  if (worker) return out;
   // Symbols are not enumerable via for-in; copy own symbol-keyed properties.
   const syms = Object.getOwnPropertySymbols(value);
   for (const s of syms) {
@@ -22076,31 +22103,163 @@ const WORKER_GLOBALS = [
   'encodeURI', 'encodeURIComponent', 'escape', 'unescape', 'isFinite', 'isNaN',
   'queueMicrotask', 'structuredClone', 'URL', 'URLSearchParams', 'Blob', 'File', 'FormData', 'Headers',
   'Request', 'Response', 'AbortController', 'AbortSignal', 'Event', 'CustomEvent', 'EventTarget',
-  'MessageChannel', 'MessagePort', 'BroadcastChannel', 'ReadableStream', 'WritableStream',
+  'MessageEvent', 'ErrorEvent', 'MessageChannel', 'MessagePort', 'BroadcastChannel', 'ReadableStream', 'WritableStream',
   'ByteLengthQueuingStrategy', 'CountQueuingStrategy',
-  'TransformStream', 'XMLHttpRequest', 'WebSocket', 'indexedDB', 'navigator', 'DOMException',
+  'TransformStream', 'XMLHttpRequest', 'WebSocket', 'navigator', 'DOMException',
 ];
 
+// Direct eval keeps worker directives and closures while resolving bare names
+// on the worker scope. V8 checks classic script syntax before this runs.
+// Direct eval needs live scope metadata that V8 does not retain in a startup snapshot.
+const _workerFunction = Function;
+let _workerEvaluate;
+let _workerTimerEvaluator;
+const _workerMessageEvent = MessageEvent;
+const _workerCloneMode = {};
+const _workerTypedConstructors = {
+  Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array,
+  Uint32Array, Float16Array: globalThis.Float16Array, Float32Array, Float64Array,
+  BigInt64Array, BigUint64Array
+};
+function _workerViewGetter(proto, name) {
+  return Function.call.bind(Object.getOwnPropertyDescriptor(proto, name).get);
+}
+function _workerViewSlots(proto, length) {
+  return {
+    buffer: _workerViewGetter(proto, 'buffer'),
+    offset: _workerViewGetter(proto, 'byteOffset'),
+    length: _workerViewGetter(proto, length)
+  };
+}
+const _workerViewPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const _workerViewKind = _workerViewGetter(_workerViewPrototype, Symbol.toStringTag);
+const _workerTypedArray = _workerViewSlots(_workerViewPrototype, 'length');
+const _workerDataView = _workerViewSlots(DataView.prototype, 'byteLength');
+function _workerSnapshot(value) {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function'
+      && typeof value !== 'symbol')) return value;
+  return _structuredClone(value, new Map(), _workerCloneMode);
+}
+const _workerIndexedDB = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
 globalThis.Worker = class Worker {
-  constructor(url) {
+  #entryLoad = null;
+  #timers = null;
+  #name = '';
+  // Wrap the timer implementation selected for this scope. Timer IDs belong
+  // to one worker, and both clear methods can cancel either kind of timer.
+  #bindTimers(scope) {
+    const {setTimeout, setInterval, clearTimeout, clearInterval} = scope;
+    const start = (repeat, callback, delay, args) => {
+      if (this._terminated) return 0;
+      // A string timer executes in the same scope as the entry script.
+      if (typeof callback !== 'string' && typeof callback !== 'function') return 0;
+      const run = typeof callback === 'string'
+        ? () => {
+            // Keep the timer source inside the worker environment so that
+            // self.source cannot replace the caller's argument.
+            _workerTimerEvaluator ??= new _workerFunction(
+              'with (this) { return function(source) { eval(source); }; }');
+            _workerTimerEvaluator.call(scope).call(scope, callback);
+          }
+        : () => Reflect.apply(callback, scope, args);
+      const schedule = repeat ? setInterval : setTimeout;
+      const cancel = repeat ? clearInterval : clearTimeout;
+      const id = schedule(() => {
+        if (!repeat) this.#timers?.delete(id);
+        if (!this._terminated) this.#invokeListener(run, scope, undefined);
+      }, delay);
+      // A delay's numeric conversion can itself close the worker.
+      if (this._terminated) cancel(id);
+      else (this.#timers ??= new Map()).set(id, cancel);
+      return id;
+    };
+    const clear = value => {
+      const id = Number(value);
+      const cancel = this.#timers?.get(id);
+      if (cancel) {
+        this.#timers.delete(id);
+        cancel(id);
+      }
+    };
+    scope.setTimeout = (fn, delay = 0, ...args) => start(false, fn, delay, args);
+    scope.setInterval = (fn, delay = 0, ...args) => start(true, fn, delay, args);
+    scope.clearTimeout = id => clear(id);
+    scope.clearInterval = id => clear(id);
+  }
+  #handlers = Object.create(null);
+  #setHandler(type, value) {
+    const current = this.#handlers[type];
+    if (typeof value !== 'function') {
+      if (current) _eventTargetRemove(this, type, current.listener);
+      this.#handlers[type] = null;
+    } else if (current) {
+      current.value = value;
+    } else {
+      // Replacing an IDL handler preserves its position among listeners.
+      const listener = event => {
+        if (this.#handlers[type].value.call(this, event) === false) event.preventDefault();
+      };
+      this.#handlers[type] = { value, listener };
+      _eventTargetAdd(this, type, listener);
+    }
+  }
+  get onmessage() { return this.#handlers.message?.value ?? null; }
+  set onmessage(value) { this.#setHandler('message', value); }
+  get onerror() { return this.#handlers.error?.value ?? null; }
+  set onerror(value) { this.#setHandler('error', value); }
+  #loadFailed() {
+    if (this._terminated) return;
+    this.terminate();
+    _eventTargetDispatch(this, new _BrowserEvent('error', {cancelable:true}));
+  }
+  // Catch at each listener boundary so reporting a worker exception does not
+  // stop subsequent listeners. Keep the exception and location from V8.
+  #invokeListener = (callback, scope, event) => {
+    const listener = typeof callback === 'function' ? callback : e => callback.handleEvent(e);
+    const failure = __obscuraCore.ops.op_worker_invoke(scope, listener, event);
+    if (failure) this.#reportError(scope, failure[0], failure[1], failure[2]);
+  };
+  #reportError(scope, error, lineno, colno) {
+    if (this._terminated) return;
+    let message;
+    try { message = String(error?.message ?? error); }
+    catch (_) { message = 'Uncaught exception'; }
+    const init = {message, filename:this._url, lineno, colno, cancelable:true};
+    // Only the worker's own listeners receive the thrown value.
+    const local = new _browserErrorEvent('error', {...init, error});
+    if (!_eventTargetDispatch(scope, local) || this._terminated) return;
+    const event = new _browserErrorEvent('error', init);
+    if (_eventTargetDispatch(this, event)) console.error('Worker error:', message);
+  }
+  constructor(url, options = undefined) {
     if (arguments.length === 0) throw new TypeError("Worker requires a script URL");
     url = `${url}`;
+    // WorkerOptions is converted before fetching or scheduling the script.
+    if (options != null) {
+      if (typeof options !== 'object' && typeof options !== 'function')
+        throw new TypeError("Worker options must be a dictionary");
+      const credentials = options.credentials;
+      if (credentials !== undefined && !['omit', 'same-origin', 'include'].includes(`${credentials}`))
+        throw new TypeError("Invalid Worker credentials");
+      const name = options.name;
+      if (name !== undefined) this.#name = `${name}`;
+      const type = options.type;
+      if (type !== undefined && !['classic', 'module'].includes(`${type}`))
+        throw new TypeError("Invalid Worker type");
+    }
     // Stored blob URLs are already canonical; avoid reparsing each worker's source.
     if (!url.startsWith('blob:') || globalThis.__blobStore?.[url] === undefined) {
       url = _urlResolveOp(url, _documentBase() || 'about:blank');
       if (!url) throw new TypeError("Failed to construct 'Worker': Invalid URL");
     }
-    this.onmessage = null;
-    this.onerror = null;
     this._terminated = false;
-    this._listeners = {};
     this._scope = null;
     this._url = url;
     this._pendingMessages = [];
     const worker = this;
 
     const blob = globalThis.__blobStore?.[url];
-    if (blob) {
+    if (blob !== undefined) {
       worker._code = blob;
       // Auto-start on next tick so caller can set onmessage first.
       setTimeout(() => worker._autoRun(), 0);
@@ -22108,11 +22267,21 @@ globalThis.Worker = class Worker {
     }
     (async () => {
       try {
-        const resp = await fetch(url);
+        worker.#entryLoad = new AbortController();
+        const resp = await fetch(url, {signal:worker.#entryLoad.signal});
+        if (worker._terminated) return;
+        if (resp.ok === false) return worker.#loadFailed();
         worker._url = resp.url || url;
-        worker._code = await resp.text();
-        if (!worker._terminated) worker._autoRun();
-      } catch(e) { if (worker.onerror) worker.onerror(e); }
+        const source = await resp.text();
+        if (worker._terminated) return;
+        worker._code = source;
+      } catch (_) {
+        if (!worker._terminated) queueMicrotask(() => worker.#loadFailed());
+        return;
+      } finally {
+        worker.#entryLoad = null;
+      }
+      if (!worker._terminated) worker._autoRun();
     })();
   }
   _makeScope() {
@@ -22122,7 +22291,20 @@ globalThis.Worker = class Worker {
     const fetchImpl = globalThis.fetch;
     const RequestImpl = globalThis.Request;
     let workerLocation;
+    let onmessage = null;
+    const deliver = event => {
+      if (onmessage.call(scope, event) === false) event.preventDefault();
+    };
+    let onerror = null;
+    const report = event => {
+      if (!(event instanceof _browserErrorEvent)) {
+        if (onerror.call(scope, event) === false) event.preventDefault();
+      } else if (onerror.call(scope, event.message, event.filename, event.lineno, event.colno, event.error) === true) {
+        event.preventDefault();
+      }
+    };
     const scope = {
+      get name() { return worker.#name; },
       get location() {
         if (!workerLocation) {
           const parsed = new URLImpl(workerUrl);
@@ -22134,21 +22316,30 @@ globalThis.Worker = class Worker {
         }
         return workerLocation;
       },
-      onmessage: null,
+      get onmessage() { return onmessage; },
+      set onmessage(value) {
+        if (typeof value !== 'function') value = null;
+        if (value && !onmessage) _eventTargetAdd(scope, 'message', deliver);
+        if (!value && onmessage) _eventTargetRemove(scope, 'message', deliver);
+        onmessage = value;
+      },
+      get onerror() { return onerror; },
+      set onerror(value) {
+        if (typeof value !== 'function') value = null;
+        if (value && !onerror) _eventTargetAdd(scope, 'error', report);
+        if (!value && onerror) _eventTargetRemove(scope, 'error', report);
+        onerror = value;
+      },
       WorkerGlobalScope: function WorkerGlobalScope() {},
       DedicatedWorkerGlobalScope: function DedicatedWorkerGlobalScope() {},
       postMessage: (msg) => {
         if (worker._terminated) return;
-        const evt = { data: msg };
-        if (worker.onmessage) worker.onmessage(evt);
-        const ls = worker._listeners['message'] || [];
-        for (const h of ls) h(evt);
+        const data = _workerSnapshot(msg);
+        _eventTargetDispatch(worker, new _workerMessageEvent('message', {data}));
       },
-      addEventListener: (type, fn) => {
-        if (!scope._ev) scope._ev = {};
-        if (!scope._ev[type]) scope._ev[type] = [];
-        scope._ev[type].push(fn);
-      },
+      addEventListener: (type, fn, options) => _eventTargetAdd(scope, type, fn, options),
+      removeEventListener: (type, fn, options) => _eventTargetRemove(scope, type, fn, options),
+      dispatchEvent: event => _eventTargetDispatch(scope, event, true, worker.#invokeListener),
       close: () => { worker.terminate(); },
       crypto: globalThis.crypto,
       Crypto: globalThis.Crypto,
@@ -22188,7 +22379,10 @@ globalThis.Worker = class Worker {
     _markNative(scope.Request);
     _markNative(scope.Request.prototype.clone);
     _markNative(scope.Worker);
+    this.#bindTimers(scope);
     scope.self = scope;
+    // Opaque origins can start workers. Check storage access on first use.
+    Object.defineProperty(scope, 'indexedDB', _workerIndexedDB);
     // A worker global carries the ECMAScript builtins and the worker-visible
     // web APIs as properties. Bare identifiers already resolved through the
     // page global via `with (scope)`, but code that treats `self` as the global
@@ -22206,55 +22400,61 @@ globalThis.Worker = class Worker {
   }
   _autoRun() {
     if (this._terminated || this._scope || this._code === undefined) return;
+    const source = this._code;
+    this._code = undefined;
     const scope = this._makeScope();
     try {
-      // Direct eval preserves script directives and resolves bare handler names
-      // against the worker scope. Run once so message closures retain their state.
-      const fn = new Function('scope', 'source', 'with (scope) { eval(source); }');
-      fn.call(scope, scope, this._code);
-    } catch(e) {
-      console.error('Worker error:', e.message);
-      if (this.onerror) this.onerror(e);
+      // The worker environment must precede the function's var bindings
+      // so that even a declared onmessage installs the worker handler.
+      _workerEvaluate ??= new _workerFunction('source', 'with (this) { eval(source); }');
+      const failure = __obscuraCore.ops.op_worker_invoke(scope, _workerEvaluate, source);
+      if (failure === null) return this.#loadFailed();
+      if (failure) this.#reportError(scope, failure[0], failure[1], failure[2]);
     } finally {
       if (!this._terminated) {
         this._scope = scope;
-        for (const data of this._pendingMessages.splice(0)) this.postMessage(data);
+        for (const data of this._pendingMessages.splice(0)) this.#deliver(data);
       }
     }
   }
   postMessage(data) {
+    if (!arguments.length) throw new TypeError('Worker.postMessage requires a message');
+    if (this._terminated) return;
+    // Snapshot at send time, including before startup. Separating delivery
+    // from serialization follows PR #1256 by @ialhashim.
+    const snapshot = _workerSnapshot(data);
     if (this._terminated) return;
     if (!this._scope) {
-      this._pendingMessages.push(data);
+      this._pendingMessages.push(snapshot);
       return;
     }
+    this.#deliver(snapshot);
+  }
+  #deliver(data) {
     const worker = this;
     setTimeout(() => {
       if (worker._terminated || !worker._scope) return;
       const scope = worker._scope;
-      try {
-        const event = { data };
-        if (typeof scope.onmessage === 'function') scope.onmessage.call(scope, event);
-        const evs = (scope._ev && scope._ev['message']) || [];
-        for (const handler of evs.slice()) handler.call(scope, event);
-      } catch(e) {
-        console.error('Worker error:', e.message);
-        if (worker.onerror) worker.onerror(e);
-      }
+      const event = new _workerMessageEvent('message', {data});
+      _eventTargetDispatch(scope, event, false, worker.#invokeListener);
     }, 0);
   }
   terminate() {
+    if (this._terminated) return;
     this._terminated = true;
     this._pendingMessages.length = 0;
     this._scope = null;
+    this._code = undefined;
+    if (this.#timers) {
+      for (const [id, cancel] of this.#timers) cancel(id);
+      this.#timers = null;
+    }
+    this.#entryLoad?.abort();
+    this.#entryLoad = null;
   }
-  addEventListener(type, fn) {
-    if (!this._listeners[type]) this._listeners[type] = [];
-    this._listeners[type].push(fn);
-  }
-  removeEventListener(type, fn) {
-    if (this._listeners[type]) this._listeners[type] = this._listeners[type].filter(h => h !== fn);
-  }
+  addEventListener(type, fn, options) { _eventTargetAdd(this, type, fn, options); }
+  removeEventListener(type, fn, options) { _eventTargetRemove(this, type, fn, options); }
+  dispatchEvent(event) { return _eventTargetDispatch(this, event, true); }
 };
 
 globalThis.__blobStore = globalThis.__blobStore || {};
