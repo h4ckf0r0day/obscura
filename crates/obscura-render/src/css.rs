@@ -4986,7 +4986,9 @@ fn animation_value_from_style(
                 MaxHeight => 5,
                 _ => unreachable!(),
             };
-            if matches!(property, Width) && style.width_fit_content {
+            if (index % 2 == 1 && style.block_stretch[index / 2])
+                || (matches!(property, Width) && (style.width_fit_content || style.width_intrinsic.is_some()))
+            {
                 return None;
             }
             let dimension = match property {
@@ -5299,11 +5301,15 @@ fn set_size_animation_value(
         AnimatedLength::Expression(value) => (crate::Dimension::Auto, Some(value)),
     };
     style.size_expressions[index] = expression;
+    if index % 2 == 1 {
+        style.block_stretch[index / 2] = false;
+    }
     match property {
         Width => {
             style.width = dimension;
             style.width_set = true;
             style.width_fit_content = false;
+            style.width_intrinsic = None;
         }
         Height => {
             style.height = dimension;

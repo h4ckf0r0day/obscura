@@ -3265,6 +3265,19 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
     let mut out = HashMap::new();
 
     out.insert("display", computed_display(style).to_string());
+    if let Some(pair) = style.contain_intrinsic.as_deref() {
+        let [width, height] = pair.map(|item| match item {
+            crate::ContainedSize::Fallback { length, auto } => {
+                let value = dimension_css(length, "none");
+                if auto { format!("auto {value}") } else { value }
+            }
+            _ => "none".to_owned(),
+        });
+        let size = if width == height { width.clone() } else { format!("{width} {height}") };
+        out.insert("contain-intrinsic-size", size);
+        out.insert("contain-intrinsic-width", width);
+        out.insert("contain-intrinsic-height", height);
+    }
     out.insert(
         "float",
         match style.float {

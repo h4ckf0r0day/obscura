@@ -713,6 +713,13 @@ pub enum ContainerType {
     Size,
 }
 
+/// The intrinsic measurement requested by a non-fitting preferred width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntrinsicWidth {
+    MinContent,
+    MaxContent,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum Dimension {
     #[default]
@@ -1055,6 +1062,14 @@ pub(crate) struct WaapiSampleState {
     pub opacity_fast_path: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) enum ContainedSize {
+    #[default]
+    None,
+    Inherit,
+    Fallback { length: Dimension, auto: bool },
+}
+
 /// The subset of CSS that influences box layout. Expanded in later phases.
 #[derive(Debug, Clone, Default)]
 pub struct LayoutStyle {
@@ -1088,6 +1103,8 @@ pub struct LayoutStyle {
     pub(crate) container_type_inherit: bool,
     /// Explicit `contain` flags, independent of size-query eligibility.
     pub(crate) containment: u8,
+    /// Physical width and height fallbacks for size-contained content.
+    pub(crate) contain_intrinsic: Option<Box<[ContainedSize; 2]>>,
     /// Computed CSS `container-name`; empty represents `none` (not inherited).
     pub container_names: Vec<String>,
     /// The specified `container-name` value was CSS-wide `inherit`.
@@ -1126,6 +1143,10 @@ pub struct LayoutStyle {
     /// so `width` remains `Auto` while the DOM layout convergence pass applies
     /// the CSS shrink-to-fit formula from min/max-content measurements.
     pub width_fit_content: bool,
+    /// An exact intrinsic width uses a single measurement, independent of available space.
+    pub width_intrinsic: Option<IntrinsicWidth>,
+    /// Preferred, minimum and maximum block sizes that fill the margin box.
+    pub(crate) block_stretch: [bool; 3],
     pub height: Dimension,
     /// Which box edge `width`/`height` and min/max sizes describe. CSS starts
     /// at `content-box`; many modern reset sheets opt into `border-box`.

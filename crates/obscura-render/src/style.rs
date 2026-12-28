@@ -604,6 +604,42 @@ pub fn inline_style_change_preserves_box_metrics(old: Option<&str>, new: Option<
     }
 }
 
+fn parse_contain_intrinsic(value: &str, shorthand: bool) -> Option<[crate::ContainedSize; 2]> {
+    use crate::{ContainedSize, Dimension};
+    let lower = value.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "inherit" => return Some([ContainedSize::Inherit; 2]),
+        "initial" | "unset" | "revert" | "revert-layer" => return Some([ContainedSize::None; 2]),
+        _ => {}
+    }
+    let mut words = lower.split_ascii_whitespace().peekable();
+    fn read_axis(words: &mut std::iter::Peekable<std::str::SplitAsciiWhitespace<'_>>) -> Option<ContainedSize> {
+        let auto = words.next_if_eq(&"auto").is_some();
+        let word = words.next()?;
+        if word == "none" {
+            return Some(if auto {
+                ContainedSize::Fallback { length: Dimension::Auto, auto }
+            } else {
+                ContainedSize::None
+            });
+        }
+        let length = parse_single_length(word)?;
+        match length.resolve(1.0, 1.0, 1.0, 1.0) {
+            Dimension::Px(n) if n >= 0.0 => Some(ContainedSize::Fallback { length, auto }),
+            _ => None,
+        }
+    }
+    let width = read_axis(&mut words)?;
+    if words.peek().is_none() {
+        return Some([width; 2]);
+    }
+    if !shorthand {
+        return None;
+    }
+    let height = read_axis(&mut words)?;
+    words.next().is_none().then_some([width, height])
+}
+
 fn parse_containment(value: &str) -> Option<u8> {
     use crate::{CONTAIN_SIZE, CONTAIN_INLINE_SIZE, CONTAIN_LAYOUT, CONTAIN_STYLE, CONTAIN_PAINT};
     let value = value.trim().to_ascii_lowercase();
@@ -1068,12 +1104,21 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         // between logical and physical longhands.
         "width" | "inline-size" => {
             style.width = dimension_value(value);
-            style.width_fit_content = value.trim().eq_ignore_ascii_case("fit-content");
+            let keyword = value.trim();
+            style.width_fit_content = keyword.eq_ignore_ascii_case("fit-content");
+            style.width_intrinsic = if keyword.eq_ignore_ascii_case("min-content") {
+                Some(crate::IntrinsicWidth::MinContent)
+            } else if keyword.eq_ignore_ascii_case("max-content") {
+                Some(crate::IntrinsicWidth::MaxContent)
+            } else {
+                None
+            };
             style.size_expressions[0] = deferred_length_expression(value);
             style.width_set = true;
         }
         "height" | "block-size" => {
             style.height = dimension_value(value);
+            style.block_stretch[0] = is_block_stretch(value);
             style.size_expressions[1] = deferred_length_expression(value);
             style.height_set = true;
         }
@@ -1110,6 +1155,7 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         }
         "min-height" | "min-block-size" => {
             style.min_height = dimension_value(value);
+            style.block_stretch[1] = is_block_stretch(value);
             style.size_expressions[3] = deferred_length_expression(value);
         }
         "max-width" | "max-inline-size" => {
@@ -1118,6 +1164,7 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         }
         "max-height" | "max-block-size" => {
             style.max_height = dimension_value(value);
+            style.block_stretch[2] = is_block_stretch(value);
             style.size_expressions[5] = deferred_length_expression(value);
         }
         "aspect-ratio" => {
@@ -2065,6 +2112,16 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             crate::CB_TRIGGER_PERSPECTIVE,
             non_none_value(value),
         ),
+        "contain-intrinsic-size" | "contain-intrinsic-width" | "contain-intrinsic-height" => {
+            if let Some(pair) = parse_contain_intrinsic(value, name == "contain-intrinsic-size") {
+                let sizes = style.contain_intrinsic.get_or_insert_with(Default::default);
+                match name {
+                    "contain-intrinsic-width" => sizes[0] = pair[0],
+                    "contain-intrinsic-height" => sizes[1] = pair[1],
+                    _ => **sizes = pair,
+                }
+            }
+        }
         "contain" => {
             if let Some(flags) = parse_containment(value) {
                 style.containment = flags;
@@ -2422,6 +2479,9 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
             | "-webkit-backdrop-filter"
             | "perspective"
             | "contain"
+            | "contain-intrinsic-size"
+            | "contain-intrinsic-width"
+            | "contain-intrinsic-height"
             | "will-change"
             | "content-visibility"
             | "box-shadow"
@@ -2531,6 +2591,8 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
         "backdrop-filter" | "-webkit-backdrop-filter" | "perspective" => {
             value.eq_ignore_ascii_case("none")
         }
+        "contain-intrinsic-size" => parse_contain_intrinsic(value, true).is_some(),
+        "contain-intrinsic-width" | "contain-intrinsic-height" => parse_contain_intrinsic(value, false).is_some(),
         "contain" => value.eq_ignore_ascii_case("none"),
         "content-visibility" => value.eq_ignore_ascii_case("visible"),
         "content" => supports_content_value(value),
@@ -3156,11 +3218,13 @@ fn supports_conservative_known_value(name: &str, value: &str) -> bool {
             && tokens.iter().all(|token| dimension(token, auto))
     };
     match name {
-        "width" | "inline-size" => lower == "fit-content" || dimension(value, true),
-        "word-spacing" => lower == "normal" || parse_word_spacing_length(value).is_some(),
-        "height" | "block-size" | "min-width" | "min-inline-size" | "min-height"
-        | "min-block-size" | "max-width" | "max-inline-size" | "max-height" | "max-block-size"
-        => dimension(value, true),
+        "width" | "inline-size" => {
+            matches!(lower.as_str(), "fit-content" | "min-content" | "max-content") || dimension(value, true)
+        }
+        "word-spacing" => lower == "normal" || parse_single_length(value).is_some(),
+        "height" | "block-size" | "min-height" | "min-block-size" | "max-height" | "max-block-size"
+        => is_block_stretch(value) || dimension(value, true),
+        "min-width" | "min-inline-size" | "max-width" | "max-inline-size" => dimension(value, true),
         "flex-basis" => parse_flex_basis(value).is_some(),
         "margin" | "margin-inline" | "margin-block" => dimensions(value, true, 4),
         "margin-top"
@@ -7274,7 +7338,7 @@ fn apply_word_spacing(style: &mut LayoutStyle, value: &str) {
         return;
     }
     // Invalid declarations must not replace an earlier cascade winner.
-    match parse_word_spacing_length(value) {
+    match parse_single_length(value) {
         Some(crate::Dimension::Px(pixels)) => {
             style.word_spacing = Some(pixels);
             style.word_spacing_raw = None;
@@ -7287,7 +7351,7 @@ fn apply_word_spacing(style: &mut LayoutStyle, value: &str) {
     }
 }
 
-fn parse_word_spacing_length(value: &str) -> Option<crate::Dimension> {
+fn parse_single_length(value: &str) -> Option<crate::Dimension> {
     let mut input = cssparser::ParserInput::new(value);
     let mut parser = cssparser::Parser::new(&mut input);
     let length = match parser.next().ok()? {
@@ -7766,6 +7830,11 @@ fn is_font_size_token(value: &str) -> bool {
             .and_then(|number| number.parse::<f32>().ok())
             .is_some()
     })
+}
+
+fn is_block_stretch(value: &str) -> bool {
+    let value = value.trim();
+    value.eq_ignore_ascii_case("stretch") || value.eq_ignore_ascii_case("-webkit-fill-available")
 }
 
 fn dimension_value(tok: &str) -> crate::Dimension {

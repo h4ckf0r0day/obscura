@@ -5768,6 +5768,7 @@ fn layout_dom_once(
             letter_spacing_non_normal: bool,
             container_type: crate::ContainerType,
             containment: u8,
+            contain_intrinsic: Option<[crate::ContainedSize; 2]>,
             container_names: Vec<String>,
             text_align: Option<taffy::AlignItems>,
             text_indent: crate::Dimension,
@@ -5832,6 +5833,7 @@ fn layout_dom_once(
                     letter_spacing_non_normal: false,
                     container_type: crate::ContainerType::Normal,
                     containment: 0,
+                    contain_intrinsic: None,
                     container_names: Vec::new(),
                     text_align: None,
                     text_indent: crate::Dimension::Px(0.0),
@@ -6003,6 +6005,7 @@ fn layout_dom_once(
                     }
                     inh.container_type = style.container_type;
                     inh.containment = style.containment;
+                    inh.contain_intrinsic = style.contain_intrinsic.as_deref().copied();
                     inh.container_names.clone_from(&style.container_names);
                     if let Some(align) = style.text_align {
                         inh.text_align = Some(align);
@@ -6113,6 +6116,32 @@ fn layout_dom_once(
                 push_children(&mut queue, id, inh);
                 continue;
             }
+            // Grid items use their grid area and positioned boxes use the inset
+            // rectangle. Neither can be inferred from the DOM parent's height.
+            let stretch_edges = current_style.and_then(|style| {
+                if style.block_stretch == [false; 3] || !inh.cb_height_definite
+                    || style.ignores_used_box_sizes() || style.display_contents
+                    || matches!(style.position, Some(taffy::Position::Absolute))
+                {
+                    return None;
+                }
+                let parent = rendered_parent(tree, id).and_then(|id| styles.get(&id))?;
+                if parent.display == crate::Display::Grid || parent.display_contents {
+                    return None;
+                }
+                let collapsible = parent.display == crate::Display::Block
+                    && !establishes_block_formatting_context(parent)
+                    && is_in_flow_block_level(style);
+                let node = tree.borrow_node(id)?;
+                Some((
+                    collapsible && node.prev_sibling.is_none()
+                        && parent.padding.top == 0.0 && parent.border.top == 0.0
+                        && parent.padding_percent[0].is_none(),
+                    collapsible && node.next_sibling.is_none()
+                        && parent.padding.bottom == 0.0 && parent.border.bottom == 0.0
+                        && parent.padding_percent[2].is_none(),
+                ))
+            });
             let inherited_grid_auto_tracks = current_style.and_then(|style| {
                 (style.grid_auto_columns_inherit || style.grid_auto_rows_inherit).then(|| {
                     rendered_parent(tree, id)
@@ -6243,6 +6272,20 @@ fn layout_dom_once(
                 if style.container_type_inherit {
                     style.container_type = inh.container_type;
                 }
+                if let Some(sizes) = style.contain_intrinsic.as_deref_mut() {
+                    use crate::ContainedSize;
+                    for (index, axis) in sizes.iter_mut().enumerate() {
+                        *axis = match *axis {
+                            ContainedSize::Inherit => inh.contain_intrinsic.unwrap_or_default()[index],
+                            ContainedSize::Fallback { length, auto } => ContainedSize::Fallback {
+                                length: length.resolve(em_px, root_fs, vw, vh),
+                                auto,
+                            },
+                            ContainedSize::None => ContainedSize::None,
+                        };
+                    }
+                }
+                inh.contain_intrinsic = style.contain_intrinsic.as_deref().copied();
                 if style.containment == crate::CONTAIN_INHERIT {
                     style.containment = inh.containment;
                     style.containing_block_triggers &= !crate::CB_TRIGGER_CONTAIN;
@@ -6615,6 +6658,39 @@ fn layout_dom_once(
                             2 => style.margin.bottom = px,
                             _ => style.margin.left = px,
                         }
+                    }
+                }
+
+                if let Some((collapse_top, collapse_bottom)) = stretch_edges {
+                    let mut height = inh.cb_height;
+                    if !collapse_top && !style.margin_auto[0] {
+                        height -= style.margin.top;
+                    }
+                    if !collapse_bottom && !style.margin_auto[2] {
+                        height -= style.margin.bottom;
+                    }
+                    // The margin box fills the containing block regardless of
+                    // box-sizing. Taffy adds these edges back for content-box.
+                    let edges = style.border.top + style.border.bottom
+                        + style.padding_percent[0].map_or(style.padding.top, |p| p * cb_w)
+                        + style.padding_percent[2].map_or(style.padding.bottom, |p| p * cb_w);
+                    let used = crate::Dimension::Px(if style.box_sizing == crate::BoxSizing::ContentBox {
+                        (height - edges).max(0.0)
+                    } else {
+                        height.max(edges)
+                    });
+                    if style.block_stretch[0] {
+                        style.height = used;
+                        if !child_cb_height_deferred {
+                            child_cb_height_definite = true;
+                            definite_height_nodes.insert(id);
+                        }
+                    }
+                    if style.block_stretch[1] {
+                        style.min_height = used;
+                    }
+                    if style.block_stretch[2] {
+                        style.max_height = used;
                     }
                 }
 
@@ -11413,6 +11489,7 @@ fn reliable_normal_flow_content_width(
         || matches!(style.position, Some(taffy::Position::Absolute))
         || style.is_inline_block
         || style.width_fit_content
+        || style.width_intrinsic.is_some()
         || style.size_expressions[0].is_some()
     {
         return None;
@@ -11497,6 +11574,7 @@ fn reliable_declared_content_width(
     }
     let style = styles.get(&id)?;
     if style.width_fit_content
+        || style.width_intrinsic.is_some()
         || style.size_expressions[0].is_some()
         || style.size_expressions[2].is_some()
         || style.size_expressions[4].is_some()
@@ -11644,8 +11722,8 @@ fn reliable_table_available_width(
     Some((containing_width - table_style.margin.left - table_style.margin.right).max(0.0))
 }
 
-/// Resolve the `width: fit-content` keyword after the containing inline space
-/// is known.
+/// Resolve intrinsic preferred widths after the containing inline space is known.
+/// Only fit-content clamps its measurement against the available space.
 ///
 /// Blink's shrink-to-fit helper and Gecko's `ShrinkISizeToFit` use the CSS
 /// intrinsic-size formula:
@@ -11675,15 +11753,16 @@ where
         margin: f32,
         inline_edges: f32,
         content_box: bool,
+        intrinsic: Option<crate::IntrinsicWidth>,
     }
 
     // Snapshot every containing-space input before intrinsic subtree
     // measurements overwrite cached node layouts.
-    let candidates: Vec<Candidate> = id_map
+    let mut candidates: Vec<Candidate> = id_map
         .iter()
         .filter_map(|(&node, &dom)| {
             let style = styles.get(&dom)?;
-            if !style.width_fit_content || style.ignores_used_box_sizes() {
+            if (!style.width_fit_content && style.width_intrinsic.is_none()) || style.ignores_used_box_sizes() {
                 return None;
             }
             let layout = taffy_tree.layout(node).ok()?;
@@ -11762,28 +11841,32 @@ where
                 margin,
                 inline_edges,
                 content_box: style.box_sizing == crate::BoxSizing::ContentBox,
+                intrinsic: style.width_intrinsic,
             })
         })
         .collect();
 
+    // Resolve a descendant's preferred width before measuring its ancestors.
+    // The preliminary available widths above remain fixed throughout this pass.
+    candidates.sort_by_cached_key(|candidate| {
+        let depth = std::iter::successors(taffy_tree.parent(candidate.node), |&id| {
+            taffy_tree.parent(id)
+        }).count();
+        (std::cmp::Reverse(depth), u64::from(candidate.node))
+    });
     let mut changed = false;
     for candidate in candidates {
-        let Some(min_content) = intrinsic_width(
-            taffy_tree,
-            candidate.node,
-            taffy::AvailableSpace::MinContent,
-        ) else {
-            continue;
+        let mut measure = |width| intrinsic_width(taffy_tree, candidate.node, width);
+        let used_outer = match candidate.intrinsic {
+            Some(crate::IntrinsicWidth::MinContent) => measure(taffy::AvailableSpace::MinContent),
+            Some(crate::IntrinsicWidth::MaxContent) => measure(taffy::AvailableSpace::MaxContent),
+            None => {
+                let Some(min) = measure(taffy::AvailableSpace::MinContent) else { continue };
+                let fill = (candidate.available - candidate.margin).max(0.0);
+                measure(taffy::AvailableSpace::MaxContent).map(|max| min.max(max.min(fill)))
+            }
         };
-        let Some(max_content) = intrinsic_width(
-            taffy_tree,
-            candidate.node,
-            taffy::AvailableSpace::MaxContent,
-        ) else {
-            continue;
-        };
-        let fill = (candidate.available - candidate.margin).max(0.0);
-        let used_outer = min_content.max(max_content.min(fill));
+        let Some(used_outer) = used_outer else { continue };
         let declaration = if candidate.content_box {
             (used_outer - candidate.inline_edges).max(0.0)
         } else {
@@ -12946,8 +13029,7 @@ fn container_auto_block_size(
 ///
 /// The default contain-intrinsic-size is zero. Fill-available block boxes keep
 /// their normal auto inline size, which is already descendant-independent.
-/// Shrink-to-fit boxes instead receive a zero intrinsic inline size, and a
-/// `size` container with auto block-size receives a zero intrinsic block size.
+/// Shrink-to-fit axes use the fallback content size, independent of box-sizing.
 /// Descendants remain in the layout tree and may visibly overflow; size
 /// containment is not paint containment and must not clip them.
 fn apply_container_size_containment(
@@ -12962,6 +13044,21 @@ fn apply_container_size_containment(
         return;
     }
 
+    let fallback = |axis: usize| {
+        let Some(crate::ContainedSize::Fallback { length: crate::Dimension::Px(px), .. }) =
+            style.contain_intrinsic.as_ref().map(|sizes| sizes[axis])
+        else {
+            return taffy::Dimension::length(0.0);
+        };
+        let edges = if style.box_sizing != crate::BoxSizing::BorderBox {
+            0.0
+        } else if axis == 0 {
+            style.padding.left + style.padding.right + style.border.left + style.border.right
+        } else {
+            style.padding.top + style.padding.bottom + style.border.top + style.border.bottom
+        };
+        taffy::Dimension::length(px + edges)
+    };
     if matches!(style.min_width, crate::Dimension::Auto) {
         taffy_style.min_size.width = taffy::Dimension::length(0.0);
     }
@@ -12970,7 +13067,7 @@ fn apply_container_size_containment(
     if matches!(style.width, crate::Dimension::Auto) && !ratio_transfers_inline_size {
         match container_auto_inline_size(tree, id, style, styles) {
             ContainerAutoInlineSize::Intrinsic => {
-                taffy_style.size.width = taffy::Dimension::length(0.0);
+                taffy_style.size.width = fallback(0);
             }
             ContainerAutoInlineSize::StretchedGridItem => {
                 taffy_style.intrinsic_size_containment.width = true;
@@ -12988,7 +13085,7 @@ fn apply_container_size_containment(
         if matches!(style.height, crate::Dimension::Auto) && !ratio_transfers_block_size {
             match container_auto_block_size(tree, id, style, styles) {
                 ContainerAutoBlockSize::Intrinsic => {
-                    taffy_style.size.height = taffy::Dimension::length(0.0);
+                    taffy_style.size.height = fallback(1);
                 }
                 ContainerAutoBlockSize::StretchedGridItem => {
                     taffy_style.intrinsic_size_containment.height = true;
@@ -14680,6 +14777,7 @@ fn needs_column_flex_text_fit_content_cap(
         || style.float.is_some()
         || matches!(style.position, Some(taffy::Position::Absolute))
         || style.aspect_ratio.is_some()
+        || style.width_intrinsic.is_some()
         || !matches!(
             (style.width, style.min_width, style.max_width),
             (
@@ -17972,6 +18070,50 @@ mod tests {
     }
 
     #[test]
+    fn intrinsic_width_resolves_descendants_before_ancestors() {
+        let tree = parse_html(
+            r#"<style>
+                html,body{margin:0}
+                #outer{width:min-content}
+                #inner{display:flex;flex-wrap:wrap;width:max-content;gap:10px}
+                #inner>div{width:120px;height:20px}
+            </style>
+            <div id="outer"><div id="inner"><div></div><div></div></div></div>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        for id in ["outer", "inner"] {
+            let rect = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert!((rect.width - 250.0).abs() < 0.01, "{id}: {rect:?}");
+        }
+    }
+
+    #[test]
+    fn intrinsic_inline_size_measures_the_flex_container_and_resets_in_cascade() {
+        let tree = parse_html(
+            r#"<style>
+                html,body{margin:0}
+                section{width:520px}
+                section>div{display:flex;gap:14px;padding:8px;width:min-content}
+                i{display:block;width:130px;height:30px}
+                #max{box-sizing:border-box;inline-size:max-content}
+                #reset{inline-size:auto}
+                #fixed{width:300px;padding:0}
+            </style>
+            <section>
+              <div id="min"><i></i><i></i></div>
+              <div id="max"><i></i><i></i></div>
+              <div id="reset"><i></i><i></i></div>
+              <div id="fixed"><i></i><i></i></div>
+            </section>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        for (id, width) in [("min", 290.0), ("max", 290.0), ("reset", 520.0), ("fixed", 300.0)] {
+            let rect = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert!((rect.width - width).abs() < 0.01, "{id}: {rect:?}");
+        }
+    }
+
+    #[test]
     fn root_and_body_inline_outer_geometry_matches_blockification_rules() {
         for display in ["inline-block", "inline-flex", "inline-grid"] {
             let tree = parse_html(&format!(
@@ -18098,6 +18240,72 @@ mod tests {
     }
 
     #[test]
+    fn prefixed_block_stretch_obeys_constraints_and_cascade() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+            html,body{margin:0}
+            section{height:90px;padding:4px}
+            #fill{height:-webkit-fill-available}
+            #child{height:50%}
+            #min{height:25px;min-block-size:-webkit-fill-available}
+            #max{height:200px;max-height:-webkit-fill-available}
+            #override{block-size:-webkit-fill-available;height:21px}
+            #natural{height:-webkit-fill-available}
+        </style>
+        <section><div id="fill"><div id="child"></div></div></section>
+        <section><div id="min"></div></section>
+        <section><div id="max"></div></section>
+        <section><div id="override"></div></section>
+        <div><div id="natural"><div style="height:32px"></div></div></div>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        for (id, height) in [
+            ("fill", 90.0),
+            ("child", 45.0),
+            ("min", 90.0),
+            ("max", 90.0),
+            ("override", 21.0),
+            ("natural", 32.0),
+        ] {
+            let r = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert!((r.height - height).abs() < 0.01, "{id}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn stretch_fills_a_definite_block_margin_box() {
+        let tree = parse_html(r#"<!doctype html><style>
+            html,body{margin:0}
+            section{box-sizing:border-box;height:180px;padding:10px}
+            section>div{height:stretch;margin:8px 0;padding:5px;border:2px solid}
+            #border{box-sizing:border-box}
+            #logical{height:auto;block-size:stretch}
+            #min{height:20px;min-block-size:stretch}
+            #max{height:240px;max-height:stretch}
+            #clamp{max-height:72px}
+            #override{block-size:stretch;height:24px}
+            #auto{height:auto}
+            #child{height:50%}
+            #leaf{height:13px}
+        </style>
+        <section><div id="border"></div></section>
+        <section><div id="logical"><div id="child"></div></div></section>
+        <section><div id="min"></div></section>
+        <section><div id="max"></div></section>
+        <section><div id="clamp"></div></section>
+        <section><div id="override"></div></section>
+        <section id="auto"><div id="natural"><div id="leaf"></div></div></section>"#);
+        let laid = layout_dom(&tree, (800.0, 1500.0));
+        for (id, height) in [
+            ("border", 144.0), ("logical", 144.0), ("child", 65.0), ("min", 144.0),
+            ("max", 144.0), ("clamp", 86.0), ("override", 38.0), ("natural", 27.0),
+        ] {
+            let rect = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert!((rect.height - height).abs() < 0.01, "{id}: {rect:?}");
+        }
+    }
+
+    #[test]
     fn flexed_block_size_preserves_descendant_percentages() {
         let tree = parse_html(
             r#"<style>
@@ -18127,6 +18335,39 @@ mod tests {
             "ordinary indefinite blocks must remain content-sized");
         assert_eq!(rect("fixed-math").height, 32.0,
             "explicit fixed heights retain their numeric basis for CSS math");
+    }
+
+    #[test]
+    fn contain_intrinsic_content_size_and_cascade() {
+        let tree = parse_html(r#"<style>
+            body{width:560px;margin:0;contain-intrinsic-size:80px 72px}
+            article{contain:size;contain-intrinsic-size:160px 112px;padding:14px;border:2px solid;font-size:20px}
+            #atomic{display:inline-block;box-sizing:border-box}
+            #relative{contain-intrinsic-size:1em auto 3em}
+            #long{contain-intrinsic-height:2em}
+            #invalid{contain-intrinsic-size:22px -1px;contain-intrinsic-size:auto}
+            #fixed{width:133px;height:77px}
+            #reset{contain-intrinsic-size:none}
+            #inherited{contain-intrinsic-size:inherit}
+            #free{contain:none}
+            #overflow, #free div{height:156px}
+            </style><article id=fill><div id=overflow></div></article>
+            <article id=atomic></article><article id=relative></article>
+            <article id=long></article><article id=invalid></article>
+            <article id=fixed></article><article id=reset></article>
+            <article id=inherited></article><article id=free><div></div></article>"#);
+        let laid = layout_dom(&tree, (800.0, 800.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("fill").width, 560.0);
+        assert_eq!(rect("atomic").width, 192.0);
+        assert_eq!(rect("fixed").width, 165.0);
+        for (id, height) in [
+            ("fill", 144.0), ("overflow", 156.0), ("atomic", 144.0),
+            ("relative", 92.0), ("long", 72.0), ("invalid", 144.0),
+            ("fixed", 109.0), ("reset", 32.0), ("inherited", 104.0), ("free", 188.0),
+        ] {
+            assert_eq!(rect(id).height, height, "{id}");
+        }
     }
 
     #[test]
