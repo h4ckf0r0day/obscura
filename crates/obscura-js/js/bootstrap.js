@@ -17065,7 +17065,14 @@ _markNative(SVGAnimatedString);
 class SVGElement extends Element {
   get [Symbol.toStringTag]() { return "SVGElement"; }
 }
-class SVGGraphicsElement extends SVGElement {}
+class SVGGraphicsElement extends SVGElement {
+  getBBox() {
+    if (!(this instanceof SVGGraphicsElement)) throw new TypeError('Illegal invocation');
+    if (typeof __obscuraCore.ops.op_svg_shape_bounds !== 'function') return new DOMRect();
+    const raw = __obscuraCore.ops.op_svg_shape_bounds(this._nid, _realmFrameId);
+    return raw ? new DOMRect(...JSON.parse(raw)) : new DOMRect();
+  }
+}
 class SVGGeometryElement extends SVGGraphicsElement {}
 class SVGTextContentElement extends SVGGraphicsElement {}
 class SVGTextPositioningElement extends SVGTextContentElement {}
@@ -18603,7 +18610,7 @@ _markNative(globalThis.Selection);
   Element.prototype.before, Element.prototype.after, Element.prototype.replaceWith,
   HTMLFormElement.prototype.reset,
   Element.prototype.getContext, Element.prototype.toDataURL, Element.prototype.toBlob,
-  Element.prototype.getBBox,
+  SVGGraphicsElement.prototype.getBBox,
   Node.prototype.appendChild, Node.prototype.removeChild,
   Node.prototype.replaceChild, Node.prototype.insertBefore,
   Node.prototype.contains, Node.prototype.hasChildNodes, Node.prototype.cloneNode,
@@ -20445,7 +20452,6 @@ function _canvasRealmDispatch(operation, args) {
 }
 /* NATIVE_WEBGL */
 
-Element.prototype.getBBox = function() { return { x: 0, y: 0, width: 0, height: 0 }; };
 Element.prototype.getComputedTextLength = function() { return 0; };
 Element.prototype.getExtentOfChar = function(ch) { return { x: 0, y: 0, width: 0, height: 0 }; };
 Element.prototype.getSubStringLength = function(ch, len) { return 0; };
