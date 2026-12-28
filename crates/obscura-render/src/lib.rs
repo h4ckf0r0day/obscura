@@ -1439,10 +1439,10 @@ pub struct LayoutStyle {
     /// non-inherited, so only the keyword copies the parent's computed list.
     pub(crate) grid_auto_columns_inherit: bool,
     pub(crate) grid_auto_rows_inherit: bool,
-    /// `grid-template-columns: subgrid`. Taffy has no native subgrid track
-    /// component, so `dom` resolves the safe full-span column subset after
-    /// measuring the non-subgridded ancestor's intrinsic track contributions.
+    /// Subgrid axes inherit definite tracks before layout. Intrinsic
+    /// full-span columns require a second pass after measuring descendants.
     pub grid_template_columns_subgrid: bool,
+    pub grid_template_rows_subgrid: bool,
     pub grid_auto_flow: Option<taffy::GridAutoFlow>,
     pub grid_areas: Option<Vec<Vec<String>>>,
     pub grid_area_name: Option<String>,

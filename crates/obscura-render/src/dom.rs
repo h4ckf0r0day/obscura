@@ -2702,7 +2702,9 @@ impl LayoutPasses {
             || style.after_pseudo.is_some()
             || style.before_content.is_some()
             || style.after_content.is_some();
-        self.named_grid |= style.grid_areas.is_some()
+        self.named_grid |= style.grid_template_columns_subgrid
+            || style.grid_template_rows_subgrid
+            || style.grid_areas.is_some()
             || style.grid_col_line_names.is_some()
             || style.grid_row_line_names.is_some();
         if let Some(node) = tree.borrow_node(id) {
@@ -8890,6 +8892,120 @@ fn effective_grid_child_style_mut<'a>(
     }
 }
 
+/// Definite tracks cannot grow in response to a subgrid's contents. Copy
+/// the spanned tracks before laying out descendants, in parent-first order.
+fn inherit_fixed_grid_tracks(
+    tree: &DomTree,
+    id: NodeId,
+    styles: &mut HashMap<NodeId, crate::LayoutStyle>,
+) {
+    let Some(parent_id) = tree.borrow_node(id).and_then(|node| node.parent) else {
+        return;
+    };
+    let Some(parent) = styles.get(&parent_id) else { return };
+    let child = &styles[&id];
+    if parent.display != crate::Display::Grid
+        || child.position == Some(taffy::Position::Absolute)
+        || parent.direction != child.direction
+    {
+        return;
+    }
+    let fixed_edges = |a: usize, b: usize| {
+        [a, b].into_iter().all(|side| {
+            !child.margin_auto[side]
+                && child.margin_percent[side].is_none()
+                && child.padding_percent[side].is_none()
+        })
+    };
+    let columns = (child.grid_template_columns_subgrid
+        && child.direction != Some(taffy::Direction::Rtl)
+        && fixed_edges(1, 3)).then(|| {
+        fixed_subgrid_axis(
+            &parent.grid_template_columns,
+            child.grid_column.as_ref()?,
+            parent.column_gap.unwrap_or_default(),
+            child.column_gap,
+            child.margin.left + child.padding.left + child.border.left,
+            child.margin.right + child.padding.right + child.border.right,
+        )
+    }).flatten();
+    let rows = (child.grid_template_rows_subgrid && fixed_edges(0, 2)).then(|| {
+        fixed_subgrid_axis(
+            &parent.grid_template_rows,
+            child.grid_row.as_ref()?,
+            parent.row_gap.unwrap_or_default(),
+            child.row_gap,
+            child.margin.top + child.padding.top + child.border.top,
+            child.margin.bottom + child.padding.bottom + child.border.bottom,
+        )
+    }).flatten();
+    let Some(child) = styles.get_mut(&id) else { return };
+    if let Some((tracks, gap)) = columns {
+        child.grid_template_columns = fixed_grid_tracks(&tracks);
+        child.column_gap = Some(gap);
+    }
+    if let Some((tracks, gap)) = rows {
+        child.grid_template_rows = fixed_grid_tracks(&tracks);
+        child.row_gap = Some(gap);
+    }
+}
+
+fn fixed_subgrid_axis(
+    tracks: &[taffy::GridTemplateComponent<String>],
+    placement: &taffy::Line<taffy::GridPlacement>,
+    parent_gap: f32,
+    child_gap: Option<f32>,
+    start_edge: f32,
+    end_edge: f32,
+) -> Option<(Vec<f32>, f32)> {
+    use taffy::GridPlacement::{Auto, Line, Span};
+    // Bound per-child work and decline unexpanded repeat components.
+    if tracks.len() > 256
+        || tracks.iter().any(|t| !matches!(t, taffy::GridTemplateComponent::Single(_)))
+    {
+        return None;
+    }
+    let line = |value: i16| {
+        let n = i32::from(value);
+        usize::try_from(if n < 0 { tracks.len() as i32 + n + 1 } else { n - 1 }).ok()
+    };
+    let (start, end) = match (&placement.start, &placement.end) {
+        (Line(a), Line(b)) => (line(a.as_i16())?, line(b.as_i16())?),
+        (Line(a), Span(n)) => {
+            let start = line(a.as_i16())?;
+            (start, start + usize::from(*n))
+        }
+        (Span(n), Line(b)) => {
+            let end = line(b.as_i16())?;
+            (end.checked_sub(usize::from(*n))?, end)
+        }
+        (Line(a), Auto) => {
+            let start = line(a.as_i16())?;
+            (start, start + 1)
+        }
+        _ => return None,
+    };
+    let slice = tracks.get(start..end)?;
+    let gap = child_gap.unwrap_or(parent_gap);
+    let mut sizes = Vec::with_capacity(slice.len());
+    for (i, track) in slice.iter().enumerate() {
+        let taffy::GridTemplateComponent::Single(size) = track else { return None };
+        let mut value = size.min.definite_value(None, |_, _| unreachable!())?;
+        if size.max.definite_value(None, |_, _| unreachable!())? != value {
+            return None;
+        }
+        // Keep each internal gap centered on the corresponding parent gap.
+        let half = (parent_gap - gap) * 0.5;
+        value += if i == 0 { -start_edge } else { half };
+        value += if i + 1 == slice.len() { -end_edge } else { half };
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
+        sizes.push(value);
+    }
+    (!sizes.is_empty()).then_some((sizes, gap))
+}
+
 /// Walk the tree; for each `display: grid` element that declares
 /// `grid-template-areas`, resolve each box child's `grid-area` name to a taffy
 /// line placement. `display:contents` wrappers are transparent here for the
@@ -8903,6 +9019,12 @@ fn resolve_grid_areas(
     while let Some(id) = stack.pop() {
         for cid in tree.children(id) {
             stack.push(cid);
+        }
+        if styles.get(&id).is_some_and(|s| {
+            s.display == crate::Display::Grid
+                && (s.grid_template_columns_subgrid || s.grid_template_rows_subgrid)
+        }) {
+            inherit_fixed_grid_tracks(tree, id, styles);
         }
         let (areas, col_lines, row_lines) = match styles.get(&id) {
             Some(s) if s.display == crate::Display::Grid => (

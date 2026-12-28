@@ -2063,6 +2063,7 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         }
         "grid-template-rows" => {
             let (tracks, names, calc_expressions) = parse_track_list_named(value);
+            style.grid_template_rows_subgrid = is_subgrid_track_list(value);
             style.grid_template_rows = tracks;
             style.grid_calc_expressions[1] = calc_expressions;
             style.grid_row_line_names = (!names.is_empty()).then(|| build_line_map(names));
@@ -3305,7 +3306,7 @@ fn supports_conservative_known_value(name: &str, value: &str) -> bool {
         }
         "grid-template-columns" | "grid-template-rows" => {
             let (tracks, _, _) = parse_track_list_named(value);
-            !tracks.is_empty() || lower.starts_with("subgrid")
+            lower == "none" || !tracks.is_empty() || lower.starts_with("subgrid")
         }
         "grid-template-areas" => !parse_grid_areas(value).is_empty() || lower == "none",
         "grid-column" | "grid-row" => split_top_level(value, '/')
@@ -4473,6 +4474,9 @@ pub(crate) fn parse_track_list_named(
     Vec<(String, i16)>,
     Vec<std::sync::Arc<GridCalcExpression>>,
 ) {
+    if value.trim().eq_ignore_ascii_case("none") {
+        return Default::default();
+    }
     let tokens = tokenize_tracks(value);
     let mut tracks = Vec::new();
     let mut names = Vec::new();
@@ -4887,9 +4891,11 @@ fn parse_grid_template(style: &mut LayoutStyle, value: &str) {
     };
     if rows_part.contains('\'') || rows_part.contains('"') {
         // Rows side carries area strings interleaved with row track sizes.
+        style.grid_template_rows_subgrid = false;
         style.grid_areas = Some(parse_grid_areas(rows_part));
     } else if !rows_part.is_empty() {
         let (tracks, names, calc_expressions) = parse_track_list_named(rows_part);
+        style.grid_template_rows_subgrid = is_subgrid_track_list(rows_part);
         style.grid_template_rows = tracks;
         style.grid_calc_expressions[1] = calc_expressions;
         style.grid_row_line_names = (!names.is_empty()).then(|| build_line_map(names));
@@ -4915,6 +4921,7 @@ fn parse_grid_shorthand(style: &mut LayoutStyle, value: &str) {
     let columns = columns.trim();
     if rows.to_ascii_lowercase().contains("auto-flow") {
         style.grid_template_rows.clear();
+        style.grid_template_rows_subgrid = false;
         style.grid_calc_expressions[1].clear();
         let (tracks, names, calc_expressions) = parse_track_list_named(columns);
         style.grid_template_columns_subgrid = is_subgrid_track_list(columns);
@@ -4931,6 +4938,7 @@ fn parse_grid_shorthand(style: &mut LayoutStyle, value: &str) {
         style.grid_calc_expressions[0].clear();
         style.grid_template_columns_subgrid = false;
         let (tracks, names, calc_expressions) = parse_track_list_named(rows);
+        style.grid_template_rows_subgrid = is_subgrid_track_list(rows);
         style.grid_template_rows = tracks;
         style.grid_calc_expressions[1] = calc_expressions;
         style.grid_row_line_names = (!names.is_empty()).then(|| build_line_map(names));
@@ -10510,6 +10518,19 @@ mod tests {
 
         let cleared = compute_style("div", Some("counter-reset:line 4;counter-reset:none"));
         assert!(cleared.counter_reset.is_empty());
+    }
+
+    #[test]
+    fn grid_template_none_removes_explicit_tracks() {
+        let grid = compute_style(
+            "div",
+            Some("display:grid;grid-template-columns:1fr;grid-template-rows:10px;\
+                  grid-template-columns:none;grid-template-rows:NONE"),
+        );
+        assert!(grid.grid_template_columns.is_empty());
+        assert!(grid.grid_template_rows.is_empty());
+        assert!(supports_declaration("grid-template-columns", "none"));
+        assert!(supports_declaration("grid-template-rows", "NONE"));
     }
 
     #[test]
