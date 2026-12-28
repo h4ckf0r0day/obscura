@@ -956,6 +956,11 @@ pub struct ObscuraHttpClient {
     pub cookie_jar: Arc<CookieJar>,
     pub user_agent: RwLock<String>,
     pub accept_language: RwLock<String>,
+    /// Optional override for the navigation `Accept` header.
+    pub custom_accept: RwLock<Option<String>>,
+    /// Optional override for the `Accept-Encoding` header, inserted before
+    /// `Accept-Language`.
+    pub custom_accept_encoding: RwLock<Option<String>>,
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub interceptor: RwLock<Option<Box<dyn RequestInterceptor + Send + Sync>>>,
     pub timeout: Duration,
@@ -1251,6 +1256,8 @@ impl ObscuraHttpClient {
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36".to_string(),
             ),
             accept_language: RwLock::new("en-US,en;q=0.9".to_string()),
+            custom_accept: RwLock::new(None),
+            custom_accept_encoding: RwLock::new(None),
             extra_headers: RwLock::new(HashMap::new()),
             interceptor: RwLock::new(None),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -1711,9 +1718,18 @@ impl ObscuraHttpClient {
             let ua = self.user_agent.read().await.clone();
             let (sec_ch_ua, sec_ch_ua_platform, mobile) = chrome_client_hints(&ua);
             let mut headers = HeaderMap::new();
-            // Chrome's top-level navigation header order. (reqwest appends
-            // accept-encoding/host after these, so accept-encoding lands after
-            // accept-language rather than before it; the rest matches Chrome.)
+            // Browser top-level navigation header order: insert `Host` first so
+            // HTTP/1.1 serialization matches desktop browser wire order instead
+            // of letting hyper append `host` after `accept-language`.
+            if let Some(host) = current_url.host_str() {
+                let authority = match current_url.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.to_owned(),
+                };
+                if let Ok(host_val) = HeaderValue::from_str(&authority) {
+                    headers.insert(reqwest::header::HOST, host_val);
+                }
+            }
             headers.insert(
                 HeaderName::from_static("sec-ch-ua"),
                 HeaderValue::from_str(&sec_ch_ua)
@@ -1731,10 +1747,18 @@ impl ObscuraHttpClient {
             headers.insert(USER_AGENT, HeaderValue::from_str(&ua).unwrap_or_else(|_| {
                 HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36")
             }));
-            headers.insert(
-                reqwest::header::ACCEPT,
-                HeaderValue::from_static(request.accept()),
-            );
+            let accept_val = if request.mode == RequestMode::Navigate {
+                let custom = self.custom_accept.read().await.clone();
+                custom
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| HeaderValue::from_str(s).ok())
+                    .unwrap_or_else(|| HeaderValue::from_static(request.accept()))
+            } else {
+                HeaderValue::from_static(request.accept())
+            };
+            headers.insert(reqwest::header::ACCEPT, accept_val);
             headers.insert(
                 HeaderName::from_static("sec-fetch-site"),
                 HeaderValue::from_static(request_fetch_site(&request, &current_url, redirect_tainted)),
@@ -1757,6 +1781,12 @@ impl ObscuraHttpClient {
                 }
             }
             let request_origin = serialized_request_origin(&request, redirect_tainted);
+            let custom_ae = self.custom_accept_encoding.read().await.clone();
+            if let Some(ae) = custom_ae.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(value) = HeaderValue::from_str(ae) {
+                    headers.insert(reqwest::header::ACCEPT_ENCODING, value);
+                }
+            }
             let accept_language = self.accept_language.read().await.clone();
             if let Ok(value) = HeaderValue::from_str(&accept_language) {
                 if !accept_language.is_empty() {
@@ -1941,6 +1971,14 @@ impl ObscuraHttpClient {
 
     pub async fn set_accept_language(&self, accept_language: &str) {
         *self.accept_language.write().await = accept_language.to_string();
+    }
+
+    pub async fn set_custom_accept(&self, accept: Option<String>) {
+        *self.custom_accept.write().await = accept;
+    }
+
+    pub async fn set_custom_accept_encoding(&self, accept_encoding: Option<String>) {
+        *self.custom_accept_encoding.write().await = accept_encoding;
     }
 
     pub async fn set_extra_headers(&self, headers: HashMap<String, String>) {

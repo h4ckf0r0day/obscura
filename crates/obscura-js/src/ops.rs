@@ -6195,6 +6195,18 @@ async fn fetch_url_inner(
             req = req.header("User-Agent", &user_agent);
         }
 
+        if let Some(ref net_client) = http_client {
+            let custom_ae = net_client.custom_accept_encoding.read().await.clone();
+            if let Some(ae) = custom_ae.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !current_headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("accept-encoding"))
+                {
+                    req = req.header("Accept-Encoding", ae);
+                }
+            }
+        }
+
         for (k, v) in &current_headers {
             req = req.header(k.as_str(), v.as_str());
         }
