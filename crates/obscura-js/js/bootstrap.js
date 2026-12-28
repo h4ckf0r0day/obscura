@@ -8990,6 +8990,25 @@ globalThis.HTMLImageElement = HTMLImageElement;
 _markNative(HTMLImageElement);
 _markNative(HTMLImageElement.prototype.decode);
 
+const _mediaElementState = new WeakMap();
+function _mediaState(element) {
+  let state = _mediaElementState.get(element);
+  if (!state) {
+    state = {currentTime:0, volume:1, muted:false, playbackRate:1, defaultPlaybackRate:1};
+    _mediaElementState.set(element, state);
+  }
+  return state;
+}
+function _mediaChange(element, key, value, event) {
+  const state = _mediaState(element);
+  if (state[key] === value) return;
+  state[key] = value;
+  setTimeout(() => _eventTargetDispatch(element, new Event(event, {cancelable:true})), 0);
+}
+function _mediaRateAllowed(value) {
+  return !value || (value >= 0.0625 && value <= 16);
+}
+
 // Report only capabilities backed by a real decoder. Poster rendering is an
 // image operation and does not make any audio/video container playable.
 class HTMLMediaElement extends Element {
@@ -9002,7 +9021,12 @@ class HTMLMediaElement extends Element {
   static HAVE_CURRENT_DATA = 2;
   static HAVE_FUTURE_DATA = 3;
   static HAVE_ENOUGH_DATA = 4;
-  canPlayType(_type) { return ''; }
+  canPlayType(type) {
+    if (!arguments.length) throw new TypeError("Expected a content type");
+    // Convert the required DOMString even when no decoder is available.
+    `${type}`;
+    return '';
+  }
   load() {}
   play() {
     return Promise.reject(new DOMException(
@@ -9026,13 +9050,50 @@ class HTMLMediaElement extends Element {
   get readyState() { return HTMLMediaElement.HAVE_NOTHING; }
   get error() { return null; }
   get seeking() { return false; }
-  get currentTime() { return 0; }
-  set currentTime(v) {}
+  get currentTime() { return _mediaState(this).currentTime; }
+  set currentTime(value) { _mediaState(this).currentTime = _audioNumber(value); }
   get duration() { return NaN; }
-  get volume() { return 1; }
-  set volume(v) {}
-  get muted() { return false; }
-  set muted(v) {}
+  get volume() { return _mediaState(this).volume; }
+  set volume(value) {
+    value = _audioNumber(value);
+    if (value < 0 || value > 1) throw new DOMException("Invalid volume", "IndexSizeError");
+    _mediaChange(this, 'volume', value, 'volumechange');
+  }
+  get muted() { return _mediaState(this).muted; }
+  set muted(value) { _mediaChange(this, 'muted', !!value, 'volumechange'); }
+  get playbackRate() { return _mediaState(this).playbackRate; }
+  set playbackRate(value) {
+    value = _audioNumber(value);
+    if (!_mediaRateAllowed(value)) throw new DOMException("Unsupported playback rate", "NotSupportedError");
+    _mediaChange(this, 'playbackRate', value, 'ratechange');
+  }
+  get defaultPlaybackRate() { return _mediaState(this).defaultPlaybackRate; }
+  set defaultPlaybackRate(value) {
+    value = _audioNumber(value);
+    if (_mediaRateAllowed(value)) _mediaChange(this, 'defaultPlaybackRate', value, 'ratechange');
+  }
+  get defaultMuted() { return this.hasAttribute('muted'); }
+  set defaultMuted(value) { this.toggleAttribute('muted', value); }
+  get controls() { return this.hasAttribute('controls'); }
+  set controls(value) { this.toggleAttribute('controls', value); }
+  get autoplay() { return this.hasAttribute('autoplay'); }
+  set autoplay(value) { this.toggleAttribute('autoplay', value); }
+  get loop() { return this.hasAttribute('loop'); }
+  set loop(value) { this.toggleAttribute('loop', value); }
+  get preload() {
+    const value = this.getAttribute('preload')?.toLowerCase();
+    return value === '' || value === 'auto' ? 'auto' : value === 'none' ? 'none' : 'metadata';
+  }
+  set preload(value) { this.setAttribute('preload', `${value}`); }
+  get crossOrigin() {
+    const value = this.getAttribute('crossorigin');
+    if (value === null) return null;
+    return value.toLowerCase() === 'use-credentials' ? 'use-credentials' : 'anonymous';
+  }
+  set crossOrigin(value) {
+    if (value == null) this.removeAttribute('crossorigin');
+    else this.setAttribute('crossorigin', `${value}`);
+  }
   get src() {
     const raw = this.getAttribute("src");
     if (!raw) return "";
@@ -9055,6 +9116,8 @@ _markNative(HTMLMediaElement.prototype.play);
 _markNative(HTMLMediaElement.prototype.load);
 _markNative(HTMLMediaElement.prototype.pause);
 class HTMLVideoElement extends HTMLMediaElement {
+  get playsInline() { return this.hasAttribute('playsinline'); }
+  set playsInline(value) { this.toggleAttribute('playsinline', value); }
   get poster() {
     const raw = this.getAttribute("poster");
     if (!raw) return "";
@@ -21966,6 +22029,9 @@ globalThis.MediaCapabilities = class MediaCapabilities {
     return {supported:false, smooth:false, powerEfficient:false, configuration};
   }
 };
+Object.defineProperty(navigator, 'mediaCapabilities', {
+  value:new MediaCapabilities(_mediaKey), configurable:true, enumerable:true
+});
 navigator.locks = {
   request(name, opts, cb) {
     if (typeof opts === 'function') { cb = opts; opts = {}; }
@@ -23376,13 +23442,14 @@ if (typeof Option === 'undefined') {
   globalThis.Option.prototype = globalThis.HTMLOptionElement.prototype;
 }
 
-if (typeof Audio === 'undefined') {
-  globalThis.Audio = class Audio {
-    constructor(src) { this.src = src || ''; this.paused = true; this.volume = 1; this.currentTime = 0; this.duration = 0; }
-    play() { return Promise.resolve(); } pause() { this.paused = true; } load() {}
-    addEventListener() {} removeEventListener() {}
-  };
-}
+globalThis.Audio = function Audio(src = undefined) {
+  if (!new.target) throw new TypeError("Audio requires new");
+  const audio = document.createElement('audio');
+  audio.preload = 'auto';
+  if (src !== undefined) audio.src = `${src}`;
+  return audio;
+};
+globalThis.Audio.prototype = HTMLAudioElement.prototype;
 
 if (typeof FileReader === 'undefined') {
   globalThis.FileReader = class FileReader {
