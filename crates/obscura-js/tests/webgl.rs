@@ -2399,3 +2399,171 @@ fn webgl2_vertex_array_switches_drive_native_vertex_fetch() {
     assert_eq!(actual, json!([[255,0,0,255,0], [0,0,255,255,0], [255,0,0,255,0]]));
 }
 
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl_honors_major_performance_caveat_without_reserving_a_failed_canvas() {
+    let mut runtime = runtime();
+    let result = runtime.evaluate(r#"(() => {
+        const canvas = document.getElementById('canvas');
+        const strict = canvas.getContext('webgl2', {failIfMajorPerformanceCaveat: true});
+        const gl = strict || canvas.getContext('webgl2');
+        if (!gl) return 'no context';
+        const info = gl.getExtension('WEBGL_debug_renderer_info');
+        const renderer = gl.getParameter(info.UNMASKED_RENDERER_WEBGL);
+        return [!!strict, gl.getContextAttributes().failIfMajorPerformanceCaveat,
+            renderer.includes('RADV'), gl.getError()];
+    })()"#).unwrap();
+    match std::env::var("OBSCURA_WEBGL_BACKEND").as_deref() {
+        Ok("radv") => assert_eq!(result, json!([true, true, true, 0])),
+        Ok("auto") => assert!(result == json!([true, true, true, 0]) || result == json!([false, false, false, 0])),
+        _ => assert_eq!(result, json!([false, false, false, 0])),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+async fn webgl_lose_context_replaces_helper_and_invalidates_previous_objects() {
+    assert_context_restoration("webgl").await;
+}
+
+#[tokio::test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+async fn webgl_lose_context_restores_webgl2_without_previous_bindings() {
+    assert_context_restoration("webgl2").await;
+}
+
+async fn assert_context_restoration(version: &str) {
+    let before = children();
+    let mut runtime = runtime();
+    runtime.evaluate(&format!("globalThis.version='{version}'")).unwrap();
+    assert_eq!(runtime.evaluate(r#"(() => {
+        const canvas = document.getElementById('canvas');
+        const options = {preserveDrawingBuffer: true};
+        const gl = canvas.getContext(version, options);
+        options.preserveDrawingBuffer = false;
+        const ext = gl.getExtension('webgl_LOSE_context');
+        const old = gl.createBuffer(), program = gl.createProgram();
+        gl.bindBuffer(gl.ARRAY_BUFFER, old);
+        if (version === 'webgl2') gl.bindBuffer(gl.COPY_READ_BUFFER, old);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
+        gl.clearColor(1,0,0,1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.getExtension('WEBGL_debug_renderer_info');
+        globalThis.testGL = {gl, canvas, ext, old, program};
+        ext.restoreContext();
+        return [gl.getSupportedExtensions().includes('WEBGL_lose_context'), gl.isBuffer(old),
+            gl.isProgram(program), gl.getError(), gl.getError()];
+    })()"#).unwrap(), json!([true, true, true, 0x0502, 0]));
+    let original: Vec<_> = children().difference(&before).copied().collect();
+    assert_eq!(original.len(), 1);
+    let result = runtime.evaluate_for_cdp(r#"(async () => {
+        const {gl, canvas, ext, old, program} = testGL;
+        const order = [];
+        const lost = new Promise(resolve => canvas.addEventListener('webglcontextlost', e => {
+            order.push('lost');
+            e.preventDefault();
+            ext.restoreContext(); // Dispatch has not completed.
+            resolve([e instanceof WebGLContextEvent, e.cancelable, e.bubbles,
+                e.target === canvas, e.defaultPrevented, gl.getError()]);
+        }));
+        const restored = new Promise(resolve => canvas.addEventListener('webglcontextrestored', e => {
+            order.push('restored');
+            resolve([e instanceof WebGLContextEvent, e.target === canvas, gl.isContextLost(), gl.getError()]);
+        }));
+        gl.getParameter(0xdead); // Old errors are discarded by the loss.
+        ext.loseContext();
+        ext.loseContext();
+        const invalid = gl.createTexture();
+        const immediate = [gl.isContextLost(), gl.getError(), gl.getError(), gl.getError(),
+            invalid instanceof WebGLTexture, gl.isTexture(invalid), gl.checkFramebufferStatus(gl.FRAMEBUFFER),
+            gl.getSupportedExtensions(), gl.getExtension('WEBGL_lose_context')];
+        await Promise.resolve();
+        order.push('microtask');
+        const event = await lost;
+        canvas.width = 6;
+        ext.restoreContext();
+        order.push(gl.isContextLost() ? 'pending' : 'early');
+        const recovery = await restored;
+        const state = [canvas.getContext(version) === gl, gl.getExtension('WEBGL_lose_context') === ext,
+            gl.getContextAttributes().preserveDrawingBuffer, gl.drawingBufferWidth,
+            gl.getParameter(gl.ARRAY_BUFFER_BINDING), gl.getParameter(gl.PACK_ALIGNMENT),
+            gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL), Array.from(gl.getParameter(gl.COLOR_CLEAR_VALUE)),
+            version === 'webgl2' ? gl.getParameter(gl.COPY_READ_BUFFER_BINDING) : null,
+            gl.getParameter(0x9245), gl.getError()];
+        const fresh = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, fresh);
+        gl.bindBuffer(gl.ARRAY_BUFFER, old);
+        const stale = [gl.getError(), gl.getParameter(gl.ARRAY_BUFFER_BINDING) === fresh,
+            gl.isBuffer(old), gl.isProgram(program), gl.getUniformLocation(program, 'u_color'), gl.getError()];
+        gl.bindTexture(gl.TEXTURE_2D, invalid);
+        stale.push(gl.getError());
+        gl.clearColor(0,1,0,1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        const pixel = new Uint8Array(4);
+        gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);
+        return [order, immediate, event, recovery, state, stale, Array.from(pixel), gl.getError()];
+    })()"#, true, true).await.unwrap().value.unwrap();
+    assert_eq!(result, json!([
+        ["microtask", "lost", "pending", "restored"],
+        [true, 0x9242, 0x0502, 0, true, false, 0x8cdd, null, null],
+        [true, true, false, true, true, 0x0502],
+        [true, true, false, 0],
+        [true, true, true, 6, null, 4, false, [0,0,0,0], null, null, 0x0500],
+        [0x0502, true, false, false, null, 0x0502, 0x0502],
+        [0,255,0,255], 0
+    ]), "{version}");
+    let replacement: Vec<_> = children().difference(&before).copied().collect();
+    assert_eq!(replacement.len(), 1);
+    assert_ne!(replacement, original);
+    drop(runtime);
+    assert_eq!(children(), before);
+}
+
+#[tokio::test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+async fn webgl_lose_context_rejects_uncanceled_loss() {
+    assert_permanent_context_loss(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+async fn webgl_lose_context_cannot_restore_a_failed_helper() {
+    assert_permanent_context_loss(true).await;
+}
+
+async fn assert_permanent_context_loss(native: bool) {
+    let before = children();
+    let mut runtime = runtime();
+    runtime.evaluate(r#"(() => {
+        globalThis.gl = document.getElementById('canvas').getContext('webgl');
+        globalThis.ext = gl.getExtension('WEBGL_lose_context');
+        return true;
+    })()"#).unwrap();
+    let helpers: Vec<_> = children().difference(&before).copied().collect();
+    assert_eq!(helpers.len(), 1);
+    if native {
+        kill_helpers_and_wait(&helpers);
+    }
+    runtime.evaluate(&format!("globalThis.nativeFailure={native}")).unwrap();
+    let result = runtime.evaluate_for_cdp(r#"(async () => {
+        const events = [];
+        const lost = new Promise(resolve => gl.canvas.addEventListener('webglcontextlost', e => {
+            events.push(e.type);
+            if (nativeFailure) e.preventDefault();
+            resolve();
+        }));
+        gl.canvas.addEventListener('webglcontextrestored', e => events.push(e.type));
+        if (nativeFailure) gl.clear(gl.COLOR_BUFFER_BIT);
+        else ext.loseContext();
+        await lost;
+        const error = gl.getError();
+        ext.restoreContext();
+        await new Promise(resolve => setTimeout(resolve, 0));
+        return [events, error, gl.getError(), gl.isContextLost(), gl.getError(),
+            gl.canvas.getContext('webgl') === gl, gl.canvas.getContext('2d')];
+    })()"#, true, true).await.unwrap().value.unwrap();
+    assert_eq!(result, json!([["webglcontextlost"], 0x9242, 0x0502, true, 0, true, null]));
+    assert_eq!(children(), before);
+}
+
