@@ -3320,30 +3320,51 @@ fn cascade_walk(
                     }
                 }
                 let is_shadow_host = shadow_root.is_some();
-                for cid in tree.children(visit.id).into_iter().rev() {
-                    // Assigned light children are cascaded from their flattened
-                    // slot above. Unslotted children still need CSSOM-computed
-                    // styles and stay on the ordinary host path.
-                    if is_shadow_host && tree.assigned_slot(cid).is_some() {
-                        continue;
+                if !has_shadow {
+                    let mut cursor = tree.with_node(visit.id, |node| node.last_child).flatten();
+                    while let Some(cid) = cursor {
+                        let (prev, skip_leaf) = tree
+                            .with_node(cid, |node| {
+                                (
+                                    node.prev_sibling,
+                                    node.first_child.is_none() && !node.is_element(),
+                                )
+                            })
+                            .unwrap_or((None, true));
+                        cursor = prev;
+                        if skip_leaf {
+                            continue;
+                        }
+                        work.push(Work::Visit(Visit {
+                            id: cid,
+                            sheet: visit.sheet,
+                            props: this_props.clone(),
+                            cell_padding: descendant_cell_padding,
+                            color_scheme_dark: descendant_color_scheme_dark,
+                            display_none: descendant_display_none,
+                            matcher_base: MatcherBase::Incremental,
+                            use_container_evaluator: visit.use_container_evaluator,
+                        }));
                     }
-                    // Non-element leaves cannot contribute a style or pass
-                    // anything to descendants. Keep walking fragments.
-                    if !has_shadow && tree.with_node(cid, |node| {
-                        node.first_child.is_none() && !node.is_element()
-                    }) == Some(true) {
-                        continue;
+                } else {
+                    for cid in tree.children(visit.id).into_iter().rev() {
+                        // Assigned light children are cascaded from their flattened
+                        // slot above. Unslotted children still need CSSOM-computed
+                        // styles and stay on the ordinary host path.
+                        if is_shadow_host && tree.assigned_slot(cid).is_some() {
+                            continue;
+                        }
+                        work.push(Work::Visit(Visit {
+                            id: cid,
+                            sheet: visit.sheet,
+                            props: this_props.clone(),
+                            cell_padding: descendant_cell_padding,
+                            color_scheme_dark: descendant_color_scheme_dark,
+                            display_none: descendant_display_none,
+                            matcher_base: MatcherBase::Incremental,
+                            use_container_evaluator: visit.use_container_evaluator,
+                        }));
                     }
-                    work.push(Work::Visit(Visit {
-                        id: cid,
-                        sheet: visit.sheet,
-                        props: this_props.clone(),
-                        cell_padding: descendant_cell_padding,
-                        color_scheme_dark: descendant_color_scheme_dark,
-                        display_none: descendant_display_none,
-                        matcher_base: MatcherBase::Incremental,
-                        use_container_evaluator: visit.use_container_evaluator,
-                    }));
                 }
             }
         }
@@ -5907,16 +5928,16 @@ fn layout_dom_once(
             color: Option<[u8; 4]>,
             font_size: Option<f32>,
             font_weight: u16,
-            font_family: Option<String>,
+            font_family: Option<std::rc::Rc<str>>,
             font_optical_sizing: crate::FontOpticalSizing,
-            font_variation_settings: Vec<crate::FontVariationSetting>,
+            font_variation_settings: Option<std::rc::Rc<[crate::FontVariationSetting]>>,
             letter_spacing: f32,
             word_spacing: f32,
             letter_spacing_non_normal: bool,
             container_type: crate::ContainerType,
             containment: u8,
             contain_intrinsic: Option<[crate::ContainedSize; 2]>,
-            container_names: Vec<String>,
+            container_names: Option<std::rc::Rc<[String]>>,
             text_align: Option<taffy::AlignItems>,
             text_indent: crate::Dimension,
             legacy_center: bool,
@@ -5978,14 +5999,14 @@ fn layout_dom_once(
                     font_weight: 400,
                     font_family: None,
                     font_optical_sizing: crate::FontOpticalSizing::Auto,
-                    font_variation_settings: Vec::new(),
+                    font_variation_settings: None,
                     letter_spacing: 0.0,
                     word_spacing: 0.0,
                     letter_spacing_non_normal: false,
                     container_type: crate::ContainerType::Normal,
                     containment: 0,
                     contain_intrinsic: None,
-                    container_names: Vec::new(),
+                    container_names: None,
                     text_align: None,
                     text_indent: crate::Dimension::Px(0.0),
                     legacy_center: false,
@@ -6057,11 +6078,31 @@ fn layout_dom_once(
         // Text/comment leaves have no style and no descendants to inherit it.
         let has_shadow = tree.has_shadow_roots();
         let push_children = |queue: &mut Vec<(NodeId, Inherited)>, id, inh: Inherited| {
-            let mut children = style_children(tree, id).into_iter().filter(|&child| {
-                has_shadow || tree.with_node(child, |node| {
-                    node.is_element() || node.first_child.is_some()
-                }).unwrap_or(false)
-            });
+            if !has_shadow {
+                let mut pending: Option<NodeId> = None;
+                let mut cursor = tree.with_node(id, |node| node.last_child).flatten();
+                while let Some(child) = cursor {
+                    let (prev, eligible) = tree
+                        .with_node(child, |node| {
+                            (
+                                node.prev_sibling,
+                                node.is_element() || node.first_child.is_some(),
+                            )
+                        })
+                        .unwrap_or((None, false));
+                    if eligible {
+                        if let Some(later) = pending.replace(child) {
+                            queue.push((later, inh.clone()));
+                        }
+                    }
+                    cursor = prev;
+                }
+                if let Some(first) = pending {
+                    queue.push((first, inh));
+                }
+                return;
+            }
+            let mut children = style_children(tree, id).into_iter();
             if let Some(first) = children.next() {
                 for child in children.rev() {
                     queue.push((child, inh.clone()));
@@ -6140,13 +6181,17 @@ fn layout_dom_once(
                     inh.font_size = style.font_size.or(inh.font_size);
                     inh.font_weight = crate::style::used_font_weight(style);
                     if let Some(family) = style.font_family.as_ref() {
-                        inh.font_family = Some(family.clone());
+                        inh.font_family = Some(std::rc::Rc::from(family.as_str()));
                     }
                     if let Some(value) = style.font_optical_sizing {
                         inh.font_optical_sizing = value;
                     }
                     if let Some(settings) = style.font_variation_settings.as_ref() {
-                        inh.font_variation_settings.clone_from(settings);
+                        inh.font_variation_settings = if settings.is_empty() {
+                            None
+                        } else {
+                            Some(std::rc::Rc::from(settings.as_slice()))
+                        };
                     }
                     if let Some(spacing) = style.letter_spacing {
                         inh.letter_spacing = spacing;
@@ -6160,7 +6205,11 @@ fn layout_dom_once(
                     inh.container_type = style.container_type;
                     inh.containment = style.containment;
                     inh.contain_intrinsic = style.contain_intrinsic.as_deref().copied();
-                    inh.container_names.clone_from(&style.container_names);
+                    inh.container_names = if style.container_names.is_empty() {
+                        None
+                    } else {
+                        Some(std::rc::Rc::from(style.container_names.as_slice()))
+                    };
                     if let Some(align) = style.text_align {
                         inh.text_align = Some(align);
                         inh.legacy_center = style.legacy_center;
@@ -6461,10 +6510,19 @@ fn layout_dom_once(
                 }
                 inh.containment = style.containment;
                 if style.container_names_inherit {
-                    style.container_names.clone_from(&inh.container_names);
+                    if let Some(names) = inh.container_names.as_deref() {
+                        style.container_names.clear();
+                        style.container_names.extend_from_slice(names);
+                    } else {
+                        style.container_names.clear();
+                    }
                 }
                 inh.container_type = style.container_type;
-                inh.container_names.clone_from(&style.container_names);
+                inh.container_names = if style.container_names.is_empty() {
+                    None
+                } else {
+                    Some(std::rc::Rc::from(style.container_names.as_slice()))
+                };
                 if style.overflow_inherit_x {
                     style.overflow_specified_x = inh.overflow_x;
                     style.overflow_inherit_x = false;
@@ -6663,17 +6721,27 @@ fn layout_dom_once(
                 style.font_weight = Some(computed_weight.to_string());
                 inh.font_weight = computed_weight;
                 match &style.font_family {
-                    Some(f) => inh.font_family = Some(f.clone()),
-                    None => style.font_family = inh.font_family.clone(),
+                    Some(f) => inh.font_family = Some(std::rc::Rc::from(f.as_str())),
+                    None => style.font_family = inh.font_family.as_deref().map(str::to_owned),
                 }
                 match style.font_optical_sizing {
                     Some(value) => inh.font_optical_sizing = value,
                     None => style.font_optical_sizing = Some(inh.font_optical_sizing),
                 }
                 match &style.font_variation_settings {
-                    Some(settings) => inh.font_variation_settings.clone_from(settings),
+                    Some(settings) => {
+                        inh.font_variation_settings = if settings.is_empty() {
+                            None
+                        } else {
+                            Some(std::rc::Rc::from(settings.as_slice()))
+                        };
+                    }
                     None => {
-                        style.font_variation_settings = Some(inh.font_variation_settings.clone())
+                        style.font_variation_settings = Some(
+                            inh.font_variation_settings
+                                .as_deref()
+                                .map_or_else(Vec::new, |s| s.to_vec()),
+                        );
                     }
                 }
                 let is_table = tree.borrow_node(id).map_or(false, |node| {
@@ -9065,13 +9133,19 @@ fn grow_trailing_auto_cells(tree: &DomTree, styles: &mut HashMap<NodeId, crate::
         if !has_local_name(tree, tr, &["tr"]) {
             continue;
         }
-        let last_auto_cell = tree.children(tr).into_iter().rev().find(|&cid| {
-            has_local_name(tree, cid, &["td", "th"])
+        let mut cursor = tree.with_node(tr, |node| node.last_child).flatten();
+        let mut last_auto_cell = None;
+        while let Some(cid) = cursor {
+            if has_local_name(tree, cid, &["td", "th"])
                 && styles
                     .get(&cid)
-                    .map(|s| s.width == crate::Dimension::Auto && s.flex_grow.is_none())
-                    .unwrap_or(false)
-        });
+                    .is_some_and(|s| s.width == crate::Dimension::Auto && s.flex_grow.is_none())
+            {
+                last_auto_cell = Some(cid);
+                break;
+            }
+            cursor = tree.with_node(cid, |node| node.prev_sibling).flatten();
+        }
         if let Some(cid) = last_auto_cell {
             if let Some(style) = styles.get_mut(&cid) {
                 style.flex_grow = Some(1.0);
