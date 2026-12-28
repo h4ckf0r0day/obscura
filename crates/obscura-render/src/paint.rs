@@ -1242,6 +1242,23 @@ impl CanvasSurfaceSource for EmptyCanvasSurfaceSource {
 
 static EMPTY_CANVAS_SURFACES: EmptyCanvasSurfaceSource = EmptyCanvasSurfaceSource;
 
+/// Paint-time lookup for pre-rasterized child `<iframe>` frame surfaces.
+/// Mirrors [`CanvasSurfaceSource`]: borrows raw RGBA strictly for one
+/// synchronous paint without retaining VM resources inside layout.
+pub trait IframeSurfaceSource {
+    fn surface(&self, node: obscura_dom::tree::NodeId) -> Option<CanvasSurface<'_>>;
+}
+
+struct EmptyIframeSurfaceSource;
+
+impl IframeSurfaceSource for EmptyIframeSurfaceSource {
+    fn surface(&self, _node: obscura_dom::tree::NodeId) -> Option<CanvasSurface<'_>> {
+        None
+    }
+}
+
+static EMPTY_IFRAME_SURFACES: EmptyIframeSurfaceSource = EmptyIframeSurfaceSource;
+
 /// CSSOM scrolling metrics for one element box. Non-scroll containers expose
 /// their padding-box size on both surfaces and retain a zero offset.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3654,9 +3671,42 @@ pub fn paint_dom_scrolled_at_animation_time_with_surface_color_and_resources(
     surface_color: [u8; 4],
     resources: &mut RenderResourceCache,
 ) -> Option<Pixmap> {
+    paint_dom_scrolled_at_animation_time_with_surface_color_and_resources_and_iframes(
+        tree,
+        viewport,
+        base_url,
+        scroll,
+        animation_sample_time,
+        surface_color,
+        resources,
+        &EMPTY_IFRAME_SURFACES,
+    )
+}
+
+/// As [`paint_dom_scrolled_at_animation_time_with_surface_color_and_resources`],
+/// additionally compositing pre-rasterized child `<iframe>` surfaces supplied
+/// by `iframe_surfaces`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_dom_scrolled_at_animation_time_with_surface_color_and_resources_and_iframes(
+    tree: &DomTree,
+    viewport: (f32, f32),
+    base_url: Option<&str>,
+    scroll: (f32, f32),
+    animation_sample_time: crate::AnimationSampleTime,
+    surface_color: [u8; 4],
+    resources: &mut RenderResourceCache,
+    iframe_surfaces: &dyn IframeSurfaceSource,
+) -> Option<Pixmap> {
     let mut prepared =
         prepare_dom_at_animation_time(tree, viewport, base_url, resources, animation_sample_time)?;
-    paint_prepared_with_surface_color(tree, &mut prepared, resources, scroll, surface_color)
+    paint_prepared_with_surface_color_and_iframes(
+        tree,
+        &mut prepared,
+        resources,
+        scroll,
+        surface_color,
+        iframe_surfaces,
+    )
 }
 
 /// Resolve image candidates and web fonts, then create the single final layout
@@ -4301,6 +4351,24 @@ fn paint_prepared_with_surface_color(
     scroll: (f32, f32),
     surface_color: [u8; 4],
 ) -> Option<Pixmap> {
+    paint_prepared_with_surface_color_and_iframes(
+        tree,
+        prepared,
+        resources,
+        scroll,
+        surface_color,
+        &EMPTY_IFRAME_SURFACES,
+    )
+}
+
+fn paint_prepared_with_surface_color_and_iframes(
+    tree: &DomTree,
+    prepared: &mut PreparedRender,
+    resources: &mut RenderResourceCache,
+    scroll: (f32, f32),
+    surface_color: [u8; 4],
+    iframe_surfaces: &dyn IframeSurfaceSource,
+) -> Option<Pixmap> {
     validate_capture_region(CaptureRegion::new(
         scroll.0,
         scroll.1,
@@ -4329,6 +4397,7 @@ fn paint_prepared_with_surface_color(
         resources,
         &prepared.selected_images,
         &EMPTY_CANVAS_SURFACES,
+        iframe_surfaces,
         &prepared.svg_fonts,
         prepared.content_size,
         &prepared.viewport_fixed,
@@ -4390,6 +4459,26 @@ pub fn paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
     surface_color: [u8; 4],
     canvas_surfaces: &dyn CanvasSurfaceSource,
 ) -> Option<Pixmap> {
+    paint_prepared_with_scroll_and_surface_color_and_canvas_and_iframe_surfaces(
+        tree,
+        prepared,
+        resources,
+        scroll,
+        surface_color,
+        canvas_surfaces,
+        &EMPTY_IFRAME_SURFACES,
+    )
+}
+
+pub fn paint_prepared_with_scroll_and_surface_color_and_canvas_and_iframe_surfaces(
+    tree: &DomTree,
+    prepared: &mut PreparedRender,
+    resources: &mut RenderResourceCache,
+    scroll: &ResolvedScrollState,
+    surface_color: [u8; 4],
+    canvas_surfaces: &dyn CanvasSurfaceSource,
+    iframe_surfaces: &dyn IframeSurfaceSource,
+) -> Option<Pixmap> {
     validate_capture_region(CaptureRegion::new(
         scroll.root_offset().0,
         scroll.root_offset().1,
@@ -4418,6 +4507,7 @@ pub fn paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
         resources,
         &prepared.selected_images,
         canvas_surfaces,
+        iframe_surfaces,
         &prepared.svg_fonts,
         prepared.content_size,
         &prepared.viewport_fixed,
@@ -4486,6 +4576,29 @@ pub fn paint_prepared_region_with_scroll_and_surface_color_and_canvas_surfaces(
     surface_color: [u8; 4],
     canvas_surfaces: &dyn CanvasSurfaceSource,
 ) -> Result<Pixmap, CaptureError> {
+    paint_prepared_region_with_scroll_and_surface_color_and_canvas_and_iframe_surfaces(
+        tree,
+        prepared,
+        resources,
+        scroll,
+        region,
+        surface_color,
+        canvas_surfaces,
+        &EMPTY_IFRAME_SURFACES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_prepared_region_with_scroll_and_surface_color_and_canvas_and_iframe_surfaces(
+    tree: &DomTree,
+    prepared: &mut PreparedRender,
+    resources: &mut RenderResourceCache,
+    scroll: &ResolvedScrollState,
+    region: CaptureRegion,
+    surface_color: [u8; 4],
+    canvas_surfaces: &dyn CanvasSurfaceSource,
+    iframe_surfaces: &dyn IframeSurfaceSource,
+) -> Result<Pixmap, CaptureError> {
     paint_prepared_region_with_scroll_policy(
         tree,
         prepared,
@@ -4495,6 +4608,7 @@ pub fn paint_prepared_region_with_scroll_and_surface_color_and_canvas_surfaces(
         false,
         surface_color,
         canvas_surfaces,
+        iframe_surfaces,
     )
 }
 
@@ -4515,9 +4629,11 @@ fn paint_prepared_region_with_scroll_with_print_economy(
         true,
         [255, 255, 255, 255],
         canvas_surfaces,
+        &EMPTY_IFRAME_SURFACES,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_prepared_region_with_scroll_policy(
     tree: &DomTree,
     prepared: &mut PreparedRender,
@@ -4527,6 +4643,7 @@ fn paint_prepared_region_with_scroll_policy(
     print_economy: bool,
     surface_color: [u8; 4],
     canvas_surfaces: &dyn CanvasSurfaceSource,
+    iframe_surfaces: &dyn IframeSurfaceSource,
 ) -> Result<Pixmap, CaptureError> {
     let (native_width, native_height, output_width, output_height) =
         checked_capture_dimensions(region, false)?;
@@ -4573,6 +4690,7 @@ fn paint_prepared_region_with_scroll_policy(
         resources,
         &prepared.selected_images,
         canvas_surfaces,
+        iframe_surfaces,
         &prepared.svg_fonts,
         prepared.content_size,
         &prepared.viewport_fixed,
@@ -5062,6 +5180,7 @@ fn paint_canvas_background(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_laid_dom_scrolled(
     tree: &DomTree,
     viewport: (f32, f32),
@@ -5073,6 +5192,7 @@ fn paint_laid_dom_scrolled(
     image_cache: &mut RenderResourceCache,
     selected_images: &HashMap<obscura_dom::tree::NodeId, SelectedImage>,
     canvas_surfaces: &dyn CanvasSurfaceSource,
+    iframe_surfaces: &dyn IframeSurfaceSource,
     svg_fonts: &Arc<usvg::fontdb::Database>,
     content_size: (f32, f32),
     viewport_fixed: &std::collections::HashSet<obscura_dom::tree::NodeId>,
@@ -5326,6 +5446,7 @@ fn paint_laid_dom_scrolled(
                 image_cache,
                 selected_images,
                 canvas_surfaces,
+                iframe_surfaces,
                 svg_fonts,
                 content_size,
                 viewport_fixed,
@@ -5363,6 +5484,7 @@ fn paint_laid_dom_scrolled(
                 image_cache,
                 selected_images,
                 canvas_surfaces,
+                iframe_surfaces,
                 svg_fonts,
                 content_size,
                 viewport_fixed,
@@ -5471,6 +5593,7 @@ fn paint_laid_dom_scrolled(
                     image_cache,
                     selected_images,
                     canvas_surfaces,
+                    iframe_surfaces,
                     svg_fonts,
                     content_size,
                     viewport_fixed,
@@ -5561,6 +5684,7 @@ fn paint_laid_dom_scrolled(
                 image_cache,
                 selected_images,
                 canvas_surfaces,
+                iframe_surfaces,
                 svg_fonts,
                 content_size,
                 viewport_fixed,
@@ -5709,6 +5833,7 @@ fn paint_laid_dom_scrolled(
                 image_cache,
                 selected_images,
                 canvas_surfaces,
+                iframe_surfaces,
                 svg_fonts,
                 content_size,
                 viewport_fixed,
@@ -6155,6 +6280,24 @@ fn paint_laid_dom_scrolled(
                     &content_visible,
                     style.object_fit,
                     style.object_position,
+                    &mut pixmap,
+                    radius.inset(content_insets),
+                    element_clip_mask,
+                );
+            }
+        }
+
+        if box_on_surface && matches!(name.local.as_ref(), "iframe" | "frame") {
+            if let Some(surface) = iframe_surfaces.surface(nid) {
+                let content_insets = replaced_content_insets(style);
+                let content_rect = inset_rect(&rect, content_insets);
+                let content_visible = content_rect.intersect(&visible_rect).unwrap_or_default();
+                paint_canvas_surface(
+                    surface,
+                    &content_rect,
+                    &content_visible,
+                    crate::ObjectFit::Fill,
+                    crate::ObjectPosition::default(),
                     &mut pixmap,
                     radius.inset(content_insets),
                     element_clip_mask,
