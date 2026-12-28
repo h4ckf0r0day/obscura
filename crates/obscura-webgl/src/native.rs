@@ -100,6 +100,11 @@ pub(crate) struct Context {
     buffer_bytes: usize,
     last_buffer_id: u32,
     vertex_api: VertexApi,
+    instancing: Option<Instancing>,
+    uniform_blocks: Option<uniform_blocks::UniformBlocks>,
+    feedback: Option<feedback::Feedback>,
+    syncs: Option<sync::Syncs>,
+    vertex_arrays: Option<VertexArrays>,
     textures: HashMap<u32, ImageStorage>,
     texture_bytes: usize,
     last_texture_id: u32,
@@ -216,7 +221,29 @@ struct Buffer {
     bytes: usize,
     target: u32,
 }
+#[path = "uniform_blocks.rs"]
+mod uniform_blocks;
+#[path = "feedback.rs"]
+mod feedback;
+#[path = "native_sync.rs"]
+mod sync;
+#[path = "vertex_arrays.rs"]
+mod vertex_arrays;
+use vertex_arrays::VertexArrays;
+
+struct Instancing {
+    divisor: unsafe extern "C" fn(u32, u32),
+    draw_arrays: unsafe extern "C" fn(u32, i32, i32, i32),
+    draw_elements: unsafe extern "C" fn(u32, i32, u32, *const c_void, i32),
+}
+#[derive(Clone, Copy)]
+struct BufferReadback {
+    copy: unsafe extern "C" fn(u32, u32, isize, isize, isize),
+    map_range: unsafe extern "C" fn(u32, isize, isize, u32) -> *mut c_void,
+    unmap: unsafe extern "C" fn(u32) -> u8,
+}
 struct VertexApi {
+    readback: Option<BufferReadback>,
     sub_data: unsafe extern "C" fn(u32, isize, isize, *const c_void),
     value: unsafe extern "C" fn(u32, *const f32),
     current_value: unsafe extern "C" fn(u32, u32, *mut f32),
@@ -246,6 +273,13 @@ struct ProgramApi {
     uniform1i: unsafe extern "C" fn(i32, i32),
     uniform4f: unsafe extern "C" fn(i32, f32, f32, f32, f32),
     uniform_matrix: [MatrixUpload; 3],
+    webgl2_uniforms: Option<WebGl2Uniforms>,
+}
+
+struct WebGl2Uniforms {
+    matrices: [[MatrixUpload; 3]; 3],
+    unsigned: [unsafe extern "C" fn(i32, i32, *const u32); 4],
+    get_unsigned: unsafe extern "C" fn(u32, i32, *mut u32),
 }
 
 struct QueryApi {
@@ -685,8 +719,60 @@ impl Context {
                 proc!("glUniformMatrix3fv", MatrixUpload),
                 proc!("glUniformMatrix4fv", MatrixUpload),
             ],
+            webgl2_uniforms: if webgl2 {
+                Some(WebGl2Uniforms {
+                    // First index selects columns, second selects rows.
+                    matrices: [
+                        [
+                            proc!("glUniformMatrix2fv", MatrixUpload),
+                            proc!("glUniformMatrix2x3fv", MatrixUpload),
+                            proc!("glUniformMatrix2x4fv", MatrixUpload),
+                        ],
+                        [
+                            proc!("glUniformMatrix3x2fv", MatrixUpload),
+                            proc!("glUniformMatrix3fv", MatrixUpload),
+                            proc!("glUniformMatrix3x4fv", MatrixUpload),
+                        ],
+                        [
+                            proc!("glUniformMatrix4x2fv", MatrixUpload),
+                            proc!("glUniformMatrix4x3fv", MatrixUpload),
+                            proc!("glUniformMatrix4fv", MatrixUpload),
+                        ],
+                    ],
+                    unsigned: [
+                        proc!("glUniform1uiv", unsafe extern "C" fn(i32, i32, *const u32)),
+                        proc!("glUniform2uiv", unsafe extern "C" fn(i32, i32, *const u32)),
+                        proc!("glUniform3uiv", unsafe extern "C" fn(i32, i32, *const u32)),
+                        proc!("glUniform4uiv", unsafe extern "C" fn(i32, i32, *const u32)),
+                    ],
+                    get_unsigned: proc!("glGetUniformuiv", unsafe extern "C" fn(u32, i32, *mut u32)),
+                })
+            } else {
+                None
+            },
+        };
+        let instancing = if webgl2 {
+            Some(Instancing {
+                divisor: proc!("glVertexAttribDivisor", unsafe extern "C" fn(u32, u32)),
+                draw_arrays: proc!("glDrawArraysInstanced", unsafe extern "C" fn(u32, i32, i32, i32)),
+                draw_elements: proc!("glDrawElementsInstanced", unsafe extern "C" fn(u32, i32, u32, *const c_void, i32)),
+            })
+        } else {
+            None
         };
         let vertex_api = VertexApi {
+            readback: if webgl2 {
+                Some(BufferReadback {
+                    copy: proc!("glCopyBufferSubData", unsafe extern "C" fn(u32, u32, isize, isize, isize)),
+                    map_range: proc!(
+                        "glMapBufferRange",
+                        unsafe extern "C" fn(u32, isize, isize, u32) -> *mut c_void
+                    ),
+                    unmap: proc!("glUnmapBuffer", unsafe extern "C" fn(u32) -> u8),
+                })
+            } else {
+                None
+            },
             sub_data: proc!("glBufferSubData", unsafe extern "C" fn(u32, isize, isize, *const c_void)),
             create: proc!("glGenBuffers", unsafe extern "C" fn(i32, *mut u32)),
             delete: proc!("glDeleteBuffers", unsafe extern "C" fn(i32, *const u32)),
@@ -812,6 +898,48 @@ impl Context {
             buffer_bytes: 0,
             last_buffer_id: 0,
             vertex_api,
+            instancing,
+            uniform_blocks: if webgl2 {
+                Some(uniform_blocks::UniformBlocks {
+                    indices: proc!("glGetUniformIndices", unsafe extern "C" fn(u32, i32, *const *const c_char, *mut u32)),
+                    properties: proc!("glGetActiveUniformsiv", unsafe extern "C" fn(u32, i32, *const u32, u32, *mut i32)),
+                    bind_range: proc!("glBindBufferRange", unsafe extern "C" fn(u32, u32, u32, isize, isize)),
+                    block_index: proc!("glGetUniformBlockIndex", unsafe extern "C" fn(u32, *const c_char) -> u32),
+                    block_name: proc!("glGetActiveUniformBlockName", unsafe extern "C" fn(u32, u32, i32, *mut i32, *mut c_char)),
+                    block_property: proc!("glGetActiveUniformBlockiv", unsafe extern "C" fn(u32, u32, u32, *mut i32)),
+                    binding: proc!("glUniformBlockBinding", unsafe extern "C" fn(u32, u32, u32)),
+                })
+            } else { None },
+            feedback: if webgl2 {
+                Some(feedback::Feedback {
+                    create: proc!("glGenTransformFeedbacks", unsafe extern "C" fn(i32, *mut u32)),
+                    delete: proc!("glDeleteTransformFeedbacks", unsafe extern "C" fn(i32, *const u32)),
+                    bind: proc!("glBindTransformFeedback", unsafe extern "C" fn(u32, u32)),
+                    bind_base: proc!("glBindBufferBase", unsafe extern "C" fn(u32, u32, u32)),
+                    varyings: proc!("glTransformFeedbackVaryings", unsafe extern "C" fn(u32, i32, *const *const c_char, u32)),
+                    varying: proc!("glGetTransformFeedbackVarying", unsafe extern "C" fn(u32, u32, i32, *mut i32, *mut i32, *mut u32, *mut c_char)),
+                    begin: proc!("glBeginTransformFeedback", unsafe extern "C" fn(u32)),
+                    end: proc!("glEndTransformFeedback", unsafe extern "C" fn()),
+                    pause: proc!("glPauseTransformFeedback", unsafe extern "C" fn()),
+                    resume: proc!("glResumeTransformFeedback", unsafe extern "C" fn()),
+                    pointer: proc!("glVertexAttribIPointer", unsafe extern "C" fn(u32, i32, u32, i32, *const c_void)),
+                    draw_buffers: proc!("glDrawBuffers", unsafe extern "C" fn(i32, *const u32)),
+                    names: HashMap::new(),
+                    last: 0,
+                })
+            } else { None },
+            syncs: if webgl2 { Some(sync::Syncs::new(
+                proc!("glFenceSync", unsafe extern "C" fn(u32, u32) -> Handle),
+                proc!("glDeleteSync", unsafe extern "C" fn(Handle)),
+                proc!("glClientWaitSync", unsafe extern "C" fn(Handle, u32, u64) -> u32),
+                proc!("glWaitSync", unsafe extern "C" fn(Handle, u32, u64)),
+                proc!("glGetSynciv", unsafe extern "C" fn(Handle, u32, i32, *mut i32, *mut i32)),
+            )) } else { None },
+            vertex_arrays: if webgl2 { Some(VertexArrays::new(
+                proc!("glGenVertexArrays", unsafe extern "C" fn(i32, *mut u32)),
+                proc!("glBindVertexArray", unsafe extern "C" fn(u32)),
+                proc!("glDeleteVertexArrays", unsafe extern "C" fn(i32, *const u32)),
+            )) } else { None },
             textures: HashMap::new(),
             texture_bytes: 0,
             last_texture_id: 0,
@@ -1303,7 +1431,8 @@ impl Context {
 
     pub(crate) fn create_buffer(&mut self, id: u32) -> Result<()> {
         ensure!(id > self.last_buffer_id, "buffer handle is stale or reused");
-        if self.buffers.len() >= 128 {
+        let retained = self.vertex_arrays.as_ref().map_or(0, VertexArrays::retained_count);
+        if self.buffers.len() + retained >= 128 {
             return Err(GlError(0x0505).into());
         }
         self.buffers.try_reserve(1).map_err(|_| GlError(0x0505))?;
@@ -1341,16 +1470,76 @@ impl Context {
         self.upload_buffer(id, 0x8893, data)
     }
 
+    pub(crate) fn buffer_data_target(&mut self, id: u32, target: u32, data: &[u8]) -> Result<()> {
+        if self.vertex_api.readback.is_none() || !matches!(target, 0x8f36 | 0x8f37 | 0x8c8e | 0x8a11) {
+            return Err(GlError(0x0500).into());
+        }
+        self.upload_buffer(id, target, data)
+    }
+
+    // COPY_READ/WRITE can alias either class. They never reclassify an
+    // existing element buffer or change which buffer is attached to a VAO.
+    fn buffer_class(existing: u32, target: u32) -> u32 {
+        match target {
+            0x8f36 | 0x8f37 if existing != 0 => existing,
+            0x8893 => 0x8893,
+            _ => 0x8892,
+        }
+    }
+
+    fn buffer_storage_size(&self, id: u32, target: u32) -> Result<usize> {
+        if let Some(buffer) = self.buffers.get(&id) {
+            if buffer.target == 0 || buffer.target == Self::buffer_class(buffer.target, target) {
+                return Ok(buffer.bytes);
+            }
+        } else if target == 0x8893 {
+            if let Some(size) = self.vertex_arrays.as_ref().and_then(|a| a.retained_element(id)) {
+                return Ok(size);
+            }
+        }
+        Err(GlError(0x0502).into())
+    }
+
+    pub(crate) fn bind_transfer_buffer(&mut self, target: u32, id: u32) -> Result<()> {
+        if self.vertex_api.readback.is_none() || target == 0x8893
+            || !obscura_webgl::protocol::buffer_transfer_target(target)
+        {
+            return Err(GlError(0x0500).into());
+        }
+        if id == 0 {
+            unsafe { (self.vertex_api.bind)(target, 0) };
+            return self.check_error();
+        }
+        self.bind_buffer(id, target)
+    }
+
     fn bind_buffer(&mut self, id: u32, target: u32) -> Result<()> {
+        if target == 0x8893 && self.vertex_arrays.as_ref().is_some_and(|a| a.retained_element(id).is_some()) {
+            // The current VAO already owns the storage. Its deleted name is
+            // unavailable for rebinding and may have been reused by GLES.
+            let mut binding = 0;
+            unsafe { (self.query_api.integers)(0x8895, &mut binding) };
+            self.check_error()?;
+            if binding == 0 {
+                return Err(GlError(0x0502).into());
+            }
+            return Ok(());
+        }
         let buffer = self.buffers.get(&id).context("unknown buffer handle")?;
-        if buffer.target != 0 && buffer.target != target {
+        let class = Self::buffer_class(buffer.target, target);
+        if buffer.target != 0 && buffer.target != class {
             return Err(GlError(0x0502).into());
         }
         unsafe {
             (self.vertex_api.bind)(target, buffer.native);
         }
         self.check_error()?;
-        self.buffers.get_mut(&id).unwrap().target = target;
+        self.buffers.get_mut(&id).unwrap().target = class;
+        if target == 0x8893 {
+            if let Some(arrays) = &mut self.vertex_arrays {
+                arrays.attach(u32::MAX, id, &mut self.buffer_bytes);
+            }
+        }
         Ok(())
     }
 
@@ -1359,8 +1548,11 @@ impl Context {
             data.len() <= obscura_webgl::protocol::MAX_BUFFER_BYTES,
             "buffer upload too large"
         );
-        let buffer = self.buffers.get(&id).context("unknown buffer handle")?;
-        let total = self.buffer_bytes - buffer.bytes + data.len();
+        if self.vertex_arrays.as_ref().is_some_and(|a| a.buffer_conflicts_with_feedback(target, id)) {
+            return Err(GlError(0x0502).into());
+        }
+        let old_size = self.buffer_storage_size(id, target)?;
+        let total = self.buffer_bytes - old_size + data.len();
         if total > 8 * 1024 * 1024 {
             return Err(GlError(0x0505).into());
         }
@@ -1369,21 +1561,32 @@ impl Context {
             (self.vertex_api.data)(target, data.len() as isize, data.as_ptr().cast(), 0x88e4);
         }
         self.check_error()?;
-        self.buffers.get_mut(&id).unwrap().bytes = data.len();
-        self.buffer_bytes = total;
+        if let Some(buffer) = self.buffers.get_mut(&id) {
+            buffer.bytes = data.len();
+        } else {
+            self.vertex_arrays.as_mut().context("missing vertex array state")?
+                .resize_retained_element(id, data.len())?;
+        }
+        // Binding a replacement index buffer may have released retained VAO storage.
+        self.buffer_bytes = self.buffer_bytes - old_size + data.len();
         Ok(())
     }
 
     pub(crate) fn buffer_sub_data(&mut self, id: u32, target: u32, offset: u32, data: &[u8]) -> Result<()> {
         ensure!(data.len() <= obscura_webgl::protocol::MAX_BUFFER_BYTES, "buffer upload too large");
-        if !matches!(target, 0x8892 | 0x8893) {
+        if !matches!(target, 0x8892 | 0x8893)
+            && (self.vertex_api.readback.is_none() || !obscura_webgl::protocol::buffer_transfer_target(target))
+        {
             return Err(GlError(0x0500).into());
         }
-        let buffer = self.buffers.get(&id).context("unknown buffer handle")?;
-        if (buffer.target != 0 && buffer.target != target) || offset > i32::MAX as u32 {
+        if self.vertex_arrays.as_ref().is_some_and(|a| a.buffer_conflicts_with_feedback(target, id)) {
             return Err(GlError(0x0502).into());
         }
-        if u64::from(offset) + data.len() as u64 > buffer.bytes as u64 {
+        let size = self.buffer_storage_size(id, target)?;
+        if offset > i32::MAX as u32 {
+            return Err(GlError(0x0502).into());
+        }
+        if u64::from(offset) + data.len() as u64 > size as u64 {
             return Err(GlError(0x0501).into());
         }
         self.bind_buffer(id, target)?;
@@ -1393,13 +1596,100 @@ impl Context {
         self.check_error()
     }
 
+    pub(crate) fn copy_buffer_sub_data(
+        &mut self, (src, read_target, read_offset): (u32, u32, u32),
+        (dst, write_target, write_offset): (u32, u32, u32), length: u32,
+    ) -> Result<()> {
+        use obscura_webgl::protocol::{MAX_BUFFER_BYTES, buffer_transfer_target};
+        let api = self.vertex_api.readback.ok_or(GlError(0x0502))?;
+        if !buffer_transfer_target(read_target) || !buffer_transfer_target(write_target) {
+            return Err(GlError(0x0500).into());
+        }
+        if self.vertex_arrays.as_ref().is_some_and(|a| {
+            a.read_conflicts_with_feedback(read_target, src)
+                || a.read_conflicts_with_feedback(write_target, dst)
+        }) {
+            return Err(GlError(0x0502).into());
+        }
+        let read_size = self.buffer_storage_size(src, read_target)?;
+        let write_size = self.buffer_storage_size(dst, write_target)?;
+        // A deleted name is accessible only through the retaining VAO's
+        // current element binding, already checked by buffer_storage_size.
+        let class = |id, target| self.buffers.get(&id)
+            .map_or(0x8893, |b| Self::buffer_class(b.target, target));
+        if class(src, read_target) != class(dst, write_target)
+            || (read_target == write_target && src != dst)
+        {
+            return Err(GlError(0x0502).into());
+        }
+        if length as usize > MAX_BUFFER_BYTES
+            || u64::from(read_offset) + u64::from(length) > read_size as u64
+            || u64::from(write_offset) + u64::from(length) > write_size as u64
+            || (src == dst && read_offset.abs_diff(write_offset) < length)
+        {
+            return Err(GlError(0x0501).into());
+        }
+        if length == 0 {
+            return Ok(());
+        }
+        self.bind_buffer(src, read_target)?;
+        self.bind_buffer(dst, write_target)?;
+        unsafe {
+            (api.copy)(read_target, write_target, read_offset as isize, write_offset as isize, length as isize);
+        }
+        self.check_error()
+    }
+
+    pub(crate) fn get_buffer_sub_data(
+        &mut self, id: u32, target: u32, offset: u32, length: u32,
+    ) -> Result<Vec<u8>> {
+        if self.vertex_arrays.as_ref().is_some_and(|a| a.read_conflicts_with_feedback(target, id)) {
+            return Err(GlError(0x0502).into());
+        }
+        let api = self.vertex_api.readback.ok_or(GlError(0x0502))?;
+        if !obscura_webgl::protocol::buffer_transfer_target(target) {
+            return Err(GlError(0x0500).into());
+        }
+        let size = self.buffer_storage_size(id, target)?;
+        let end = u64::from(offset) + u64::from(length);
+        if end > size as u64 || end > obscura_webgl::protocol::MAX_BUFFER_BYTES as u64 {
+            return Err(GlError(0x0501).into());
+        }
+        if length == 0 {
+            return Ok(Vec::new());
+        }
+        self.bind_buffer(id, target)?;
+        let mut data = vec![0u8; length as usize];
+        // GL_MAP_READ_BIT exposes only the validated range. Keep the mapping
+        // local and unmap before returning or attempting any other operation.
+        let source = unsafe { (api.map_range)(target, offset as isize, length as isize, 1) };
+        if source.is_null() {
+            self.check_error()?;
+            return Err(GlError(0x0505).into());
+        }
+        let valid = unsafe {
+            ptr::copy_nonoverlapping(source.cast::<u8>(), data.as_mut_ptr(), data.len());
+            (api.unmap)(target)
+        };
+        // A failed unmap leaves the GL buffer contents undefined. Discard
+        // the result and end the session instead of reusing that storage.
+        ensure!(valid != 0, "graphics buffer readback was invalidated");
+        self.check_error()?;
+        Ok(data)
+    }
+
     pub(crate) fn delete_buffer(&mut self, id: u32) -> Result<()> {
         let buffer = self.buffers.get(&id).context("unknown buffer handle")?;
         unsafe {
             (self.vertex_api.delete)(1, &buffer.native);
         }
         self.check_error()?;
-        self.buffer_bytes -= self.buffers.remove(&id).unwrap().bytes;
+        let bytes = self.buffers.remove(&id).unwrap().bytes;
+        if let Some(arrays) = &mut self.vertex_arrays {
+            arrays.detach_deleted(id, bytes, &mut self.buffer_bytes);
+        } else {
+            self.buffer_bytes -= bytes;
+        }
         Ok(())
     }
 
@@ -1444,7 +1734,11 @@ impl Context {
             (self.vertex_api.pointer)(index, size as i32, kind, u8::from(normalized),
                 stride as i32, offset as usize as *const c_void);
         }
-        self.check_error()
+        self.check_error()?;
+        if let Some(arrays) = &mut self.vertex_arrays {
+            arrays.attach(index, buffer, &mut self.buffer_bytes);
+        }
+        Ok(())
     }
 
     pub(crate) fn vertex_attrib_value(&self, index: u32, value: [f32; 4]) -> Result<()> {
@@ -1474,6 +1768,24 @@ impl Context {
         self.check_error()
     }
 
+    pub(crate) fn vertex_attrib_divisor(&self, index: u32, divisor: u32) -> Result<()> {
+        let api = self.instancing.as_ref().ok_or(GlError(0x0502))?;
+        unsafe { (api.divisor)(index, divisor) };
+        self.check_error()
+    }
+
+    pub(crate) fn draw_arrays_instanced(
+        &mut self, mode: u32, first: u32, count: u32, instances: u32,
+    ) -> Result<()> {
+        if self.current_program == 0 {
+            return Err(GlError(0x0502).into());
+        }
+        self.validate_framebuffer_access()?;
+        let api = self.instancing.as_ref().ok_or(GlError(0x0502))?;
+        unsafe { (api.draw_arrays)(mode, first as i32, count as i32, instances as i32) };
+        self.check_error()
+    }
+
     pub(crate) fn draw_arrays(&mut self, mode: u32, first: u32, count: u32) -> Result<()> {
         ensure!(
             mode <= 6 && first <= i32::MAX as u32 && count <= i32::MAX as u32,
@@ -1497,11 +1809,22 @@ impl Context {
         kind: u32,
         offset: u32,
     ) -> Result<()> {
+        self.draw_indexed(id, mode, count, kind, offset, None)
+    }
+
+    pub(crate) fn draw_indexed(
+        &mut self, id: u32, mode: u32, count: u32, kind: u32, offset: u32, instances: Option<u32>,
+    ) -> Result<()> {
         ensure!(
-            mode <= 6 && count <= i32::MAX as u32 && matches!(kind, 0x1401 | 0x1403),
+            mode <= 6 && count <= i32::MAX as u32 && instances.is_none_or(|n| n <= i32::MAX as u32),
             "invalid indexed draw"
         );
-        let index_bytes = if kind == 0x1401 { 1u64 } else { 2 };
+        let index_bytes = match kind {
+            0x1401 => 1u64,
+            0x1403 => 2,
+            0x1405 if self.instancing.is_some() => 4,
+            _ => return Err(GlError(0x0500).into()),
+        };
         ensure!(
             u64::from(offset).is_multiple_of(index_bytes),
             "unaligned index offset"
@@ -1510,21 +1833,20 @@ impl Context {
             return Err(GlError(0x0502).into());
         }
         self.validate_framebuffer_access()?;
-        let buffer = self.buffers.get(&id).context("unknown buffer handle")?;
+        let size = self.buffer_storage_size(id, 0x8893)?;
         // Robust vertex fetches do not permit reading beyond the index buffer.
         let end = u64::from(offset) + u64::from(count) * index_bytes;
         ensure!(
-            count == 0 || end <= buffer.bytes as u64,
+            count == 0 || end <= size as u64,
             "index range exceeds buffer"
         );
         self.bind_buffer(id, 0x8893)?;
-        unsafe {
-            (self.vertex_api.draw_elements)(
-                mode,
-                count as i32,
-                kind,
-                offset as usize as *const c_void,
-            );
+        let indices = offset as usize as *const c_void;
+        if let Some(instances) = instances {
+            let api = self.instancing.as_ref().ok_or(GlError(0x0502))?;
+            unsafe { (api.draw_elements)(mode, count as i32, kind, indices, instances as i32) };
+        } else {
+            unsafe { (self.vertex_api.draw_elements)(mode, count as i32, kind, indices) };
         }
         self.check_error()
     }
@@ -2355,7 +2677,7 @@ impl Context {
     }
 
     pub(crate) fn capability(&self, capability: u32, enabled: bool) -> Result<()> {
-        if !matches!(capability, 0x0be2 | 0x0b44 | 0x0b71 | 0x0bd0 | 0x8037 | 0x809e | 0x80a0 | 0x0c11 | 0x0b90) {
+        if !(capability == 0x8c89 && self.feedback.is_some()) && !matches!(capability, 0x0be2 | 0x0b44 | 0x0b71 | 0x0bd0 | 0x8037 | 0x809e | 0x80a0 | 0x0c11 | 0x0b90) {
             return Err(GlError(0x0500).into());
         }
         unsafe { if enabled { (self.enable)(capability); } else { (self.disable)(capability); } }
@@ -4285,5 +4607,58 @@ mod tests {
         assert_eq!(context.read_pixels().unwrap(), [255, 0, 0, 255].repeat(35));
         context.clear([0.0, 1.0, 0.0, 1.0]).unwrap();
         assert_eq!(context.read_pixels().unwrap(), [0, 255, 0, 255].repeat(35));
+    }
+
+    #[test]
+    #[ignore = "requires OBSCURA_WEBGL_RUNTIME_DIR and native Linux graphics support"]
+    fn webgl2_buffer_copy_checks_handles_classes_ranges_and_overlap() {
+        let runtime = std::env::var_os("OBSCURA_WEBGL_RUNTIME_DIR").unwrap();
+        let mut gl = Context::new_with_profile(
+            Path::new(&runtime), 1, 1, true, false, false, true, false,
+        ).unwrap();
+        for id in 1..=3 {
+            gl.create_buffer(id).unwrap();
+        }
+        gl.buffer_data_target(1, 0x8f36, &[1,2,3,4]).unwrap();
+        gl.buffer_data_target(2, 0x8f37, &[0; 4]).unwrap();
+        gl.index_buffer_data(3, &[5; 4]).unwrap();
+        gl.copy_buffer_sub_data((1,0x8f36,1), (2,0x8f37,0), 2).unwrap();
+        gl.copy_buffer_sub_data((2,0x8892,0), (2,0x8f37,2), 2).unwrap();
+        for (from, to) in [
+            ((1,0x8f36,0), (3,0x8f37,0)),
+            ((3,0x8893,0), (2,0x8f37,0)),
+            ((2,0x8f36,1), (2,0x8f37,2)),
+            ((1,0x8f36,0), (2,0x8f37,3)),
+            ((1,0x8f36,u32::MAX), (2,0x8f37,0)),
+        ] {
+            assert!(gl.copy_buffer_sub_data(from, to, 2).is_err());
+        }
+        gl.delete_buffer(1).unwrap();
+        assert!(gl.copy_buffer_sub_data((1,0x8f36,0), (2,0x8f37,0), 1).is_err());
+        assert_eq!(gl.get_buffer_sub_data(2, 0x8f37, 0, 4).unwrap(), [2,3,2,3]);
+        assert_eq!(gl.get_buffer_sub_data(3, 0x8f36, 0, 4).unwrap(), [5; 4]);
+    }
+
+    #[test]
+    #[ignore = "requires OBSCURA_WEBGL_RUNTIME_DIR and native Linux graphics support"]
+    fn webgl2_buffer_readback_observes_native_updates_and_releases_mappings() {
+        let runtime = std::env::var_os("OBSCURA_WEBGL_RUNTIME_DIR").unwrap();
+        let mut gl = Context::new_with_profile(
+            Path::new(&runtime), 1, 1, true, false, false, true, false,
+        ).unwrap();
+        gl.create_buffer(1).unwrap();
+        gl.buffer_data(1, &[0, 1, 2, 3, 4]).unwrap();
+        assert_eq!(gl.get_buffer_sub_data(1, 0x8892, 1, 3).unwrap(), [1, 2, 3]);
+        gl.buffer_sub_data(1, 0x8892, 2, &[9, 8]).unwrap();
+        assert_eq!(gl.get_buffer_sub_data(1, 0x8892, 0, 5).unwrap(), [0, 1, 9, 8, 4]);
+        assert!(gl.get_buffer_sub_data(1, 0x8892, 5, 0).unwrap().is_empty());
+        assert!(gl.get_buffer_sub_data(1, 0x8892, 3, 3).is_err());
+        assert!(gl.get_buffer_sub_data(1, 0x8892, u32::MAX, 1).is_err());
+        assert!(gl.get_buffer_sub_data(1, 0x8893, 0, 1).is_err());
+        gl.buffer_data(1, &[6]).unwrap();
+        assert!(gl.get_buffer_sub_data(1, 0x8892, 0, 2).is_err());
+        assert_eq!(gl.get_buffer_sub_data(1, 0x8892, 0, 1).unwrap(), [6]);
+        gl.delete_buffer(1).unwrap();
+        assert!(gl.get_buffer_sub_data(1, 0x8892, 0, 1).is_err());
     }
 }
