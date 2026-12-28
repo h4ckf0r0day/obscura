@@ -212,3 +212,49 @@ fn sync_xhr_window_options_fail_before_transport() {
         ])
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn classic_worker_imports_resolve_in_order_and_reject_non_script_responses() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut paths = vec![];
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while paths.len() < 4 && std::time::Instant::now() < deadline {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let mut raw = [0; 8192];
+            let n = stream.read(&mut raw).unwrap();
+            let text = String::from_utf8_lossy(&raw[..n]);
+            let path = text.split_ascii_whitespace().nth(1).unwrap();
+            paths.push(path.to_owned());
+            let (mime, body) = match path {
+                "/w/main.js" => ("text/javascript", r#"
+                    self.steps = []; self.source = "self.steps.push(99)";
+                    importScripts('one.js', './two.js');
+                    try { importScripts('wrong.html'); } catch (e) { steps.push(e.name); }
+                    postMessage(steps);
+                "#),
+                "/w/one.js" => ("application/javascript; charset=utf-8", "self.steps.push(1)"),
+                "/w/two.js" => ("text/javascript", "self.steps.push(2)"),
+                _ => ("text/html", "self.steps.push(3)"),
+            };
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+        paths
+    });
+    let mut rt = runtime(&format!("http://{address}/page"));
+    rt.execute_script("worker-import", r#"
+        globalThis.result = null;
+        const w = new Worker('/w/main.js');
+        w.onmessage = e => { globalThis.result = e.data; };
+        w.onerror = e => { e.preventDefault(); globalThis.result = e.message; };
+    "#).unwrap();
+    rt.run_event_loop_bounded(1000).await.unwrap();
+    assert_eq!(server.join().unwrap(), ["/w/main.js", "/w/one.js", "/w/two.js", "/w/wrong.html"]);
+    assert_eq!(rt.evaluate("result").unwrap(), json!([1,2,"NetworkError"]));
+}

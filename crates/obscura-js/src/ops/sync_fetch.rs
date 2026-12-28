@@ -50,6 +50,7 @@ fn sync_client(state: &mut OpState, owner: &Arc<ObscuraHttpClient>) -> Arc<Obscu
 }
 
 struct SyncRequest {
+    worker_script: bool,
     url: Url,
     origin: String,
     method: reqwest::Method,
@@ -92,7 +93,7 @@ impl SyncRequest {
             url: current.clone(),
             method: self.method.to_string(),
             headers: self.headers.clone(),
-            resource_type: ResourceType::Xhr,
+            resource_type: if self.worker_script { ResourceType::Script } else { ResourceType::Xhr },
         };
         let user_agent = self.owner.user_agent.read().await.clone();
         loop {
@@ -203,6 +204,7 @@ pub(super) fn op_fetch_url_sync(
     #[string] method: String,
     #[string] headers_json: String,
     frame_id: u32,
+    worker_script: bool,
 ) -> String {
     let failed = String::new;
     if !matches!(method.as_str(), "GET" | "HEAD") {
@@ -269,6 +271,7 @@ pub(super) fn op_fetch_url_sync(
             return failed();
         };
         let request = SyncRequest {
+            worker_script,
             origin,
             url: url.clone(),
             headers,
@@ -297,7 +300,7 @@ pub(super) fn op_fetch_url_sync(
         intercepted: false,
         url: url.to_string(),
         method,
-        resource_type: "XHR".into(),
+        resource_type: if worker_script { "Script" } else { "XHR" }.into(),
         status: 0,
         response_headers: HashMap::new(),
         body_size: 0,
