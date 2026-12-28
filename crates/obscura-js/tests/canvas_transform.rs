@@ -50,6 +50,48 @@ fn canvas_transform_composes_and_returns_independent_snapshots() {
 }
 
 #[test]
+fn dom_matrix_aliases_share_slots_without_invoking_author_accessors() {
+    let mut runtime = runtime();
+    let actual = runtime.evaluate(r#"(() => {
+        const ctx = document.querySelector('canvas').getContext('2d');
+        ctx.setTransform(2, 0, 0, 3, 4, 5);
+        const matrix = ctx.getTransform(), saved = DOMMatrixReadOnly.fromMatrix(matrix);
+        const trap = {get(){ throw Error('getter'); }, set(){ throw Error('setter'); }};
+        Object.defineProperty(matrix, 'a', trap);
+        Object.defineProperty(saved, 'm41', trap);
+        matrix.m11 = 7;
+        const moved = saved.translate(2, 3);
+        matrix.m13 = -0;
+        const signed = matrix.is2D && Object.is(matrix.m13, -0);
+        matrix.m13 = 2;
+        matrix.m13 = 0;
+        return [matrix.m11, ctx.getTransform().a, saved.e, moved.e, moved.f, signed,
+                matrix.is2D, moved instanceof DOMMatrix, saved instanceof DOMMatrix];
+    })()"#).unwrap();
+    assert_eq!(actual, json!([7, 2, 4, 8, 14, true, false, true, false]));
+}
+
+#[test]
+fn dom_matrix_inversion_and_composition_preserve_3d_coordinates() {
+    let mut runtime = runtime();
+    let actual = runtime.evaluate(r#"(() => {
+        const m = new DOMMatrix().translate(1, 2, 3).scale(2, 3, 4).rotate(90);
+        const p = m.transformPoint({x:1, y:2, z:3});
+        const restored = m.inverse().transformPoint(p);
+        const copy = m.toFloat64Array();
+        copy[14] = 0;
+        const left = m.preMultiplySelf({a:2});
+        const singular = new DOMMatrix().scale(1, 0).invertSelf();
+        return [Math.round(p.x), Math.round(p.y), p.z,
+                Math.abs(restored.x - 1) < 1e-9 && Math.abs(restored.y - 2) < 1e-9,
+                restored.z, left === m, m.e, m.m43, m.is2D, singular.is2D,
+                singular.toFloat32Array().every(Number.isNaN),
+                singular.toFloat64Array().every(Number.isNaN)];
+    })()"#).unwrap();
+    assert_eq!(actual, json!([-3, 5, 15, true, 3, true, 2, 3, false, false, true, true]));
+}
+
+#[test]
 fn canvas_rotates_rectangles_and_captures_path_coordinates_when_added() {
     let mut runtime = runtime();
     assert_eq!(runtime.evaluate(r#"(() => {
