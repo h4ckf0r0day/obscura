@@ -2618,6 +2618,43 @@ impl TextEngine {
         item.clip = clip;
     }
 
+    /// Natural line boxes before clipping or ellipsis. Relative inline owners
+    /// also contribute their positioned fragments via the ordinary DOM walk.
+    /// A plain paragraph needs no source map or per-glyph traversal.
+    pub(crate) fn scrolling_bounds(&self, index: usize) -> Option<Rect> {
+        let item = self.items.get(index)?;
+        let starts = item.owner_text.as_deref()
+            .filter(|_| !item.boundary_events.is_empty())
+            .map(|source| source_line_starts(&item.buffer, source))
+            .unwrap_or_default();
+        let mut bounds: Option<Rect> = None;
+        let mut nonempty = 0;
+        for (line_index, run) in item.buffer.layout_runs().enumerate() {
+            if item.line_clamp.is_some_and(|limit| nonempty >= limit) {
+                break;
+            }
+            let (Some(first), Some(last)) = (run.glyphs.first(), run.glyphs.last()) else {
+                continue;
+            };
+            nonempty += 1;
+            let indent = if line_index == 0 { item.first_line_offset } else { 0.0 };
+            let mut line = Rect {
+                x: item.origin.0 + indent + first.x.min(last.x),
+                y: item.origin.1 + run.line_top,
+                width: run.line_w,
+                height: run.line_height,
+            };
+            if !item.boundary_events.is_empty() {
+                let start = starts.get(run.line_i).copied().unwrap_or(0);
+                let (lo, hi) = visual_line_source_bounds(item, &run, start);
+                line.x += line_edge_alignment_shift(item, lo, hi);
+                line.width += line_edge_advance(item, lo, hi);
+            }
+            bounds = Some(bounds.map_or(line, |bounds| bounds.union(&line)));
+        }
+        bounds
+    }
+
     /// Replace only the finalized clip without reshaping. Used when canonical
     /// inline fragment rects make a second clip/transform tree walk necessary.
     pub(crate) fn set_clip(&mut self, idx: usize, clip: Option<Rect>) {

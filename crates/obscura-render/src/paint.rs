@@ -21298,6 +21298,50 @@ mod tests {
     }
 
     #[test]
+    fn shaped_text_overflow_moves_bare_and_nested_ranges_before_clipping() {
+        let tree = parse_html(&format!(
+            r#"<style>
+                body {{margin:0;font:16px/20px monospace}}
+                section {{width:100px;height:40px;overflow:hidden}}
+                #bare,#block,#dots {{white-space:nowrap}}
+                #dots {{text-overflow:ellipsis}}
+                #outer {{width:120px;overflow:auto}}
+            </style>
+            <section id="wrap">{text}</section>
+            <section id="bare">{text}</section>
+            <section id="block"><div id="line">{text}</div></section>
+            <div id="outer"><section id="dots">{text}</section></div>"#,
+            text = "abcdefghij ".repeat(14),
+        ));
+        let id = |name: &str| tree.get_element_by_id(name).unwrap();
+        let mut resources = RenderResourceCache::with_loader(|_url: &str| None);
+        let prepared = prepare_dom(&tree, (800.0, 600.0), None, &mut resources).unwrap();
+        let rest = prepared.resolve_scroll_state(&tree, (0.0, 0.0), &HashMap::new());
+        let metrics = |name| prepared.element_scroll_metrics(id(name), &rest).unwrap();
+        assert!(metrics("wrap").content_size.1 > 200.0);
+        assert!(metrics("bare").content_size.0 > 1000.0);
+        assert_eq!(metrics("bare").content_size.0, metrics("dots").content_size.0);
+        assert_eq!(metrics("outer").content_size.0, 120.0);
+        for (owner, parent, offset) in [
+            ("wrap", "wrap", (0.0, 13.0)),
+            ("bare", "bare", (17.0, 0.0)),
+            ("block", "line", (17.0, 0.0)),
+        ] {
+            let shifted = prepared.resolve_scroll_state(
+                &tree, (0.0, 0.0), &HashMap::from([(id(owner), offset)]),
+            );
+            assert_eq!(prepared.element_scroll_metrics(id(owner), &shifted).unwrap().offset, offset);
+            let text = tree.children(id(parent))[0];
+            let a = prepared.range_rects(&tree, &rest, (text, 2), (text, 6));
+            let b = prepared.range_rects(&tree, &shifted, (text, 2), (text, 6));
+            assert!(!a.is_empty() && a.len() == b.len());
+            for (a, b) in a.iter().zip(b) {
+                assert_eq!((a.x - offset.0, a.y - offset.1), (b.x, b.y), "{owner}");
+            }
+        }
+    }
+
+    #[test]
     fn resolved_nested_scroll_keeps_owner_and_clip_stationary_while_pixels_move() {
         let tree = parse_html(
             r#"<html style="margin:0"><body style="margin:0">

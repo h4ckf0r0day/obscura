@@ -1375,7 +1375,12 @@ impl DomLayout {
             }) {
                 has_overflow_clips = true;
             }
-            if rect.is_none() && !style.is_some_and(|style| {
+            // Anonymous word leaves are keyed by a text node without a CSS box.
+            #[cfg(feature = "paint")]
+            let words = self.word_ifc_items.get(&id);
+            #[cfg(not(feature = "paint"))]
+            let words: Option<&[usize]> = None;
+            if rect.is_none() && words.is_none() && !style.is_some_and(|style| {
                 style.display_contents && style.display != crate::Display::None
             }) {
                 continue;
@@ -1395,6 +1400,20 @@ impl DomLayout {
             }));
             let visual_padding = padding_rect.map(visual);
             let mut local = visual_padding;
+            // Adapted from PR #1596 by @lisa0314. Include shaped line boxes
+            // before this owner's clipping is applied to its ancestor contribution.
+            #[cfg(feature = "paint")]
+            {
+                let items = self.ifc_items.get(&id).into_iter()
+                    .chain(self.run_ifc_items.get(&id).into_iter().flatten())
+                    .chain(words.into_iter().flatten());
+                for &item in items {
+                    if let Some(bounds) = self.text_engine.scrolling_bounds(item) {
+                        let bounds = visual(bounds);
+                        local = Some(local.map_or(bounds, |local| local.union(&bounds)));
+                    }
+                }
+            }
             if style.is_some_and(|style| {
                 style.overflow_scroll_container && !style.overflow_propagated_to_viewport
             }) {
