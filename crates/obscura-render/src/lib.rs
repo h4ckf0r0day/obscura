@@ -838,6 +838,15 @@ pub struct BackgroundPosition {
     pub y: BackgroundPositionAxis,
 }
 
+/// How a repeating axis fits the background positioning area.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BackgroundTileFit {
+    #[default]
+    Natural,
+    Space,
+    Round,
+}
+
 /// Box used to establish a background layer's positioning area.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum BackgroundOrigin {
@@ -917,6 +926,22 @@ pub enum BackgroundGradientLayer {
         center: (f32, f32),
         stops: Vec<([u8; 4], Option<f32>)>,
     },
+}
+
+/// Geometry that depends on the final background tile, in layer order.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum GradientGeometry {
+    LinearCorner,
+    Radial(RadialGradientGeometry, Vec<Option<String>>),
+}
+
+impl GradientGeometry {
+    fn radial(&self) -> Option<RadialGradientGeometry> {
+        match self {
+            Self::Radial(geometry, _) => Some(*geometry),
+            Self::LinearCorner => None,
+        }
+    }
 }
 
 /// Parsed ending-shape geometry for one CSS radial gradient.
@@ -1191,6 +1216,9 @@ pub struct LayoutStyle {
     pub clip_path: Option<ClipPathPolygon>,
     /// RGBA for the paint step. Parsed always (cheap), used only with `paint`.
     pub background_color: Option<[u8; 4]>,
+    /// Color syntax that cannot be recovered from quantized raster channels.
+    #[cfg(feature = "paint")]
+    pub(crate) color_syntax: Option<Box<style::ColorSyntax>>,
     /// `linear-gradient(...)` background: (angle in degrees clockwise from 12
     /// o'clock per CSS, list of (rgba, optional 0..1 stop position)). Modern
     /// hero sections use gradients heavily; without this they paint white.
@@ -1210,9 +1238,8 @@ pub struct LayoutStyle {
     /// Every parsed gradient in authored background-layer order. The legacy
     /// single-kind fields above remain populated for mask/text fast paths.
     pub background_gradient_layers: Vec<BackgroundGradientLayer>,
-    /// One entry per `background_gradient_layers` item. Radial entries carry
-    /// their authored ending shape; non-radial entries are `None`.
-    pub(crate) background_gradient_layer_radial_geometries: Vec<Option<RadialGradientGeometry>>,
+    /// One entry per `background_gradient_layers` item.
+    pub(crate) background_gradient_layer_geometry: Vec<Option<GradientGeometry>>,
     /// The first `url(...)` reference from `background`/`background-image`
     /// (gradients and repeat keywords in the same shorthand are ignored: we
     /// paint the referenced image, not the gradient layer).
@@ -1234,6 +1261,8 @@ pub struct LayoutStyle {
     /// Explicit `(repeat-x, repeat-y)` choice. `None` is the CSS initial
     /// `repeat` in both axes.
     pub background_repeat: Option<(bool, bool)>,
+    /// Horizontal and vertical fit policies for repeating tiles.
+    pub background_tile_fit: [BackgroundTileFit; 2],
     /// Geometry longhands retained independently: gradients and images are
     /// authored in `background-origin`, while `background-clip` only limits
     /// which portion becomes visible.

@@ -11,6 +11,18 @@
 use crate::{Display, Edges, LayoutStyle};
 use std::collections::BTreeMap;
 
+mod gradient;
+pub(crate) mod position;
+mod mix;
+#[cfg(feature = "paint")]
+pub(crate) use gradient::Syntax as ColorSyntax;
+
+/// Assignment discards only definitely invalid syntax. Unknown syntax such
+/// as variables and multi-layer shorthands still enters the normal cascade.
+pub fn invalid_gradient(value: &str) -> bool {
+    matches!(gradient::Gradient::parse(value), Err(gradient::Failure::Invalid))
+}
+
 /// Compute the layout-relevant style for an element: UA defaults for its tag,
 /// overridden by its inline `style="..."` declarations.
 pub fn compute_style(tag: &str, inline_css: Option<&str>) -> LayoutStyle {
@@ -1218,7 +1230,7 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         "outline-color" => set_outline_color(style, value),
         "outline-offset" => set_outline_offset(style, value),
         "background-color" => {
-            style.background_color = parse_color_for_scheme(value, style.color_scheme_dark)
+            set_style_color(style, value, true)
         }
         "background" => {
             // A shorthand resets every omitted background longhand to its
@@ -1228,21 +1240,45 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             // can parse leaves an earlier color/image painting underneath it.
             // An empty value is invalid (for example an unresolved `var()`),
             // so leave the prior cascade winner untouched in that case.
-            if !value.trim().is_empty() {
+            if value.trim().ends_with(')') && modern_color(&value.trim().to_ascii_lowercase())
+                && is_complete_color_token(value) && parse_color_for_scheme(value, style.color_scheme_dark).is_none()
+            {
+                return;
+            }
+            if !value.trim().is_empty() && set_background_gradients(style, value) {
                 style.background_color = None;
-                set_background_gradients(style, value);
-                if style.background_gradient.is_none()
-                    && style.background_radial_gradient.is_none()
-                    && style.background_conic_gradient.is_none()
-                {
-                    style.background_color = parse_color_for_scheme(value, style.color_scheme_dark);
+                #[cfg(feature = "paint")]
+                if let Some(syntax) = style.color_syntax.as_mut() {
+                    syntax.background = None;
+                }
+                if style.background_gradient_layers.is_empty() {
+                    set_style_color(style, value, true);
+                } else if let Some(layer) = split_top_level(value, ',').last() {
+                    // Only the final layer can supply a color beneath the images.
+                    // Keep each gradient and its stop colors in a single token.
+                    for token in split_ws_paren(layer) {
+                        if token.split_once('(').is_some_and(|(name, _)| {
+                            name.get(name.len().saturating_sub(8)..)
+                                .is_some_and(|suffix| suffix.eq_ignore_ascii_case("gradient"))
+                        }) {
+                            continue;
+                        }
+                        set_style_color(style, token, true);
+                        if style.background_color.is_some() {
+                            break;
+                        }
+                    }
                 }
                 style.background_image = parse_url(value);
                 style.background_size = None;
                 style.background_size_expression = background_size_expression(value);
                 style.background_size_fit = parse_background_size_fit(value);
                 style.background_position = crate::BackgroundPosition::default();
-                style.background_repeat = parse_image_repeat(value);
+                #[cfg(feature = "paint")]
+                if let Some(syntax) = style.color_syntax.as_mut() {
+                    syntax.positions = None;
+                }
+                (style.background_repeat, style.background_tile_fit) = background_repetition(value);
                 style.background_origin = crate::BackgroundOrigin::default();
                 style.background_clip = crate::BackgroundClip::default();
                 if let Some((origin, clip)) = parse_background_box_shorthand(value) {
@@ -1253,8 +1289,9 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             }
         }
         "background-image" => {
-            set_background_gradients(style, value);
-            style.background_image = parse_url(value);
+            if set_background_gradients(style, value) {
+                style.background_image = parse_url(value);
+            }
         }
         "background-size" => {
             style.background_size = parse_background_size(value);
@@ -1262,9 +1299,9 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 (!value.trim().is_empty()).then(|| value.trim().to_string());
             style.background_size_fit = parse_background_size_fit(value);
         }
-        "background-position" => style.background_position = parse_background_position(value),
+        "background-position" => position::apply(style, value),
         "background-repeat" => {
-            style.background_repeat = parse_image_repeat(value);
+            (style.background_repeat, style.background_tile_fit) = background_repetition(value);
         }
         "background-origin" => {
             style.background_origin = parse_background_origin(value).unwrap_or_default();
@@ -1287,7 +1324,7 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         // background gradient to the text. We model one effective text color,
         // so the vendor fill color is the paint-time color winner.
         "color" | "-webkit-text-fill-color" => {
-            style.color = parse_color_for_scheme(value, style.color_scheme_dark)
+            set_style_color(style, value, false);
         }
         // Inline SVG is rasterized as a standalone SVG document. Preserve
         // author-CSS presentation values verbatim so paint can carry the
@@ -1539,8 +1576,9 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             _ => {}
         },
         "object-position" => {
-            let position = parse_background_position(value);
-            style.object_position = crate::ObjectPosition::new(position.x, position.y);
+            if let Some(position) = position::first(value) {
+                style.object_position = crate::ObjectPosition::new(position.x, position.y);
+            }
         }
         "top" => set_inset_side(style, 0, value),
         "right" => set_inset_side(style, 1, value),
@@ -3172,6 +3210,13 @@ fn supports_conservative_known_value(name: &str, value: &str) -> bool {
         "transform" => supports_transform_value(value),
         "background-color" | "color" | "-webkit-text-fill-color" => parse_color(value).is_some(),
         "background-image" | "mask-image" | "-webkit-mask-image" => {
+            if name == "background-image" {
+                match gradient::Gradient::parse(value) {
+                    Ok(_) => return true,
+                    Err(gradient::Failure::Invalid) => return false,
+                    Err(gradient::Failure::Unknown) => {}
+                }
+            }
             lower == "none"
                 || parse_url(value).is_some()
                 || !parse_background_gradient_layers(value, false).0.is_empty()
@@ -3183,6 +3228,7 @@ fn supports_conservative_known_value(name: &str, value: &str) -> bool {
             matches!(lower.as_str(), "auto" | "cover" | "contain")
                 || parse_background_size(value).is_some()
         }
+        "background-position" => position::first(value).is_some(),
         "background-origin" => parse_background_origin(value).is_some(),
         "background-clip" | "-webkit-background-clip" => parse_background_clip(value).is_some(),
         "font-size" => is_font_size_token(value),
@@ -5120,14 +5166,55 @@ pub(crate) fn parse_color(value: &str) -> Option<[u8; 4]> {
     parse_color_for_scheme(value, false)
 }
 
+fn set_style_color(style: &mut LayoutStyle, value: &str, background: bool) {
+    let (rgba, computed) = resolve_color(value, style.color_scheme_dark);
+    if rgba.is_none() && modern_color(&value.trim().to_ascii_lowercase()) {
+        return;
+    }
+    if background {
+        style.background_color = rgba;
+    } else {
+        style.color = rgba;
+    }
+    #[cfg(feature = "paint")]
+    if computed.is_some() || style.color_syntax.is_some() {
+        let syntax = style.color_syntax.get_or_insert_with(Default::default);
+        if background {
+            syntax.background = computed;
+        } else {
+            syntax.color = computed;
+        }
+    }
+    #[cfg(not(feature = "paint"))]
+    let _ = computed;
+}
+
 fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
+    resolve_color(value, dark_scheme).0
+}
+
+fn modern_color(lower: &str) -> bool {
+    matches!(lower.split_once('(').map(|(name, _)| name),
+        Some("color" | "color-mix" | "lab" | "lch" | "oklab" | "oklch"))
+}
+
+fn resolve_color(value: &str, dark_scheme: bool) -> (Option<[u8; 4]>, Option<mix::Computed>) {
     let raw = value.trim();
+    let lower = raw.to_ascii_lowercase();
+    if modern_color(&lower) {
+        let computed = mix::Computed::parse(&lower, dark_scheme);
+        return (computed.map(mix::Computed::rgba), computed);
+    }
+    (legacy_color(raw, &lower, dark_scheme), None)
+}
+
+fn legacy_color(value: &str, lower_full: &str, dark_scheme: bool) -> Option<[u8; 4]> {
+    let raw = value;
     // CSS Color 5 `light-dark(light, dark)` selects by the used color scheme.
     // Obscura currently exposes the default/light scheme, so return the first
     // branch. Both branches still have to be complete valid colors: accepting
     // a valid light arm beside malformed dark syntax would keep a declaration
     // that Chromium rejects at parse time.
-    let lower_full = raw.to_ascii_lowercase();
     if lower_full.starts_with("light-dark(") {
         let inner_and_close = &raw["light-dark(".len()..];
         let close = find_matching_paren(inner_and_close)?;
@@ -5224,117 +5311,6 @@ fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
         }
         return None;
     }
-    // oklch()/oklab() - Tailwind v4's entire palette. Convert through OKLab to
-    // sRGB; without this every modern-framework color resolved to nothing.
-    if lower_full.starts_with("oklch(") || lower_full.starts_with("oklab(") {
-        let is_lch = lower_full.starts_with("oklch(");
-        let inner = &lower_full[if is_lch { 6 } else { 6 }..];
-        let inner = inner.strip_suffix(')').unwrap_or(inner);
-        let (main, alpha) = match inner.split_once('/') {
-            Some((m, a)) => (m, Some(a)),
-            None => (inner, None),
-        };
-        let comps: Vec<&str> = main
-            .split([',', ' '])
-            .filter(|p| !p.trim().is_empty())
-            .collect();
-        if comps.len() >= 3 {
-            let num = |s: &str| -> Option<f32> {
-                let s = s.trim();
-                s.strip_suffix('%')
-                    .map(|p| p.parse::<f32>().map(|v| v / 100.0))
-                    .unwrap_or_else(|| s.parse::<f32>())
-                    .ok()
-            };
-            let l = num(comps[0])?;
-            let c = num(comps[1])?;
-            let a = alpha
-                .and_then(|s| {
-                    let s = s.trim();
-                    s.strip_suffix('%')
-                        .map(|p| p.parse::<f32>().map(|v| v / 100.0))
-                        .unwrap_or_else(|| s.parse::<f32>())
-                        .ok()
-                })
-                .unwrap_or(1.0);
-            let (oa, ob) = if is_lch {
-                let h = comps[2]
-                    .trim()
-                    .trim_end_matches("deg")
-                    .parse::<f32>()
-                    .ok()?;
-                let hr = h.to_radians();
-                (c * hr.cos(), c * hr.sin())
-            } else {
-                (c, comps[2].trim().parse::<f32>().ok()?)
-            };
-            return Some(oklab_to_rgba(
-                l,
-                oa,
-                ob,
-                (a * 255.0).round().clamp(0.0, 255.0) as u8,
-            ));
-        }
-        return None;
-    }
-    // color-mix(in <space>, c1 p1%, c2 p2%) - Tailwind v4 uses this pervasively,
-    // usually `color-mix(in oklab, <color> N%, transparent)` to apply opacity.
-    if lower_full.starts_with("color-mix(") {
-        let inner = raw
-            [raw.to_ascii_lowercase().find("color-mix(").unwrap() + "color-mix(".len()..]
-            .trim_end();
-        let inner = inner.strip_suffix(')').unwrap_or(inner);
-        let args = split_top_commas(inner);
-        if args.len() >= 3 {
-            let parse_arg = |s: &str| -> Option<([u8; 4], Option<f32>)> {
-                let s = s.trim();
-                if let Some(idx) = s.rfind(char::is_whitespace) {
-                    let tail = s[idx + 1..].trim();
-                    if let Some(p) = tail.strip_suffix('%').and_then(|x| x.parse::<f32>().ok()) {
-                        return parse_color_for_scheme(s[..idx].trim(), dark_scheme)
-                            .map(|c| (c, Some(p / 100.0)));
-                    }
-                }
-                parse_color_for_scheme(s, dark_scheme).map(|c| (c, None))
-            };
-            if let (Some((c1, p1)), Some((c2, p2))) = (parse_arg(args[1]), parse_arg(args[2])) {
-                let (w1, w2) = match (p1, p2) {
-                    (Some(a), Some(b)) => (a, b),
-                    (Some(a), None) => (a, 1.0 - a),
-                    (None, Some(b)) => (1.0 - b, b),
-                    (None, None) => (0.5, 0.5),
-                };
-                let tot = (w1 + w2).max(1e-6);
-                let (w1, w2) = (w1 / tot, w2 / tot);
-                // Mixing with a fully transparent color is the opacity idiom:
-                // keep the visible color, scale its alpha (not toward black).
-                if c2[3] == 0 {
-                    return Some([
-                        c1[0],
-                        c1[1],
-                        c1[2],
-                        (c1[3] as f32 * w1).round().clamp(0.0, 255.0) as u8,
-                    ]);
-                }
-                if c1[3] == 0 {
-                    return Some([
-                        c2[0],
-                        c2[1],
-                        c2[2],
-                        (c2[3] as f32 * w2).round().clamp(0.0, 255.0) as u8,
-                    ]);
-                }
-                let m = |i: usize| {
-                    (c1[i] as f32 * w1 + c2[i] as f32 * w2)
-                        .round()
-                        .clamp(0.0, 255.0) as u8
-                };
-                return Some([m(0), m(1), m(2), m(3)]);
-            }
-        }
-        return None;
-    }
-
     let v = value.split_whitespace().next()?.to_ascii_lowercase();
     if let Some(h) = v.strip_prefix('#') {
         let (r, g, b, a) = match h.len() {
@@ -5524,65 +5500,12 @@ fn is_complete_color_token(value: &str) -> bool {
     if value.is_empty() {
         return false;
     }
-    let mut depth = 0i32;
-    let mut first_open = None;
-    let mut outer_close = None;
-    for (index, character) in value.char_indices() {
-        match character {
-            '(' => {
-                if depth == 0 && first_open.is_none() {
-                    first_open = Some(index);
-                }
-                depth += 1;
-            }
-            ')' => {
-                depth -= 1;
-                if depth < 0 {
-                    return false;
-                }
-                if depth == 0 {
-                    outer_close = Some(index);
-                }
-            }
-            _ => {}
-        }
-    }
-    if depth != 0 {
-        return false;
-    }
-    match first_open {
-        Some(open) => {
-            open > 0
-                && value[..open]
-                    .chars()
-                    .all(|character| character.is_ascii_alphanumeric() || character == '-')
-                && outer_close == Some(value.len() - 1)
-        }
-        None => !value.chars().any(char::is_whitespace),
-    }
-}
-
-/// Convert `hsl()`/`hsla()` to RGBA. `h` in degrees, `s`/`l` as 0-1.
-/// Convert an OKLab color (L in 0..1, a/b unbounded) to sRGB rgba bytes.
-/// (oklch is converted to oklab by the caller.) Standard Björn Ottosson matrix.
-fn oklab_to_rgba(l: f32, a: f32, b: f32, alpha: u8) -> [u8; 4] {
-    let l_ = l + 0.3963377774 * a + 0.2158037573 * b;
-    let m_ = l - 0.1055613458 * a - 0.0638541728 * b;
-    let s_ = l - 0.0894841775 * a - 1.2914855480 * b;
-    let (lc, mc, sc) = (l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_);
-    let lr = 4.0767416621 * lc - 3.3077115913 * mc + 0.2309699292 * sc;
-    let lg = -1.2684380046 * lc + 2.6097574011 * mc - 0.3413193965 * sc;
-    let lb = -0.0041960863 * lc - 0.7034186147 * mc + 1.7076147010 * sc;
-    let enc = |x: f32| {
-        let x = x.clamp(0.0, 1.0);
-        let s = if x <= 0.0031308 {
-            12.92 * x
-        } else {
-            1.055 * x.powf(1.0 / 2.4) - 0.055
-        };
-        (s * 255.0).round().clamp(0.0, 255.0) as u8
+    let Some((name, body)) = value.split_once('(') else {
+        return !value.contains(')') && !value.chars().any(char::is_whitespace);
     };
-    [enc(lr), enc(lg), enc(lb), alpha]
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && find_matching_paren(body).is_some_and(|end| end + 1 == body.len())
 }
 
 /// Split on top-level commas, respecting nested `()` (so a `color-mix` argument
@@ -7854,9 +7777,19 @@ fn token(value: &str) -> Option<&str> {
     value.split_whitespace().next()
 }
 
-fn set_background_gradients(style: &mut LayoutStyle, value: &str) {
-    let (layers, radial_geometries) =
-        parse_background_gradient_layers(value, style.color_scheme_dark);
+fn set_background_gradients(style: &mut LayoutStyle, value: &str) -> bool {
+    let parsed = match gradient::Gradient::parse(value) {
+        Ok(gradient) => Some(gradient),
+        Err(gradient::Failure::Invalid) => return false,
+        Err(gradient::Failure::Unknown) => None,
+    };
+    let raster = parsed.as_ref().and_then(|gradient| gradient.raster_input(value));
+    #[cfg(feature = "paint")]
+    if parsed.is_some() || style.color_syntax.is_some() {
+        style.color_syntax.get_or_insert_with(Default::default).gradient = parsed;
+    }
+    let (layers, geometries) =
+        parse_background_gradient_layers(raster.as_deref().unwrap_or(value), style.color_scheme_dark);
     style.background_gradient = layers.iter().find_map(|layer| match layer {
         crate::BackgroundGradientLayer::Linear { angle, stops, .. } => {
             Some((*angle, stops.clone()))
@@ -7868,14 +7801,7 @@ fn set_background_gradients(style: &mut LayoutStyle, value: &str) {
         _ => None,
     });
     style.background_radial_gradient_geometry =
-        layers
-            .iter()
-            .zip(&radial_geometries)
-            .find_map(|(layer, geometry)| {
-                matches!(layer, crate::BackgroundGradientLayer::Radial { .. })
-                    .then_some(*geometry)
-                    .flatten()
-            });
+        geometries.iter().flatten().find_map(|geometry| geometry.radial());
     style.background_conic_gradient = layers.iter().find_map(|layer| match layer {
         crate::BackgroundGradientLayer::Conic {
             angle,
@@ -7885,7 +7811,14 @@ fn set_background_gradients(style: &mut LayoutStyle, value: &str) {
         _ => None,
     });
     style.background_gradient_layers = layers;
-    style.background_gradient_layer_radial_geometries = radial_geometries;
+    style.background_gradient_layer_geometry = geometries;
+    true
+}
+
+#[derive(Debug)]
+pub(crate) struct GradientMask {
+    pub(crate) layers: Vec<crate::BackgroundGradientLayer>,
+    pub(crate) geometries: Vec<Option<crate::GradientGeometry>>,
 }
 
 fn parse_background_gradient_layers(
@@ -7893,10 +7826,10 @@ fn parse_background_gradient_layers(
     dark_scheme: bool,
 ) -> (
     Vec<crate::BackgroundGradientLayer>,
-    Vec<Option<crate::RadialGradientGeometry>>,
+    Vec<Option<crate::GradientGeometry>>,
 ) {
     let mut layers = Vec::new();
-    let mut radial_geometries = Vec::new();
+    let mut geometries = Vec::new();
     for authored_layer in split_top_level(value, ',') {
         if let Some(linear) = parse_linear_gradient(authored_layer, dark_scheme) {
             layers.push(crate::BackgroundGradientLayer::Linear {
@@ -7905,13 +7838,16 @@ fn parse_background_gradient_layers(
                 stop_positions: linear.stop_positions,
                 repeating: linear.repeating,
             });
-            radial_geometries.push(None);
+            geometries.push(linear.to_corner.then_some(crate::GradientGeometry::LinearCorner));
         } else if let Some(radial) = parse_radial_gradient(authored_layer, dark_scheme) {
             layers.push(crate::BackgroundGradientLayer::Radial {
                 center: radial.center,
                 stops: radial.stops,
             });
-            radial_geometries.push(Some(radial.geometry));
+            geometries.push(Some(crate::GradientGeometry::Radial(
+                radial.geometry,
+                radial.stop_positions,
+            )));
         } else if let Some((angle, center, stops)) =
             parse_conic_gradient(authored_layer, dark_scheme)
         {
@@ -7920,14 +7856,15 @@ fn parse_background_gradient_layers(
                 center,
                 stops,
             });
-            radial_geometries.push(None);
+            geometries.push(None);
         }
     }
-    (layers, radial_geometries)
+    (layers, geometries)
 }
 
 struct ParsedLinearGradient {
     angle: f32,
+    to_corner: bool,
     stops: Vec<([u8; 4], Option<f32>)>,
     stop_positions: Vec<Option<String>>,
     repeating: bool,
@@ -7994,14 +7931,13 @@ fn parse_linear_gradient(value: &str, dark_scheme: bool) -> Option<ParsedLinearG
     let mut angle = 180.0f32; // default: to bottom
     let first = parts[0].trim().to_ascii_lowercase();
     let mut stop_start = 0;
-    if first.ends_with("deg") {
-        if let Ok(a) = first.trim_end_matches("deg").trim().parse::<f32>() {
-            angle = if legacy_webkit_angle {
-                (90.0 - a).rem_euclid(360.0)
-            } else {
-                a.rem_euclid(360.0)
-            };
-        }
+    let mut to_corner = false;
+    if let Some(degrees) = angle_degrees(&first) {
+        angle = if legacy_webkit_angle {
+            (90.0 - degrees).rem_euclid(360.0)
+        } else {
+            degrees.rem_euclid(360.0)
+        };
         stop_start = 1;
     } else if first.starts_with("to ") {
         angle = match first.as_str() {
@@ -8015,14 +7951,32 @@ fn parse_linear_gradient(value: &str, dark_scheme: bool) -> Option<ParsedLinearG
             "to top left" | "to left top" => 315.0,
             _ => 180.0,
         };
-        stop_start = 1;
-    } else if first.starts_with("turn") || first.ends_with("turn") {
+        to_corner = matches!(angle, 45.0 | 135.0 | 225.0 | 315.0);
         stop_start = 1;
     }
+    let (stops, stop_positions) = parse_length_stops(&parts[stop_start..], dark_scheme);
+    if stops.len() < 2 {
+        // A single-color "gradient" is just that color; let the caller fall back
+        // to background_color instead (return None so parse_color runs).
+        return None;
+    }
+    Some(ParsedLinearGradient {
+        angle,
+        to_corner,
+        stops,
+        stop_positions,
+        repeating,
+    })
+}
+
+fn parse_length_stops(
+    parts: &[impl AsRef<str>],
+    dark_scheme: bool,
+) -> (Vec<([u8; 4], Option<f32>)>, Vec<Option<String>>) {
     let mut stops: Vec<([u8; 4], Option<f32>)> = Vec::new();
     let mut stop_positions = Vec::new();
-    for p in &parts[stop_start..] {
-        let t = p.trim();
+    for p in parts {
+        let t = p.as_ref().trim();
         if t.is_empty() {
             continue;
         }
@@ -8055,17 +8009,7 @@ fn parse_linear_gradient(value: &str, dark_scheme: bool) -> Option<ParsedLinearG
             }
         }
     }
-    if stops.len() < 2 {
-        // A single-color "gradient" is just that color; let the caller fall back
-        // to background_color instead (return None so parse_color runs).
-        return None;
-    }
-    Some(ParsedLinearGradient {
-        angle,
-        stops,
-        stop_positions,
-        repeating,
-    })
+    (stops, stop_positions)
 }
 
 fn gradient_position_is_valid(value: &str) -> bool {
@@ -8087,6 +8031,7 @@ fn gradient_position_is_valid(value: &str) -> bool {
 }
 
 struct ParsedRadialGradient {
+    stop_positions: Vec<Option<String>>,
     center: (f32, f32),
     stops: Vec<([u8; 4], Option<f32>)>,
     geometry: crate::RadialGradientGeometry,
@@ -8113,18 +8058,15 @@ fn parse_radial_gradient(value: &str, dark_scheme: bool) -> Option<ParsedRadialG
         geometry = parse_radial_gradient_geometry(shape)?;
         center = parse_gradient_center(coords);
         stop_start = 1;
-    } else if parse_color_for_scheme(split_color_stop(parts[0].trim()).0, dark_scheme).is_none() {
-        geometry = parse_radial_gradient_geometry(&prelude)?;
+    } else if let Some(shape) = parse_radial_gradient_geometry(&prelude) {
+        geometry = shape;
         stop_start = 1;
+    } else if parse_color_for_scheme(split_ws_paren(&prelude).first()?, dark_scheme).is_none() {
+        return None;
     }
-    let mut stops = Vec::new();
-    for part in &parts[stop_start..] {
-        let (color, position) = split_color_stop(part.trim());
-        if let Some(color) = parse_color_for_scheme(color, dark_scheme) {
-            stops.push((color, position));
-        }
-    }
+    let (stops, stop_positions) = parse_length_stops(&parts[stop_start..], dark_scheme);
     (stops.len() >= 2).then_some(ParsedRadialGradient {
+        stop_positions,
         center,
         stops,
         geometry,
@@ -8325,13 +8267,18 @@ fn parse_conic_gradient(
 
     let mut stops = Vec::new();
     for part in &parts[stop_start..] {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
+        let tokens = split_ws_paren(part);
+        let (color, positions) = tokens.split_first()?;
+        let color = parse_color_for_scheme(color, dark_scheme)?;
+        if positions.len() > 2 {
+            return None;
         }
-        let (color, position) = split_color_stop(part);
-        if let Some(color) = parse_color_for_scheme(color, dark_scheme) {
-            stops.push((color, position));
+        if positions.is_empty() {
+            stops.push((color, None));
+        }
+        for token in positions {
+            let position = percent_fraction(token).or_else(|| angle_degrees(token).map(|a| a / 360.0))?;
+            stops.push((color, Some(position.clamp(0.0, 1.0))));
         }
     }
     (stops.len() >= 2).then_some((angle, center, stops))
@@ -8352,25 +8299,6 @@ fn parse_css_angle(value: &str) -> Option<f32> {
         return radians.trim().parse::<f32>().ok().map(f32::to_degrees);
     }
     None
-}
-
-fn split_color_stop(value: &str) -> (&str, Option<f32>) {
-    if let Some(idx) = value.rfind(char::is_whitespace) {
-        let tail = value[idx + 1..].trim();
-        if let Some(percent) = tail
-            .strip_suffix('%')
-            .and_then(|number| number.parse::<f32>().ok())
-        {
-            return (value[..idx].trim(), Some((percent / 100.0).clamp(0.0, 1.0)));
-        }
-        if let Some(degrees) = tail
-            .strip_suffix("deg")
-            .and_then(|number| number.parse::<f32>().ok())
-        {
-            return (value[..idx].trim(), Some((degrees / 360.0).clamp(0.0, 1.0)));
-        }
-    }
-    (value, None)
 }
 
 /// Parse `aspect-ratio` to a width/height ratio. Accepts `16 / 9`, `1.5`, and
@@ -8615,28 +8543,31 @@ fn parse_background_size_fit(value: &str) -> Option<crate::ObjectFit> {
 }
 
 fn parse_image_repeat(value: &str) -> Option<(bool, bool)> {
-    let tokens: Vec<&str> = split_ws_paren(value)
-        .into_iter()
-        .filter(|token| {
-            matches!(
-                token.to_ascii_lowercase().as_str(),
-                "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"
-            )
-        })
-        .collect();
-    match tokens.as_slice() {
-        [token, ..] if token.eq_ignore_ascii_case("repeat-x") => Some((true, false)),
-        [token, ..] if token.eq_ignore_ascii_case("repeat-y") => Some((false, true)),
-        [x, y, ..] => Some((
-            !x.eq_ignore_ascii_case("no-repeat"),
-            !y.eq_ignore_ascii_case("no-repeat"),
-        )),
-        [both] => {
-            let repeat = !both.eq_ignore_ascii_case("no-repeat");
-            Some((repeat, repeat))
+    background_repetition(value).0
+}
+
+fn background_repetition(value: &str) -> (Option<(bool, bool)>, [crate::BackgroundTileFit; 2]) {
+    use crate::BackgroundTileFit::{Natural, Round, Space};
+    let mut axes = split_ws_paren(value).into_iter().filter_map(|token| {
+        match token.to_ascii_lowercase().as_str() {
+            "repeat" | "repeat-x" | "repeat-y" => Some((token, true, Natural)),
+            "no-repeat" => Some((token, false, Natural)),
+            "space" => Some((token, true, Space)),
+            "round" => Some((token, true, Round)),
+            _ => None,
         }
-        _ => None,
+    });
+    let Some(x) = axes.next() else {
+        return (None, [Natural; 2]);
+    };
+    if x.0.eq_ignore_ascii_case("repeat-x") {
+        return (Some((true, false)), [Natural; 2]);
     }
+    if x.0.eq_ignore_ascii_case("repeat-y") {
+        return (Some((false, true)), [Natural; 2]);
+    }
+    let y = axes.next().unwrap_or(x);
+    (Some((x.1, y.1)), [x.2, y.2])
 }
 
 fn parse_background_origin(value: &str) -> Option<crate::BackgroundOrigin> {
@@ -10734,6 +10665,15 @@ mod tests {
                 "@supports must reject malformed light-dark(): {malformed}"
             );
         }
+    }
+
+    #[test]
+    fn color_functions_end_at_the_first_matching_parenthesis() {
+        assert!(is_complete_color_token("color-mix(in srgb, rgb(1 2 3), white)"));
+        assert!(!is_complete_color_token("color(srgb 1 0 0) linear-gradient(red, blue)"));
+        assert!(!is_complete_color_token("rgb(1 2 3)rgb(4 5 6)"));
+        assert!(!is_complete_color_token("rgb(1 2 3"));
+        assert!(parse_color("light-dark(rgb(1 2 3) rgb(4 5 6), blue)").is_none());
     }
 
     #[test]

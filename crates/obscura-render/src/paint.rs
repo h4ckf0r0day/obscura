@@ -2997,6 +2997,12 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
         css_color(style.background_color.unwrap_or([0, 0, 0, 0])),
     );
     out.insert(
+        "background-position",
+        style.color_syntax.as_deref()
+            .and_then(|syntax| syntax.positions.as_ref())
+            .map_or_else(|| style.background_position.css(), |layers| layers.css()),
+    );
+    out.insert(
         "background-origin",
         match style.background_origin {
             crate::BackgroundOrigin::BorderBox => "border-box",
@@ -3015,7 +3021,20 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
         }
         .to_string(),
     );
-    out.insert("color", css_color(style.color.unwrap_or([0, 0, 0, 255])));
+    let color = style.color.unwrap_or([0, 0, 0, 255]);
+    out.insert("color", css_color(color));
+    if let Some(syntax) = style.color_syntax.as_deref() {
+        if let Some(value) = syntax.color.filter(|value| value.rgba() == color) {
+            out.insert("color", value.css());
+        }
+        if let Some(value) = syntax.background.filter(|value| Some(value.rgba()) == style.background_color) {
+            out.insert("background-color", value.css());
+        }
+        if let Some(image) = syntax.gradient.as_ref()
+            .and_then(|gradient| gradient.computed(style.font_size.unwrap_or(16.0))) {
+            out.insert("background-image", image);
+        }
+    }
     out
 }
 
@@ -3108,7 +3127,7 @@ fn corner_radius_css(radius: crate::CornerRadius) -> String {
     if x == y { x } else { format!("{x} {y}") }
 }
 
-fn css_color([r, g, b, a]: [u8; 4]) -> String {
+pub(crate) fn css_color([r, g, b, a]: [u8; 4]) -> String {
     if a == 255 {
         format!("rgb({r}, {g}, {b})")
     } else {
@@ -4247,14 +4266,15 @@ fn native_raster_scale_supported(tree: &DomTree, laid: &crate::DomLayout) -> boo
         if style.background_size.is_some()
             || style.background_size_expression.is_some()
             || style.background_size_fit.is_some()
+            || style.background_position.x.resolve(0.0).abs() > 0.01
+            || style.background_position.y.resolve(0.0).abs() > 0.01
         {
             return false;
         }
 
         // The direct vector painter is scale-safe only when no logical-pixel
-        // tile surface is needed. Equal positioning and clipping boxes make
-        // the implicit gradient tile exactly the painted path; position and
-        // repeat then have no leftover space on which to operate.
+        // tile surface is needed. Percentage positions resolve to zero when
+        // the implicit tile occupies the entire positioning area.
         let geometry = background_geometry(
             &crate::Rect {
                 x: 0.0,
@@ -4541,6 +4561,7 @@ fn paint_canvas_background(
                 *center,
                 stops,
                 style.background_radial_gradient_geometry,
+                &[],
                 style.font_size.unwrap_or(16.0),
                 root_font_size,
                 viewport,
@@ -5419,6 +5440,7 @@ fn paint_laid_dom_scrolled(
                             *center,
                             stops,
                             style.background_radial_gradient_geometry,
+                            &[],
                             style.font_size.unwrap_or(16.0),
                             root_font_size,
                             viewport,
@@ -6374,6 +6396,7 @@ fn paint_inline_fragment_decorations(
                         *center,
                         stops,
                         fragment_style.background_radial_gradient_geometry,
+                        &[],
                         fragment_style.font_size.unwrap_or(16.0),
                         root_font_size,
                         viewport,
@@ -9058,50 +9081,8 @@ fn paint_linear_gradient_layer(
     }
     let base_start = Point::from_xy(cx - dx * half, cy - dy * half);
     let base_end = Point::from_xy(cx + dx * half, cy + dy * half);
-    let mut positions: Vec<Option<f32>> = stops
-        .iter()
-        .enumerate()
-        .map(|(index, (_, legacy))| {
-            stop_positions
-                .get(index)
-                .and_then(Option::as_deref)
-                .and_then(|value| {
-                    crate::style::resolve_contextual_length(
-                        value,
-                        em,
-                        rem,
-                        viewport.0 / 100.0,
-                        viewport.1 / 100.0,
-                        line_length,
-                    )
-                    .map(|pixels| pixels / line_length)
-                })
-                .or(*legacy)
-        })
-        .collect();
-    if positions.first().is_some_and(Option::is_none) {
-        positions[0] = Some(0.0);
-    }
+    let positions = resolve_gradient_positions(stops, stop_positions, line_length, em, rem, viewport);
     let last_index = positions.len() - 1;
-    if positions[last_index].is_none() {
-        positions[last_index] = Some(1.0);
-    }
-    let mut previous = 0usize;
-    for index in 1..positions.len() {
-        let Some(mut position) = positions[index] else {
-            continue;
-        };
-        let previous_position = positions[previous].unwrap_or(0.0);
-        position = position.max(previous_position);
-        positions[index] = Some(position);
-        let gap = index - previous;
-        for offset in 1..gap {
-            positions[previous + offset] = Some(
-                previous_position + (position - previous_position) * offset as f32 / gap as f32,
-            );
-        }
-        previous = index;
-    }
     let first = positions[0].unwrap_or(0.0);
     let last = positions[last_index].unwrap_or(first);
     if repeating && last - first <= 1e-6 {
@@ -9256,6 +9237,61 @@ fn background_extra_clip(
     intersect_clip_masks(ancestor_clip.cloned(), polygon_clip)
 }
 
+fn resolve_gradient_positions(
+    stops: &[([u8; 4], Option<f32>)],
+    stop_positions: &[Option<String>],
+    line_length: f32,
+    em: f32,
+    rem: f32,
+    viewport: (f32, f32),
+) -> Vec<Option<f32>> {
+    let mut positions: Vec<Option<f32>> = stops
+        .iter()
+        .enumerate()
+        .map(|(index, (_, legacy))| {
+            stop_positions
+                .get(index)
+                .and_then(Option::as_deref)
+                .and_then(|value| {
+                    crate::style::resolve_contextual_length(
+                        value,
+                        em,
+                        rem,
+                        viewport.0 / 100.0,
+                        viewport.1 / 100.0,
+                        line_length,
+                    )
+                    .map(|pixels| pixels / line_length)
+                })
+                .or(*legacy)
+        })
+        .collect();
+    if positions.first().is_some_and(Option::is_none) {
+        positions[0] = Some(0.0);
+    }
+    let last_index = positions.len() - 1;
+    if positions[last_index].is_none() {
+        positions[last_index] = Some(1.0);
+    }
+    let mut previous = 0usize;
+    for index in 1..positions.len() {
+        let Some(mut position) = positions[index] else {
+            continue;
+        };
+        let previous_position = positions[previous].unwrap_or(0.0);
+        position = position.max(previous_position);
+        positions[index] = Some(position);
+        let gap = index - previous;
+        for offset in 1..gap {
+            positions[previous + offset] = Some(
+                previous_position + (position - previous_position) * offset as f32 / gap as f32,
+            );
+        }
+        previous = index;
+    }
+    positions
+}
+
 fn paint_radial_gradient(
     pixmap: &mut Pixmap,
     path: &tiny_skia::Path,
@@ -9263,6 +9299,7 @@ fn paint_radial_gradient(
     center: (f32, f32),
     stops: &[([u8; 4], Option<f32>)],
     geometry: Option<crate::RadialGradientGeometry>,
+    stop_positions: &[Option<String>],
     em: f32,
     root_font_size: f32,
     viewport: (f32, f32),
@@ -9281,12 +9318,17 @@ fn paint_radial_gradient(
     else {
         return;
     };
-    let normalized = normalized_stops(stops);
-    let gradient_stops = normalized
+    // The gradient line of an ellipse follows its positive horizontal radius.
+    let positions = resolve_gradient_positions(
+        stops, stop_positions, radius_x, em, root_font_size, viewport,
+    );
+    let gradient_stops = positions
         .into_iter()
-        .map(|(position, color)| {
+        .enumerate()
+        .map(|(index, position)| {
+            let color = gradient_stop_color(stops, index);
             GradientStop::new(
-                position,
+                position.unwrap_or_default().clamp(0.0, 1.0),
                 Color::from_rgba8(color[0], color[1], color[2], color[3]),
             )
         })
@@ -9400,6 +9442,48 @@ fn resolve_radial_radius(
     .filter(|value| value.is_finite() && *value >= 0.0)
 }
 
+struct GradientTileAxis {
+    pixels: u32,
+    stride: f32,
+    offset: f32,
+    repeat: bool,
+}
+
+impl GradientTileAxis {
+    fn resolve(
+        area: f32,
+        size: f32,
+        position: impl Fn(f32) -> f32,
+        repeat: bool,
+        fit: crate::BackgroundTileFit,
+    ) -> Self {
+        use crate::BackgroundTileFit::{Round, Space};
+        let mut repeat = repeat;
+        let mut size = size;
+        let mut gap = 0.0;
+        if repeat && size > 0.0 && area > 0.0 {
+            let count = area / size;
+            if fit == Round {
+                size = area / count.round().max(1.0);
+            } else if fit == Space {
+                // Only two or more copies override background-position.
+                repeat = count >= 2.0;
+                if repeat {
+                    gap = (area - count.floor() * size).max(0.0) / (count.floor() - 1.0);
+                }
+            }
+        }
+        let offset = if fit == Space && repeat { 0.0 } else { position(area - size) };
+        let pixels = size.ceil().clamp(1.0, 4096.0) as u32;
+        let stride = if repeat && (fit == Round || fit == Space) {
+            (size + gap).clamp(1.0, 8192.0)
+        } else {
+            pixels as f32
+        };
+        Self { pixels, stride, offset, repeat }
+    }
+}
+
 fn paint_background_gradient_layers(
     pixmap: &mut Pixmap,
     path: &tiny_skia::Path,
@@ -9419,7 +9503,15 @@ fn paint_background_gradient_layers(
         || (clip_rect.y - origin_rect.y).abs() > 0.01
         || (clip_rect.width - origin_rect.width).abs() > 0.01
         || (clip_rect.height - origin_rect.height).abs() > 0.01;
-    let needs_tile = (tile_size.0 - origin_rect.width).abs() > 0.01
+    let repeats = style.background_repeat.unwrap_or((true, true));
+    let x_axis = GradientTileAxis::resolve(origin_rect.width, tile_size.0,
+        |free| style.background_position.x.resolve(free), repeats.0, style.background_tile_fit[0]);
+    let y_axis = GradientTileAxis::resolve(origin_rect.height, tile_size.1,
+        |free| style.background_position.y.resolve(free), repeats.1, style.background_tile_fit[1]);
+    let (offset_x, offset_y) = (x_axis.offset, y_axis.offset);
+    let needs_tile = offset_x.abs() > 0.01
+        || offset_y.abs() > 0.01
+        || (tile_size.0 - origin_rect.width).abs() > 0.01
         || (tile_size.1 - origin_rect.height).abs() > 0.01
         // Even a default-sized image must be treated as a tile when the
         // painting area extends beyond its positioning area.  Filling the
@@ -9428,9 +9520,14 @@ fn paint_background_gradient_layers(
         || clip_differs_from_origin;
     if needs_tile && tile_size.0 > 0.0 && tile_size.1 > 0.0 {
         debug_assert_eq!(raster_scale, 1.0);
-        let width = tile_size.0.ceil().clamp(1.0, 4096.0) as u32;
-        let height = tile_size.1.ceil().clamp(1.0, 4096.0) as u32;
-        if let Some(mut tile) = Pixmap::new(width, height) {
+        let (width, height) = (x_axis.pixels, y_axis.pixels);
+        let (dx, dy) = (x_axis.stride, y_axis.stride);
+        let repeats = (x_axis.repeat, y_axis.repeat);
+        // Include transparent gutters in the repeated shader so small spaced
+        // images still cost one fill, independent of the number of copies.
+        let backing_w = (dx.round() as u32).max(width).min(4096);
+        let backing_h = (dy.round() as u32).max(height).min(4096);
+        if let Some(mut tile) = Pixmap::new(backing_w, backing_h) {
             let tile_rect = crate::Rect {
                 x: 0.0,
                 y: 0.0,
@@ -9451,24 +9548,17 @@ fn paint_background_gradient_layers(
                     &tile_rect,
                     crate::ResolvedBorderRadii::default(),
                     layers,
-                    &style.background_gradient_layer_radial_geometries,
+                    &style.background_gradient_layer_geometry,
                     em,
                     root_font_size,
                     viewport,
                     None,
                     1.0,
                 );
-                let tile_x = origin_rect.x
-                    + style
-                        .background_position
-                        .x
-                        .resolve(origin_rect.width - tile_size.0);
-                let tile_y = origin_rect.y
-                    + style
-                        .background_position
-                        .y
-                        .resolve(origin_rect.height - tile_size.1);
-                let repeats = style.background_repeat.unwrap_or((true, true));
+                let tile_x = origin_rect.x + offset_x;
+                let tile_y = origin_rect.y + offset_y;
+                let sx = dx / backing_w as f32;
+                let sy = dy / backing_h as f32;
                 if repeats == (true, true) {
                     let mut paint = Paint::default();
                     paint.shader = Pattern::new(
@@ -9476,7 +9566,7 @@ fn paint_background_gradient_layers(
                         SpreadMode::Repeat,
                         FilterQuality::Nearest,
                         1.0,
-                        Transform::from_translate(tile_x, tile_y),
+                        Transform::from_row(sx, 0.0, 0.0, sy, tile_x, tile_y),
                     );
                     pixmap.fill_path(path, &paint, FillRule::Winding, Transform::identity(), clip);
                     return;
@@ -9493,22 +9583,22 @@ fn paint_background_gradient_layers(
                     }
                 }
                 let start_x = if repeats.0 {
-                    tile_x - ((tile_x - clip_rect.x) / width as f32).ceil() * width as f32
+                    tile_x - ((tile_x - clip_rect.x.max(0.0)) / dx).ceil() * dx
                 } else {
                     tile_x
                 };
                 let start_y = if repeats.1 {
-                    tile_y - ((tile_y - clip_rect.y) / height as f32).ceil() * height as f32
+                    tile_y - ((tile_y - clip_rect.y.max(0.0)) / dy).ceil() * dy
                 } else {
                     tile_y
                 };
                 let end_x = if repeats.0 {
-                    clip_rect.x + clip_rect.width
+                    (clip_rect.x + clip_rect.width).min(pixmap.width() as f32)
                 } else {
                     tile_x + 0.5
                 };
                 let end_y = if repeats.1 {
-                    clip_rect.y + clip_rect.height
+                    (clip_rect.y + clip_rect.height).min(pixmap.height() as f32)
                 } else {
                     tile_y + 0.5
                 };
@@ -9517,22 +9607,22 @@ fn paint_background_gradient_layers(
                     let mut x = start_x;
                     while x < end_x {
                         pixmap.draw_pixmap(
-                            x.floor() as i32,
-                            y.floor() as i32,
+                            0,
+                            0,
                             tile.as_ref(),
                             &tiny_skia::PixmapPaint::default(),
-                            Transform::identity(),
+                            Transform::from_row(sx, 0.0, 0.0, sy, x.floor(), y.floor()),
                             owner_clip.as_ref(),
                         );
                         if !repeats.0 {
                             break;
                         }
-                        x += width as f32;
+                        x += dx;
                     }
                     if !repeats.1 {
                         break;
                     }
-                    y += height as f32;
+                    y += dy;
                 }
                 return;
             }
@@ -9546,7 +9636,7 @@ fn paint_background_gradient_layers(
         clip_rect,
         clip_radii,
         layers,
-        &style.background_gradient_layer_radial_geometries,
+        &style.background_gradient_layer_geometry,
         em,
         root_font_size,
         viewport,
@@ -9562,7 +9652,7 @@ fn paint_gradient_layer_stack(
     clip_rect: &crate::Rect,
     clip_radii: crate::ResolvedBorderRadii,
     layers: &[crate::BackgroundGradientLayer],
-    radial_geometries: &[Option<crate::RadialGradientGeometry>],
+    geometries: &[Option<crate::GradientGeometry>],
     em: f32,
     root_font_size: f32,
     viewport: (f32, f32),
@@ -9572,6 +9662,7 @@ fn paint_gradient_layer_stack(
     // CSS lists the topmost background first. Paint back-to-front so every
     // translucent layer composites over the layers authored after it.
     for (index, layer) in layers.iter().enumerate().rev() {
+        let geometry = geometries.get(index).and_then(Option::as_ref);
         match layer {
             crate::BackgroundGradientLayer::Linear {
                 angle,
@@ -9579,11 +9670,25 @@ fn paint_gradient_layer_stack(
                 stop_positions,
                 repeating,
             } => {
+                // The halfway line of a corner gradient joins the two
+                // adjacent corners. An explicit angle stays fixed.
+                let angle = if matches!(geometry, Some(crate::GradientGeometry::LinearCorner)) {
+                    let acute = sampling_rect.height.atan2(sampling_rect.width).to_degrees();
+                    match *angle {
+                        45.0 => acute,
+                        135.0 => 180.0 - acute,
+                        225.0 => 180.0 + acute,
+                        315.0 => 360.0 - acute,
+                        other => other,
+                    }
+                } else {
+                    *angle
+                };
                 paint_linear_gradient_layer(
                     pixmap,
                     path,
                     sampling_rect,
-                    *angle,
+                    angle,
                     stops,
                     stop_positions,
                     *repeating,
@@ -9601,7 +9706,11 @@ fn paint_gradient_layer_stack(
                     sampling_rect,
                     *center,
                     stops,
-                    radial_geometries.get(index).copied().flatten(),
+                    geometry.and_then(crate::GradientGeometry::radial),
+                    match geometry {
+                        Some(crate::GradientGeometry::Radial(_, positions)) => positions,
+                        _ => &[],
+                    },
                     em,
                     root_font_size,
                     viewport,
@@ -10164,6 +10273,7 @@ fn paint_in_flow_generated_box(
                         *center,
                         stops,
                         style.background_radial_gradient_geometry,
+                        &[],
                         style.font_size.unwrap_or(16.0),
                         root_font_size,
                         viewport,
@@ -10405,6 +10515,7 @@ fn paint_positioned_pseudo(
                         *center,
                         stops,
                         style.background_radial_gradient_geometry,
+                        &[],
                         em,
                         root_font_size,
                         viewport,
@@ -16555,6 +16666,34 @@ mod tests {
     }
 
     #[test]
+    fn elliptical_corners_follow_the_diagonal_for_overflow_and_backgrounds() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { margin:0; background:white }
+                div { position:absolute; top:0; width:240px; height:160px }
+                #clip { left:0; border-radius:50%; overflow:hidden }
+                #clip div { background:red }
+                #fill { left:250px; border-radius:120px 0 0 0 / 80px 0 0 0; background:blue }
+            </style><div id="clip"><div></div></div><div id="fill"></div>"#,
+        );
+        let pixmap = paint_dom(&tree, (500.0, 170.0), None).expect("paint");
+        let rgb = |x, y| {
+            let pixel = pixmap.pixel(x, y).unwrap();
+            (pixel.red(), pixel.green(), pixel.blue())
+        };
+        // The ellipse crosses the diagonal 29.3% of each radius from the corner.
+        for (x, y) in [(32, 21), (207, 21), (32, 138), (207, 138), (282, 21)] {
+            assert_eq!(rgb(x, y), (255, 255, 255), "outside at {x},{y}");
+        }
+        for (x, y) in [(39, 26), (200, 26), (39, 133), (200, 133)] {
+            assert_eq!(rgb(x, y), (255, 0, 0), "inside at {x},{y}");
+        }
+        assert_eq!(rgb(289, 26), (0, 0, 255));
+        assert_eq!(rgb(489, 0), (0, 0, 255));
+        assert_eq!(rgb(250, 159), (0, 0, 255));
+    }
+
+    #[test]
     fn percentage_border_radius_paints_circles_ellipses_and_replaced_clips() {
         let tree = parse_html(
             r##"<html><body style="margin:0">
@@ -16599,6 +16738,35 @@ mod tests {
         );
         let image_center = pixmap.pixel(250, 20).expect("image center");
         assert!(image_center.red() > 80 && image_center.blue() > 80 && image_center.green() < 40);
+    }
+
+    #[test]
+    fn gradient_repeat_space_anchors_edges_and_positions_a_single_copy() {
+        let tree = parse_html(r#"<body style="margin:0"><div style="width:50px;height:30px;
+            background-color:white;background-image:linear-gradient(red,red);
+            background-size:20px 18px;background-position:right bottom;
+            background-repeat:space"></div></body>"#);
+        let pixmap = paint_dom(&tree, (64.0, 40.0), None).unwrap();
+        for (x, y, red) in [(0, 15, true), (19, 15, true), (20, 15, false),
+                             (29, 15, false), (30, 15, true), (49, 15, true),
+                             (0, 11, false), (0, 12, true)] {
+            let sample = pixmap.pixel(x, y).unwrap();
+            assert_eq!(sample.green() < 40, red, "{x},{y}");
+        }
+    }
+
+    #[test]
+    fn gradient_repeat_round_resizes_before_positioning() {
+        let tree = parse_html(r#"<body style="margin:0"><div style="width:50px;height:25px;
+            background-color:white;background-image:linear-gradient(to right, red 50%, blue 50%);
+            background-size:19px 10px;background-repeat:round no-repeat;
+            background-position:right bottom"></div></body>"#);
+        let pixmap = paint_dom(&tree, (64.0, 40.0), None).unwrap();
+        for x in [3, 20, 37] {
+            assert!(pixmap.pixel(x, 20).unwrap().red() > 200, "{x}");
+            assert!(pixmap.pixel(x + 9, 20).unwrap().blue() > 200, "{x}");
+        }
+        assert!(pixmap.pixel(3, 10).unwrap().green() > 200);
     }
 
     #[test]
@@ -16653,6 +16821,72 @@ mod tests {
             contain_center.blue() > 200 && contain_center.red() < 40,
             "contain must paint the fitted image through the center: {contain_center:?}"
         );
+    }
+
+    #[test]
+    fn gradient_tiles_keep_length_offsets_and_two_position_stops() {
+        let tree = parse_html(
+            r#"<style>
+                body { margin:0 }
+                div { width:80px; height:40px; background-size:40px 40px }
+                #line { background-size:auto; background-repeat:no-repeat; background-position:12px 0;
+                    background-image:linear-gradient(red,red) }
+                #circle { background-image:radial-gradient(circle,red 0 8px,blue 8px) }
+                #sweep { background-image:conic-gradient(red 0deg 90deg,blue .25turn 100%) }
+            </style><div id="line"></div><div id="circle"></div><div id="sweep"></div>"#,
+        );
+        let image = paint_dom(&tree, (80.0, 120.0), None).unwrap();
+        assert_eq!(image.pixel(5, 10).unwrap().green(), 255);
+        assert_eq!(image.pixel(15, 10).unwrap().green(), 0);
+        for x in [20, 60] {
+            assert_eq!(image.pixel(x + 5, 60).unwrap().red(), 255);
+            assert_eq!(image.pixel(x + 11, 60).unwrap().blue(), 255);
+            assert_eq!(image.pixel(x + 9, 91).unwrap().red(), 255);
+            assert_eq!(image.pixel(x + 9, 109).unwrap().blue(), 255);
+        }
+    }
+
+    #[test]
+    fn gradient_corner_keywords_resolve_against_each_tile() {
+        let tree = parse_html(
+            r#"<style>
+                body {margin:0}
+                div {width:120px;height:40px}
+                #tile {width:240px;background-size:120px 40px}
+               </style>
+               <div style="background-image:linear-gradient(45deg,red 50%,blue 50%)"></div>
+               <div style="background-image:linear-gradient(to top right,red 50%,blue 50%)"></div>
+               <div style="background-image:linear-gradient(to left bottom,red 50%,blue 50%)"></div>
+               <div id="tile" style="background-image:linear-gradient(to right top,red 50%,blue 50%)"></div>"#,
+        );
+        let image = paint_dom(&tree, (240.0, 160.0), None).expect("pixmap");
+        let blue = |x, y| image.pixel(x, y).unwrap().blue() > 245;
+        assert!(!blue(35, 6));
+        assert!(blue(35, 46));
+        assert!(!blue(35, 86));
+        assert!(blue(35, 126));
+        assert!(blue(155, 126));
+    }
+
+    #[test]
+    fn gradient_shorthand_paints_the_final_layer_color_under_the_image() {
+        for value in [
+            "linear-gradient(90deg, transparent, black) #008040",
+            "rgb(0 128 64) linear-gradient(90deg, transparent, black)",
+            "color(srgb 0 0.5 0.25) linear-gradient(90deg, transparent, black)",
+            "color-mix(in srgb, #008040, #008040) linear-gradient(90deg, transparent, black)",
+            "linear-gradient(transparent, transparent), linear-gradient(90deg, transparent, black) color(srgb 0 0.5 0.25)",
+        ] {
+            let tree = parse_html(&format!(
+                r#"<body style="margin:0"><div style="width:100px;height:16px;background:{value}"></div></body>"#
+            ));
+            let image = paint_dom(&tree, (100.0, 16.0), None).unwrap();
+            let left = image.pixel(0, 8).unwrap();
+            let right = image.pixel(99, 8).unwrap();
+            assert!(left.red() < 3 && left.green().abs_diff(128) < 3 && left.blue().abs_diff(64) < 3,
+                "{value}: {left:?}");
+            assert!(right.green() < 3 && right.blue() < 3, "{value}: {right:?}");
+        }
     }
 
     #[test]

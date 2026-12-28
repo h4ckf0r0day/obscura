@@ -6195,6 +6195,8 @@ fn layout_dom_once(
                 // OWN computed font-size; resolve every relative length now.
                 let em_px = style.font_size.unwrap_or(parent_fs);
                 crate::style::set_grid_calc_context(style, em_px, root_fs, vw, vh);
+                #[cfg(feature = "paint")]
+                crate::style::position::resolve(style, em_px, root_fs, vw, vh);
                 if let Some(expression) = style.letter_spacing_expression.as_deref() {
                     style.letter_spacing = crate::style::resolve_contextual_length(
                         expression, em_px, root_fs, vw, vh, em_px,
