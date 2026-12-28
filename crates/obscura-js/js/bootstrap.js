@@ -15230,7 +15230,7 @@ function _structuredClone(value, seen, crossRealm = false) {
         || value instanceof Node || value instanceof EventTarget || value instanceof Event)
       throw new DOMException('Object cannot be cloned.', 'DataCloneError');
     if (ArrayBuffer.isView(value)) {
-      const kind = _workerViewKind(value);
+      const kind = _viewKind(value);
       const view = kind === undefined;
       const slots = view ? _workerDataView : _workerTypedArray;
       const buffer = _structuredClone(slots.buffer(value), seen, crossRealm);
@@ -21134,7 +21134,7 @@ const _AudioBuffer = globalThis.AudioBuffer = class AudioBuffer {
   }
 };
 const _arrayBufferByteLength = Function.call.bind(Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get);
-const _audioTransfer = Function.call.bind(ArrayBuffer.prototype.transfer);
+const _transferArrayBuffer = Function.call.bind(ArrayBuffer.prototype.transfer);
 function _audioSamples(view) {
   if (_viewKind(view) !== "Float32Array") throw new TypeError("Expected a Float32Array");
   // The ArrayBuffer getter rejects SharedArrayBuffer, including foreign views.
@@ -21212,7 +21212,7 @@ async function _decodeAudioData(rate, data, success, failure) {
     throw new TypeError("Expected callback functions");
   _arrayBufferByteLength(data);
   let bytes;
-  try { bytes = _audioTransfer(data); } catch {}
+  try { bytes = _transferArrayBuffer(data); } catch {}
   await Promise.resolve();
   const result = bytes && _decodeWave(bytes, rate);
   if (!result) {
@@ -22176,21 +22176,15 @@ const _workerTypedConstructors = {
 function _workerViewGetter(proto, name) {
   return Function.call.bind(Object.getOwnPropertyDescriptor(proto, name).get);
 }
-function _workerViewSlots(proto, length) {
-  return {
-    buffer: _workerViewGetter(proto, 'buffer'),
-    offset: _workerViewGetter(proto, 'byteOffset'),
-    length: _workerViewGetter(proto, length)
-  };
-}
-const _workerViewPrototype = Object.getPrototypeOf(Uint8Array.prototype);
-const _workerViewKind = _workerViewGetter(_workerViewPrototype, Symbol.toStringTag);
-const _workerTypedArray = _workerViewSlots(_workerViewPrototype, 'length');
-const _workerDataView = _workerViewSlots(DataView.prototype, 'byteLength');
+const _workerTypedArray = { buffer: _viewBuffer, offset: _viewOffset, length: _snapshotLength };
+const _workerDataView = {
+  buffer: _workerViewGetter(DataView.prototype, 'buffer'),
+  offset: _workerViewGetter(DataView.prototype, 'byteOffset'),
+  length: _workerViewGetter(DataView.prototype, 'byteLength')
+};
 const _workerBuffer = ArrayBuffer;
 const _workerBytes = Uint8Array;
 const _workerMaximum = _workerViewGetter(ArrayBuffer.prototype, 'maxByteLength');
-const _workerTransfer = Function.call.bind(ArrayBuffer.prototype.transfer);
 const _workerCopy = Function.call.bind(Uint8Array.prototype.set);
 function _workerSnapshot(value, options) {
   // Support the transfer sequence and StructuredSerializeOptions overloads.
@@ -22219,7 +22213,7 @@ function _workerSnapshot(value, options) {
   }
   // Let V8 transfer a raw buffer directly without walking a message graph.
   if (count === 1 && value === pending[0] && __obscuraCore.ops.op_worker_can_transfer(value))
-    return _workerTransfer(value);
+    return _transferArrayBuffer(value);
   const seen = new Map();
   seen.set(_workerCloneMode, buffers);
   const snapshot = _structuredClone(value, seen, _workerCloneMode);
@@ -22233,7 +22227,7 @@ function _workerSnapshot(value, options) {
       throw new DOMException('Buffer changed during transfer.', 'DataCloneError');
     if (copy) _workerCopy(new _workerBytes(copy), new _workerBytes(buffer));
   }
-  for (let i = 0; i < count; i++) _workerTransfer(pending[i], 0);
+  for (let i = 0; i < count; i++) _transferArrayBuffer(pending[i], 0);
   return snapshot;
 }
 const _workerIndexedDB = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
@@ -22481,14 +22475,13 @@ globalThis.Worker = class Worker {
           const raw = __obscuraCore.ops.op_fetch_url_sync(url, 'GET', '{}', _realmFrameId, true);
           if (!raw) throw new DOMException('Failed to fetch worker script', 'NetworkError');
           const response = JSON.parse(raw);
-          const mime = (response.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+          const mime = (response.mime || '').split(';')[0].trim().toLowerCase();
           if (response.status < 200 || response.status >= 300 ||
               !/^(?:(?:text|application)\/(?:x-)?(?:java|ecma)script|text\/(?:javascript1\.[0-5]|jscript|livescript))$/.test(mime))
             throw new DOMException('Expected a JavaScript response', 'NetworkError');
-          const source = new TextDecoder().decode(_base64ToUint8Array(response.bodyBase64));
           _workerTimerEvaluator ??= new _workerFunction(
             'with (this) { return function(source) { eval(source); }; }');
-          _workerTimerEvaluator.call(scope).call(scope, source);
+          _workerTimerEvaluator.call(scope).call(scope, response.source);
         }
       },
       // Only URL resolution is worker-local; transport and its security policy stay shared.

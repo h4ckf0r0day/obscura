@@ -239,7 +239,7 @@ async fn classic_worker_imports_resolve_in_order_and_reject_non_script_responses
                     try { importScripts('wrong.html'); } catch (e) { steps.push(e.name); }
                     postMessage(steps);
                 "#),
-                "/w/one.js" => ("application/javascript; charset=utf-8", "self.steps.push(1)"),
+                "/w/one.js" => ("application/javascript; charset=utf-8", "\u{feff}self.steps.push('π🚲')"),
                 "/w/two.js" => ("text/javascript", "self.steps.push(2)"),
                 _ => ("text/html", "self.steps.push(3)"),
             };
@@ -256,5 +256,5 @@ async fn classic_worker_imports_resolve_in_order_and_reject_non_script_responses
     "#).unwrap();
     rt.run_event_loop_bounded(1000).await.unwrap();
     assert_eq!(server.join().unwrap(), ["/w/main.js", "/w/one.js", "/w/two.js", "/w/wrong.html"]);
-    assert_eq!(rt.evaluate("result").unwrap(), json!([1,2,"NetworkError"]));
+    assert_eq!(rt.evaluate("result").unwrap(), json!(["π🚲",2,"NetworkError"]));
 }

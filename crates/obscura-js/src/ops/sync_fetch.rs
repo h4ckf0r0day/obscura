@@ -325,14 +325,32 @@ pub(super) fn op_fetch_url_sync(
     event.body_size = response.body.len();
     event.response_headers = response.headers;
     event.error_text = None;
-    let result = serde_json::json!({
-        "status": event.status,
-        "statusText": reqwest::StatusCode::from_u16(event.status).ok()
-            .and_then(|status| status.canonical_reason()).unwrap_or(""),
-        "url": event.url,
-        "headers": visible_response_headers(&event.response_headers, false, FetchCredentials::SameOrigin),
-        "bodyBase64": BASE64.encode(&response.body),
-    }).to_string();
+    let result = if worker_script {
+        // Classic script imports always decode UTF-8. Keep the original bytes
+        // for CDP, but avoid a Base64 round trip through the worker realm.
+        #[derive(serde::Serialize)]
+        struct Script<'a> {
+            status: u16,
+            mime: Option<&'a str>,
+            source: &'a str,
+        }
+        let bytes = response.body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&response.body);
+        let source = String::from_utf8_lossy(bytes);
+        serde_json::to_string(&Script {
+            status: event.status,
+            mime: event.response_headers.get("content-type").map(String::as_str),
+            source: &source,
+        }).unwrap_or_default()
+    } else {
+        serde_json::json!({
+            "status": event.status,
+            "statusText": reqwest::StatusCode::from_u16(event.status).ok()
+                .and_then(|status| status.canonical_reason()).unwrap_or(""),
+            "url": event.url,
+            "headers": visible_response_headers(&event.response_headers, false, FetchCredentials::SameOrigin),
+            "bodyBase64": BASE64.encode(&response.body),
+        }).to_string()
+    };
     record_network_completion(&mut page.borrow_mut(), event, |event| {
         CachedNetworkResponseBody::Raw {
             bytes: response.body,
