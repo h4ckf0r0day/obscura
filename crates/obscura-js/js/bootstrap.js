@@ -2733,7 +2733,7 @@ let _foreignDocumentCount = 0;
 function _nodeDocumentOf(node) {
   if (_foreignDocumentCount === 0 || node.isConnected) return globalThis.document;
   let root = node;
-  for (let parent = root.parentNode; parent; parent = parent.parentNode) root = parent;
+  for (let parent = _treeParentOf(root); parent; parent = _treeParentOf(parent)) root = parent;
   if (root.nodeType === 9 && root._detached) return root;
   if (root instanceof ShadowRoot && root.host) return _nodeDocumentOf(root.host);
   return root._nodeDocument || globalThis.document;
@@ -2812,9 +2812,25 @@ function _treeParentOf(node) {
   return _nodeCacheGet(node._nid) === node ? _styleReflectApply(_nodeParentGetter, node, []) : node.parentNode;
 }
 
-function _isHostIncludingInclusiveAncestor(node, parent) {
+function _treeLinkOf(node, link) {
+  return _nodeCacheGet(node._nid) === node ? _styleReflectApply(_nodeLinkGetters[link], node, []) : node[link];
+}
+
+// Author-defined properties must not change the kind of node being inserted.
+// Fragments and CDATA share native storage with documents and text.
+function _treeNodeType(node) {
+  if (node instanceof Element) return 1;
+  if (node instanceof Text) return node instanceof CDATASection ? 4 : 3;
+  if (node instanceof DocumentFragment) return 11;
+  if (node instanceof Comment) return 8;
+  if (node instanceof Document) return 9;
+  if (node instanceof DocumentType) return 10;
+  if (node instanceof ProcessingInstruction) return 7;
+  return node.nodeType;
+}
+
+function _isHostIncludingInclusiveAncestor(node, parent, type) {
   if (node === parent) return true;
-  const type = node.nodeType;
   if (type !== 1 && type !== 9 && type !== 11) return false;
   // The native walk goes up from parent and through shadow hosts; leaves
   // that host no shadow root answer without walking.
@@ -2824,17 +2840,18 @@ function _isHostIncludingInclusiveAncestor(node, parent) {
 // "Ensure pre-insertion validity" and the validity checks of "replace"
 // (`replacing` true). Steps run in the spec's order because the order is
 // observable through which exception is thrown.
-function _ensureInsertionValidity(parent, node, child, method, replacing) {
-  const parentType = parent.nodeType;
+function _ensureInsertionValidity(parent, node, child, method, replacing, insertingNow = false) {
+  const parentType = _treeNodeType(parent);
   if (parentType !== 1 && parentType !== 9 && parentType !== 11) {
     throw _mutationError(method, "This node type does not support this method.", "HierarchyRequestError", parent);
   }
   // Appending a parentless non-fragment node has no side effect before the
   // native insert, whose cycle guard rejects the same case with the same
   // error, so the walk is only needed when ordering or side effects matter.
-  const needsAncestorCheck = child !== null || node.nodeType === 11
+  const nodeType = _treeNodeType(node);
+  const needsAncestorCheck = !insertingNow || child !== null || nodeType === 11
     || node._shadowParent || _treeParentOf(node) !== null;
-  if (needsAncestorCheck ? _isHostIncludingInclusiveAncestor(node, parent) : node === parent) {
+  if (needsAncestorCheck ? _isHostIncludingInclusiveAncestor(node, parent, nodeType) : node === parent) {
     throw _mutationError(method, "The new child element contains the parent.", "HierarchyRequestError", parent);
   }
   if (child !== null && _treeParentOf(child) !== parent) {
@@ -2847,7 +2864,6 @@ function _ensureInsertionValidity(parent, node, child, method, replacing) {
       parent,
     );
   }
-  const nodeType = node.nodeType;
   if ((nodeType !== 1 && nodeType !== 3 && nodeType !== 4 && nodeType !== 7
       && nodeType !== 8 && nodeType !== 10 && nodeType !== 11) || node instanceof ShadowRoot) {
     throw _mutationError(
@@ -2867,25 +2883,26 @@ function _ensureInsertionValidity(parent, node, child, method, replacing) {
     );
   }
   if (parentType === 9) _ensureDocumentChildValidity(parent, node, nodeType, child, method, replacing);
+  return nodeType;
 }
 
 function _ensureDocumentChildValidity(parent, node, nodeType, child, method, replacing) {
   const doc = parent;
-  const children = Array.from(doc.childNodes);
+  const children = replacing && child === null ? [] : Array.from(_treeLinkOf(doc, "childNodes"));
   const childIndex = child === null ? children.length : children.indexOf(child);
-  const hasElementOtherThanChild = children.some(c => c.nodeType === 1 && !(replacing && c === child));
+  const hasElementOtherThanChild = children.some(c => _treeNodeType(c) === 1 && !(replacing && c === child));
   const doctypeFollowsChild = child !== null
-    && children.slice(childIndex + (replacing ? 1 : 0)).some(c => c.nodeType === 10);
-  const elementPrecedesChild = children.slice(0, childIndex).some(c => c.nodeType === 1);
+    && children.slice(childIndex + (replacing ? 1 : 0)).some(c => _treeNodeType(c) === 10);
+  const elementPrecedesChild = children.slice(0, childIndex).some(c => _treeNodeType(c) === 1);
   const oneElement = () => {
-    if (hasElementOtherThanChild || (!replacing && child !== null && child.nodeType === 10) || doctypeFollowsChild) {
+    if (hasElementOtherThanChild || (!replacing && child !== null && _treeNodeType(child) === 10) || doctypeFollowsChild) {
       throw _mutationError(method, "Only one element on document allowed.", "HierarchyRequestError", parent);
     }
   };
   if (nodeType === 11) {
     let elements = 0;
-    for (const c of Array.from(node.childNodes)) {
-      const t = c.nodeType;
+    for (const c of Array.from(_treeLinkOf(node, "childNodes"))) {
+      const t = _treeNodeType(c);
       if (t === 1) elements++;
       else if (t === 3 || t === 4) {
         throw _mutationError(method, "Nodes of type '#text' may not be inserted inside nodes of type '#document'.", "HierarchyRequestError", parent);
@@ -2896,9 +2913,9 @@ function _ensureDocumentChildValidity(parent, node, nodeType, child, method, rep
   } else if (nodeType === 1) {
     oneElement();
   } else if (nodeType === 10) {
-    const hasOtherDoctype = children.some(c => c.nodeType === 10 && !(replacing && c === child));
+    const hasOtherDoctype = children.some(c => _treeNodeType(c) === 10 && !(replacing && c === child));
     if (hasOtherDoctype) throw _mutationError(method, "Only one doctype on document allowed.", "HierarchyRequestError", parent);
-    if (child !== null ? elementPrecedesChild : children.some(c => c.nodeType === 1)) {
+    if (child !== null ? elementPrecedesChild : children.some(c => _treeNodeType(c) === 1)) {
       throw _mutationError(method, "Can't insert a doctype after the document element.", "HierarchyRequestError", parent);
     }
   }
@@ -2929,14 +2946,14 @@ function _convertNodesIntoNode(nodes, context) {
 // Anything else takes the fragment path. `reference` is read after conversion.
 function _preInsertConverted(parent, args, context, reference, method) {
   if (args.length === 1 && _isDomNode(args[0])) return _preInsertNode(parent, args[0], reference(), method);
-  const parentType = parent.nodeType;
+  const parentType = _treeNodeType(parent);
   if (args.length > 1 && (parentType === 1 || parentType === 11) && !(parent instanceof ShadowRoot)) {
     const nodes = _plainInsertionNodes(parent, args, context);
     const child = nodes && reference();
     if (nodes && (child === null || (!nodes.includes(child) && _treeParentOf(child) === parent))) {
       const observed = _hasMutationObservers();
       const previousSibling = observed
-        ? (child === null ? parent.lastChild : _recordSiblings(child)[0])
+        ? (child === null ? _treeLinkOf(parent, "lastChild") : _recordSiblings(child)[0])
         : null;
       for (const n of nodes) _insertOneNode(parent, n, child, method, true);
       if (observed) _queueTreeMutationRecord(parent, nodes, [], previousSibling, child);
@@ -2953,13 +2970,16 @@ function _plainInsertionNodes(parent, args, context) {
   for (let i = 0; i < args.length; i++) {
     let n = args[i];
     if (!_isDomNode(n)) {
+      // Coercion can move a sibling or change the destination. Run it once
+      // on the general path before checking any insertion preconditions.
+      if (typeof n === "object" || typeof n === "function") return null;
       owner = owner || _nodeDocumentForInsertion(context);
       n = owner.createTextNode(String(n));
     } else {
-      const type = n.nodeType;
+      const type = _treeNodeType(n);
       if (type !== 1 && type !== 3 && type !== 4 && type !== 7 && type !== 8) return null;
       if (seen.has(n) || _treeParentOf(n) === parent || n._shadowParent) return null;
-      if (type === 1 && _isHostIncludingInclusiveAncestor(n, parent)) return null;
+      if (type === 1 && _isHostIncludingInclusiveAncestor(n, parent, type)) return null;
       seen.add(n);
     }
     nodes.push(n);
@@ -2968,14 +2988,14 @@ function _plainInsertionNodes(parent, args, context) {
 }
 
 function _nodeDocumentForInsertion(node) {
-  if (node.nodeType === 9) return node._detached ? node : globalThis.document;
+  if (_treeNodeType(node) === 9) return node._detached ? node : globalThis.document;
   return _nodeDocumentOf(node);
 }
 
 // Previous and next sibling of a node as record values: node ids resolved
 // lazily by MutationRecord, captured in one native call.
 function _recordSiblings(node) {
-  if (node._shadowParent) return [node.previousSibling, node.nextSibling];
+  if (node._shadowParent) return [_treeLinkOf(node, "previousSibling"), _treeLinkOf(node, "nextSibling")];
   const pair = _dom("sibling_nids", node._nid) || "-1,-1";
   const comma = pair.indexOf(",");
   return [+pair.slice(0, comma), +pair.slice(comma + 1)];
@@ -3003,12 +3023,14 @@ function _removeNode(parent, child, suppress, method = "removeChild") {
   if (child instanceof Element) _releaseLinkedStylesheetsIn(child);
   const leavingCustomElements = _connectedCustomElementsIn(child, true);
   const parentConnected = parent.isConnected;
+  const rangeIndex = _liveBoundaries ? _rangeRemovalIndex(parent, child) : -1;
   const removed = _dom("remove_child", child._nid) === "true";
   if (!removed) {
     throw _mutationError(method, "The node to be removed is not a child of this node.", "NotFoundError");
   }
   _seedUnchangedConnection(parent, parentConnected);
   _seedDetachedTreeState(child);
+  if (rangeIndex >= 0) _rangeRemoved(parent, child, rangeIndex);
   if (_foreignDocumentCount) _stampNodeDocument(child, _nodeDocumentForInsertion(parent));
   _detachStyleSheetsInSubtree(child);
   _reconcileWindowNamedProperties(removedWindowNames);
@@ -3021,11 +3043,13 @@ function _removeNode(parent, child, suppress, method = "removeChild") {
 // observers see as a removal (adopt runs "remove" before inserting).
 function _insertOneNode(parent, node, child, method, queueOldParentRecord, single = false) {
   let leavingCustomElements = null;
+  let oldParent = null, oldIndex = -1;
   if (node._shadowParent) {
     node._shadowParent.removeChild(node);
   } else {
-    const oldParent = _treeParentOf(node);
+    oldParent = _treeParentOf(node);
     if (oldParent) {
+      if (_liveBoundaries) oldIndex = _rangeRemovalIndex(oldParent, node);
       if (queueOldParentRecord && _hasMutationObservers()) {
         const [previousSibling, nextSibling] = _recordSiblings(node);
         _queueTreeMutationRecord(oldParent, [], [node], previousSibling, nextSibling);
@@ -3044,6 +3068,10 @@ function _insertOneNode(parent, node, child, method, queueOldParentRecord, singl
   }
   _seedUnchangedConnection(parent, parentConnected);
   _seedInsertedTreeState(node, parent, parentConnected);
+  if (_liveBoundaries) {
+    if (oldIndex >= 0) _rangeRemoved(oldParent, node, oldIndex);
+    _rangeInserted(parent, node, child);
+  }
   if (node._nodeDocument !== undefined) node._nodeDocument = undefined;
   // A batch can contain a script that mutates a later sibling before its
   // connection steps. Only elide scans for one independent, inert subtree.
@@ -3059,10 +3087,10 @@ function _insertOneNode(parent, node, child, method, queueOldParentRecord, singl
 
 // "Insert": returns the inserted nodes. `suppress` skips parent's record.
 function _insertNode(parent, node, child, suppress, method) {
-  const isFragment = node.nodeType === 11;
+  const isFragment = _treeNodeType(node) === 11;
   let nodes;
   if (isFragment) {
-    nodes = Array.from(node.childNodes);
+    nodes = Array.from(_treeLinkOf(node, "childNodes"));
     if (nodes.length === 0) return nodes;
     // The children leave the fragment silently; the fragment's own
     // observers get one record for all of them.
@@ -3071,9 +3099,13 @@ function _insertNode(parent, node, child, suppress, method) {
     nodes = [node];
   }
   const observed = !suppress && _hasMutationObservers();
-  const previousSibling = observed
-    ? (child === null ? parent.lastChild : _recordSiblings(child)[0])
+  let previousSibling = observed
+    ? (child === null ? _treeLinkOf(parent, "lastChild") : _recordSiblings(child)[0])
     : null;
+  // The insertion record describes the tree after the old-parent removal.
+  if (observed && !isFragment && (previousSibling === node || previousSibling === node._nid)) {
+    previousSibling = _recordSiblings(node)[0];
+  }
   for (const n of nodes) _insertOneNode(parent, n, child, method, !isFragment);
   if (observed) _queueTreeMutationRecord(parent, nodes, [], previousSibling, child);
   _runPostConnectionSteps(nodes);
@@ -3095,6 +3127,7 @@ function _preInsertNode(parent, node, child, method) {
   const page = slot === undefined ? null : _elementPages[slot >>> 10];
   const handle = page ? page[slot & 1023] : 0;
   if (child === null && (page ? handle >= 0 : node._treeDetachedExact) && !node._shadowParent &&
+      (!_liveBoundaries || !_rangePaths.has(node)) &&
       !_foreignDocumentCount && !_hasMutationObservers() && !globalThis.customElements?._registry?.size) {
     let result = 0;
     if (_batchSize >= 2 && _pendingElements[_batchSize - 2] === parent &&
@@ -3119,10 +3152,10 @@ function _preInsertNode(parent, node, child, method) {
       return node;
     }
   }
-  _ensureInsertionValidity(parent, node, child, method, false);
+  const type = _ensureInsertionValidity(parent, node, child, method, false, true);
   let reference = child;
-  if (reference === node) reference = node.nextSibling;
-  if (node.nodeType !== 11 && !_hasMutationObservers()) {
+  if (reference === node) reference = _treeLinkOf(node, "nextSibling");
+  if (type !== 11 && !_hasMutationObservers()) {
     if (!_insertOneNode(parent, node, reference, method, true, true)) _runPostConnectionSteps([node]);
   } else {
     _insertNode(parent, node, reference, false, method);
@@ -3131,17 +3164,17 @@ function _preInsertNode(parent, node, child, method) {
 }
 
 function _replaceChildNode(parent, node, child, method) {
-  _ensureInsertionValidity(parent, node, child, method, true);
-  let reference = child.nextSibling;
-  if (reference === node) reference = node.nextSibling;
-  let previousSibling = child.previousSibling;
-  if (previousSibling === node) previousSibling = node.previousSibling;
+  const type = _ensureInsertionValidity(parent, node, child, method, true);
+  let reference = _treeLinkOf(child, "nextSibling");
+  if (reference === node) reference = _treeLinkOf(node, "nextSibling");
+  let previousSibling = _treeLinkOf(child, "previousSibling");
+  if (previousSibling === node) previousSibling = _treeLinkOf(node, "previousSibling");
 
   const observed = _hasMutationObservers();
-  const addedNodes = observed ? (node.nodeType === 11 ? Array.from(node.childNodes) : [node]) : null;
+  const addedNodes = observed ? (type === 11 ? Array.from(_treeLinkOf(node, "childNodes")) : [node]) : null;
   // Adopting node removes it from its parent before child is removed, so its
   // old parent (possibly this one) sees that removal first.
-  if (node.nodeType !== 11) {
+  if (type !== 11) {
     const oldParent = node._shadowParent || _treeParentOf(node);
     if (oldParent) oldParent.removeChild(node);
   }
@@ -3157,9 +3190,9 @@ function _replaceChildNode(parent, node, child, method) {
 
 // "Replace all" (replaceChildren, textContent). `node` may be null.
 function _replaceAllChildren(parent, node, method) {
-  const removedNodes = Array.from(parent.childNodes);
+  const removedNodes = Array.from(_treeLinkOf(parent, "childNodes"));
   const observed = _hasMutationObservers();
-  const addedNodes = node === null ? [] : (node.nodeType === 11 ? Array.from(node.childNodes) : [node]);
+  const addedNodes = node === null ? [] : (_treeNodeType(node) === 11 ? Array.from(_treeLinkOf(node, "childNodes")) : [node]);
   for (const c of removedNodes) _removeNode(parent, c, true, method);
   if (node !== null) _insertNode(parent, node, null, true, method);
   if (observed && (addedNodes.length || removedNodes.length)) {
@@ -3190,6 +3223,7 @@ function _replaceNodeText(parent, value) {
       _stampNodeDocument(child, doc);
     }
   }
+  if (_liveBoundaries) _rangeChildrenReplaced(parent);
   let addedNodes = [];
   if (value !== "") {
     const text = _nodeDocumentForInsertion(parent).createTextNode(value);
@@ -3225,7 +3259,11 @@ class Node {
   #childList;
   // Parsed and eagerly constructed nodes shadow the lazy HTML ID accessor.
   _nid;
-  _treeDetachedExact;
+  // The detached hint must remain writable when a page freezes a node.
+  // Indexed selects have no Node fields and can use the native tree instead.
+  #detached;
+  get _treeDetachedExact() { return #detached in this && this.#detached; }
+  set _treeDetachedExact(value) { if (#detached in this) this.#detached = value; }
   constructor(nid) { this._nid = nid; }
   get nodeType() { return +_dom("node_type", this._nid); }
   get nodeName() { return _domParse("node_name", this._nid) || ""; }
@@ -3487,8 +3525,14 @@ class Node {
         let sibling = child.nextSibling;
         while (sibling && sibling.nodeType === 3) { following.push(sibling); sibling = sibling.nextSibling; }
         if (following.length) {
-          child.data = child.data + following.map(t => t.data).join("");
-          for (const t of following) this.removeChild(t);
+          const parts = following.map(t => t.data);
+          let offset = child.data.length;
+          _replaceCharacterData(child, offset, 0, parts.join(""));
+          for (let i = 0; i < following.length; i++) {
+            if (_liveBoundaries) _rangeMerge(this, child, following[i], offset);
+            offset += parts[i].length;
+            this.removeChild(following[i]);
+          }
         }
         child = sibling;
         continue;
@@ -3531,16 +3575,34 @@ class Node {
   }
 }
 const _nodeParentGetter = Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode').get;
+const _nodeLinkGetters = {};
+for (const link of ['firstChild', 'lastChild', 'nextSibling', 'previousSibling', 'childNodes']) {
+  _nodeLinkGetters[link] = Object.getOwnPropertyDescriptor(Node.prototype, link).get;
+}
+function _replaceCharacterData(node, offset, count, value) {
+  const old = _domTextContent(node._nid);
+  if (offset === null) offset = old.length;
+  if (offset > old.length) throw new DOMException("Offset is outside the data", "IndexSizeError");
+  count = Math.min(count, old.length - offset);
+  const next = offset === 0 && count === old.length ? value
+    : old.slice(0, offset) + value + old.slice(offset + count);
+  _dom("set_text_content", node._nid, next);
+  if (_liveBoundaries) {
+    _visitBoundaries(_rangePaths.get(node), point => {
+      if (point.offset > offset + count) point.offset += value.length - count;
+      else if (point.offset > offset) point.offset = offset;
+    });
+  }
+  if (globalThis.__mutationObservers?.length) {
+    globalThis.__notifyMutation('characterData', node._nid, [], [], null, old);
+  }
+}
 class CharacterData extends Node {
   get data() {
     return _domTextContent(this._nid);
   }
   set data(v) {
-    const oldValue = _domParse("text_content", this._nid) ?? "";
-    _dom("set_text_content", this._nid, v === null ? "" : String(v));
-    if (globalThis.__mutationObservers?.length) {
-      globalThis.__notifyMutation('characterData', this._nid, [], [], null, oldValue);
-    }
+    _replaceCharacterData(this, 0, Infinity, v === null ? "" : `${v}`);
   }
   get length() { return this.data.length; }
   substringData(offset, count) {
@@ -3553,30 +3615,19 @@ class CharacterData extends Node {
   }
   appendData(s) {
     if (arguments.length < 1) throw new TypeError("CharacterData.appendData requires 1 argument");
-    this.data = this.data + String(s);
+    _replaceCharacterData(this, null, 0, `${s}`);
   }
   insertData(offset, s) {
     if (arguments.length < 2) throw new TypeError("CharacterData.insertData requires 2 arguments");
-    const d = this.data;
-    offset = offset >>> 0;
-    if (offset > d.length) throw new DOMException("Offset is outside the data", "IndexSizeError");
-    this.data = d.slice(0, offset) + String(s) + d.slice(offset);
+    _replaceCharacterData(this, offset >>> 0, 0, `${s}`);
   }
   deleteData(offset, count) {
     if (arguments.length < 2) throw new TypeError("CharacterData.deleteData requires 2 arguments");
-    const d = this.data;
-    offset = offset >>> 0;
-    count = count >>> 0;
-    if (offset > d.length) throw new DOMException("Offset is outside the data", "IndexSizeError");
-    this.data = d.slice(0, offset) + d.slice(offset + count);
+    _replaceCharacterData(this, offset >>> 0, count >>> 0, "");
   }
   replaceData(offset, count, s) {
     if (arguments.length < 3) throw new TypeError("CharacterData.replaceData requires 3 arguments");
-    const d = this.data;
-    offset = offset >>> 0;
-    count = count >>> 0;
-    if (offset > d.length) throw new DOMException("Offset is outside the data", "IndexSizeError");
-    this.data = d.slice(0, offset) + String(s) + d.slice(offset + count);
+    _replaceCharacterData(this, offset >>> 0, count >>> 0, `${s}`);
   }
 }
 
@@ -3596,18 +3647,18 @@ class Text extends CharacterData {
   get nodeType() { return 3; }
   get wholeText() { return this.data; }
   splitText(offset) {
-    const d = this.data;
-    offset = offset >>> 0;
-    if (offset > d.length) throw new DOMException("Offset is outside the data", "IndexSizeError");
-    const tail = d.slice(offset);
-    this.data = d.slice(0, offset);
-    const newNid = _createTextNodeId(tail);
-    const parent = this.parentNode;
+    if (!arguments.length) throw new TypeError("Text.splitText requires an offset");
+    offset >>>= 0;
+    const data = _domTextContent(this._nid);
+    if (offset > data.length) throw new DOMException("Offset is outside the data", "IndexSizeError");
+    const tail = _nodeDocumentOf(this).createTextNode(data.slice(offset));
+    const parent = _treeParentOf(this);
     if (parent) {
-      const ref = this.nextSibling;
-      parent.insertBefore(_wrap(newNid), ref);
+      _preInsertNode(parent, tail, _treeLinkOf(this, "nextSibling"), "splitText");
+      if (_liveBoundaries) _rangeSplit(parent, this, tail, offset);
     }
-    return _wrap(newNid);
+    _replaceCharacterData(this, offset, Infinity, "");
+    return tail;
   }
   cloneNode() { return document.createTextNode(this.data); }
 }
@@ -4620,14 +4671,12 @@ class Element extends Node {
   }
   get _treeDetachedExact() {
     const slot = this[_elementSlot];
-    return slot !== undefined && _elementPages[slot >>> 10][slot & 1023] >= 0;
+    return slot === undefined ? super._treeDetachedExact : _elementPages[slot >>> 10][slot & 1023] >= 0;
   }
   set _treeDetachedExact(detached) {
     const slot = this[_elementSlot];
     if (slot === undefined) {
-      Object.defineProperty(this, "_treeDetachedExact", {
-        value:detached, writable:true, configurable:true, enumerable:true,
-      });
+      super._treeDetachedExact = detached;
       return;
     }
     const page = _elementPages[slot >>> 10], index = slot & 1023;
@@ -4669,8 +4718,9 @@ class Element extends Node {
     // nodeName/tagName repeatedly while hydrating; crossing the native bridge
     // for every comparison adds thousands of calls on modern component trees.
     if (this._tagName !== undefined) return this._tagName;
-    this._tagName = _domParse("tag_name", this._nid) || "";
-    return this._tagName;
+    const name = _domParse("tag_name", this._nid) || "";
+    if (Object.isExtensible(this)) this._tagName = name;
+    return name;
   }
   get nodeName() { return this.tagName; }
   get prefix() {
@@ -4684,7 +4734,7 @@ class Element extends Node {
     if (this._lname !== undefined) return this._lname;
     const ln = _domParse("local_name", this._nid)
       || (this.tagName || "").toLowerCase();
-    if (ln) this._lname = ln;
+    if (ln && Object.isExtensible(this)) this._lname = ln;
     return ln;
   }
   get id() { return this.getAttribute("id") || ""; }
@@ -4751,6 +4801,7 @@ class Element extends Node {
     }
     const html = String(v ?? "");
     const plain = _dom("set_inner_html", this._nid, html) === "plain";
+    if (_liveBoundaries) _rangeChildrenReplaced(this);
     // The native parser only reports plain for trees without attributes or
     // resource elements. Removed names and observers still need their hooks.
     if (!plain) _registerWindowNamedTree(this);
@@ -4764,6 +4815,26 @@ class Element extends Node {
     _connectCustomElements(this, false);
   }
   get outerHTML() { return _domParse("outer_html", this._nid) ?? ""; }
+  set outerHTML(value) {
+    if (!(this instanceof Element) || _nodeCacheGet(this._nid) !== this) {
+      const setter = this && _documentRealmMember(this, 'setOuterHTML');
+      if (setter) return _styleReflectApply(setter, this, [value]);
+      throw new TypeError('Illegal invocation');
+    }
+    const html = value === null ? '' : `${value}`;
+    const parent = _treeParentOf(this);
+    if (!parent) return;
+    const type = _treeNodeType(parent);
+    if (type === 9) throw new DOMException('Cannot replace a document element', 'NoModificationAllowedError');
+    // Use the parent's local name for table insertion modes and preserve foreign namespaces.
+    const context = type === 11 ? 'body' : _domParse('tag_name', parent._nid, 'interface');
+    const payload = typeof context === 'string'
+      ? _fragmentContextPayload(context.toLowerCase(), html)
+      : context[1] + '\0' + context[2] + '\0' + html;
+    const fragment = _stampNodeDocument(new DocumentFragment(), _nodeDocumentOf(this));
+    _dom('set_inner_html_context', fragment._nid, payload);
+    _replaceChildNode(parent, fragment, this, 'outerHTML');
+  }
   get innerText() {
     if (!this.isConnected
         || typeof __obscuraCore.ops.op_computed_style !== 'function'
@@ -6721,17 +6792,24 @@ class Element extends Node {
     return animation;
   }
   getAnimations() { return _animationsForTarget(this); }
-  remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+  remove() {
+    if (_nodeCacheGet(this._nid) !== this) {
+      const remove = _documentRealmMember(this, 'removeElement');
+      if (remove) return _styleReflectApply(remove, this, []);
+    }
+    const parent = _treeParentOf(this);
+    if (parent) _removeNode(parent, this, false);
+  }
   append(...nodes) {
     _preInsertConverted(this, nodes, this, () => null, "append");
   }
   prepend(...nodes) {
-    _preInsertConverted(this, nodes, this, () => this.firstChild, "prepend");
+    _preInsertConverted(this, nodes, this, () => _treeLinkOf(this, "firstChild"), "prepend");
   }
   replaceChildren(...nodes) {
     const node = _convertNodesIntoNode(nodes, this);
-    const empty = node.nodeType === 11 && !node.firstChild;
-    _ensureInsertionValidity(this, node, null, "replaceChildren", false);
+    const empty = _treeNodeType(node) === 11 && !_treeLinkOf(node, "firstChild");
+    _ensureInsertionValidity(this, node, null, "replaceChildren", true);
     _replaceAllChildren(this, empty ? null : node, "replaceChildren");
   }
 }
@@ -7811,6 +7889,7 @@ class DocumentFragment extends Node {
     } else {
       _dom("set_inner_html", this._nid, html);
     }
+    if (_liveBoundaries) _rangeChildrenReplaced(this);
     _connectInsertedResources(this, html);
     _disconnectCustomElements(leavingCustomElements);
     _connectCustomElements(this, false);
@@ -10282,11 +10361,11 @@ if (!Element.prototype.replaceWith) {
   // a Text node via String(n), matching the spec and append()/prepend(); the
   // old `typeof n === 'string'` check corrupted insert_before for other types.
   Element.prototype.replaceWith = function(...nodes) {
-    const parent = this.parentNode;
+    const parent = _treeParentOf(this);
     if (!parent) return;
     const next = _viableSibling(this, nodes, "nextSibling");
     const node = _convertNodesIntoNode(nodes, this);
-    if (this.parentNode === parent) _replaceChildNode(parent, node, this, "replaceWith");
+    if (_treeParentOf(this) === parent) _replaceChildNode(parent, node, this, "replaceWith");
     else _preInsertNode(parent, node, next, "replaceWith");
   };
   _markNative(Element.prototype.replaceWith);
@@ -10294,23 +10373,23 @@ if (!Element.prototype.replaceWith) {
 // ChildNode before/after/replaceWith anchor on the first sibling that is not
 // itself being inserted.
 function _viableSibling(node, nodes, direction) {
-  let sibling = node[direction];
-  while (sibling && nodes.includes(sibling)) sibling = sibling[direction];
+  let sibling = _treeLinkOf(node, direction);
+  while (sibling && nodes.includes(sibling)) sibling = _treeLinkOf(sibling, direction);
   return sibling;
 }
 if (!Element.prototype.before) {
   Element.prototype.before = function(...nodes) {
-    const parent = this.parentNode;
+    const parent = _treeParentOf(this);
     if (!parent) return;
     const previous = _viableSibling(this, nodes, "previousSibling");
     _preInsertConverted(parent, nodes, this,
-      () => (previous ? previous.nextSibling : parent.firstChild), "before");
+      () => (previous ? _treeLinkOf(previous, "nextSibling") : _treeLinkOf(parent, "firstChild")), "before");
   };
   _markNative(Element.prototype.before);
 }
 if (!Element.prototype.after) {
   Element.prototype.after = function(...nodes) {
-    const parent = this.parentNode;
+    const parent = _treeParentOf(this);
     if (!parent) return;
     const next = _viableSibling(this, nodes, "nextSibling");
     _preInsertConverted(parent, nodes, this, () => next, "after");
@@ -17245,15 +17324,174 @@ const _nativeNodeList = NodeList;
 _markNative(NodeList);
 _markNative(NodeList.prototype.item);
 _markNative(NodeList.prototype.forEach);
-// Live Range over the real DOM tree. dom/ranges/* tests are pure boundary-point
-// algorithms (no layout, no editing engine), so a property-storing Range with
-// correct tree-order comparison passes them. Mutating ops (extract/delete/
-// insert/surround) are kept minimal: they do not throw, but do not rewrite the
-// tree (that is the editing mega-bucket, out of scope).
+// Only paths to live boundaries participate in this index. A record has no
+// strong reference to a DOM node or to a range. In particular, a document
+// with many ranges in unrelated branches never needs to scan them all.
+const _rangePaths = new WeakMap();
+const _rangeWeakRef = WeakRef;
+let _liveBoundaries = 0;
+function _rangePath(node) {
+  let first, child;
+  for (let current = node; current; current = _nodeCacheGet(current._nid) === current ? _wrap(_domLink(current._nid, 0)) : null) {
+    let entry = _rangePaths.get(current);
+    const existing = !!entry;
+    if (!entry) {
+      entry = {node:new _rangeWeakRef(current), parent:null, children:new Set(), points:new Set()};
+      _rangePaths.set(current, entry);
+    }
+    if (!first) first = entry;
+    if (child) {
+      entry.children.add(child);
+      child.parent = entry;
+    }
+    if (existing) break;
+    child = entry;
+  }
+  return first;
+}
+function _unlinkBoundary(token) {
+  let entry = token.entry;
+  if (!entry) return;
+  token.entry = null;
+  entry.points.delete(token);
+  while (entry && !entry.points.size && !entry.children.size) {
+    const node = entry.node.deref();
+    if (node) _rangePaths.delete(node);
+    const parent = entry.parent;
+    if (parent) parent.children.delete(entry);
+    entry = parent;
+  }
+}
+const _rangeFinalizer = new FinalizationRegistry(token => {
+  _unlinkBoundary(token);
+  _liveBoundaries--;
+});
+function _newBoundary() {
+  const point = {node:null, offset:0};
+  point.token = {ref:new _rangeWeakRef(point), entry:null};
+  _rangeFinalizer.register(point, point.token);
+  _liveBoundaries++;
+  return point;
+}
+function _bindBoundary(point, node) {
+  if (point.node === node) return;
+  const entry = node ? _rangePath(node) : null;
+  // Retargeting the last boundary in a subtree to an ancestor must keep
+  // that ancestor indexed while the old branch is pruned.
+  if (entry) entry.points.add(point.token);
+  _unlinkBoundary(point.token);
+  point.node = node;
+  point.token.entry = entry;
+}
+function _visitBoundaries(entry, visit) {
+  if (!entry) return;
+  for (const token of entry.points) {
+    const point = token.ref.deref();
+    if (point) visit(point);
+    else _unlinkBoundary(token);
+  }
+}
+// Retarget descendants iteratively so deeply nested nodes do not consume
+// the JS stack. No mutation saves ranges or references to the removed tree.
+function _retargetBranch(entry, parent, offset) {
+  const pending = [entry];
+  const move = point => { _bindBoundary(point, parent); point.offset = offset; };
+  while (pending.length) {
+    const next = pending.pop();
+    for (const child of next.children) pending.push(child);
+    _visitBoundaries(next, move);
+  }
+}
+function _rangeRemovalIndex(parent, child) {
+  return _rangePaths.has(child) || _rangePaths.get(parent)?.points.size
+    ? +_dom('node_index', child._nid) : -1;
+}
+function _rangeRemoved(parent, child, index) {
+  _visitBoundaries(_rangePaths.get(parent), point => {
+    if (point.offset > index) point.offset--;
+  });
+  const branch = _rangePaths.get(child);
+  if (branch) _retargetBranch(branch, parent, index);
+}
+function _rangeInserted(parent, node, reference) {
+  const target = _rangePaths.get(parent);
+  if (reference && target?.points.size) {
+    const index = +_dom('node_index', node._nid);
+    _visitBoundaries(target, point => { if (point.offset > index) point.offset++; });
+  }
+  // Inserting a formerly detached root preserves its internal boundaries.
+  const branch = _rangePaths.get(node);
+  if (branch && !branch.parent) {
+    branch.parent = target || _rangePath(parent);
+    branch.parent.children.add(branch);
+  }
+}
+function _rangeChildrenReplaced(parent) {
+  const entry = _rangePaths.get(parent);
+  if (!entry) return;
+  _visitBoundaries(entry, point => { point.offset = 0; });
+  for (const branch of entry.children) _retargetBranch(branch, parent, 0);
+}
+function _rangeSplit(parent, head, tail, offset) {
+  const entry = _rangePaths.get(parent);
+  if (entry?.points.size) {
+    const index = +_dom('node_index', tail._nid);
+    _visitBoundaries(entry, point => { if (point.offset === index) point.offset++; });
+  }
+  _visitBoundaries(_rangePaths.get(head), point => {
+    if (point.offset > offset) {
+      _bindBoundary(point, tail);
+      point.offset -= offset;
+    }
+  });
+}
+function _rangeMerge(parent, head, tail, offset) {
+  const entry = _rangePaths.get(parent);
+  if (entry?.points.size) {
+    const index = +_dom('node_index', tail._nid);
+    _visitBoundaries(entry, point => {
+      if (point.offset === index) { _bindBoundary(point, head); point.offset = offset; }
+    });
+  }
+  _visitBoundaries(_rangePaths.get(tail), point => {
+    _bindBoundary(point, head);
+    point.offset += offset;
+  });
+}
+function _rangeRectValues(range) {
+  if (typeof __obscuraCore.ops.op_layout_range_rects === 'function') {
+    const raw = __obscuraCore.ops.op_layout_range_rects(
+      range._sc._nid, range._so, range._ec._nid, range._eo, _realmFrameId);
+    return raw ? JSON.parse(raw) : [];
+  }
+  if (range.collapsed) return [];
+  let node = range.commonAncestorContainer;
+  while (node && node.nodeType !== 1) node = node.parentNode;
+  if (!node) return [];
+  const {x, y, width, height} = node.getBoundingClientRect();
+  return [[x, y, width, height]];
+}
+
 function _rngNodeLength(n) {
   const t = n.nodeType;
-  if (t === 3 || t === 4 || t === 8 || t === 7) return (n.data || n.nodeValue || "").length;
-  return n.childNodes.length;
+  if (t === 3 || t === 4 || t === 8 || t === 7) return _rngData(n).length;
+  return _treeLinkOf(n, 'childNodes').length;
+}
+function _rngData(node) {
+  return _nodeCacheGet(node._nid) === node ? _domTextContent(node._nid) : node.data;
+}
+// First node following the whole subtree in tree order. A boundary at
+// childNodes.length also has this successor, including for an empty element.
+function _rngAfter(node) {
+  for (; node; node = _treeParentOf(node)) {
+    const next = _treeLinkOf(node, 'nextSibling');
+    if (next) return next;
+  }
+  return null;
+}
+function _rngAtOffset(node, offset) {
+  const child = offset === 0 ? _treeLinkOf(node, 'firstChild') : _treeLinkOf(node, 'childNodes')[offset];
+  return child || _rngAfter(node);
 }
 // Index among siblings, computed in Rust (one op) instead of serializing the
 // whole childNodes list per call: the Range matrices call this heavily.
@@ -17361,16 +17599,32 @@ function _rngCheckOffset(n, o) {
   if (n && n.nodeType === 10) throw new DOMException("Range boundary cannot be a DocumentType", "InvalidNodeTypeError");
   if (o < 0 || o > _rngNodeLength(n)) throw new DOMException("Range offset out of bounds", "IndexSizeError");
 }
-globalThis.Range = class Range {
-  constructor() {
-    const d = globalThis.document || null;
-    this._sc = d; this._so = 0; this._ec = d; this._eo = 0;
+const _abstractRangeKey = {};
+globalThis.AbstractRange = class AbstractRange {
+  constructor(key = undefined) {
+    if (key !== _abstractRangeKey) throw new TypeError('Illegal constructor');
   }
   get startContainer() { return this._sc; }
   get startOffset() { return this._so; }
   get endContainer() { return this._ec; }
   get endOffset() { return this._eo; }
   get collapsed() { return _rngSame(this._sc, this._ec) && this._so === this._eo; }
+};
+globalThis.Range = class Range extends AbstractRange {
+  #start = _newBoundary();
+  #end = _newBoundary();
+  constructor() {
+    super(_abstractRangeKey);
+    this._sc = this._ec = globalThis.document || null;
+  }
+  get _sc() { return this.#start.node; }
+  set _sc(node) { _bindBoundary(this.#start, node); }
+  get _so() { return this.#start.offset; }
+  set _so(value) { this.#start.offset = value; }
+  get _ec() { return this.#end.node; }
+  set _ec(node) { _bindBoundary(this.#end, node); }
+  get _eo() { return this.#end.offset; }
+  set _eo(value) { this.#end.offset = value; }
   get commonAncestorContainer() {
     if (!this._sc || !this._ec) return null;
     const setA = new Set(_rngAncestors(this._sc).map(n => n._nid));
@@ -17378,8 +17632,26 @@ globalThis.Range = class Range {
     while (c) { if (setA.has(c._nid)) return c; c = c.parentNode; }
     return null;
   }
-  setStart(n, o) { _rngCheckOffset(n, o); this._sc = n; this._so = o; if (_rngRoot(n)._nid !== _rngRoot(this._ec)._nid || _rngCmp(this._sc, this._so, this._ec, this._eo) > 0) { this._ec = n; this._eo = o; } }
-  setEnd(n, o) { _rngCheckOffset(n, o); this._ec = n; this._eo = o; if (_rngRoot(n)._nid !== _rngRoot(this._sc)._nid || _rngCmp(this._sc, this._so, this._ec, this._eo) > 0) { this._sc = n; this._so = o; } }
+  setStart(n, o) {
+    if (arguments.length < 2) throw new TypeError("Expected a node and offset");
+    _requireNodeArgument(n, "setStart", 1, "Range");
+    o >>>= 0;
+    _rngCheckOffset(n, o);
+    const reset = n === this._ec ? o > this._eo
+      : _rngRoot(n)._nid !== _rngRoot(this._ec)._nid || _rngCmp(n, o, this._ec, this._eo) > 0;
+    this._sc = n; this._so = o;
+    if (reset) { this._ec = n; this._eo = o; }
+  }
+  setEnd(n, o) {
+    if (arguments.length < 2) throw new TypeError("Expected a node and offset");
+    _requireNodeArgument(n, "setEnd", 1, "Range");
+    o >>>= 0;
+    _rngCheckOffset(n, o);
+    const reset = n === this._sc ? o < this._so
+      : _rngRoot(n)._nid !== _rngRoot(this._sc)._nid || _rngCmp(this._sc, this._so, n, o) > 0;
+    this._ec = n; this._eo = o;
+    if (reset) { this._sc = n; this._so = o; }
+  }
   setStartBefore(n) { const p = n.parentNode; if (!p) throw new DOMException("node has no parent", "InvalidNodeTypeError"); this.setStart(p, _rngNodeIndex(n)); }
   setStartAfter(n) { const p = n.parentNode; if (!p) throw new DOMException("node has no parent", "InvalidNodeTypeError"); this.setStart(p, _rngNodeIndex(n) + 1); }
   setEndBefore(n) { const p = n.parentNode; if (!p) throw new DOMException("node has no parent", "InvalidNodeTypeError"); this.setEnd(p, _rngNodeIndex(n)); }
@@ -17450,25 +17722,21 @@ globalThis.Range = class Range {
   }
   toString() {
     const sc = this._sc, ec = this._ec;
-    if (!sc) return "";
-    if (_rngSame(sc, ec) && (sc.nodeType === 3 || sc.nodeType === 4)) return (sc.data || "").slice(this._so, this._eo);
-    let s = "";
-    if (sc.nodeType === 3 || sc.nodeType === 4) s += (sc.data || "").slice(this._so);
-    const cac = this.commonAncestorContainer;
-    if (cac) {
-      const walk = (node) => {
-        if (node.nodeType === 3 || node.nodeType === 4) {
-          if (!_rngSame(node, sc) && !_rngSame(node, ec) &&
-              _rngCmp(node, 0, this._sc, this._so) >= 0 && _rngCmp(node, _rngNodeLength(node), this._ec, this._eo) <= 0) {
-            s += (node.data || "");
-          }
-        }
-        const kids = node.childNodes;
-        for (let i = 0; i < kids.length; i++) if (kids[i]) walk(kids[i]);
-      };
-      walk(cac);
+    if (!sc || this.collapsed) return "";
+    const startText = sc.nodeType === 3 || sc.nodeType === 4;
+    if (_rngSame(sc, ec) && _rngIsCharacterData(sc)) {
+      return startText ? _rngData(sc).slice(this._so, this._eo) : "";
     }
-    if (!_rngSame(sc, ec) && (ec.nodeType === 3 || ec.nodeType === 4)) s += (ec.data || "").slice(0, this._eo);
+    // Visit only the selected interval. Partial Text endpoints use UTF-16
+    // offsets. Comments and processing instructions contribute no text.
+    let s = startText ? _rngData(sc).slice(this._so) : "";
+    let node = _rngIsCharacterData(sc) ? _rngAfter(sc) : _rngAtOffset(sc, this._so);
+    const stop = _rngIsCharacterData(ec) ? ec : _rngAtOffset(ec, this._eo);
+    while (node && !_rngSame(node, stop)) {
+      if (node.nodeType === 3 || node.nodeType === 4) s += _rngData(node);
+      node = _treeLinkOf(node, 'firstChild') || _rngAfter(node);
+    }
+    if (ec.nodeType === 3 || ec.nodeType === 4) s += _rngData(ec).slice(0, this._eo);
     return s;
   }
   cloneContents() { return _rngCopyContents(this, false); }
@@ -17579,20 +17847,31 @@ globalThis.Range = class Range {
   static get END_TO_START() { return 3; }
 };
 Object.assign(globalThis.Range.prototype, { START_TO_START: 0, START_TO_END: 1, END_TO_END: 2, END_TO_START: 3 });
-globalThis.StaticRange = class StaticRange {
+globalThis.StaticRange = class StaticRange extends AbstractRange {
+  #sc; #so; #ec; #eo;
   constructor(init) {
-    if (!init || init.startContainer == null || init.endContainer == null)
-      throw new TypeError("Failed to construct 'StaticRange': required members are undefined");
-    const sc = init.startContainer, ec = init.endContainer;
-    if (sc.nodeType === 10 || ec.nodeType === 10 || sc.nodeType === 7 || ec.nodeType === 7)
-      throw new DOMException("StaticRange endpoints cannot be DocumentType or ProcessingInstruction", "InvalidNodeTypeError");
-    this._sc = sc; this._so = init.startOffset >>> 0; this._ec = ec; this._eo = init.endOffset >>> 0;
+    super(_abstractRangeKey);
+    // Convert required dictionary members once, in Web IDL order. Unlike
+    // live ranges, static endpoints can lie outside the current node length.
+    const ec = init?.endContainer;
+    if (!_isDomNode(ec)) throw new TypeError("StaticRange requires an endContainer node");
+    const eo = init.endOffset;
+    if (eo === undefined) throw new TypeError("StaticRange requires an endOffset");
+    this.#eo = eo >>> 0;
+    const sc = init.startContainer;
+    if (!_isDomNode(sc)) throw new TypeError("StaticRange requires a startContainer node");
+    const so = init.startOffset;
+    if (so === undefined) throw new TypeError("StaticRange requires a startOffset");
+    this.#so = so >>> 0;
+    if (sc.nodeType === 10 || ec.nodeType === 10 || sc.nodeType === 2 || ec.nodeType === 2)
+      throw new DOMException("StaticRange endpoints cannot be DocumentType or Attr", "InvalidNodeTypeError");
+    this.#sc = sc;
+    this.#ec = ec;
   }
-  get startContainer() { return this._sc; }
-  get startOffset() { return this._so; }
-  get endContainer() { return this._ec; }
-  get endOffset() { return this._eo; }
-  get collapsed() { return _rngSame(this._sc, this._ec) && this._so === this._eo; }
+  get _sc() { return this.#sc; }
+  get _so() { return this.#so; }
+  get _ec() { return this.#ec; }
+  get _eo() { return this.#eo; }
 };
 // Live Selection over the real Range: at most one range + a direction, one
 // instance per document. Everything except modify() (needs visual line/word
@@ -22085,6 +22364,8 @@ const _documentMembers = Object.freeze(Object.fromEntries([
   }],
   ['dispatchDomEvent', function(event, authorDispatch) { return _domEventDispatch(this, event, authorDispatch); }],
   ['checkVisibility', Element.prototype.checkVisibility],
+  ['removeElement', Element.prototype.remove],
+  ['setOuterHTML', Object.getOwnPropertyDescriptor(Element.prototype, 'outerHTML').set],
   ['elementAssignedSlot', Object.getOwnPropertyDescriptor(Element.prototype, 'assignedSlot').get],
   ['textAssignedSlot', Object.getOwnPropertyDescriptor(Text.prototype, 'assignedSlot').get],
   ['childNodes', Object.getOwnPropertyDescriptor(Node.prototype, 'childNodes').get],
