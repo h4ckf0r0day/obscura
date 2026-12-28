@@ -84,6 +84,8 @@ pub(crate) struct Context {
     byte_len: usize,
     clear_color: unsafe extern "C" fn(f32, f32, f32, f32),
     clear_buffer: unsafe extern "C" fn(u32),
+    gl_flush: unsafe extern "C" fn(),
+    gl_finish: unsafe extern "C" fn(),
     read: unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void),
     error: unsafe extern "C" fn() -> u32,
     shaders: HashMap<u32, Shader>,
@@ -165,6 +167,11 @@ struct BlendApi {
     color: unsafe extern "C" fn(f32, f32, f32, f32),
 }
 struct RasterApi {
+    depth_range: unsafe extern "C" fn(f32, f32),
+    hint: unsafe extern "C" fn(u32, u32),
+    line_width: unsafe extern "C" fn(f32),
+    polygon_offset: unsafe extern "C" fn(f32, f32),
+    sample_coverage: unsafe extern "C" fn(f32, u8),
     scissor: unsafe extern "C" fn(i32, i32, i32, i32),
     color_mask: unsafe extern "C" fn(u8, u8, u8, u8),
     cull_face: unsafe extern "C" fn(u32),
@@ -228,6 +235,7 @@ struct ProgramApi {
     create: unsafe extern "C" fn() -> u32,
     attach: unsafe extern "C" fn(u32, u32),
     detach: unsafe extern "C" fn(u32, u32),
+    validate: unsafe extern "C" fn(u32),
     link: unsafe extern "C" fn(u32),
     query: unsafe extern "C" fn(u32, u32, *mut i32),
     delete: unsafe extern "C" fn(u32),
@@ -653,6 +661,7 @@ impl Context {
             create: proc!("glCreateProgram", unsafe extern "C" fn() -> u32),
             attach: proc!("glAttachShader", unsafe extern "C" fn(u32, u32)),
             detach: proc!("glDetachShader", unsafe extern "C" fn(u32, u32)),
+            validate: proc!("glValidateProgram", unsafe extern "C" fn(u32)),
             link: proc!("glLinkProgram", unsafe extern "C" fn(u32)),
             query: proc!("glGetProgramiv", unsafe extern "C" fn(u32, u32, *mut i32)),
             delete: proc!("glDeleteProgram", unsafe extern "C" fn(u32)),
@@ -787,6 +796,8 @@ impl Context {
             byte_len,
             clear_color,
             clear_buffer,
+            gl_flush: proc!("glFlush", unsafe extern "C" fn()),
+            gl_finish: proc!("glFinish", unsafe extern "C" fn()),
             read,
             error,
             shaders: HashMap::new(),
@@ -818,6 +829,11 @@ impl Context {
             depth_api,
             blend_api,
             raster_api: RasterApi {
+                depth_range: proc!("glDepthRangef", unsafe extern "C" fn(f32, f32)),
+                hint: proc!("glHint", unsafe extern "C" fn(u32, u32)),
+                line_width: proc!("glLineWidth", unsafe extern "C" fn(f32)),
+                polygon_offset: proc!("glPolygonOffset", unsafe extern "C" fn(f32, f32)),
+                sample_coverage: proc!("glSampleCoverage", unsafe extern "C" fn(f32, u8)),
                 scissor: proc!("glScissor", unsafe extern "C" fn(i32, i32, i32, i32)),
                 color_mask: proc!("glColorMask", unsafe extern "C" fn(u8, u8, u8, u8)),
                 cull_face: proc!("glCullFace", unsafe extern "C" fn(u32)),
@@ -951,6 +967,18 @@ impl Context {
             (self.clear_color)(color[0], color[1], color[2], color[3]);
             (self.clear_buffer)(0x4000);
         }
+        self.check_error()
+    }
+
+    // Synchronization is independent of framebuffer completeness and does
+    // not require rebinding or reading the default drawing buffer.
+    pub(crate) fn flush(&self) -> Result<()> {
+        unsafe { (self.gl_flush)() };
+        self.check_error()
+    }
+
+    pub(crate) fn finish(&self) -> Result<()> {
+        unsafe { (self.gl_finish)() };
         self.check_error()
     }
 
@@ -1187,6 +1215,12 @@ impl Context {
         self.shaders.get_mut(&shader).unwrap().attachments -= 1;
         self.collect_shader(shader);
         Ok(())
+    }
+
+    pub(crate) fn validate_program(&self, id: u32) -> Result<()> {
+        let program = self.programs.get(&id).context("unknown program handle")?;
+        unsafe { (self.program_api.validate)(program.native); }
+        self.check_error()
     }
 
     pub(crate) fn link_program(&mut self, id: u32) -> Result<()> {
@@ -2352,6 +2386,34 @@ impl Context {
                 (self.disable)(0x0b71);
             }
         }
+        self.check_error()
+    }
+
+    pub(crate) fn depth_range(&self, near: f32, far: f32) -> Result<()> {
+        unsafe { (self.raster_api.depth_range)(near, far); }
+        self.check_error()
+    }
+
+    pub(crate) fn hint(&self, target: u32, mode: u32) -> Result<()> {
+        if target == 0x8b8b && self.instancing.is_none() {
+            return Err(GlError(0x0500).into());
+        }
+        unsafe { (self.raster_api.hint)(target, mode); }
+        self.check_error()
+    }
+
+    pub(crate) fn line_width(&self, width: f32) -> Result<()> {
+        unsafe { (self.raster_api.line_width)(width); }
+        self.check_error()
+    }
+
+    pub(crate) fn polygon_offset(&self, factor: f32, units: f32) -> Result<()> {
+        unsafe { (self.raster_api.polygon_offset)(factor, units); }
+        self.check_error()
+    }
+
+    pub(crate) fn sample_coverage(&self, value: f32, invert: bool) -> Result<()> {
+        unsafe { (self.raster_api.sample_coverage)(value, u8::from(invert)); }
         self.check_error()
     }
 
