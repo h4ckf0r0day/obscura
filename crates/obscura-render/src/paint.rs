@@ -2140,7 +2140,7 @@ impl PreparedRender {
             };
             if style.display == crate::Display::None
                 || style.display_contents
-                || style.visibility_hidden.unwrap_or(false)
+                || style.computed_visibility_hidden
                 || style.pointer_events_none.unwrap_or(false)
             {
                 continue;
