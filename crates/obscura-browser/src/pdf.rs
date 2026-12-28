@@ -1,8 +1,7 @@
 //! Bounded raster-backed PDF export over the retained document-space painter.
 //!
-//! This deliberately does not claim CSS paged-media support. It preserves the
-//! print-media layout, fits the full document width into the printable area,
-//! and slices that immutable layout vertically across PDF pages.
+//! CDP lays out print media in the printable paper area. The legacy Rust
+//! raster API fits the document's current layout to that area.
 
 use std::io;
 
@@ -12,6 +11,8 @@ use obscura_js::CaptureRegion;
 use crate::Page;
 
 const POINTS_PER_INCH: f32 = 72.0;
+const POINTS_PER_CSS_PIXEL: f32 = POINTS_PER_INCH / 96.0;
+const MAX_PRINT_SHRINK: f32 = 1.5;
 const MAX_PAPER_INCHES: f32 = 200.0;
 const MAX_PDF_PAGES: usize = 250;
 // Page ranges may select a small bounded subset from a much longer document.
@@ -159,10 +160,19 @@ fn pagination_plan(
     printable_height: f32,
     scale: f32,
 ) -> Result<PaginationPlan, RasterPdfError> {
-    if !scale.is_finite() || !(0.1..=2.0).contains(&scale) {
-        return Err(RasterPdfError::InvalidScale);
-    }
-    let points_per_css_pixel = printable_width / content_width * scale;
+    validate_scale(scale)?;
+    pagination_at_scale(content_height, printable_height, printable_width / content_width * scale)
+}
+
+fn validate_scale(scale: f32) -> Result<(), RasterPdfError> {
+    if (0.1..=2.0).contains(&scale) { Ok(()) } else { Err(RasterPdfError::InvalidScale) }
+}
+
+fn pagination_at_scale(
+    content_height: f32,
+    printable_height: f32,
+    points_per_css_pixel: f32,
+) -> Result<PaginationPlan, RasterPdfError> {
     let css_page_height = printable_height / points_per_css_pixel;
     if !points_per_css_pixel.is_finite()
         || points_per_css_pixel <= 0.0
@@ -354,29 +364,94 @@ impl Page {
                             options.print_background,
                         )
                         .map_err(|error| RasterPdfError::CaptureFailed(format!("{error:?}")))?;
-                    let decoded =
-                        image::load_from_memory_with_format(&png, image::ImageFormat::Png)
-                            .map_err(|error| RasterPdfError::ImageDecode(error.to_string()))?;
-                    // The document capture is already a complete PNG allocation. Drop
-                    // it before converting the decoded pixels and, below, encoding the
-                    // JPEG directly into the final PDF buffer. At no point do we retain
-                    // PNGs or JPEGs for earlier pages.
-                    drop(png);
-                    let rgb = decoded.into_rgb8();
-                    Ok(RasterPage {
-                        rgb,
-                        draw_width_pt: content_width * plan.points_per_css_pixel,
-                        draw_height_pt: slice_height * plan.points_per_css_pixel,
-                        #[cfg(test)]
-                        _lifetime_probe: None,
-                    })
+                    raster_page_from_png(png, content_width, slice_height, plan.points_per_css_pixel)
                 },
             )
         })();
         js.set_render_media(previous_media);
         result
     }
+
+    /// Prepare assets for the print viewport under the optional capture
+    /// deadline. Layout discovers the exact paper-selected resource misses.
+    pub async fn prepare_print_resources(&mut self, options: &RasterPdfOptions, max_ms: u64) {
+        let Ok((_, _, width, height, _, _)) = options.page_geometry() else { return; };
+        if validate_scale(options.scale).is_err() { return; }
+        let scale = POINTS_PER_CSS_PIXEL * options.scale;
+        if let Some(js) = &self.js {
+            js.with_print_layout((width / scale, height / scale), self.live_animation_sample(), |_| ());
+        }
+        self.prepare_screenshot_resources(max_ms).await;
+    }
+
+    /// Lay out print media in the printable area and export raster pages.
+    pub fn print_pdf_with_animation_sample(
+        &self,
+        options: RasterPdfOptions,
+        animation_sample: obscura_js::AnimationSample,
+    ) -> Result<Vec<u8>, RasterPdfError> {
+        let (page_width, page_height, printable_width, printable_height, left, bottom) =
+            options.page_geometry()?;
+        validate_scale(options.scale)?;
+        let scale = POINTS_PER_CSS_PIXEL * options.scale;
+        let viewport = (printable_width / scale, printable_height / scale);
+        let js = self.js.as_ref().ok_or(RasterPdfError::NoRenderableDocument)?;
+        js.with_print_layout(viewport, animation_sample, |mut layout| {
+            let (content_width, content_height) = layout.content_extent(options.print_background);
+            // Taffy snaps layout boxes to whole CSS pixels. A snap at the
+            // printable edge is not overflow that should shrink the page.
+            let shrink = if content_width > viewport.0.ceil() {
+                (content_width / viewport.0).min(MAX_PRINT_SHRINK)
+            } else {
+                1.0
+            };
+            let points_per_css_pixel = scale / shrink;
+            let css_page_height = printable_height / points_per_css_pixel;
+            let width = printable_width / points_per_css_pixel;
+            let height = if content_height <= css_page_height.ceil() {
+                content_height.min(css_page_height).max(1.0_f32.min(css_page_height))
+            } else {
+                content_height
+            };
+            let plan = pagination_at_scale(height, printable_height, points_per_css_pixel)?;
+            let pages = selected_page_indices(plan.page_count, &options.page_ranges)?;
+            validate_selected_raster_work(width, height, plan, &pages)?;
+
+            encode_pdf_pages(
+                pages.len(), page_width, page_height, left, bottom, printable_height,
+                |index| {
+                    let y = pages[index] as f32 * plan.css_page_height;
+                    let slice_height = (height - y).min(plan.css_page_height);
+                    let png = layout.screenshot_page(
+                        CaptureRegion::new(0.0, y, width, slice_height, 1.0),
+                        options.print_background,
+                    ).map_err(|error| RasterPdfError::CaptureFailed(format!("{error:?}")))?;
+                    raster_page_from_png(png, width, slice_height, plan.points_per_css_pixel)
+                },
+            )
+        }).ok_or(RasterPdfError::NoRenderableDocument)?
+    }
 }
+
+fn raster_page_from_png(
+    png: Vec<u8>,
+    width: f32,
+    height: f32,
+    points_per_css_pixel: f32,
+) -> Result<RasterPage, RasterPdfError> {
+    let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+        .map_err(|error| RasterPdfError::ImageDecode(error.to_string()))?;
+    // Release the compressed capture before converting and encoding the page.
+    drop(png);
+    Ok(RasterPage {
+        rgb: decoded.into_rgb8(),
+        draw_width_pt: width * points_per_css_pixel,
+        draw_height_pt: height * points_per_css_pixel,
+        #[cfg(test)]
+        _lifetime_probe: None,
+    })
+}
+
 
 fn encode_pdf_pages(
     page_count: usize,

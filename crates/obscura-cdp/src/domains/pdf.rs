@@ -225,10 +225,12 @@ pub async fn print_to_pdf(
         let page = ctx
             .get_session_page_mut(session_id)
             .ok_or("No page for session")?;
-        crate::domains::page::prepare_capture_resources_if_requested(page).await;
+        if let Some(deadline_ms) = crate::domains::page::capture_resource_deadline_ms() {
+            page.prepare_print_resources(&options.raster, deadline_ms).await;
+        }
         let animation_sample = page.live_animation_sample();
         let pdf = page
-            .raster_pdf_with_animation_sample(options.raster, animation_sample)
+            .print_pdf_with_animation_sample(options.raster, animation_sample)
             .map_err(|error| error.to_string())?;
         let mut response = json!({
             "obscuraPrintMode": "print-media-raster",
@@ -394,6 +396,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn print_to_pdf_uses_paper_geometry_instead_of_the_live_viewport() {
+        let mut ctx = CdpContext::new();
+        let page_id = ctx.create_page();
+        let session_id = format!("{page_id}-session");
+        ctx.sessions.insert(session_id.clone(), page_id);
+        let session = Some(session_id);
+        page::handle("navigate", &json!({
+            "url": "data:text/html,<style>body{margin:0;height:1400px;font:16px/20px Arial} .square{width:100px;height:100px;background:red} @media print and (max-width:780px){p{width:180px}}</style><div class=square></div><p>Printable width should determine how this sentence wraps.</p>",
+            "waitUntil": "load",
+        }), &mut ctx, &session).await.unwrap();
+        let options = json!({
+            "paperWidth": 210.0 / 25.4, "paperHeight": 297.0 / 25.4,
+            "marginTop": 20.0 / 96.0, "marginBottom": 20.0 / 96.0,
+            "marginLeft": 20.0 / 96.0, "marginRight": 20.0 / 96.0,
+            "printBackground": true,
+        });
+        ctx.get_session_page_mut(&session).unwrap().set_viewport((800.0, 600.0));
+        let narrow = print_to_pdf(&options, &mut ctx, &session).await.unwrap();
+        ctx.get_session_page_mut(&session).unwrap().set_viewport((1000.0, 720.0));
+        let page = ctx.get_session_page_mut(&session).unwrap();
+        page.evaluate("scrollTo(0, 80)");
+        let before = page.screenshot((1000.0, 720.0)).unwrap();
+        let wide = print_to_pdf(&options, &mut ctx, &session).await.unwrap();
+        assert!(narrow["data"] == wide["data"], "screen dimensions changed the printed document");
+        let mut bad_range = options.clone();
+        bad_range["pageRanges"] = json!("30");
+        assert!(print_to_pdf(&bad_range, &mut ctx, &session).await.is_err());
+        let page = ctx.get_session_page_mut(&session).unwrap();
+        assert_eq!(page.evaluate("[innerWidth, innerHeight, scrollY, matchMedia('print').matches]"),
+            json!([1000, 720, 80, false]));
+        assert_eq!(page.screenshot((1000.0, 720.0)).unwrap(), before);
+    }
+
+    #[tokio::test]
     async fn print_to_pdf_returns_paginated_pdf_with_requested_media_box() {
         let mut ctx = CdpContext::new();
         let page_id = ctx.create_page();
@@ -406,7 +442,7 @@ mod tests {
         page::handle(
             "navigate",
             &json!({
-                "url": "data:text/html,<html style='margin:0'><body style='margin:0;height:400px;background:linear-gradient(red,blue)'></body></html>",
+                "url": "data:text/html,<html style='margin:0'><body style='margin:0;height:1000px;background:linear-gradient(red,blue)'></body></html>",
                 "waitUntil": "load",
             }),
             &mut ctx,
@@ -434,9 +470,9 @@ mod tests {
         assert!(bytes.ends_with(b"%%EOF\n"));
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("/MediaBox [0 0 288.000 432.000]"));
-        assert!(
-            text.matches("/Subtype /Image").count() >= 2,
-            "400px tall fixture should paginate at this printable aspect ratio"
+        assert_eq!(
+            text.matches("/Subtype /Image").count(), 3,
+            "1000 CSS px of content should fill 3 sheets at 480 CSS px per sheet"
         );
 
         let streamed = page::handle(

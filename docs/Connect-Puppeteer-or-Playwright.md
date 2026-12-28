@@ -122,6 +122,18 @@ DOM-agent frameworks such as browser-use also connect: obscura implements `DOMSn
 calling the page's `eval`. Global lexical bindings survive subsequent evaluations
 in that context; navigation creates a fresh context.
 
+## PDF layout
+
+With rendering enabled, `page.pdf()` uses the printable paper area to lay
+out the document. Paper size, margins, orientation, and scale affect text
+wrapping and print media queries. Printing leaves the current page viewport
+and scroll position intact.
+
+If content is wider than the printable area, the exporter can shrink it by
+up to a factor of 1.5 before clipping it. Overflow shrinking uses the
+original print layout. Pagination slices a continuous layout and remains
+subject to page, raster, and output limits.
+
 ## Capture example
 
 ```js

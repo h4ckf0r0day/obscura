@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; font: 16px/20px Arial; }
+  .square { width: 100px; height: 100px; background: #e02020; }
+  .wrap { width: 100%; }
+  @media print and (max-width: 780px) {
+    .wrap { width: 180px; }
+  }
+</style>
+<div class="square"></div>
+<p class="wrap">Printable width determines how this sentence wraps on paper.</p>
