@@ -43,6 +43,9 @@ pub struct BrowserContext {
     /// models: file:// is a local file-system read, while private-network is
     /// the broader SSRF gate from issue #4.
     pub allow_private_network: bool,
+    /// Default compositor performance overlay settings inherited by pages created
+    /// in this context (`(enabled, position)`). Disabled by default.
+    pub perf_overlay: (bool, crate::perf_overlay::PerfOverlayPosition),
 }
 
 /// One origin's persisted `localStorage`. The origin is inside the file, so the
@@ -225,6 +228,7 @@ impl BrowserContext {
             allow_file_access: false,
             storage_dir,
             allow_private_network,
+            perf_overlay: (false, crate::perf_overlay::PerfOverlayPosition::TopRight),
         }
     }
 
@@ -312,6 +316,7 @@ impl BrowserContext {
             allow_file_access: self.allow_file_access,
             storage_dir: persistent.then(|| self.storage_dir.clone()).flatten(),
             allow_private_network: self.allow_private_network,
+            perf_overlay: self.perf_overlay,
         }
     }
 

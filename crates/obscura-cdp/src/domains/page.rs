@@ -524,7 +524,7 @@ fn encode_long_full_page_png(
                 strip_height,
             );
             let strip = page
-                .screenshot_region_raster_with_animation_sample(region, animation_sample)
+                .screenshot_region_raster_raw_with_animation_sample(region, animation_sample)
                 .map_err(capture_error_message)?;
             if strip.dimensions() != (output_width, strip_height) {
                 return Err(format!(
@@ -733,6 +733,11 @@ pub(crate) fn queue_screencast_frame(
         state.clone()
     };
     let attached_session = Some(cdp_session_id.to_string());
+    if let Some(page) = ctx.get_session_page_mut_without_js(&attached_session) {
+        if page.js.is_some() {
+            page.refresh_perf_v8_heap_stats();
+        }
+    }
     let (viewport, scroll, raster, activity_generation, page_scale) = {
         // An automatic capture must not activate a deferred document's realm.
         let page = ctx
@@ -858,6 +863,8 @@ pub(crate) fn command_can_change_screencast_frame(method: &str) -> bool {
             | "Emulation.setDeviceMetricsOverride"
             | "Emulation.clearDeviceMetricsOverride"
             | "Emulation.setDefaultBackgroundColorOverride"
+            | "Overlay.setShowFPSCounter"
+            | "Overlay.setShowPerfOverlay"
             | "DOM.setAttributeValue"
             | "DOM.removeNode"
             | "DOM.focus"
@@ -2030,6 +2037,7 @@ pub async fn handle(
                     .map(|clip| chromium_clip_region(clip, device_scale_factor))
                     .transpose()?;
                 prepare_capture_resources_if_requested(page).await;
+                page.refresh_perf_v8_heap_stats();
                 let animation_sample = page.live_animation_sample();
                 let full_page_size = if options.capture_beyond_viewport && clip_region.is_none() {
                     let content_size = page

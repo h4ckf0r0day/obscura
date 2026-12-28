@@ -148,6 +148,15 @@ impl Page {
         let suspended_console_messages = take(&mut self.suspended_console_messages);
         let callbacks = self.callbacks.clone();
         let navigation_commit_notifier = self.navigation_commit_notifier.take();
+        let perf_overlay = {
+            let state = self
+                .perf_overlay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut next = crate::perf_overlay::PerfOverlayState::new(state.enabled, state.position);
+            next.interactive_refs = state.interactive_refs;
+            std::sync::Mutex::new(next)
+        };
         #[cfg(feature = "stealth")]
         let stealth_client = self.stealth_client.take();
 
@@ -197,6 +206,7 @@ impl Page {
             suspended_console_messages,
             callbacks,
             navigation_commit_notifier,
+            perf_overlay,
             #[cfg(feature = "stealth")]
             stealth_client,
             dom: None,
