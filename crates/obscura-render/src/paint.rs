@@ -1972,9 +1972,10 @@ impl PreparedRender {
         if style.ignores_used_box_sizes() {
             return Some((0.0, 0.0));
         }
+        let border = self.layout.collapsed.cells.get(&id).unwrap_or(&style.border);
         Some((
-            (rect.width - style.border.left - style.border.right).max(0.0),
-            (rect.height - style.border.top - style.border.bottom).max(0.0),
+            (rect.width - border.left - border.right).max(0.0),
+            (rect.height - border.top - border.bottom).max(0.0),
         ))
     }
 
@@ -2641,6 +2642,15 @@ impl PreparedRender {
         let style = self.layout.styles.get(&id)?;
         let rect = self.layout.rects.get(&id);
         let mut out = non_geometric_computed_style(style);
+        if let Some([columns, rows]) = self.layout.grid_tracks.get(&id) {
+            // Named lines and subgrid axes need more than a list of sizes.
+            if style.grid_col_line_names.is_none() && !style.grid_template_columns_subgrid {
+                out.insert("grid-template-columns", css_grid_tracks(columns));
+            }
+            if style.grid_row_line_names.is_none() && !style.grid_template_rows_subgrid {
+                out.insert("grid-template-rows", css_grid_tracks(rows));
+            }
+        }
         out.insert(
             "vertical-align",
             match style.vertical_align {
@@ -2810,10 +2820,11 @@ impl PreparedRender {
             out.insert("width", dimension_css(style.width, "auto"));
             out.insert("height", dimension_css(style.height, "auto"));
         } else if let Some(rect) = rect {
+            let border = self.layout.collapsed.cells.get(&id).unwrap_or(&style.border);
             let horizontal_non_content =
-                style.border.left + style.border.right + style.padding.left + style.padding.right;
+                border.left + border.right + style.padding.left + style.padding.right;
             let vertical_non_content =
-                style.border.top + style.border.bottom + style.padding.top + style.padding.bottom;
+                border.top + border.bottom + style.padding.top + style.padding.bottom;
             let (width, height) = match style.box_sizing {
                 crate::BoxSizing::BorderBox => (rect.width, rect.height),
                 _ => (
@@ -3377,6 +3388,14 @@ pub(crate) fn computed_display(style: &crate::LayoutStyle) -> &'static str {
         "contents"
     } else if style.display == crate::Display::None {
         "none"
+    } else if style.is_table_box {
+        if style.is_inline_block { "inline-table" } else { "table" }
+    } else if style.math_display {
+        if style.display == crate::Display::Inline {
+            "math"
+        } else {
+            "block math"
+        }
     } else if let Some(display) = style.table_row_display {
         match display {
             crate::TableRowDisplay::Row => "table-row",
@@ -3411,6 +3430,21 @@ fn css_number(value: f32) -> String {
     } else {
         value.to_string()
     }
+}
+
+fn css_grid_tracks(sizes: &[f32]) -> String {
+    use std::fmt::Write;
+    if sizes.is_empty() {
+        return "none".to_string();
+    }
+    let mut out = String::with_capacity(sizes.len() * 6);
+    for &size in sizes {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        write!(out, "{}px", size.max(0.0)).unwrap();
+    }
+    out
 }
 
 fn css_px(value: f32) -> String {
@@ -5716,6 +5750,26 @@ fn paint_laid_dom_scrolled(
         if style.effectively_invisible {
             continue;
         }
+        // A table caption is a sibling of the decorated grid inside the
+        // table wrapper. Keep the table background and border off its area.
+        let rect = if style.is_table_box {
+            laid.captioned_grids.get(&nid).copied().unwrap_or(rect)
+        } else {
+            rect
+        };
+        let legend = if name.local.as_ref() == "fieldset" {
+            laid.fieldset_legends.get(&nid).and_then(|id| laid.rects.get(id)).copied()
+        } else {
+            None
+        };
+        // Decoration starts at the center of the legend. The CSSOM box
+        // includes the part of the legend above the painted border.
+        let rect = if let Some(legend) = legend {
+            let inset = ((legend.height - style.border.top) * 0.5).max(0.0);
+            crate::Rect { y: rect.y + inset, height: (rect.height - inset).max(0.0), ..rect }
+        } else {
+            rect
+        };
         let background_transfers_to_canvas =
             canvas_background.is_some_and(|canvas| nid == canvas.root || nid == canvas.source);
 
@@ -5858,13 +5912,21 @@ fn paint_laid_dom_scrolled(
         // without this it paints white. Takes precedence over a solid color.
         // `background-clip: text` clips the background to the glyphs, so it must
         // not paint as a box here; the text paint path fills the glyphs instead.
+        let collapsed_cell = style.is_table_cell_box && laid.collapsed.cells.contains_key(&nid);
+        let table_layer = if style.is_table_cell_box || style.table_row_display.is_some() {
+            laid.table_underlays.get(&nid)
+        } else {
+            None
+        };
         if box_on_surface
+            && !collapsed_cell
+            && !matches!(table_layer, Some(crate::table_layers::Layer::Distributed))
             && !paints_inline_fragments
             && !background_transfers_to_canvas
             && style.mask_image.is_none()
             && !style.background_clip_text
         {
-            if let Some(bg) = style.background_color {
+            let mut fill = |bg: [u8; 4]| {
                 if let Some(path) = background_path.as_ref() {
                     let mut paint = Paint::default();
                     paint.set_color(Color::from_rgba8(bg[0], bg[1], bg[2], bg[3]));
@@ -5877,6 +5939,18 @@ fn paint_laid_dom_scrolled(
                         background_mask,
                     );
                 }
+            };
+            if let Some(crate::table_layers::Layer::Cell(owners)) = table_layer {
+                if !style.background_color.is_some_and(|bg| bg[3] == 255) {
+                    for id in owners.iter().flatten() {
+                        if let Some(bg) = laid.styles.get(id).and_then(|s| s.background_color) {
+                            fill(bg);
+                        }
+                    }
+                }
+            }
+            if let Some(bg) = style.background_color {
+                fill(bg);
             }
             if !style.background_gradient_layers.is_empty() {
                 if let Some(path) = background_path.as_ref() {
@@ -6088,8 +6162,37 @@ fn paint_laid_dom_scrolled(
             }
         }
 
-        if !paints_inline_fragments {
+        if style.is_table_box && box_on_surface {
+            if let Some(table) = laid.collapsed.tables.get(&nid) {
+                table.paint(&mut pixmap, laid, (ox, oy), element_clip_mask, raster_scale);
+            }
+        }
+        let collapsed_row = style.table_row_display.is_some() && laid.collapsed.rows.contains(&nid);
+        if !paints_inline_fragments && !collapsed_cell && !collapsed_row {
+            // Save just the strip under the legend. This keeps the fieldset
+            // background intact without allocating a viewport-sized mask.
+            let gap = legend.and_then(|legend| {
+                let strip = crate::Rect {
+                    x: legend.x + ox, y: rect.y,
+                    width: legend.width, height: style.border.top,
+                }.intersect(&surface)?;
+                let bounds = Rect::from_xywh(
+                    strip.x * raster_scale, strip.y * raster_scale,
+                    strip.width * raster_scale, strip.height * raster_scale,
+                )?.round_out()?;
+                Some((bounds, pixmap.clone_rect(bounds)?))
+            });
             paint_css_border(&mut pixmap, &rect, style, element_clip_mask, raster_scale);
+            if let Some((bounds, strip)) = gap {
+                pixmap.draw_pixmap(
+                    bounds.x(), bounds.y(), strip.as_ref(),
+                    &tiny_skia::PixmapPaint {
+                        blend_mode: tiny_skia::BlendMode::Source,
+                        ..Default::default()
+                    },
+                    Transform::identity(), None,
+                );
+            }
         }
         paint_css_outline(&mut pixmap, &rect, style, element_clip_mask, raster_scale);
 
@@ -13915,6 +14018,81 @@ mod tests {
         assert!(blue.blue() > 240 && blue.red() < 20 && blue.green() < 20);
         assert!(red.red() > 240 && red.green() < 20 && red.blue() < 20);
         assert!(yellow.red() > 240 && yellow.green() > 240 && yellow.blue() < 20);
+    }
+
+    #[test]
+    fn table_background_starts_below_transparent_caption() {
+        let tree = parse_html(
+            r#"<!doctype html><style>body{margin:0;background:white}
+               table{width:100px;border-spacing:0;background:blue}
+               caption{height:18px}td{height:24px;padding:0}</style>
+               <table><caption></caption><tr><td></td></tr></table>"#,
+        );
+        let pixmap = paint_dom(&tree, (140.0, 70.0), None).unwrap();
+        let rgb = |y| {
+            let p = pixmap.pixel(30, y).unwrap();
+            (p.red(), p.green(), p.blue())
+        };
+        assert_eq!(rgb(8), (255, 255, 255));
+        assert_eq!(rgb(24), (0, 0, 255));
+        assert_eq!(rgb(50), (255, 255, 255));
+    }
+
+    #[test]
+    fn box_shadow_layers_straddle_the_background_in_css_order() {
+        let tree = parse_html(
+            r#"<html style="margin:0"><body style="margin:0;background:white">
+                <div style="position:absolute;left:20px;top:20px;width:56px;height:32px;
+                            border:4px solid transparent;background:blue;
+                            box-shadow:inset 0 0 0 4px red, 0 0 0 4px red,
+                                       inset 0 0 0 9px yellow, 0 0 0 9px black"></div>
+            </body></html>"#,
+        );
+        let pixmap = paint_dom(&tree, (110.0, 80.0), None).expect("layered shadows");
+        let color = |x| {
+            let p = pixmap.pixel(x, 40).unwrap();
+            (p.red(), p.green(), p.blue())
+        };
+        assert_eq!(color(9), (255, 255, 255));
+        assert_eq!(color(13), (0, 0, 0));
+        assert_eq!(color(18), (255, 0, 0));
+        assert_eq!(color(22), (0, 0, 255), "inset may not cover the border");
+        assert_eq!(color(26), (255, 0, 0));
+        assert_eq!(color(31), (255, 255, 0));
+        assert_eq!(color(40), (0, 0, 255));
+    }
+
+    #[test]
+    fn box_shadow_inset_respects_rounding_offset_blur_and_collapsed_hole() {
+        let tree = parse_html(
+            r#"<html style="margin:0"><body style="margin:0;background:white">
+                <div style="position:absolute;left:0;top:0;width:60px;height:40px;
+                            border-radius:14px;box-shadow:inset 8px 0 8px black"></div>
+                <div style="position:absolute;left:80px;top:0;width:20px;height:40px;
+                            box-shadow:inset 0 0 0 12px red"></div>
+            </body></html>"#,
+        );
+        let pixmap = paint_dom(&tree, (120.0, 60.0), None).expect("inset shadows");
+        let brightness = |x| pixmap.pixel(x, 20).unwrap().red();
+        assert_eq!(pixmap.pixel(0, 0).unwrap().red(), 255);
+        assert!(brightness(1) < brightness(8));
+        assert!(brightness(8) < brightness(14));
+        assert_eq!(brightness(32), 255);
+        assert!(brightness(58) >= 248);
+        let center = pixmap.pixel(90, 20).unwrap();
+        assert_eq!((center.red(), center.green(), center.blue()), (255, 0, 0));
+    }
+
+    #[test]
+    fn box_shadow_later_outset_layer_can_enter_the_viewport() {
+        let tree = parse_html(
+            r#"<html style="margin:0"><body style="margin:0;background:white">
+                <div style="position:absolute;left:120px;top:10px;width:20px;height:20px;
+                            box-shadow:inset 1px 1px blue, -80px 0 black"></div>
+            </body></html>"#,
+        );
+        let pixmap = paint_dom(&tree, (90.0, 50.0), None).expect("offscreen box");
+        assert_eq!(pixmap.pixel(50, 20).unwrap().red(), 0);
     }
 
     #[test]
