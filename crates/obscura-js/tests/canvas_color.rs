@@ -52,3 +52,48 @@ fn canvas_composites_straight_pixels_with_source_and_destination_alpha() {
         [255,0,0,128],[255,0,0,255],[170,0,85,192]
     ]));
 }
+
+#[test]
+fn canvas_hsl_colors_parse_comma_space_and_angle_forms() {
+    let mut runtime = runtime();
+    assert_eq!(runtime.evaluate(r#"(() => {
+        const ctx=document.querySelector('canvas').getContext('2d');
+        const pixel=color=>{
+            ctx.clearRect(0,0,1,1);ctx.fillStyle=color;ctx.fillRect(0,0,1,1);
+            return Array.from(ctx.getImageData(0,0,1,1).data);
+        };
+        return [
+            pixel('hsl(120 100% 50%)'),
+            pixel('hsl(120, 100%, 50%)'),
+            pixel('hsla(120, 100%, 50%, .5)'),
+            pixel('hsl(120 100% 50% / 50%)'),
+            pixel('hsl(0 100% 50%)'),
+            pixel('hsl(240, 100%, 50%)'),
+            pixel('hsl(0.5turn 100% 50%)'),
+            pixel('hsl(200grad 100% 50%)'),
+        ];
+    })()"#).unwrap(), json!([
+        [0,255,0,255],[0,255,0,255],[0,255,0,128],[0,255,0,128],
+        [255,0,0,255],[0,0,255,255],[0,255,255,255],[0,255,255,255]
+    ]));
+}
+
+#[test]
+fn canvas_hsl_rejects_javascript_numeric_literals() {
+    let mut runtime = runtime();
+    assert_eq!(runtime.evaluate(r#"(() => {
+        const ctx=document.querySelector('canvas').getContext('2d');
+        const pixel=color=>{
+            ctx.clearRect(0,0,1,1);ctx.fillStyle=color;ctx.fillRect(0,0,1,1);
+            return Array.from(ctx.getImageData(0,0,1,1).data);
+        };
+        return [
+            pixel('hsl(0x78 100% 50%)'),
+            pixel('hsl(0b1111000, 100%, 50%)'),
+            pixel('hsl(0o170 100% 50%)'),
+            pixel('hsla(120, 100%, 50%, 0x1)'),
+        ];
+    })()"#).unwrap(), json!([
+        [0,0,0,255],[0,0,0,255],[0,0,0,255],[0,0,0,255]
+    ]));
+}
