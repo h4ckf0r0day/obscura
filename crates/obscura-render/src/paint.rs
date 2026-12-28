@@ -2997,6 +2997,12 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
         css_color(style.background_color.unwrap_or([0, 0, 0, 0])),
     );
     out.insert(
+        "background-position",
+        style.color_syntax.as_deref()
+            .and_then(|syntax| syntax.positions.as_ref())
+            .map_or_else(|| style.background_position.css(), |layers| layers.css()),
+    );
+    out.insert(
         "background-origin",
         match style.background_origin {
             crate::BackgroundOrigin::BorderBox => "border-box",
@@ -3015,7 +3021,20 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
         }
         .to_string(),
     );
-    out.insert("color", css_color(style.color.unwrap_or([0, 0, 0, 255])));
+    let color = style.color.unwrap_or([0, 0, 0, 255]);
+    out.insert("color", css_color(color));
+    if let Some(syntax) = style.color_syntax.as_deref() {
+        if let Some(value) = syntax.color.filter(|value| value.rgba() == color) {
+            out.insert("color", value.css());
+        }
+        if let Some(value) = syntax.background.filter(|value| Some(value.rgba()) == style.background_color) {
+            out.insert("background-color", value.css());
+        }
+        if let Some(image) = syntax.gradient.as_ref()
+            .and_then(|gradient| gradient.computed(style.font_size.unwrap_or(16.0))) {
+            out.insert("background-image", image);
+        }
+    }
     out
 }
 
@@ -3108,7 +3127,7 @@ fn corner_radius_css(radius: crate::CornerRadius) -> String {
     if x == y { x } else { format!("{x} {y}") }
 }
 
-fn css_color([r, g, b, a]: [u8; 4]) -> String {
+pub(crate) fn css_color([r, g, b, a]: [u8; 4]) -> String {
     if a == 255 {
         format!("rgb({r}, {g}, {b})")
     } else {
@@ -4247,14 +4266,15 @@ fn native_raster_scale_supported(tree: &DomTree, laid: &crate::DomLayout) -> boo
         if style.background_size.is_some()
             || style.background_size_expression.is_some()
             || style.background_size_fit.is_some()
+            || style.background_position.x.resolve(0.0).abs() > 0.01
+            || style.background_position.y.resolve(0.0).abs() > 0.01
         {
             return false;
         }
 
         // The direct vector painter is scale-safe only when no logical-pixel
-        // tile surface is needed. Equal positioning and clipping boxes make
-        // the implicit gradient tile exactly the painted path; position and
-        // repeat then have no leftover space on which to operate.
+        // tile surface is needed. Percentage positions resolve to zero when
+        // the implicit tile occupies the entire positioning area.
         let geometry = background_geometry(
             &crate::Rect {
                 x: 0.0,
@@ -4285,8 +4305,7 @@ fn native_raster_scale_supported(tree: &DomTree, laid: &crate::DomLayout) -> boo
                 })
             && (!has_gradient || direct_gradient_geometry_supported(style));
         let simple = !has_authored_transform(style)
-            && style.opacity.is_none_or(|opacity| opacity >= 1.0)
-            && style.clip_path.is_none()
+            && !needs_group_layer(style)
             && style.background_image.is_none()
             && style.mask_image.is_none()
             && gradients_supported
@@ -4397,11 +4416,91 @@ fn is_effective_float(
     true
 }
 
+fn needs_group_layer(style: &crate::LayoutStyle) -> bool {
+    style.opacity.is_some_and(|opacity| opacity < 1.0)
+        || style.color_filters.is_some()
+        || style.gradient_mask.is_some()
+        || style.has_clip_path()
+}
+
+fn apply_color_filters(layer: &mut Pixmap, operations: &[crate::style::ColorFilter]) {
+    use crate::style::ColorFilter::*;
+    if operations.is_empty() {
+        return;
+    }
+    // The surface stores premultiplied sRGB. Both the white point and the
+    // output ceiling are the pixel alpha, including along antialiased edges.
+    for pixel in layer.data_mut().chunks_exact_mut(4) {
+        let alpha = f32::from(pixel[3]);
+        if alpha == 0.0 {
+            continue;
+        }
+        let mut rgb = [pixel[0], pixel[1], pixel[2]].map(f32::from);
+        for &operation in operations {
+            rgb = match operation {
+                Grayscale(amount) | Saturate(amount) => {
+                    let (weights, saturation) = match operation {
+                        Grayscale(_) => ([0.2126, 0.7152, 0.0722], 1.0 - amount),
+                        _ => ([0.213, 0.715, 0.072], amount),
+                    };
+                    let luma = rgb[0] * weights[0] + rgb[1] * weights[1] + rgb[2] * weights[2];
+                    rgb.map(|c| luma + (c - luma) * saturation)
+                }
+                Invert(a) => rgb.map(|c| c + (alpha - 2.0 * c) * a),
+                Brightness(a) => rgb.map(|c| c * a),
+                Contrast(a) => rgb.map(|c| (c - alpha * 0.5) * a + alpha * 0.5),
+            }.map(|c| c.clamp(0.0, alpha));
+        }
+        pixel[..3].copy_from_slice(&rgb.map(|c| c.round() as u8));
+    }
+}
+
 fn has_authored_transform(style: &crate::LayoutStyle) -> bool {
     !style.transform_ops.is_empty()
         || style.individual_translate.is_some()
         || style.individual_rotate.is_some()
         || style.individual_scale.is_some()
+}
+
+// A solid box subtree has known ink bounds. Text, generated content,
+// replaced elements and transformed layers retain the full paint surface.
+fn opacity_box_bounds(
+    tree: &DomTree,
+    laid: &crate::DomLayout,
+    scroll: &ScrollPaintState<'_>,
+    root: NodeId,
+    descendants: &[NodeId],
+) -> Option<crate::Rect> {
+    let mut bounds: Option<crate::Rect> = None;
+    for id in std::iter::once(root).chain(descendants.iter().copied()) {
+        let style = laid.styles.get(&id)?;
+        if laid.ifc_items.contains_key(&id)
+            || laid.run_ifc_items.contains_key(&id)
+            || laid.inline_fragments.contains_key(&id)
+            || has_authored_transform(style)
+            || style.before_pseudo.is_some() || style.after_pseudo.is_some()
+            || style.background_image.is_some() || style.content_image.is_some()
+            || style.mask_image.is_some()
+            || style.background_clip_text
+        {
+            return None;
+        }
+        let plain = tree.with_node(id, |node| node.as_element().is_some_and(|name| {
+            name.ns.as_ref() == "http://www.w3.org/1999/xhtml" && matches!(name.local.as_ref(),
+                "div" | "span" | "section" | "article" | "aside" | "main" | "header" |
+                "footer" | "nav" | "b" | "i" | "strong" | "em" | "p")
+        }))?;
+        if !plain {
+            return None;
+        }
+        let mut rect = *laid.rects.get(&id)?;
+        let (dx, dy) = scroll.translation_for(laid, id);
+        rect.x += dx;
+        rect.y += dy;
+        let ink = non_text_ink_bounds(&rect, style);
+        bounds = Some(bounds.map_or(ink, |prev| prev.union(&ink)));
+    }
+    bounds
 }
 
 /// Untransformed source bounds for one atomic transform layer, expressed in
@@ -4541,6 +4640,7 @@ fn paint_canvas_background(
                 *center,
                 stops,
                 style.background_radial_gradient_geometry,
+                &[],
                 style.font_size.unwrap_or(16.0),
                 root_font_size,
                 viewport,
@@ -4763,19 +4863,15 @@ fn paint_laid_dom_scrolled(
         if consumed.contains(&nid) {
             continue;
         }
-        let is_opacity_root = suppress_opacity_for != Some(nid)
-            && laid
-                .styles
-                .get(&nid)
-                .and_then(|style| style.opacity)
-                .is_some_and(|opacity| opacity.clamp(0.0, 1.0) < 1.0);
+        let is_group_root = suppress_opacity_for != Some(nid)
+            && laid.styles.get(&nid).is_some_and(needs_group_layer);
         let is_transform_root = suppress_transform_for != Some(nid)
             && laid.styles.get(&nid).is_some_and(has_authored_transform);
         let z = (suppress_stacking_for != Some(nid))
             .then(|| stacking_z_index(tree, laid, nid))
             .flatten();
         let is_float_root = paint_root != Some(nid) && is_effective_float(tree, laid, nid);
-        if is_opacity_root || is_transform_root || z.is_some() || is_float_root {
+        if is_group_root || is_transform_root || z.is_some() || is_float_root {
             consumed.extend(crate::dom::rendered_descendants(tree, nid));
         }
         match z {
@@ -5154,23 +5250,94 @@ fn paint_laid_dom_scrolled(
             continue;
         }
 
-        let own_opacity = laid
-            .styles
-            .get(&nid)
-            .and_then(|style| style.opacity)
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0);
-        if suppress_opacity_for != Some(nid) && own_opacity < 1.0 {
+        if suppress_opacity_for != Some(nid) && needs_group_layer(style) {
+            let filters = style.color_filters.clone();
+            let own_opacity = style.opacity.unwrap_or(1.0).clamp(0.0, 1.0)
+                * filters.as_ref().map_or(1.0, |filters| filters.opacity);
             opacity_subtree_skip.insert(nid);
-            opacity_subtree_skip.extend(crate::dom::rendered_descendants(tree, nid));
+            let descendants = crate::dom::rendered_descendants(tree, nid);
+            opacity_subtree_skip.extend(descendants.iter().copied());
             if own_opacity <= 0.0 {
                 continue;
             }
             // Opacity is applied to the finished stacking context, never to
             // each primitive. Otherwise two opaque overlapping children at
             // opacity:.5 incorrectly become .75 alpha in their overlap.
-            let layer = Pixmap::new(pixmap.width(), pixmap.height())?;
-            let layer = paint_laid_dom_scrolled(
+            let surface = paint_surface_rect(&pixmap, raster_scale);
+            let (left, top, width, height) = match (raster_scale == 1.0)
+                .then(|| {
+                    if style.gradient_mask.is_some() {
+                        // A border-box mask clips all descendant ink to the mask area.
+                        let (dx, dy) = scroll_state.translation_for(laid, nid);
+                        Some(crate::Rect { x: rect.x + dx, y: rect.y + dy, ..rect })
+                    } else {
+                        opacity_box_bounds(tree, laid, &scroll_state, nid, &descendants)
+                    }
+                })
+                .flatten()
+            {
+                Some(ink) => {
+                    // Round outwards, including the antialiasing fringe.
+                    let left = (ink.x.floor() - 1.0).max(0.0);
+                    let top = (ink.y.floor() - 1.0).max(0.0);
+                    let right = ((ink.x + ink.width).ceil() + 1.0).min(surface.width);
+                    let bottom = ((ink.y + ink.height).ceil() + 1.0).min(surface.height);
+                    if right <= left || bottom <= top {
+                        continue;
+                    }
+                    (left, top, (right - left) as u32, (bottom - top) as u32)
+                }
+                None => (0.0, 0.0, pixmap.width(), pixmap.height()),
+            };
+            // Clip the composited subtree once so children cannot paint outside
+            // their parent's shape and edge pixels receive coverage only once.
+            let group_clip = if style.has_clip_path() {
+                let (dx, dy) = scroll_state.translation_for(laid, nid);
+                let clip_rect = crate::Rect { x: rect.x + dx, y: rect.y + dy, ..rect };
+                clip_path_mask_for_style(
+                    pixmap.width(), pixmap.height(), style, &clip_rect,
+                    style.font_size.unwrap_or(16.0), root_font_size, viewport,
+                )
+            } else {
+                None
+            };
+            let mut layer = Pixmap::new(width, height)?;
+            // Reuse the bounded group surface for the gradient, retaining
+            // only its alpha channel while the descendants are painted.
+            let group_mask = if let Some(mask) = &style.gradient_mask {
+                let (dx, dy) = scroll_state.translation_for(laid, nid);
+                let local = crate::Rect {
+                    x: rect.x + dx - left,
+                    y: rect.y + dy - top,
+                    ..rect
+                };
+                let radii = crate::ResolvedBorderRadii::default();
+                let Some(path) = rounded_rect_path_radii(
+                    local.x, local.y, local.width, local.height, radii,
+                ) else {
+                    continue;
+                };
+                paint_gradient_layer_stack(
+                    &mut layer,
+                    &path,
+                    &local,
+                    &local,
+                    radii,
+                    &mask.layers,
+                    &mask.geometries,
+                    style.font_size.unwrap_or(16.0),
+                    root_font_size,
+                    viewport,
+                    None,
+                    raster_scale,
+                );
+                let alpha = tiny_skia::Mask::from_pixmap(layer.as_ref(), tiny_skia::MaskType::Alpha);
+                layer.data_mut().fill(0);
+                Some(alpha)
+            } else {
+                None
+            };
+            let mut layer = paint_laid_dom_scrolled(
                 tree,
                 viewport,
                 base_url,
@@ -5193,22 +5360,28 @@ fn paint_laid_dom_scrolled(
                 suppress_transform_for,
                 clip_scope_root,
                 surface_extent,
-                surface_offset,
+                (surface_offset.0 - left, surface_offset.1 - top),
                 raster_scale,
                 print_economy,
                 canvas_background,
             )?;
+            if let Some(filters) = filters {
+                apply_color_filters(&mut layer, &filters.operations);
+            }
+            if let Some(mask) = group_mask {
+                layer.apply_mask(&mask);
+            }
             let group_paint = tiny_skia::PixmapPaint {
                 opacity: own_opacity,
                 ..tiny_skia::PixmapPaint::default()
             };
             pixmap.draw_pixmap(
-                0,
-                0,
+                left as i32,
+                top as i32,
                 layer.as_ref(),
                 &group_paint,
                 Transform::identity(),
-                None,
+                group_clip.as_ref(),
             );
             continue;
         }
@@ -5292,19 +5465,17 @@ fn paint_laid_dom_scrolled(
                 })
             })
             .flatten();
-        let clip_path_mask = needs_host_masks
+        let clip_path_mask = (needs_host_masks && suppress_opacity_for != Some(nid))
             .then(|| {
-                style.clip_path.as_ref().and_then(|polygon| {
-                    polygon_clip_mask(
-                        pixmap.width(),
-                        pixmap.height(),
-                        polygon,
-                        &rect,
-                        style.font_size.unwrap_or(16.0),
-                        root_font_size,
-                        viewport,
-                    )
-                })
+                clip_path_mask_for_style(
+                    pixmap.width(),
+                    pixmap.height(),
+                    style,
+                    &rect,
+                    style.font_size.unwrap_or(16.0),
+                    root_font_size,
+                    viewport,
+                )
             })
             .flatten();
         let has_background_box_paint = !style.background_clip_text
@@ -5339,22 +5510,6 @@ fn paint_laid_dom_scrolled(
             );
         }
 
-        // Outset box-shadow paints behind this element's own background/border.
-        // Geometry comes from the full (translate-adjusted) border box; the
-        // ancestor overflow clip is reapplied inside so the shadow is clipped by
-        // an ancestor exactly as the box itself is.
-        if !paints_inline_fragments {
-            if let Some(shadow) = style.box_shadow {
-                paint_box_shadow(
-                    &mut pixmap,
-                    &shadow,
-                    &rect,
-                    style.border_model.radii,
-                    ancestor_clip_mask.as_deref(),
-                );
-            }
-        }
-
         // Background positioning and clipping are independent. Keep the
         // authored gradient/image coordinates tied to the origin box even
         // when the clip box or an ancestor overflow clip reveals only a
@@ -5369,6 +5524,9 @@ fn paint_laid_dom_scrolled(
         let element_clip_mask = combined_clip_mask
             .as_ref()
             .or_else(|| ancestor_clip_mask.as_deref());
+        if !paints_inline_fragments {
+            paint_box_shadows(&mut pixmap, style, &rect, element_clip_mask, false);
+        }
         let background_mask = element_clip_mask;
         // A linear-gradient background (heavily used by modern hero sections);
         // without this it paints white. Takes precedence over a solid color.
@@ -5419,6 +5577,7 @@ fn paint_laid_dom_scrolled(
                             *center,
                             stops,
                             style.background_radial_gradient_geometry,
+                            &[],
                             style.font_size.unwrap_or(16.0),
                             root_font_size,
                             viewport,
@@ -5516,6 +5675,9 @@ fn paint_laid_dom_scrolled(
                     }
                 }
             }
+        }
+        if box_on_surface && !paints_inline_fragments {
+            paint_box_shadows(&mut pixmap, style, &rect, element_clip_mask, true);
         }
         let has_positioned_pseudo = [
             style.before_pseudo.as_deref(),
@@ -6213,8 +6375,8 @@ fn rect_intersects_paint_surface(rect: &crate::Rect, pixmap: &Pixmap, raster_sca
 /// the box itself remains outside it.
 fn non_text_ink_bounds(rect: &crate::Rect, style: &crate::LayoutStyle) -> crate::Rect {
     let mut bounds = *rect;
-    if let Some(shadow) = style
-        .box_shadow
+    for shadow in style
+        .box_shadows()
         .filter(|shadow| !shadow.inset && shadow.color[3] != 0)
     {
         let expansion = shadow.spread + shadow.blur.max(0.0);
@@ -6303,35 +6465,14 @@ fn paint_inline_fragment_decorations(
             .border_model
             .radii
             .resolve(fragment.width, fragment.height);
-        let clip_path_mask = fragment_style.clip_path.as_ref().and_then(|polygon| {
-            polygon_clip_mask(
-                pixmap.width(),
-                pixmap.height(),
-                polygon,
-                &fragment,
-                fragment_style.font_size.unwrap_or(16.0),
-                root_font_size,
-                viewport,
-            )
-        });
         let background = background_geometry(&fragment, &fragment_style);
         // Keep the positioning area stable across fragments.  The per-fragment
         // style has its sliced edge borders removed, which is correct for the
         // clip but must not move the shared background coordinate system.
         let background_origin = background_geometry(&union, style).origin_rect;
         let background_path = background_clip_path(background);
-        let element_clip_mask = background_extra_clip(ancestor_clip_mask, clip_path_mask.as_ref());
-        let background_mask = element_clip_mask.clone();
 
-        if let Some(shadow) = fragment_style.box_shadow {
-            paint_box_shadow(
-                pixmap,
-                &shadow,
-                &fragment,
-                fragment_style.border_model.radii,
-                ancestor_clip_mask,
-            );
-        }
+        paint_box_shadows(pixmap, &fragment_style, &fragment, ancestor_clip_mask, false);
         if fragment_style.mask_image.is_none() && !fragment_style.background_clip_text {
             if let (Some(color), Some(path)) =
                 (fragment_style.background_color, background_path.as_ref())
@@ -6344,7 +6485,7 @@ fn paint_inline_fragment_decorations(
                     &paint,
                     FillRule::Winding,
                     raster_transform(raster_scale),
-                    background_mask.as_ref(),
+                    ancestor_clip_mask,
                 );
             }
             if !fragment_style.background_gradient_layers.is_empty() {
@@ -6358,7 +6499,7 @@ fn paint_inline_fragment_decorations(
                         &fragment_style,
                         root_font_size,
                         viewport,
-                        background_mask.as_ref(),
+                        ancestor_clip_mask,
                         raster_scale,
                     );
                 }
@@ -6374,10 +6515,11 @@ fn paint_inline_fragment_decorations(
                         *center,
                         stops,
                         fragment_style.background_radial_gradient_geometry,
+                        &[],
                         fragment_style.font_size.unwrap_or(16.0),
                         root_font_size,
                         viewport,
-                        background_mask.as_ref(),
+                        ancestor_clip_mask,
                         raster_scale,
                     );
                 }
@@ -6390,7 +6532,7 @@ fn paint_inline_fragment_decorations(
                         *angle,
                         *center,
                         stops,
-                        background_mask.as_ref(),
+                        ancestor_clip_mask,
                     );
                 }
                 if let (Some((angle, stops)), Some(path)) = (
@@ -6403,7 +6545,7 @@ fn paint_inline_fragment_decorations(
                         &background_origin,
                         *angle,
                         stops,
-                        background_mask.as_ref(),
+                        ancestor_clip_mask,
                         raster_scale,
                     );
                 }
@@ -6430,7 +6572,7 @@ fn paint_inline_fragment_decorations(
                 fragment_style.background_conic_gradient.as_ref(),
                 fragment_style.mask_size,
                 fragment_style.mask_repeat,
-                element_clip_mask.as_ref(),
+                ancestor_clip_mask,
                 pixmap,
                 image_cache,
             );
@@ -6460,15 +6602,16 @@ fn paint_inline_fragment_decorations(
                     None,
                     None,
                     background.clip_radii,
-                    background_mask.as_ref(),
+                    ancestor_clip_mask,
                 );
             }
         }
+        paint_box_shadows(pixmap, &fragment_style, &fragment, ancestor_clip_mask, true);
         paint_css_border(
             pixmap,
             &fragment,
             &fragment_style,
-            element_clip_mask.as_ref(),
+            ancestor_clip_mask,
             raster_scale,
         );
     }
@@ -6786,25 +6929,7 @@ impl<'a> ScrollPaintState<'a> {
     }
 }
 
-/// A closed rounded-rectangle path, corners approximated by quadratic curves
-/// (visually indistinguishable from true arcs at typical UI radii). The
-/// horizontal and vertical radii are scaled together when necessary, matching
-/// CSS's overlap rule while preserving percentage ellipses.
-fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32) -> Option<tiny_skia::Path> {
-    rounded_rect_path_radii(
-        x,
-        y,
-        w,
-        h,
-        crate::ResolvedBorderRadii {
-            top_left: (rx, ry),
-            top_right: (rx, ry),
-            bottom_right: (rx, ry),
-            bottom_left: (rx, ry),
-        },
-    )
-}
-
+/// The caller has resolved percentages and applied the CSS overlap rule.
 fn rounded_rect_path_radii(
     x: f32,
     y: f32,
@@ -6824,16 +6949,42 @@ fn rounded_rect_path_radii(
     let tr = radii.top_right;
     let br = radii.bottom_right;
     let bl = radii.bottom_left;
+    // A cubic quarter ellipse has tangent handles of length 4/3 tan(π/8)
+    // times each radius. Measure their complements from the box corners.
+    const INSET: f32 = 0.447_715_25;
+    let right = x + w;
+    let bottom = y + h;
     let mut pb = PathBuilder::new();
     pb.move_to(x + tl.0, y);
-    pb.line_to(x + w - tr.0, y);
-    pb.quad_to(x + w, y, x + w, y + tr.1);
-    pb.line_to(x + w, y + h - br.1);
-    pb.quad_to(x + w, y + h, x + w - br.0, y + h);
-    pb.line_to(x + bl.0, y + h);
-    pb.quad_to(x, y + h, x, y + h - bl.1);
+    pb.line_to(right - tr.0, y);
+    pb.cubic_to(
+        right - INSET * tr.0,
+        y,
+        right,
+        y + INSET * tr.1,
+        right,
+        y + tr.1,
+    );
+    pb.line_to(right, bottom - br.1);
+    pb.cubic_to(
+        right,
+        bottom - INSET * br.1,
+        right - INSET * br.0,
+        bottom,
+        right - br.0,
+        bottom,
+    );
+    pb.line_to(x + bl.0, bottom);
+    pb.cubic_to(
+        x + INSET * bl.0,
+        bottom,
+        x,
+        bottom - INSET * bl.1,
+        x,
+        bottom - bl.1,
+    );
     pb.line_to(x, y + tl.1);
-    pb.quad_to(x, y, x + tl.0, y);
+    pb.cubic_to(x, y + INSET * tl.1, x + INSET * tl.0, y, x + tl.0, y);
     pb.close();
     pb.finish()
 }
@@ -7080,6 +7231,61 @@ fn paint_css_outline(
     );
 }
 
+/// Fit complete marks at both ends of each straight edge. A single winding
+/// fill keeps translucent corners from being composited twice.
+fn rectangular_border_pattern(
+    rect: &crate::Rect,
+    width: f32,
+    style: crate::BorderStyle,
+) -> Option<tiny_skia::Path> {
+    let mark = match style {
+        crate::BorderStyle::Dashed if width >= 3.0 => 2.0 * width,
+        crate::BorderStyle::Dotted if width >= 4.0 => width,
+        _ => return None,
+    };
+    // Leave very short sides and oversized paths to the regular stroke.
+    if rect.width.min(rect.height) < 4.0 * width || (rect.width + rect.height) / width > 4096.0 {
+        return None;
+    }
+
+    let dotted = style == crate::BorderStyle::Dotted;
+    let mut path = PathBuilder::new();
+    for vertical in [false, true] {
+        let (length, depth) = if vertical {
+            (rect.height, rect.width)
+        } else {
+            (rect.width, rect.height)
+        };
+        let span = length - mark;
+        let period = mark + width;
+        let lower = (span / period).floor().max(1.0);
+        let count = if span / lower - period > period - span / (lower + 1.0) {
+            lower + 1.0
+        } else {
+            lower
+        };
+        let step = span / count;
+        // Horizontal runs already supply the four corner dots.
+        let skip = u32::from(dotted && vertical);
+        for i in skip..=count as u32 - skip {
+            let pos = i as f32 * step;
+            for offset in [0.0, depth - width] {
+                let (x, y, w, h) = if vertical {
+                    (rect.x + offset, rect.y + pos, width, mark)
+                } else {
+                    (rect.x + pos, rect.y + offset, mark, width)
+                };
+                if dotted {
+                    path.push_circle(x + width / 2.0, y + width / 2.0, width / 2.0);
+                } else {
+                    path.push_rect(Rect::from_xywh(x, y, w, h)?);
+                }
+            }
+        }
+    }
+    path.finish()
+}
+
 fn paint_uniform_border(
     pixmap: &mut Pixmap,
     rect: &crate::Rect,
@@ -7092,6 +7298,21 @@ fn paint_uniform_border(
 ) {
     if width <= 0.0 || !line_style.is_visible() {
         return;
+    }
+    if radii.is_zero() {
+        if let Some(path) = rectangular_border_pattern(rect, width, line_style) {
+            let mut paint = Paint::default();
+            paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
+            paint.anti_alias = true;
+            pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                raster_transform(raster_scale),
+                mask,
+            );
+            return;
+        }
     }
     if line_style == crate::BorderStyle::Double && width >= 3.0 {
         let stripe = width / 3.0;
@@ -7382,167 +7603,130 @@ fn shade_border_color(color: [u8; 4], amount: f32) -> [u8; 4] {
     ]
 }
 
-/// Paint an outset `box-shadow` layer behind the element's own box. `rect` is
-/// the element's (translate-adjusted) border box; the shadow is that box offset
-/// by (offset_x, offset_y), expanded by `spread`, with a `blur`-wide soft edge.
-/// tiny-skia has no gaussian blur, so the blur is approximated by nested
-/// rounded rects from a solid core out to the blur radius, each at a fraction of
-/// the shadow alpha so source-over accumulation ramps the coverage from full at
-/// the core to near-zero at the outer edge. A shared mask removes the element's
-/// original border box from every outset layer. `inset` shadows are parsed but
-/// not painted. `clip`, when set, is the ancestor `overflow: hidden` region and
-/// is intersected with the shadow mask.
+/// Outset layers go under the background. Inset layers go over it and
+/// below the content, with the padding edge as their clipping boundary.
+fn paint_box_shadows(
+    pixmap: &mut Pixmap,
+    style: &crate::LayoutStyle,
+    rect: &crate::Rect,
+    clip: Option<&tiny_skia::Mask>,
+    inset: bool,
+) {
+    if style.box_shadow.is_none() {
+        return;
+    }
+    let mut base = *rect;
+    let mut radii = style.border_model.radii.resolve(rect.width, rect.height);
+    if inset {
+        let border = crate::Sides {
+            top: style.border.top,
+            right: style.border.right,
+            bottom: style.border.bottom,
+            left: style.border.left,
+        };
+        base = inset_rect(rect, border);
+        radii = radii.inset(border);
+    }
+    if base.width <= 0.0 || base.height <= 0.0 {
+        return;
+    }
+    for shadow in style.box_shadows().rev() {
+        if shadow.inset == inset && shadow.color[3] != 0 {
+            paint_box_shadow(pixmap, shadow, &base, radii, clip);
+        }
+    }
+}
+
 fn paint_box_shadow(
     pixmap: &mut Pixmap,
     shadow: &crate::BoxShadow,
-    rect: &crate::Rect,
-    border_radius: crate::BorderRadii,
-    ancestor_clip: Option<&tiny_skia::Mask>,
+    base: &crate::Rect,
+    radii: crate::ResolvedBorderRadii,
+    clip: Option<&tiny_skia::Mask>,
 ) {
-    if shadow.inset || shadow.color[3] == 0 {
+    // For an inset shadow the shifted shape is the unshadowed hole.
+    let spread = if shadow.inset { -shadow.spread } else { shadow.spread };
+    let mut shape = inset_rect(base, crate::Sides::all(-spread));
+    shape.x += shadow.offset_x;
+    shape.y += shadow.offset_y;
+    let collapsed = shape.width <= 0.0 || shape.height <= 0.0;
+    if collapsed && !shadow.inset {
         return;
     }
-    let spread = shadow.spread;
-    let x0 = rect.x + shadow.offset_x - spread;
-    let y0 = rect.y + shadow.offset_y - spread;
-    let w0 = rect.width + 2.0 * spread;
-    let h0 = rect.height + 2.0 * spread;
-    if w0 <= 0.0 || h0 <= 0.0 {
-        return;
-    }
-    let border_radii = border_radius.resolve(rect.width, rect.height);
-    let radius = border_radii.top_left;
-    let rx0 = (radius.0 + spread).max(0.0);
-    let ry0 = (radius.1 + spread).max(0.0);
-    let blur = shadow.blur.max(0.0);
-    let shadow_bounds = crate::Rect {
-        x: x0 - blur,
-        y: y0 - blur,
-        width: w0 + 2.0 * blur,
-        height: h0 + 2.0 * blur,
-    };
-    // Shadows disable the native >1x path, so their paint coordinate space is
-    // the pixmap's one-CSS-pixel-per-pixel surface.
-    if !rect_intersects_paint_surface(&shadow_bounds, pixmap, 1.0) {
-        return;
-    }
-    let left = shadow_bounds.x.floor().max(0.0) as i32;
-    let top = shadow_bounds.y.floor().max(0.0) as i32;
-    let right = (shadow_bounds.x + shadow_bounds.width)
-        .ceil()
-        .min(pixmap.width() as f32) as i32;
-    let bottom = (shadow_bounds.y + shadow_bounds.height)
-        .ceil()
-        .min(pixmap.height() as f32) as i32;
-    let Some(mut shadow_pixmap) = Pixmap::new((right - left) as u32, (bottom - top) as u32) else {
-        return;
-    };
-    let local_rect = crate::Rect {
-        x: rect.x - left as f32,
-        y: rect.y - top as f32,
-        ..*rect
-    };
-    let Some(mut shadow_mask) = rounded_box_clip_mask_radii(
-            shadow_pixmap.width(),
-            shadow_pixmap.height(),
-            &local_rect,
-            border_radii,
-    ) else {
-        return;
-    };
-    shadow_mask.invert();
-    let color = shadow.color;
-    if blur < 0.5 {
-        // No blur: a single crisp, offset (and spread) rounded rect.
-        fill_shadow_rect(
-            &mut shadow_pixmap,
-            x0 - left as f32,
-            y0 - top as f32,
-            w0,
-            h0,
-            rx0,
-            ry0,
-            color,
-            Some(&shadow_mask),
-        );
+    let bounds = if shadow.inset {
+        *base
     } else {
-        let steps: u32 = (blur.ceil() as u32).clamp(2, 24);
-        // Per-layer alpha chosen so `steps` source-over composites reach the target
-        // alpha at the core: 1 - (1 - a)^steps == A  =>  a = 1 - (1 - A)^(1/steps).
-        let a_frac = color[3] as f32 / 255.0;
-        let per = 1.0 - (1.0 - a_frac).powf(1.0 / steps as f32);
-        let layer_alpha = (per * 255.0).round().clamp(1.0, 255.0) as u8;
-        let layer_color = [color[0], color[1], color[2], layer_alpha];
-        for j in 0..steps {
-            // j = 0 is the solid core (expansion 0); j = steps-1 reaches the blur
-            // radius. Larger rects paint first, smaller (more-covered) ones on top.
-            let e = blur * (j as f32) / ((steps - 1) as f32);
-            fill_shadow_rect(
-                &mut shadow_pixmap,
-                x0 - e - left as f32,
-                y0 - e - top as f32,
-                w0 + 2.0 * e,
-                h0 + 2.0 * e,
-                rx0 + e,
-                ry0 + e,
-                layer_color,
-                Some(&shadow_mask),
-            );
+        inset_rect(&shape, crate::Sides::all(-shadow.blur))
+    };
+    if !rect_intersects_paint_surface(&bounds, pixmap, 1.0) {
+        return;
+    }
+    let left = bounds.x.floor().max(0.0) as i32;
+    let top = bounds.y.floor().max(0.0) as i32;
+    let right = (bounds.x + bounds.width).ceil().min(pixmap.width() as f32) as i32;
+    let bottom = (bounds.y + bounds.height).ceil().min(pixmap.height() as f32) as i32;
+    if right <= left || bottom <= top {
+        return;
+    }
+    let (width, height) = ((right - left) as u32, (bottom - top) as u32);
+    let local = crate::Rect {
+        x: base.x - left as f32,
+        y: base.y - top as f32,
+        ..*base
+    };
+    let Some(mut mask) = rounded_box_clip_mask_radii(width, height, &local, radii) else {
+        return;
+    };
+    if !shadow.inset {
+        mask.invert();
+    }
+    if !collapsed {
+        let shape_radii = if spread < 0.0 {
+            radii.inset(crate::Sides::all(-spread))
+        } else {
+            radii.outset(crate::Sides::all(spread))
+        };
+        // Bound scratch space independently of authored blur. Include a halo
+        // before clipping so offscreen pixels still contribute at the edges.
+        let sigma = (shadow.blur * 0.5).clamp(0.0, 128.0);
+        let halo = if sigma >= 0.5 { (3.0 * sigma).ceil() as u32 } else { 0 };
+        shape.x += halo as f32 - left as f32;
+        shape.y += halo as f32 - top as f32;
+        let (sw, sh) = (width + 2 * halo, height + 2 * halo);
+        let Some(mut coverage) = rounded_box_clip_mask_radii(sw, sh, &shape, shape_radii) else {
+            return;
+        };
+        if shadow.inset {
+            coverage.invert();
+        }
+        let samples = if halo == 0 {
+            coverage.take()
+        } else {
+            let Some(source) = image::GrayImage::from_raw(sw, sh, coverage.take()) else {
+                return;
+            };
+            image::imageops::fast_blur(&source, sigma).into_raw()
+        };
+        for (y, row) in mask.data_mut().chunks_exact_mut(width as usize).enumerate() {
+            let start = (y + halo as usize) * sw as usize + halo as usize;
+            for (alpha, &sample) in row.iter_mut().zip(&samples[start..]) {
+                *alpha = ((u16::from(*alpha) * u16::from(sample) + 127) / 255) as u8;
+            }
         }
     }
-    // Ancestor overflow clip is already the complete rect/rounded chain.
+    let Some(mut layer) = Pixmap::new(width, height) else {
+        return;
+    };
+    let [r, g, b, a] = shadow.color;
+    layer.fill(Color::from_rgba8(r, g, b, a));
+    layer.apply_mask(&mask);
     pixmap.draw_pixmap(
         left,
         top,
-        shadow_pixmap.as_ref(),
+        layer.as_ref(),
         &tiny_skia::PixmapPaint::default(),
         Transform::identity(),
-        ancestor_clip,
-    );
-}
-
-/// Fill one (possibly rounded) shadow rectangle with a flat color, optionally
-/// constrained by an alpha mask. A helper for `paint_box_shadow`'s layers.
-fn fill_shadow_rect(
-    pixmap: &mut Pixmap,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    radius_x: f32,
-    radius_y: f32,
-    color: [u8; 4],
-    mask: Option<&tiny_skia::Mask>,
-) {
-    if w <= 0.0 || h <= 0.0 || color[3] == 0 {
-        return;
-    }
-    let path = if radius_x > 0.5 && radius_y > 0.5 {
-        match rounded_rect_path(x, y, w, h, radius_x, radius_y) {
-            Some(p) => p,
-            None => return,
-        }
-    } else {
-        let r = match Rect::from_xywh(x, y, w, h) {
-            Some(r) => r,
-            None => return,
-        };
-        let mut pb = PathBuilder::new();
-        pb.push_rect(r);
-        match pb.finish() {
-            Some(p) => p,
-            None => return,
-        }
-    };
-    let mut paint = Paint::default();
-    paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
-    paint.anti_alias = true;
-    pixmap.fill_path(
-        &path,
-        &paint,
-        FillRule::Winding,
-        Transform::identity(),
-        mask,
+        clip,
     );
 }
 
@@ -9058,50 +9242,8 @@ fn paint_linear_gradient_layer(
     }
     let base_start = Point::from_xy(cx - dx * half, cy - dy * half);
     let base_end = Point::from_xy(cx + dx * half, cy + dy * half);
-    let mut positions: Vec<Option<f32>> = stops
-        .iter()
-        .enumerate()
-        .map(|(index, (_, legacy))| {
-            stop_positions
-                .get(index)
-                .and_then(Option::as_deref)
-                .and_then(|value| {
-                    crate::style::resolve_contextual_length(
-                        value,
-                        em,
-                        rem,
-                        viewport.0 / 100.0,
-                        viewport.1 / 100.0,
-                        line_length,
-                    )
-                    .map(|pixels| pixels / line_length)
-                })
-                .or(*legacy)
-        })
-        .collect();
-    if positions.first().is_some_and(Option::is_none) {
-        positions[0] = Some(0.0);
-    }
+    let positions = resolve_gradient_positions(stops, stop_positions, line_length, em, rem, viewport);
     let last_index = positions.len() - 1;
-    if positions[last_index].is_none() {
-        positions[last_index] = Some(1.0);
-    }
-    let mut previous = 0usize;
-    for index in 1..positions.len() {
-        let Some(mut position) = positions[index] else {
-            continue;
-        };
-        let previous_position = positions[previous].unwrap_or(0.0);
-        position = position.max(previous_position);
-        positions[index] = Some(position);
-        let gap = index - previous;
-        for offset in 1..gap {
-            positions[previous + offset] = Some(
-                previous_position + (position - previous_position) * offset as f32 / gap as f32,
-            );
-        }
-        previous = index;
-    }
     let first = positions[0].unwrap_or(0.0);
     let last = positions[last_index].unwrap_or(first);
     if repeating && last - first <= 1e-6 {
@@ -9256,6 +9398,61 @@ fn background_extra_clip(
     intersect_clip_masks(ancestor_clip.cloned(), polygon_clip)
 }
 
+fn resolve_gradient_positions(
+    stops: &[([u8; 4], Option<f32>)],
+    stop_positions: &[Option<String>],
+    line_length: f32,
+    em: f32,
+    rem: f32,
+    viewport: (f32, f32),
+) -> Vec<Option<f32>> {
+    let mut positions: Vec<Option<f32>> = stops
+        .iter()
+        .enumerate()
+        .map(|(index, (_, legacy))| {
+            stop_positions
+                .get(index)
+                .and_then(Option::as_deref)
+                .and_then(|value| {
+                    crate::style::resolve_contextual_length(
+                        value,
+                        em,
+                        rem,
+                        viewport.0 / 100.0,
+                        viewport.1 / 100.0,
+                        line_length,
+                    )
+                    .map(|pixels| pixels / line_length)
+                })
+                .or(*legacy)
+        })
+        .collect();
+    if positions.first().is_some_and(Option::is_none) {
+        positions[0] = Some(0.0);
+    }
+    let last_index = positions.len() - 1;
+    if positions[last_index].is_none() {
+        positions[last_index] = Some(1.0);
+    }
+    let mut previous = 0usize;
+    for index in 1..positions.len() {
+        let Some(mut position) = positions[index] else {
+            continue;
+        };
+        let previous_position = positions[previous].unwrap_or(0.0);
+        position = position.max(previous_position);
+        positions[index] = Some(position);
+        let gap = index - previous;
+        for offset in 1..gap {
+            positions[previous + offset] = Some(
+                previous_position + (position - previous_position) * offset as f32 / gap as f32,
+            );
+        }
+        previous = index;
+    }
+    positions
+}
+
 fn paint_radial_gradient(
     pixmap: &mut Pixmap,
     path: &tiny_skia::Path,
@@ -9263,6 +9460,7 @@ fn paint_radial_gradient(
     center: (f32, f32),
     stops: &[([u8; 4], Option<f32>)],
     geometry: Option<crate::RadialGradientGeometry>,
+    stop_positions: &[Option<String>],
     em: f32,
     root_font_size: f32,
     viewport: (f32, f32),
@@ -9281,12 +9479,17 @@ fn paint_radial_gradient(
     else {
         return;
     };
-    let normalized = normalized_stops(stops);
-    let gradient_stops = normalized
+    // The gradient line of an ellipse follows its positive horizontal radius.
+    let positions = resolve_gradient_positions(
+        stops, stop_positions, radius_x, em, root_font_size, viewport,
+    );
+    let gradient_stops = positions
         .into_iter()
-        .map(|(position, color)| {
+        .enumerate()
+        .map(|(index, position)| {
+            let color = gradient_stop_color(stops, index);
             GradientStop::new(
-                position,
+                position.unwrap_or_default().clamp(0.0, 1.0),
                 Color::from_rgba8(color[0], color[1], color[2], color[3]),
             )
         })
@@ -9400,6 +9603,48 @@ fn resolve_radial_radius(
     .filter(|value| value.is_finite() && *value >= 0.0)
 }
 
+struct GradientTileAxis {
+    pixels: u32,
+    stride: f32,
+    offset: f32,
+    repeat: bool,
+}
+
+impl GradientTileAxis {
+    fn resolve(
+        area: f32,
+        size: f32,
+        position: impl Fn(f32) -> f32,
+        repeat: bool,
+        fit: crate::BackgroundTileFit,
+    ) -> Self {
+        use crate::BackgroundTileFit::{Round, Space};
+        let mut repeat = repeat;
+        let mut size = size;
+        let mut gap = 0.0;
+        if repeat && size > 0.0 && area > 0.0 {
+            let count = area / size;
+            if fit == Round {
+                size = area / count.round().max(1.0);
+            } else if fit == Space {
+                // Only two or more copies override background-position.
+                repeat = count >= 2.0;
+                if repeat {
+                    gap = (area - count.floor() * size).max(0.0) / (count.floor() - 1.0);
+                }
+            }
+        }
+        let offset = if fit == Space && repeat { 0.0 } else { position(area - size) };
+        let pixels = size.ceil().clamp(1.0, 4096.0) as u32;
+        let stride = if repeat && (fit == Round || fit == Space) {
+            (size + gap).clamp(1.0, 8192.0)
+        } else {
+            pixels as f32
+        };
+        Self { pixels, stride, offset, repeat }
+    }
+}
+
 fn paint_background_gradient_layers(
     pixmap: &mut Pixmap,
     path: &tiny_skia::Path,
@@ -9419,7 +9664,15 @@ fn paint_background_gradient_layers(
         || (clip_rect.y - origin_rect.y).abs() > 0.01
         || (clip_rect.width - origin_rect.width).abs() > 0.01
         || (clip_rect.height - origin_rect.height).abs() > 0.01;
-    let needs_tile = (tile_size.0 - origin_rect.width).abs() > 0.01
+    let repeats = style.background_repeat.unwrap_or((true, true));
+    let x_axis = GradientTileAxis::resolve(origin_rect.width, tile_size.0,
+        |free| style.background_position.x.resolve(free), repeats.0, style.background_tile_fit[0]);
+    let y_axis = GradientTileAxis::resolve(origin_rect.height, tile_size.1,
+        |free| style.background_position.y.resolve(free), repeats.1, style.background_tile_fit[1]);
+    let (offset_x, offset_y) = (x_axis.offset, y_axis.offset);
+    let needs_tile = offset_x.abs() > 0.01
+        || offset_y.abs() > 0.01
+        || (tile_size.0 - origin_rect.width).abs() > 0.01
         || (tile_size.1 - origin_rect.height).abs() > 0.01
         // Even a default-sized image must be treated as a tile when the
         // painting area extends beyond its positioning area.  Filling the
@@ -9428,9 +9681,14 @@ fn paint_background_gradient_layers(
         || clip_differs_from_origin;
     if needs_tile && tile_size.0 > 0.0 && tile_size.1 > 0.0 {
         debug_assert_eq!(raster_scale, 1.0);
-        let width = tile_size.0.ceil().clamp(1.0, 4096.0) as u32;
-        let height = tile_size.1.ceil().clamp(1.0, 4096.0) as u32;
-        if let Some(mut tile) = Pixmap::new(width, height) {
+        let (width, height) = (x_axis.pixels, y_axis.pixels);
+        let (dx, dy) = (x_axis.stride, y_axis.stride);
+        let repeats = (x_axis.repeat, y_axis.repeat);
+        // Include transparent gutters in the repeated shader so small spaced
+        // images still cost one fill, independent of the number of copies.
+        let backing_w = (dx.round() as u32).max(width).min(4096);
+        let backing_h = (dy.round() as u32).max(height).min(4096);
+        if let Some(mut tile) = Pixmap::new(backing_w, backing_h) {
             let tile_rect = crate::Rect {
                 x: 0.0,
                 y: 0.0,
@@ -9451,24 +9709,17 @@ fn paint_background_gradient_layers(
                     &tile_rect,
                     crate::ResolvedBorderRadii::default(),
                     layers,
-                    &style.background_gradient_layer_radial_geometries,
+                    &style.background_gradient_layer_geometry,
                     em,
                     root_font_size,
                     viewport,
                     None,
                     1.0,
                 );
-                let tile_x = origin_rect.x
-                    + style
-                        .background_position
-                        .x
-                        .resolve(origin_rect.width - tile_size.0);
-                let tile_y = origin_rect.y
-                    + style
-                        .background_position
-                        .y
-                        .resolve(origin_rect.height - tile_size.1);
-                let repeats = style.background_repeat.unwrap_or((true, true));
+                let tile_x = origin_rect.x + offset_x;
+                let tile_y = origin_rect.y + offset_y;
+                let sx = dx / backing_w as f32;
+                let sy = dy / backing_h as f32;
                 if repeats == (true, true) {
                     let mut paint = Paint::default();
                     paint.shader = Pattern::new(
@@ -9476,7 +9727,7 @@ fn paint_background_gradient_layers(
                         SpreadMode::Repeat,
                         FilterQuality::Nearest,
                         1.0,
-                        Transform::from_translate(tile_x, tile_y),
+                        Transform::from_row(sx, 0.0, 0.0, sy, tile_x, tile_y),
                     );
                     pixmap.fill_path(path, &paint, FillRule::Winding, Transform::identity(), clip);
                     return;
@@ -9493,22 +9744,22 @@ fn paint_background_gradient_layers(
                     }
                 }
                 let start_x = if repeats.0 {
-                    tile_x - ((tile_x - clip_rect.x) / width as f32).ceil() * width as f32
+                    tile_x - ((tile_x - clip_rect.x.max(0.0)) / dx).ceil() * dx
                 } else {
                     tile_x
                 };
                 let start_y = if repeats.1 {
-                    tile_y - ((tile_y - clip_rect.y) / height as f32).ceil() * height as f32
+                    tile_y - ((tile_y - clip_rect.y.max(0.0)) / dy).ceil() * dy
                 } else {
                     tile_y
                 };
                 let end_x = if repeats.0 {
-                    clip_rect.x + clip_rect.width
+                    (clip_rect.x + clip_rect.width).min(pixmap.width() as f32)
                 } else {
                     tile_x + 0.5
                 };
                 let end_y = if repeats.1 {
-                    clip_rect.y + clip_rect.height
+                    (clip_rect.y + clip_rect.height).min(pixmap.height() as f32)
                 } else {
                     tile_y + 0.5
                 };
@@ -9517,22 +9768,22 @@ fn paint_background_gradient_layers(
                     let mut x = start_x;
                     while x < end_x {
                         pixmap.draw_pixmap(
-                            x.floor() as i32,
-                            y.floor() as i32,
+                            0,
+                            0,
                             tile.as_ref(),
                             &tiny_skia::PixmapPaint::default(),
-                            Transform::identity(),
+                            Transform::from_row(sx, 0.0, 0.0, sy, x.floor(), y.floor()),
                             owner_clip.as_ref(),
                         );
                         if !repeats.0 {
                             break;
                         }
-                        x += width as f32;
+                        x += dx;
                     }
                     if !repeats.1 {
                         break;
                     }
-                    y += height as f32;
+                    y += dy;
                 }
                 return;
             }
@@ -9546,7 +9797,7 @@ fn paint_background_gradient_layers(
         clip_rect,
         clip_radii,
         layers,
-        &style.background_gradient_layer_radial_geometries,
+        &style.background_gradient_layer_geometry,
         em,
         root_font_size,
         viewport,
@@ -9562,7 +9813,7 @@ fn paint_gradient_layer_stack(
     clip_rect: &crate::Rect,
     clip_radii: crate::ResolvedBorderRadii,
     layers: &[crate::BackgroundGradientLayer],
-    radial_geometries: &[Option<crate::RadialGradientGeometry>],
+    geometries: &[Option<crate::GradientGeometry>],
     em: f32,
     root_font_size: f32,
     viewport: (f32, f32),
@@ -9572,6 +9823,7 @@ fn paint_gradient_layer_stack(
     // CSS lists the topmost background first. Paint back-to-front so every
     // translucent layer composites over the layers authored after it.
     for (index, layer) in layers.iter().enumerate().rev() {
+        let geometry = geometries.get(index).and_then(Option::as_ref);
         match layer {
             crate::BackgroundGradientLayer::Linear {
                 angle,
@@ -9579,11 +9831,25 @@ fn paint_gradient_layer_stack(
                 stop_positions,
                 repeating,
             } => {
+                // The halfway line of a corner gradient joins the two
+                // adjacent corners. An explicit angle stays fixed.
+                let angle = if matches!(geometry, Some(crate::GradientGeometry::LinearCorner)) {
+                    let acute = sampling_rect.height.atan2(sampling_rect.width).to_degrees();
+                    match *angle {
+                        45.0 => acute,
+                        135.0 => 180.0 - acute,
+                        225.0 => 180.0 + acute,
+                        315.0 => 360.0 - acute,
+                        other => other,
+                    }
+                } else {
+                    *angle
+                };
                 paint_linear_gradient_layer(
                     pixmap,
                     path,
                     sampling_rect,
-                    *angle,
+                    angle,
                     stops,
                     stop_positions,
                     *repeating,
@@ -9601,7 +9867,11 @@ fn paint_gradient_layer_stack(
                     sampling_rect,
                     *center,
                     stops,
-                    radial_geometries.get(index).copied().flatten(),
+                    geometry.and_then(crate::GradientGeometry::radial),
+                    match geometry {
+                        Some(crate::GradientGeometry::Radial(_, positions)) => positions,
+                        _ => &[],
+                    },
                     em,
                     root_font_size,
                     viewport,
@@ -10100,31 +10370,21 @@ fn paint_in_flow_generated_box(
         )
     });
 
-    if let Some(shadow) = style.box_shadow {
-        paint_box_shadow(
-            pixmap,
-            &shadow,
-            &rect,
-            style.border_model.radii,
-            ancestor_clip_mask.as_ref(),
-        );
-    }
     let radius = style.border_model.radii.resolve(rect.width, rect.height);
-    let clip_path_mask = style.clip_path.as_ref().and_then(|polygon| {
-        polygon_clip_mask(
-            pixmap.width(),
-            pixmap.height(),
-            polygon,
-            &rect,
-            style.font_size.unwrap_or(16.0),
-            root_font_size,
-            viewport,
-        )
-    });
+    let clip_path_mask = clip_path_mask_for_style(
+        pixmap.width(),
+        pixmap.height(),
+        style,
+        &rect,
+        style.font_size.unwrap_or(16.0),
+        root_font_size,
+        viewport,
+    );
     let background = background_geometry(&rect, style);
     let background_path = background_clip_path(background);
     let element_clip_mask =
         background_extra_clip(ancestor_clip_mask.as_ref(), clip_path_mask.as_ref());
+    paint_box_shadows(pixmap, style, &rect, element_clip_mask.as_ref(), false);
     let background_mask = element_clip_mask.clone();
     if style.mask_image.is_none() && !style.background_clip_text {
         if let (Some(color), Some(path)) = (style.background_color, background_path.as_ref()) {
@@ -10164,6 +10424,7 @@ fn paint_in_flow_generated_box(
                         *center,
                         stops,
                         style.background_radial_gradient_geometry,
+                        &[],
                         style.font_size.unwrap_or(16.0),
                         root_font_size,
                         viewport,
@@ -10254,6 +10515,7 @@ fn paint_in_flow_generated_box(
         }
     }
 
+    paint_box_shadows(pixmap, style, &rect, element_clip_mask.as_ref(), true);
     paint_css_border(
         pixmap,
         &rect,
@@ -10352,21 +10614,20 @@ fn paint_positioned_pseudo(
     let ancestor_clip_mask = ancestor_overflow_clip
         .and_then(|clip| overflow_clip_mask(pixmap.width(), pixmap.height(), clip, clip_extent));
     let radius = style.border_model.radii.resolve(rect.width, rect.height);
-    let clip_path_mask = style.clip_path.as_ref().and_then(|polygon| {
-        polygon_clip_mask(
-            pixmap.width(),
-            pixmap.height(),
-            polygon,
-            &rect,
-            em,
-            root_font_size,
-            viewport,
-        )
-    });
+    let clip_path_mask = clip_path_mask_for_style(
+        pixmap.width(),
+        pixmap.height(),
+        style,
+        &rect,
+        em,
+        root_font_size,
+        viewport,
+    );
     let background = background_geometry(&rect, style);
     let background_path = background_clip_path(background);
     let element_clip_mask =
         background_extra_clip(ancestor_clip_mask.as_ref(), clip_path_mask.as_ref());
+    paint_box_shadows(pixmap, style, &rect, element_clip_mask.as_ref(), false);
     let background_mask = element_clip_mask.clone();
     if style.mask_image.is_none() && !style.background_clip_text {
         if let (Some(color), Some(path)) = (style.background_color, background_path.as_ref()) {
@@ -10405,6 +10666,7 @@ fn paint_positioned_pseudo(
                         *center,
                         stops,
                         style.background_radial_gradient_geometry,
+                        &[],
                         em,
                         root_font_size,
                         viewport,
@@ -10494,6 +10756,7 @@ fn paint_positioned_pseudo(
             );
         }
     }
+    paint_box_shadows(pixmap, style, &rect, element_clip_mask.as_ref(), true);
     paint_css_border(
         pixmap,
         &rect,
@@ -11500,9 +11763,23 @@ fn overflow_clip_mask(
     viewport: (f32, f32),
 ) -> Option<tiny_skia::Mask> {
     let bounds = clip.viewport_rect(viewport);
-    let mut mask = box_clip_mask(pw, ph, &bounds)?;
     let offset = clip.rounded_offset();
     let mut current = clip.rounded_chain().map(AsRef::as_ref);
+    // At integer edges the box mask is fully opaque inside the rounded
+    // path. Start with that path and save a surface-wide intersection.
+    // Fractional edges still need the product of both coverages.
+    let mut mask = if let Some(first) = current.filter(|node| {
+        let rect = node.clip.rect;
+        rect.x + offset.0 == bounds.x && rect.y + offset.1 == bounds.y
+            && rect.width == bounds.width && rect.height == bounds.height
+            && [bounds.x, bounds.y, bounds.width, bounds.height]
+                .iter().all(|edge| edge.fract() == 0.0)
+    }) {
+        current = first.parent.as_deref();
+        rounded_box_clip_mask_radii(pw, ph, &bounds, first.clip.radii)?
+    } else {
+        box_clip_mask(pw, ph, &bounds)?
+    };
     while let Some(node) = current {
         let rect = crate::Rect {
             x: node.clip.rect.x + offset.0,
@@ -11613,6 +11890,81 @@ fn rounded_box_clip_mask_radii(
     Some(mask)
 }
 
+fn resolve_clip_coordinate(
+    coordinate: crate::Dimension,
+    basis: f32,
+    em: f32,
+    rem: f32,
+    viewport: (f32, f32),
+) -> Option<f32> {
+    match coordinate.resolve(em, rem, viewport.0 / 100.0, viewport.1 / 100.0) {
+        crate::Dimension::Px(value) => Some(value),
+        crate::Dimension::Percent(value) => Some(value * basis),
+        _ => None,
+    }.filter(|value| value.is_finite())
+}
+
+fn clip_path_mask_for_style(
+    pw: u32,
+    ph: u32,
+    style: &crate::LayoutStyle,
+    rect: &crate::Rect,
+    em: f32,
+    rem: f32,
+    viewport: (f32, f32),
+) -> Option<tiny_skia::Mask> {
+    use crate::{BasicClipShape, ClipRadius};
+    if let Some(polygon) = style.clip_path.as_ref() {
+        return polygon_clip_mask(pw, ph, polygon, rect, em, rem, viewport);
+    }
+    let resolve = |length, basis| resolve_clip_coordinate(length, basis, em, rem, viewport);
+    let (w, h) = (rect.width, rect.height);
+    let path = match *style.basic_clip_shape.as_deref()? {
+        BasicClipShape::Inset { offsets, radii } => {
+            let left = resolve(offsets.left, w)?;
+            let top = resolve(offsets.top, h)?;
+            let width = w - left - resolve(offsets.right, w)?;
+            let height = h - top - resolve(offsets.bottom, h)?;
+            rounded_rect_path_radii(
+                rect.x + left,
+                rect.y + top,
+                width,
+                height,
+                radii.resolve(width.max(0.0), height.max(0.0)),
+            )
+        }
+        BasicClipShape::Oval { center, rx, ry } => {
+            let x = resolve(center.0, w)?;
+            let y = resolve(center.1, h)?;
+            let radius = |size, offset: f32, extent: f32| match size {
+                ClipRadius::ClosestSide => Some(offset.abs().min((extent - offset).abs())),
+                ClipRadius::FarthestSide => Some(offset.abs().max((extent - offset).abs())),
+                ClipRadius::Length(length) => resolve_radial_radius(length, extent, em, rem, viewport),
+            };
+            let (rx, ry) = if let Some(ry) = ry {
+                (radius(rx, x, w)?, radius(ry, y, h)?)
+            } else {
+                let r = match rx {
+                    ClipRadius::Length(length) => {
+                        resolve_radial_radius(length, w.hypot(h) * std::f32::consts::FRAC_1_SQRT_2, em, rem, viewport)?
+                    }
+                    ClipRadius::ClosestSide => radius(rx, x, w)?.min(radius(rx, y, h)?),
+                    ClipRadius::FarthestSide => radius(rx, x, w)?.max(radius(rx, y, h)?),
+                };
+                (r, r)
+            };
+            Rect::from_xywh(rect.x + x - rx, rect.y + y - ry, 2.0 * rx, 2.0 * ry)
+                .and_then(PathBuilder::from_oval)
+        }
+    };
+    // Collapsed insets and zero radii clip everything away.
+    let mut mask = tiny_skia::Mask::new(pw, ph)?;
+    if let Some(path) = path {
+        mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+    }
+    Some(mask)
+}
+
 /// Resolve a CSS polygon against its border-box reference and rasterize it as
 /// a full-surface alpha clip. Gecko's basic-shape path builder likewise
 /// resolves each x percentage against the reference width and each y
@@ -11626,16 +11978,7 @@ fn polygon_clip_mask(
     rem: f32,
     viewport: (f32, f32),
 ) -> Option<tiny_skia::Mask> {
-    let resolve = |coordinate: crate::Dimension, basis: f32| match coordinate.resolve(
-        em,
-        rem,
-        viewport.0 / 100.0,
-        viewport.1 / 100.0,
-    ) {
-        crate::Dimension::Px(value) => Some(value),
-        crate::Dimension::Percent(value) => Some(value * basis),
-        _ => None,
-    };
+    let resolve = |length, basis| resolve_clip_coordinate(length, basis, em, rem, viewport);
     let mut builder = PathBuilder::new();
     for (index, &(x, y)) in polygon.points.iter().enumerate() {
         let x = rect.x + resolve(x, rect.width)?;
@@ -16159,6 +16502,31 @@ mod tests {
     }
 
     #[test]
+    fn rounded_clip_matches_full_box_intersection_when_scrolled() {
+        let tree = parse_html(r#"<style>body{margin:0}div{width:111px;height:78px;
+            overflow:hidden;border-radius:23px 8px 12px 34px / 31px 8px 11px 17px}</style>
+            <div><p id="child">content</p></div>"#);
+        let mut resources = RenderResourceCache::with_loader(|_url: &str| None);
+        let prepared = prepare_dom(&tree, (140.0, 120.0), None, &mut resources).unwrap();
+        let id = tree.get_element_by_id("child").unwrap();
+        let original = prepared.layout.clip_rects[&id].as_ref().unwrap();
+        for (dx, dy) in [(0.0, 0.0), (-19.0, 21.0), (64.0, -10.0), (0.25, 3.5)] {
+            let mut clip = original.clone();
+            clip.translate(dx, dy);
+            let bounds = clip.viewport_rect((140.0, 120.0));
+            let mut reference = box_clip_mask(140, 120, &bounds).unwrap();
+            let node = clip.rounded_chain().unwrap();
+            assert!(node.parent.is_none());
+            let path = rounded_rect_path_radii(
+                bounds.x, bounds.y, bounds.width, bounds.height, node.clip.radii,
+            ).unwrap();
+            reference.intersect_path(&path, FillRule::Winding, true, Transform::identity());
+            let actual = overflow_clip_mask(140, 120, &clip, (140.0, 120.0)).unwrap();
+            assert!(actual.data() == reference.data(), "translation {dx} {dy}");
+        }
+    }
+
+    #[test]
     fn rounded_overflow_clips_descendants_at_the_padding_edge() {
         let tree = parse_html(
             r#"<html style="margin:0"><body style="margin:0;background:white">
@@ -16285,6 +16653,34 @@ mod tests {
             interior.red() > 245 && interior.green() > 245 && interior.blue() > 245,
             "the border must not consume the content box: {interior:?}"
         );
+    }
+
+    #[test]
+    fn rectangular_border_patterns_reset_at_each_corner() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { margin:0; background:white }
+                div { position:absolute; top:0; width:124px; height:74px }
+                #dash { left:0; border:4px dashed rgba(0,0,0,.5) }
+                #dot { left:140px; border:4px dotted black }
+            </style><div id="dash"></div><div id="dot"></div>"#,
+        );
+        let pixmap = paint_dom(&tree, (280.0, 90.0), None).expect("paint");
+        let red = |x, y| pixmap.pixel(x, y).unwrap().red();
+        for (x, y) in [(1, 1), (6, 1), (125, 1), (124, 80), (130, 75), (1, 75)] {
+            assert!(
+                (126..=129).contains(&red(x, y)),
+                "single dash coverage at {x},{y}"
+            );
+        }
+        for (x, y) in [(10, 1), (121, 80), (1, 10), (130, 71)] {
+            assert_eq!(red(x, y), 255, "gap at {x},{y}");
+        }
+        for x in [141, 269] {
+            assert!(red(x, 1) < 8 && red(x, 80) < 8);
+            assert_eq!(red(x, 6), 255);
+            assert_eq!(red(x, 75), 255);
+        }
     }
 
     #[test]
@@ -16555,6 +16951,34 @@ mod tests {
     }
 
     #[test]
+    fn elliptical_corners_follow_the_diagonal_for_overflow_and_backgrounds() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { margin:0; background:white }
+                div { position:absolute; top:0; width:240px; height:160px }
+                #clip { left:0; border-radius:50%; overflow:hidden }
+                #clip div { background:red }
+                #fill { left:250px; border-radius:120px 0 0 0 / 80px 0 0 0; background:blue }
+            </style><div id="clip"><div></div></div><div id="fill"></div>"#,
+        );
+        let pixmap = paint_dom(&tree, (500.0, 170.0), None).expect("paint");
+        let rgb = |x, y| {
+            let pixel = pixmap.pixel(x, y).unwrap();
+            (pixel.red(), pixel.green(), pixel.blue())
+        };
+        // The ellipse crosses the diagonal 29.3% of each radius from the corner.
+        for (x, y) in [(32, 21), (207, 21), (32, 138), (207, 138), (282, 21)] {
+            assert_eq!(rgb(x, y), (255, 255, 255), "outside at {x},{y}");
+        }
+        for (x, y) in [(39, 26), (200, 26), (39, 133), (200, 133)] {
+            assert_eq!(rgb(x, y), (255, 0, 0), "inside at {x},{y}");
+        }
+        assert_eq!(rgb(289, 26), (0, 0, 255));
+        assert_eq!(rgb(489, 0), (0, 0, 255));
+        assert_eq!(rgb(250, 159), (0, 0, 255));
+    }
+
+    #[test]
     fn percentage_border_radius_paints_circles_ellipses_and_replaced_clips() {
         let tree = parse_html(
             r##"<html><body style="margin:0">
@@ -16599,6 +17023,35 @@ mod tests {
         );
         let image_center = pixmap.pixel(250, 20).expect("image center");
         assert!(image_center.red() > 80 && image_center.blue() > 80 && image_center.green() < 40);
+    }
+
+    #[test]
+    fn gradient_repeat_space_anchors_edges_and_positions_a_single_copy() {
+        let tree = parse_html(r#"<body style="margin:0"><div style="width:50px;height:30px;
+            background-color:white;background-image:linear-gradient(red,red);
+            background-size:20px 18px;background-position:right bottom;
+            background-repeat:space"></div></body>"#);
+        let pixmap = paint_dom(&tree, (64.0, 40.0), None).unwrap();
+        for (x, y, red) in [(0, 15, true), (19, 15, true), (20, 15, false),
+                             (29, 15, false), (30, 15, true), (49, 15, true),
+                             (0, 11, false), (0, 12, true)] {
+            let sample = pixmap.pixel(x, y).unwrap();
+            assert_eq!(sample.green() < 40, red, "{x},{y}");
+        }
+    }
+
+    #[test]
+    fn gradient_repeat_round_resizes_before_positioning() {
+        let tree = parse_html(r#"<body style="margin:0"><div style="width:50px;height:25px;
+            background-color:white;background-image:linear-gradient(to right, red 50%, blue 50%);
+            background-size:19px 10px;background-repeat:round no-repeat;
+            background-position:right bottom"></div></body>"#);
+        let pixmap = paint_dom(&tree, (64.0, 40.0), None).unwrap();
+        for x in [3, 20, 37] {
+            assert!(pixmap.pixel(x, 20).unwrap().red() > 200, "{x}");
+            assert!(pixmap.pixel(x + 9, 20).unwrap().blue() > 200, "{x}");
+        }
+        assert!(pixmap.pixel(3, 10).unwrap().green() > 200);
     }
 
     #[test]
@@ -16653,6 +17106,72 @@ mod tests {
             contain_center.blue() > 200 && contain_center.red() < 40,
             "contain must paint the fitted image through the center: {contain_center:?}"
         );
+    }
+
+    #[test]
+    fn gradient_tiles_keep_length_offsets_and_two_position_stops() {
+        let tree = parse_html(
+            r#"<style>
+                body { margin:0 }
+                div { width:80px; height:40px; background-size:40px 40px }
+                #line { background-size:auto; background-repeat:no-repeat; background-position:12px 0;
+                    background-image:linear-gradient(red,red) }
+                #circle { background-image:radial-gradient(circle,red 0 8px,blue 8px) }
+                #sweep { background-image:conic-gradient(red 0deg 90deg,blue .25turn 100%) }
+            </style><div id="line"></div><div id="circle"></div><div id="sweep"></div>"#,
+        );
+        let image = paint_dom(&tree, (80.0, 120.0), None).unwrap();
+        assert_eq!(image.pixel(5, 10).unwrap().green(), 255);
+        assert_eq!(image.pixel(15, 10).unwrap().green(), 0);
+        for x in [20, 60] {
+            assert_eq!(image.pixel(x + 5, 60).unwrap().red(), 255);
+            assert_eq!(image.pixel(x + 11, 60).unwrap().blue(), 255);
+            assert_eq!(image.pixel(x + 9, 91).unwrap().red(), 255);
+            assert_eq!(image.pixel(x + 9, 109).unwrap().blue(), 255);
+        }
+    }
+
+    #[test]
+    fn gradient_corner_keywords_resolve_against_each_tile() {
+        let tree = parse_html(
+            r#"<style>
+                body {margin:0}
+                div {width:120px;height:40px}
+                #tile {width:240px;background-size:120px 40px}
+               </style>
+               <div style="background-image:linear-gradient(45deg,red 50%,blue 50%)"></div>
+               <div style="background-image:linear-gradient(to top right,red 50%,blue 50%)"></div>
+               <div style="background-image:linear-gradient(to left bottom,red 50%,blue 50%)"></div>
+               <div id="tile" style="background-image:linear-gradient(to right top,red 50%,blue 50%)"></div>"#,
+        );
+        let image = paint_dom(&tree, (240.0, 160.0), None).expect("pixmap");
+        let blue = |x, y| image.pixel(x, y).unwrap().blue() > 245;
+        assert!(!blue(35, 6));
+        assert!(blue(35, 46));
+        assert!(!blue(35, 86));
+        assert!(blue(35, 126));
+        assert!(blue(155, 126));
+    }
+
+    #[test]
+    fn gradient_shorthand_paints_the_final_layer_color_under_the_image() {
+        for value in [
+            "linear-gradient(90deg, transparent, black) #008040",
+            "rgb(0 128 64) linear-gradient(90deg, transparent, black)",
+            "color(srgb 0 0.5 0.25) linear-gradient(90deg, transparent, black)",
+            "color-mix(in srgb, #008040, #008040) linear-gradient(90deg, transparent, black)",
+            "linear-gradient(transparent, transparent), linear-gradient(90deg, transparent, black) color(srgb 0 0.5 0.25)",
+        ] {
+            let tree = parse_html(&format!(
+                r#"<body style="margin:0"><div style="width:100px;height:16px;background:{value}"></div></body>"#
+            ));
+            let image = paint_dom(&tree, (100.0, 16.0), None).unwrap();
+            let left = image.pixel(0, 8).unwrap();
+            let right = image.pixel(99, 8).unwrap();
+            assert!(left.red() < 3 && left.green().abs_diff(128) < 3 && left.blue().abs_diff(64) < 3,
+                "{value}: {left:?}");
+            assert!(right.green() < 3 && right.blue() < 3, "{value}: {right:?}");
+        }
     }
 
     #[test]
@@ -16919,6 +17438,31 @@ mod tests {
             (255, 255, 255),
             "evenodd must cut the inner winding out of the clip: {hole:?}"
         );
+    }
+
+    #[test]
+    fn basic_clip_shapes_resolve_against_the_border_box() {
+        for (shape, inside, outside) in [
+            ("circle(25%)", (74, 30), (86, 30)),
+            ("inset(-10px 25%)", (60, 30), (12, 30)),
+            ("circle(28px at -10px 50%)", (8, 30), (28, 30)),
+            ("circle(at 25% 50%)", (30, 30), (64, 30)),
+            ("ellipse(25% 20% at 75% 50%)", (112, 30), (90, 46)),
+            ("inset(10% 25% round 20px)", (60, 7), (31, 7)),
+            ("inset(10% 25% 25% 10%)", (14, 41), (60, 48)),
+        ] {
+            let html = format!(r#"<body style="margin:0"><div style="width:120px;height:60px;
+                background:red;clip-path:{shape}"></div></body>"#);
+            let image = paint_dom(&parse_html(&html), (120.0, 60.0), None).unwrap();
+            assert_eq!(image.pixel(inside.0, inside.1).unwrap().green(), 0, "{shape}");
+            assert_eq!(image.pixel(outside.0, outside.1).unwrap().green(), 255, "{shape}");
+        }
+        for shape in ["circle(0)", "ellipse(0 10px)", "inset(60% 0)"] {
+            let html = format!(r#"<body style="margin:0"><div style="width:100px;height:80px;
+                background:red;clip-path:{shape}"></div></body>"#);
+            let image = paint_dom(&parse_html(&html), (100.0, 80.0), None).unwrap();
+            assert_eq!(image.pixel(50, 40).unwrap().green(), 255, "{shape}");
+        }
     }
 
     #[test]
@@ -17545,6 +18089,103 @@ mod tests {
             samples.iter().all(|channel| (126..=129).contains(channel)),
             "single-child and overlap regions must receive the same group alpha: {samples:?}"
         );
+    }
+
+    #[test]
+    fn clip_path_masks_scrolled_descendants_as_a_group() {
+        let tree = parse_html(r#"<style>
+            body { margin: 0; height: 600px; }
+            section { position: absolute; left: 80px; top: 225px; width: 40px;
+                height: 40px; opacity: .5; clip-path: polygon(0 0, 100% 0, 0 100%); }
+            div { width: 60px; height: 60px; background: red; }
+        </style><section><div></div></section>"#);
+        let image = paint_dom_scrolled(&tree, (320.0, 120.0), None, (0.0, 200.0)).unwrap();
+        assert!((126..=129).contains(&image.pixel(90, 35).unwrap().green()));
+        assert_eq!(image.pixel(110, 55).unwrap().green(), 255);
+        assert_eq!(image.pixel(130, 35).unwrap().green(), 255);
+    }
+
+    #[test]
+    fn gradient_mask_composites_overlapping_descendants_once_after_scrolling() {
+        let tree = parse_html(r#"<style>
+            body { margin:0; height:600px; background:white }
+            section { position:absolute; left:40px; top:220px; width:100px; height:40px;
+                background:red; mask-image:linear-gradient(to right,black,transparent) }
+            div { position:absolute; width:120px; height:40px; background:blue }
+        </style><section><div></div></section>"#);
+        let image = paint_dom_scrolled(&tree, (200.0, 100.0), None, (0.0, 200.0)).unwrap();
+        let first = image.pixel(41, 30).unwrap();
+        assert!(first.red() < 10 && first.green() < 10 && first.blue() == 255);
+        let middle = image.pixel(90, 30).unwrap();
+        assert!((125..=132).contains(&middle.green()));
+        assert_eq!(middle.red(), middle.green());
+        assert_eq!(middle.blue(), 255);
+        assert!(image.pixel(138, 30).unwrap().red() > 245);
+        assert_eq!(image.pixel(150, 30).unwrap().red(), 255);
+    }
+
+    #[test]
+    fn gradient_mask_combines_with_opacity_clip_and_prefixed_reset() {
+        let tree = parse_html(r#"<style>
+            body { margin:0; background:white }
+            div { width:100px; height:40px; opacity:.5; background:black;
+                clip-path:inset(0 0 0 10px);
+                -webkit-mask-image:linear-gradient(to right,red 50%,transparent 50%) }
+            #reset { mask-image:none }
+        </style><div></div><div id="reset"></div>"#);
+        let image = paint_dom(&tree, (120.0, 90.0), None).unwrap();
+        assert_eq!(image.pixel(5, 20).unwrap().red(), 255);
+        assert!((126..=129).contains(&image.pixel(30, 20).unwrap().red()));
+        assert_eq!(image.pixel(75, 20).unwrap().red(), 255);
+        assert!((126..=129).contains(&image.pixel(75, 60).unwrap().red()));
+    }
+
+    #[test]
+    fn opacity_layer_preserves_overflow_after_scrolling() {
+        let tree = parse_html(r#"<style>
+            body { margin: 0; height: 600px; }
+            section { position: absolute; left: 80px; top: 225px;
+                width: 40px; height: 30px; opacity: .5; background: black; }
+            div { position: absolute; left: -16px; top: 5px;
+                width: 24px; height: 12px; background: black; }
+        </style><section><div></div></section>"#);
+        let image = paint_dom_scrolled(&tree, (320.0, 120.0), None, (0.0, 200.0)).unwrap();
+        for x in [65, 82, 102] {
+            assert!((126..=129).contains(&image.pixel(x, 35).unwrap().red()), "x={x}");
+        }
+        for x in [63, 120] {
+            assert_eq!(image.pixel(x, 35).unwrap().red(), 255);
+        }
+    }
+
+    #[test]
+    fn color_filters_composite_children_in_order() {
+        let tree = parse_html(r#"<style>
+            body { margin:0 }
+            div { width:20px; height:20px; background:red }
+            section { filter:brightness(.5) invert(1) }
+            article { filter:grayscale(100%) }
+            aside { filter:contrast(0) }
+            main { filter:opacity(50%); opacity:.5; background:black }
+            main div { background:black }
+        </style><section><div></div></section><article><div></div></article>
+        <aside><div></div></aside><main><div></div></main>"#);
+        let image = paint_dom(&tree, (40.0, 80.0), None).unwrap();
+        for (y, expected) in [(10, [128, 255, 255]), (30, [54; 3]), (50, [128; 3]), (70, [191; 3])] {
+            let color = image.pixel(10, y).unwrap();
+            let actual = [color.red(), color.green(), color.blue()];
+            assert!(actual.into_iter().zip(expected).all(|(a,b)| a.abs_diff(b) <= 2),
+                "y={y} expected {expected:?}, got {actual:?}");
+        }
+        assert_eq!(image.pixel(30, 10).unwrap().red(), 255);
+    }
+
+    #[test]
+    fn color_filters_preserve_premultiplied_alpha() {
+        let mut layer = Pixmap::new(1, 1).unwrap();
+        layer.data_mut().copy_from_slice(&[120, 50, 0, 128]);
+        apply_color_filters(&mut layer, &[crate::style::ColorFilter::Invert(1.0)]);
+        assert_eq!(layer.data(), &[8, 78, 128, 128]);
     }
 
     #[test]

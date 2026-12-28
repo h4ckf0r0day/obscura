@@ -5140,7 +5140,11 @@ fn apply_animation_value(
             style.border_model.colors.left = Some(value)
         }
         (BackgroundPosition, AnimationValue::BackgroundPosition(value)) => {
-            style.background_position = value
+            style.background_position = value;
+            #[cfg(feature = "paint")]
+            if let Some(syntax) = style.color_syntax.as_mut() {
+                syntax.positions = None;
+            }
         }
         (Visibility, AnimationValue::Visibility(visible)) => {
             style.visibility_hidden = Some(!visible)

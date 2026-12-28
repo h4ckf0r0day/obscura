@@ -6195,6 +6195,8 @@ fn layout_dom_once(
                 // OWN computed font-size; resolve every relative length now.
                 let em_px = style.font_size.unwrap_or(parent_fs);
                 crate::style::set_grid_calc_context(style, em_px, root_fs, vw, vh);
+                #[cfg(feature = "paint")]
+                crate::style::position::resolve(style, em_px, root_fs, vw, vh);
                 if let Some(expression) = style.letter_spacing_expression.as_deref() {
                     style.letter_spacing = crate::style::resolve_contextual_length(
                         expression, em_px, root_fs, vw, vh, em_px,
@@ -10869,6 +10871,7 @@ fn is_flattenable_inline(
         && style.background_color.is_none()
         && style.background_image.is_none()
         && style.mask_image.is_none()
+        && style.gradient_mask.is_none()
         && style.border == crate::Edges::default()
         && style.position.is_none()
         && !style.overflow_hidden
@@ -11145,6 +11148,7 @@ fn pseudo_requires_generated_box(style: &crate::LayoutStyle, content: Option<&st
         || style.background_conic_gradient.is_some()
         || style.background_image.is_some()
         || style.mask_image.is_some()
+        || style.gradient_mask.is_some()
         || style.box_shadow.is_some()
         || !style.border_model.radii.is_zero()
         || style.overflow_hidden
