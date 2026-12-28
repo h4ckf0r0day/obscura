@@ -476,6 +476,89 @@ fn webgl_texture_upload_larger_than_one_message_reaches_the_framebuffer() {
     })()"#).unwrap(), json!([true,0,0x8cd5,[255,0,0,255],0]));
 }
 
+#[tokio::test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+async fn webgl2_syncs_are_context_local_and_visible_after_a_task() {
+    let mut runtime = runtime();
+    assert_eq!(
+        runtime.evaluate(r#"(() => {
+            const gl = globalThis.syncGL = document.getElementById('canvas').getContext('webgl2');
+            const other = document.createElement('canvas').getContext('webgl2');
+            const first = gl.fenceSync(0, 0), badCondition = gl.getError();
+            const second = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 1), badFlags = gl.getError();
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            const fence = globalThis.syncFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+            gl.waitSync(fence, 0, gl.TIMEOUT_IGNORED);
+            const poll = gl.clientWaitSync(fence, gl.SYNC_FLUSH_COMMANDS_BIT, 0);
+            globalThis.pollFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+            gl.finish();
+            return [
+                first, badCondition, second, badFlags, gl.getParameter(gl.MAX_CLIENT_WAIT_TIMEOUT_WEBGL),
+                fence instanceof WebGLSync, gl.isSync(fence), gl.isSync(null), other.isSync(fence),
+                other.getSyncParameter(fence, gl.SYNC_FLAGS), other.getError(),
+                gl.getSyncParameter(fence, gl.OBJECT_TYPE), gl.getSyncParameter(fence, gl.SYNC_CONDITION),
+                gl.getSyncParameter(fence, gl.SYNC_FLAGS), gl.getSyncParameter(fence, gl.SYNC_STATUS),
+                poll, gl.getError(), gl.clientWaitSync(fence, 0, 1), gl.getError(),
+                gl.clientWaitSync(fence, 2, 0), gl.getError(),
+                gl.getSyncParameter(fence, 0), gl.getError()
+            ];
+        })()"#).unwrap(),
+        json!([null, 0x0500, null, 0x0501, 0, true, true, false, false, null, 0x0502,
+               0x9116, 0x9117, 0, 0x9118, 0x911b, 0, 0x911d, 0x0502, 0x911d, 0x0502, null, 0x0500])
+    );
+    runtime.run_event_loop_bounded(50).await.unwrap();
+    assert_eq!(
+        runtime.evaluate(r#"(() => {
+            const gl = syncGL, fence = syncFence;
+            const status = gl.getSyncParameter(fence, gl.SYNC_STATUS);
+            const poll = gl.clientWaitSync(fence, 0, 0);
+            const direct = gl.clientWaitSync(pollFence, 0, 0);
+            gl.deleteSync(pollFence);
+            gl.waitSync(fence, 0, 0);
+            const badTimeout = gl.getError();
+            gl.deleteSync(fence);
+            gl.deleteSync(fence);
+            gl.deleteSync(null);
+            return [status, poll, direct, badTimeout, gl.isSync(fence), gl.getError(),
+                gl.clientWaitSync(fence, 0, 0), gl.getError()];
+        })()"#).unwrap(),
+        json!([0x9119, 0x911a, 0x911a, 0x0501, false, 0, 0x911d, 0x0502])
+    );
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl2_collected_fences_release_slots_without_invalidating_live_syncs() {
+    let mut runtime = runtime();
+    assert_eq!(
+        runtime.evaluate(r#"(() => {
+            const gl = globalThis.syncGL = document.getElementById('canvas').getContext('webgl2');
+            const kept = globalThis.syncs = Array.from({length: 512},
+                () => gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0));
+            const full = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) === null;
+            const allValid = kept.every(Boolean);
+            kept.length = 1;
+            return [allValid, full, gl.getError()];
+        })()"#).unwrap(),
+        json!([true, true, 0x0505])
+    );
+    runtime.collect_garbage();
+    assert_eq!(
+        runtime.evaluate(r#"(() => {
+            const gl = syncGL;
+            const replacement = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+            const live = gl.getSyncParameter(syncs[0], gl.OBJECT_TYPE);
+            gl.deleteSync(syncs[0]);
+            const lost = gl.getExtension('WEBGL_lose_context');
+            const ok = [live, gl.isSync(replacement), gl.getError()];
+            lost.loseContext();
+            const invalid = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+            return [...ok, invalid instanceof WebGLSync, gl.isSync(invalid), gl.isSync(replacement)];
+        })()"#).unwrap(),
+        json!([0x9116, true, 0, true, false, false])
+    );
+}
+
 #[test]
 #[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
 fn webgl_objects_reject_cross_context_and_deleted_use() {
