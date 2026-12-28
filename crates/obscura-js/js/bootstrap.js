@@ -10515,6 +10515,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
   #withCredentials = false;
   #upload = { addEventListener(){}, removeEventListener(){} };
   #method = "GET";
+  #sync = false;
   #url = "";
   #headers = {};
   #responseHeaders = {};
@@ -10529,14 +10530,30 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
   get responseURL() { return this.#responseURL; }
   get response() { return this.#response; }
   get responseType() { return this.#responseType; }
-  set responseType(value) { this.#responseType = value; }
+  set responseType(value) {
+    if (this.#sync) throw new DOMException("Synchronous XHR cannot set responseType", "InvalidAccessError");
+    this.#responseType = value;
+  }
   get timeout() { return this.#timeout; }
-  set timeout(value) { this.#timeout = value; }
+  set timeout(value) {
+    if (this.#sync) throw new DOMException("Synchronous XHR cannot set timeout", "InvalidAccessError");
+    this.#timeout = value;
+  }
   get withCredentials() { return this.#withCredentials; }
   set withCredentials(value) { this.#withCredentials = value; }
   get upload() { return this.#upload; }
 
   open(method, url, async_) {
+    const sync = arguments.length >= 3 && !async_;
+    if (sync) {
+      method = `${method}`.toUpperCase();
+      if (['CONNECT', 'TRACE', 'TRACK'].includes(method))
+        throw new DOMException("Forbidden request method", "SecurityError");
+      if (this.#responseType !== '' || this.#timeout !== 0)
+        throw new DOMException("Synchronous XHR cannot use responseType or timeout", "InvalidAccessError");
+      url = _resolveUrl(`${url}`);
+    }
+    this.#sync = sync;
     this.#method = method;
     this.#url = url;
     this.#headers = {};
@@ -10545,6 +10562,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
     this.#status = 0;
     this.#statusText = "";
     this.#responseText = "";
+    this.#responseURL = "";
     this.#response = null;
     this._setReadyState(1);
   }
@@ -10570,9 +10588,32 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
 
   overrideMimeType(mime) { this.#overrideMime = mime; }
 
+  // Adapted from Obscura PR #1437. A blocking Window XHR exposes the
+  // complete text response inside send(), with no intermediate progress.
+  #sendSync() {
+    const raw = __obscuraCore.ops.op_fetch_url_sync(this.#url, this.#method,
+      JSON.stringify(_filterRequestHeaders(this.#headers)), _realmFrameId);
+    if (!raw) {
+      this.#readyState = 4;
+      throw new DOMException("Failed to load the requested resource", "NetworkError");
+    }
+    const response = JSON.parse(raw);
+    this.#status = response.status;
+    this.#statusText = response.statusText;
+    this.#responseURL = response.url;
+    this.#responseHeaders = response.headers;
+    const bytes = _base64ToUint8Array(response.bodyBase64);
+    const mime = this.#overrideMime || this.#responseHeaders['content-type'];
+    this.#responseText = this.#response = _decodeBodyWithCharset(bytes, {get: () => mime});
+    this._setReadyState(4);
+    this._fireEvent('load');
+    this._fireEvent('loadend');
+  }
+
   send(body) {
     if (this.#readyState !== 1) return;
     if (this.#aborted) return;
+    if (this.#sync) return this.#sendSync();
 
     const xhr = this;
     this._fireEvent('loadstart');
