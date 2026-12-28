@@ -2759,3 +2759,167 @@ fn webgl_empty_video_is_a_valid_source_without_a_frame() {
     assert_eq!(actual, json!([1281, 1281, 37442, 0, "TypeError"]));
 }
 
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl2_uniform_blocks_reflect_std140_and_drive_fragment_output() {
+    let mut runtime = runtime();
+    let actual = runtime.evaluate(r#"
+(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 2;
+    const gl = canvas.getContext('webgl2');
+    const p = gl.createProgram();
+    for (const [type, source] of [
+        [gl.VERTEX_SHADER, '#version 300 es\nvoid main(){vec2 p=vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.);gl_Position=vec4(p,0.,1.);}'],
+        [gl.FRAGMENT_SHADER, '#version 300 es\nprecision highp float;layout(std140) uniform Colors{vec4 paint;mat2 scale;vec4 offsets[2];};uniform vec4 bias;out vec4 color;void main(){color=vec4(scale*paint.rg,paint.ba)+offsets[0]+offsets[1]+bias;}']
+    ]) {
+        const shader = gl.createShader(type);
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader));
+        gl.attachShader(p, shader);
+    }
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(p));
+    gl.useProgram(p);
+    const i = gl.getUniformBlockIndex(p, 'Colors');
+    const ids = gl.getUniformIndices(p, ['paint', 'scale', 'offsets[0]', 'bias']);
+    const block = name => gl.getActiveUniformBlockParameter(p, i, gl[name]);
+    const members = block('UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES');
+    const result = [
+        gl.getProgramParameter(p, gl.ACTIVE_UNIFORM_BLOCKS), i, gl.getActiveUniformBlockName(p, i),
+        gl.getUniformBlockIndex(p, 'missing') === gl.INVALID_INDEX,
+        gl.getUniformIndices(p, ['missing'])[0] === gl.INVALID_INDEX, Array.isArray(ids),
+        members instanceof Uint32Array, members.length, ids.slice(0, 3).every(id => members.includes(id)),
+        block('UNIFORM_BLOCK_ACTIVE_UNIFORMS'), block('UNIFORM_BLOCK_DATA_SIZE'),
+        block('UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER'), block('UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER'),
+        block('UNIFORM_BLOCK_BINDING'), gl.getError()
+    ];
+    for (const name of ['UNIFORM_TYPE','UNIFORM_SIZE','UNIFORM_BLOCK_INDEX','UNIFORM_OFFSET',
+            'UNIFORM_ARRAY_STRIDE','UNIFORM_MATRIX_STRIDE','UNIFORM_IS_ROW_MAJOR']) {
+        const values = gl.getActiveUniforms(p, ids, gl[name]);
+        result.push([Array.isArray(values), Array.from(values)]);
+    }
+    const U = gl.UNIFORM_BUFFER, B = gl.UNIFORM_BUFFER_BINDING;
+    const data = new Float32Array(20);
+    data[0]=1; data[3]=1; data[4]=1; data[9]=1; data[14]=0.5; data[18]=0.5;
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(U, buffer);
+    gl.bufferData(U, data, gl.STATIC_DRAW);
+    gl.bindBufferBase(U, 2, buffer);
+    gl.uniformBlockBinding(p, i, 2);
+    result.push(block('UNIFORM_BLOCK_BINDING'), gl.getIndexedParameter(B,2) === buffer,
+        gl.getParameter(B) === buffer, gl.getIndexedParameter(gl.UNIFORM_BUFFER_START,2),
+        gl.getIndexedParameter(gl.UNIFORM_BUFFER_SIZE,2), gl.getError());
+    gl.bindBuffer(U, null);
+    gl.drawArrays(gl.TRIANGLES,0,3);
+    const pixel = new Uint8Array(4);
+    gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);
+    result.push(Array.from(pixel),gl.getError(),gl.getParameter(B),gl.getIndexedParameter(B,2) === buffer);
+    gl.deleteBuffer(buffer);
+    result.push(gl.getIndexedParameter(B,2),gl.getError(),gl.isContextLost());
+    return result;
+})()
+"#).unwrap();
+    assert_eq!(actual, json!([
+        1,0,"Colors",true,true,true,true,3,true,3,80,false,true,0,0,
+        [true,[35666,35674,35666,35666]], [true,[1,1,2,1]], [true,[0,0,0,-1]],
+        [true,[0,16,48,-1]], [true,[0,0,16,-1]], [true,[0,16,0,-1]],
+        [true,[false,false,false,false]], 2,true,true,0,0,0,[255,0,255,255],0,null,true,null,0,false
+    ]));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl2_uniform_buffer_binding_validation_and_deletion() {
+    let mut runtime = runtime();
+    let actual = runtime.evaluate(r#"
+(() => {
+    const gl = document.createElement('canvas').getContext('webgl2');
+    const U = gl.UNIFORM_BUFFER, B = gl.UNIFORM_BUFFER_BINDING;
+    const limit = gl.getParameter(gl.MAX_UNIFORM_BUFFER_BINDINGS);
+    const buffer = gl.createBuffer();
+    gl.bindBufferBase(U,0,buffer);
+    gl.bindBufferBase(U,1,buffer);
+    gl.bufferData(U, new Uint8Array([17]), gl.STATIC_DRAW);
+    const out = [limit >= 2, gl.getParameter(B) === buffer,
+        gl.getIndexedParameter(B,0) === buffer, gl.getIndexedParameter(B,1) === buffer, gl.getError()];
+    gl.bindBufferBase(U,limit,null);
+    out.push(gl.getError(), gl.getIndexedParameter(B,limit), gl.getError());
+    const index = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,index);
+    gl.bindBufferBase(U,0,index);
+    out.push(gl.getError(),gl.getParameter(B) === buffer,gl.getIndexedParameter(B,0) === buffer);
+    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER,0,buffer);
+    gl.bufferData(U,8,gl.STATIC_DRAW);
+    out.push(gl.getError(),gl.getBufferParameter(U,gl.BUFFER_SIZE));
+    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER,0,null);
+    gl.deleteBuffer(buffer);
+    return [...out,gl.getParameter(B),gl.getIndexedParameter(B,0),gl.getIndexedParameter(B,1),
+        gl.getError(),gl.isContextLost()];
+})()
+"#).unwrap();
+    assert_eq!(actual, json!([true,true,true,true,0,1281,null,1281,1282,true,true,1282,1,null,null,null,0,false]));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl2_uniform_range_queries_and_indexed_draws_follow_native_bindings() {
+    let mut runtime = runtime();
+    let actual = runtime.evaluate(r#"
+(() => {
+    const gl = document.getElementById('canvas').getContext('webgl2');
+    const p = gl.createProgram();
+    for (const [type, source] of [
+        [gl.VERTEX_SHADER, '#version 300 es\nvoid main(){vec2 p=vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.);gl_Position=vec4(p,0.,1.);}'],
+        [gl.FRAGMENT_SHADER, '#version 300 es\nprecision highp float;layout(std140) uniform Colors{vec4 paint;};out vec4 color;void main(){color=paint;}']
+    ]) {
+        const sh = gl.createShader(type);
+        gl.shaderSource(sh, source);
+        gl.compileShader(sh);
+        gl.attachShader(p, sh);
+    }
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(p));
+    gl.useProgram(p);
+    gl.uniformBlockBinding(p, gl.getUniformBlockIndex(p,'Colors'), 1);
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array([0,1,2]), gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+    const U = gl.UNIFORM_BUFFER, b = gl.createBuffer();
+    const a = gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT);
+    const start = () => gl.getIndexedParameter(gl.UNIFORM_BUFFER_START,1);
+    const size = () => gl.getIndexedParameter(gl.UNIFORM_BUFFER_SIZE,1);
+    const bind = (offset, length) => {
+        gl.bindBufferRange(U,1,b,offset,length);
+        return gl.getError();
+    };
+    const draw = (lo,hi) => {
+        gl.drawRangeElements(gl.TRIANGLES,lo,hi,3,gl.UNSIGNED_SHORT,0);
+        return gl.getError();
+    };
+    gl.bindBuffer(U,b);
+    gl.bufferData(U,a+16,gl.STATIC_DRAW);
+    gl.bufferSubData(U,a,new Float32Array([0,1,0,1]));
+    const out = [gl.getError(),bind(a,16),start() === a,size(),
+        gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING,1) === b,gl.getParameter(gl.UNIFORM_BUFFER_BINDING) === b,
+        bind(-a,16),bind(a,0),bind(a,2**31),bind(a+1,16),start() === a,size(),draw(0,2)];
+    gl.bindVertexArray(vao);
+    out.push(draw(2,1),bind(a,15),draw(0,2),bind(a,16),draw(0,2));
+    const px = new Uint8Array(4);
+    gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,px);
+    gl.bindBufferBase(U,1,b);
+    out.push(Array.from(px),start(),size(),bind(a,16));
+    gl.bindBufferRange(U,1,null,0,0);
+    out.push(gl.getParameter(gl.UNIFORM_BUFFER_BINDING),start(),size(),bind(a,16));
+    gl.deleteBuffer(b);
+    return [...out,gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING,1),start(),size(),gl.getError(),gl.isContextLost()];
+})()
+"#).unwrap();
+    assert_eq!(actual, json!([
+        0, 0, true, 16, true, true, 1281, 1281, 1282, 1281, true, 16, 1282, 1281,
+        0, 1282, 0, 0, [0,255,0,255], 0, 0, 0, null, 0, 0, 0, null, 0, 0, 0, false
+    ]));
+}
