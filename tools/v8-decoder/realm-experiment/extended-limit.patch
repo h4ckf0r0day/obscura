@@ -1,0 +1,12 @@
+--- a/project/crates/obscura-js/src/runtime.rs
++++ b/project/crates/obscura-js/src/runtime.rs
+@@ -850,3 +850,3 @@
+     *LIMIT.get_or_init(|| std::env::var("OBSCURA_REALM_LIMIT").ok()
+-        .and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 8))
++        .and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 16))
+ }
+--- a/deno/deno_core/runtime/realm_reuse.rs
++++ b/deno/deno_core/runtime/realm_reuse.rs
+@@ -4 +4 @@
+-const MAX_DOCUMENTS: usize = 8;
++const MAX_DOCUMENTS: usize = 16;
