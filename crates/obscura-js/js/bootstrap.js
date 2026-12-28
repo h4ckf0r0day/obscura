@@ -15100,7 +15100,7 @@ function _isSupportedColorName(name) {
 function _cssSupportsColor(value) {
   const raw = value.trim();
   const lower = raw.toLowerCase();
-  if (_isSupportedColorName(lower)) return true;
+  if (lower === "currentcolor" || _isSupportedColorName(lower)) return true;
   if (/^#[0-9a-f]{3,4}(?:[0-9a-f]{2}){0,2}$/i.test(lower)) {
     return [4, 5, 7, 9].includes(lower.length);
   }

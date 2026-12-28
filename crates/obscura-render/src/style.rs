@@ -2560,7 +2560,9 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
         "outline" => parse_outline_shorthand(value, false).is_some(),
         "outline-style" => outline_style(value).is_some(),
         "outline-offset" => strict_border_length(value).is_some(),
-        "color" | "-webkit-text-fill-color" | "background-color" => parse_color(value).is_some(),
+        "color" | "-webkit-text-fill-color" | "background-color" => {
+            value.trim().eq_ignore_ascii_case("currentcolor") || parse_color(value).is_some()
+        }
         "color-scheme" => {
             let tokens: Vec<&str> = value.split_whitespace().collect();
             !tokens.is_empty()
@@ -3170,7 +3172,9 @@ fn supports_conservative_known_value(name: &str, value: &str) -> bool {
             }
         }
         "transform" => supports_transform_value(value),
-        "background-color" | "color" | "-webkit-text-fill-color" => parse_color(value).is_some(),
+        "background-color" | "color" | "-webkit-text-fill-color" => {
+            lower == "currentcolor" || parse_color(value).is_some()
+        }
         "background-image" | "mask-image" | "-webkit-mask-image" => {
             lower == "none"
                 || parse_url(value).is_some()
@@ -9041,6 +9045,28 @@ mod tests {
         assert!(!supports_declaration("border-inline-start-width", "1px 2px"));
         assert!(!supports_declaration("border-block-color", "red blue green"));
         assert!(!supports_declaration("border-inline-style", "solid banana"));
+    }
+
+    #[test]
+    fn supports_declaration_accepts_currentcolor_for_color_properties() {
+        for property in ["color", "background-color", "-webkit-text-fill-color"] {
+            assert!(
+                supports_declaration(property, "currentColor"),
+                "{property}:currentColor"
+            );
+            assert!(
+                supports_declaration(property, "CURRENTCOLOR"),
+                "{property}:CURRENTCOLOR"
+            );
+            assert!(
+                supports_declaration(property, "transparent"),
+                "{property}:transparent"
+            );
+            assert!(
+                !supports_declaration(property, "notacolor"),
+                "{property}:notacolor must stay rejected"
+            );
+        }
     }
 
     #[test]
