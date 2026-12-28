@@ -10592,7 +10592,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
   // complete text response inside send(), with no intermediate progress.
   #sendSync() {
     const raw = __obscuraCore.ops.op_fetch_url_sync(this.#url, this.#method,
-      JSON.stringify(_filterRequestHeaders(this.#headers)), _realmFrameId);
+      JSON.stringify(_filterRequestHeaders(this.#headers)), _realmFrameId, false);
     if (!raw) {
       this.#readyState = 4;
       throw new DOMException("Failed to load the requested resource", "NetworkError");
@@ -15230,7 +15230,7 @@ function _structuredClone(value, seen, crossRealm = false) {
         || value instanceof Node || value instanceof EventTarget || value instanceof Event)
       throw new DOMException('Object cannot be cloned.', 'DataCloneError');
     if (ArrayBuffer.isView(value)) {
-      const kind = _workerViewKind(value);
+      const kind = _viewKind(value);
       const view = kind === undefined;
       const slots = view ? _workerDataView : _workerTypedArray;
       const buffer = _structuredClone(slots.buffer(value), seen, crossRealm);
@@ -15243,7 +15243,16 @@ function _structuredClone(value, seen, crossRealm = false) {
       // Copy the complete backing store once, even when the message contains
       // multiple views or a view created in a different frame.
       let copy;
-      try { copy = new Uint8Array(new Uint8Array(value)).buffer; }
+      try {
+        if (seen.get(_workerCloneMode)?.has(value)) {
+          // Allocate the recipient's backing store once. A later message
+          // getter can still change the bytes before transfer commits.
+          const options = _bufferResizable(value) ? {maxByteLength:_workerMaximum(value)} : undefined;
+          copy = new _workerBuffer(_arrayBufferByteLength(value), options);
+        } else {
+          copy = new Uint8Array(new Uint8Array(value)).buffer;
+        }
+      }
       catch { throw new DOMException('Detached ArrayBuffer.', 'DataCloneError'); }
       seen.set(value, copy);
       return copy;
@@ -21125,7 +21134,7 @@ const _AudioBuffer = globalThis.AudioBuffer = class AudioBuffer {
   }
 };
 const _arrayBufferByteLength = Function.call.bind(Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get);
-const _audioTransfer = Function.call.bind(ArrayBuffer.prototype.transfer);
+const _transferArrayBuffer = Function.call.bind(ArrayBuffer.prototype.transfer);
 function _audioSamples(view) {
   if (_viewKind(view) !== "Float32Array") throw new TypeError("Expected a Float32Array");
   // The ArrayBuffer getter rejects SharedArrayBuffer, including foreign views.
@@ -21203,7 +21212,7 @@ async function _decodeAudioData(rate, data, success, failure) {
     throw new TypeError("Expected callback functions");
   _arrayBufferByteLength(data);
   let bytes;
-  try { bytes = _audioTransfer(data); } catch {}
+  try { bytes = _transferArrayBuffer(data); } catch {}
   await Promise.resolve();
   const result = bytes && _decodeWave(bytes, rate);
   if (!result) {
@@ -22167,27 +22176,66 @@ const _workerTypedConstructors = {
 function _workerViewGetter(proto, name) {
   return Function.call.bind(Object.getOwnPropertyDescriptor(proto, name).get);
 }
-function _workerViewSlots(proto, length) {
-  return {
-    buffer: _workerViewGetter(proto, 'buffer'),
-    offset: _workerViewGetter(proto, 'byteOffset'),
-    length: _workerViewGetter(proto, length)
+const _workerTypedArray = { buffer: _viewBuffer, offset: _viewOffset, length: _snapshotLength };
+const _workerDataView = {
+  buffer: _workerViewGetter(DataView.prototype, 'buffer'),
+  offset: _workerViewGetter(DataView.prototype, 'byteOffset'),
+  length: _workerViewGetter(DataView.prototype, 'byteLength')
+};
+const _workerBuffer = ArrayBuffer;
+const _workerBytes = Uint8Array;
+const _workerMaximum = _workerViewGetter(ArrayBuffer.prototype, 'maxByteLength');
+const _workerCopy = Function.call.bind(Uint8Array.prototype.set);
+function _workerSnapshot(value, options) {
+  // Support the transfer sequence and StructuredSerializeOptions overloads.
+  // As in PR #1256 by @ialhashim, prepare ownership changes before delivery.
+  if (options != null && typeof options !== 'object' && typeof options !== 'function')
+    throw new TypeError('Expected a transfer sequence or options');
+  const iterator = options?.[Symbol.iterator];
+  const list = iterator == null ? options?.transfer : {
+    [Symbol.iterator]() { return Reflect.apply(iterator, options, []); }
   };
-}
-const _workerViewPrototype = Object.getPrototypeOf(Uint8Array.prototype);
-const _workerViewKind = _workerViewGetter(_workerViewPrototype, Symbol.toStringTag);
-const _workerTypedArray = _workerViewSlots(_workerViewPrototype, 'length');
-const _workerDataView = _workerViewSlots(DataView.prototype, 'byteLength');
-function _workerSnapshot(value) {
-  if (value === null || (typeof value !== 'object' && typeof value !== 'function'
-      && typeof value !== 'symbol')) return value;
-  return _structuredClone(value, new Map(), _workerCloneMode);
+  if (list === undefined) {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function'
+        && typeof value !== 'symbol')) return value;
+    return _structuredClone(value, new Map(), _workerCloneMode);
+  }
+  const buffers = new Set();
+  const pending = Object.create(null);
+  let count = 0;
+  for (const item of list) {
+    if (item === null || (typeof item !== 'object' && typeof item !== 'function'))
+      throw new TypeError('Expected a transferable object');
+    if (buffers.has(item) || !__obscuraCore.ops.op_worker_can_transfer(item))
+      throw new DOMException('Invalid transfer list.', 'DataCloneError');
+    buffers.add(item);
+    pending[count++] = item;
+  }
+  // Let V8 transfer a raw buffer directly without walking a message graph.
+  if (count === 1 && value === pending[0] && __obscuraCore.ops.op_worker_can_transfer(value))
+    return _transferArrayBuffer(value);
+  const seen = new Map();
+  seen.set(_workerCloneMode, buffers);
+  const snapshot = _structuredClone(value, seen, _workerCloneMode);
+  // Recheck after author getters. A failed clone must leave every sender
+  // buffer attached. Unreferenced entries also transfer ownership.
+  for (let i = 0; i < count; i++) {
+    const buffer = pending[i];
+    const copy = seen.get(buffer);
+    if (!__obscuraCore.ops.op_worker_can_transfer(buffer) ||
+        (copy && _arrayBufferByteLength(buffer) !== _arrayBufferByteLength(copy)))
+      throw new DOMException('Buffer changed during transfer.', 'DataCloneError');
+    if (copy) _workerCopy(new _workerBytes(copy), new _workerBytes(buffer));
+  }
+  for (let i = 0; i < count; i++) _transferArrayBuffer(pending[i], 0);
+  return snapshot;
 }
 const _workerIndexedDB = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
 globalThis.Worker = class Worker {
   #entryLoad = null;
   #timers = null;
   #name = '';
+  #module = false;
   // Wrap the timer implementation selected for this scope. Timer IDs belong
   // to one worker, and both clear methods can cancel either kind of timer.
   #bindTimers(scope) {
@@ -22287,8 +22335,10 @@ globalThis.Worker = class Worker {
       const name = options.name;
       if (name !== undefined) this.#name = `${name}`;
       const type = options.type;
-      if (type !== undefined && !['classic', 'module'].includes(`${type}`))
+      const typeName = type === undefined ? 'classic' : `${type}`;
+      if (!['classic', 'module'].includes(typeName))
         throw new TypeError("Invalid Worker type");
+      this.#module = typeName === 'module';
     }
     // Stored blob URLs are already canonical; avoid reparsing each worker's source.
     if (!url.startsWith('blob:') || globalThis.__blobStore?.[url] === undefined) {
@@ -22346,7 +22396,21 @@ globalThis.Worker = class Worker {
         event.preventDefault();
       }
     };
+    // Adapt the worker prototype chain from PR #1612 by @lkarlslund.
+    // The window aliases EventTarget to Node. Keep DOM members off workers.
+    class EventTarget {
+      addEventListener(type, fn, options) { _eventTargetAdd(this, type, fn, options); }
+      removeEventListener(type, fn, options) { _eventTargetRemove(this, type, fn, options); }
+      dispatchEvent(event) { return _eventTargetDispatch(this, event, true, worker.#invokeListener); }
+    }
+    class WorkerGlobalScope extends EventTarget {
+      constructor() { throw new TypeError('Illegal constructor'); }
+    }
+    class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}
+    for (const cls of [EventTarget, WorkerGlobalScope, DedicatedWorkerGlobalScope])
+      Object.defineProperty(cls.prototype, Symbol.toStringTag, {value:cls.name, configurable:true});
     const scope = {
+      __proto__: DedicatedWorkerGlobalScope.prototype,
       get name() { return worker.#name; },
       get location() {
         if (!workerLocation) {
@@ -22373,11 +22437,12 @@ globalThis.Worker = class Worker {
         if (!value && onerror) _eventTargetRemove(scope, 'error', report);
         onerror = value;
       },
-      WorkerGlobalScope: function WorkerGlobalScope() {},
-      DedicatedWorkerGlobalScope: function DedicatedWorkerGlobalScope() {},
-      postMessage: (msg) => {
+      EventTarget, WorkerGlobalScope, DedicatedWorkerGlobalScope,
+      postMessage(msg, options = undefined) {
+        if (!arguments.length) throw new TypeError('postMessage requires a message');
         if (worker._terminated) return;
-        const data = _workerSnapshot(msg);
+        const data = _workerSnapshot(msg, options);
+        if (worker._terminated) return;
         _eventTargetDispatch(worker, new _workerMessageEvent('message', {data}));
       },
       addEventListener: (type, fn, options) => _eventTargetAdd(scope, type, fn, options),
@@ -22396,6 +22461,29 @@ globalThis.Worker = class Worker {
       clearInterval: globalThis.clearInterval,
       scheduler: globalThis.scheduler,
       Scheduler: globalThis.Scheduler,
+      // Resolve every argument first. Classic imports run synchronously, in
+      // order and against the entry URL, including nested imports (PR #1398).
+      importScripts(...scripts) {
+        if (worker.#module) throw new TypeError('Module workers cannot use importScripts');
+        const urls = scripts.map(value => {
+          const url = _urlResolveOp(`${value}`, workerUrl);
+          if (!url) throw new DOMException('Invalid worker import URL', 'SyntaxError');
+          return url;
+        });
+        for (const url of urls) {
+          if (worker._terminated) return;
+          const raw = __obscuraCore.ops.op_fetch_url_sync(url, 'GET', '{}', _realmFrameId, true);
+          if (!raw) throw new DOMException('Failed to fetch worker script', 'NetworkError');
+          const response = JSON.parse(raw);
+          const mime = (response.mime || '').split(';')[0].trim().toLowerCase();
+          if (response.status < 200 || response.status >= 300 ||
+              !/^(?:(?:text|application)\/(?:x-)?(?:java|ecma)script|text\/(?:javascript1\.[0-5]|jscript|livescript))$/.test(mime))
+            throw new DOMException('Expected a JavaScript response', 'NetworkError');
+          _workerTimerEvaluator ??= new _workerFunction(
+            'with (this) { return function(source) { eval(source); }; }');
+          _workerTimerEvaluator.call(scope).call(scope, response.source);
+        }
+      },
       // Only URL resolution is worker-local; transport and its security policy stay shared.
       fetch(input, init = {}) {
         try {
@@ -22465,7 +22553,7 @@ globalThis.Worker = class Worker {
     if (this._terminated) return;
     // Snapshot at send time, including before startup. Separating delivery
     // from serialization follows PR #1256 by @ialhashim.
-    const snapshot = _workerSnapshot(data);
+    const snapshot = _workerSnapshot(data, arguments[1]);
     if (this._terminated) return;
     if (!this._scope) {
       this._pendingMessages.push(snapshot);

@@ -2686,6 +2686,14 @@ fn op_execute_classic_script<'s, 'i>(
     Ok(())
 }
 
+// JS cannot distinguish a live Wasm memory buffer from an ordinary one
+// without attempting a destructive transfer. Validate the whole list first.
+#[op2(fast)]
+fn op_worker_can_transfer(value: v8::Local<v8::Value>) -> bool {
+    v8::Local::<v8::ArrayBuffer>::try_from(value)
+        .is_ok_and(|buffer| buffer.is_detachable() && !buffer.was_detached())
+}
+
 /// A worker script that fails to parse never starts. Runtime throws, including
 /// SyntaxErrors from eval or JSON.parse, instead reach the worker's error event.
 /// Keep V8's throw location here, before JS catches the value. Primitives have
@@ -10848,6 +10856,7 @@ pub fn build_extension() -> Extension {
         op_create_select_allocator(),
         op_script_mark_started(),
         op_execute_classic_script(),
+        op_worker_can_transfer(),
         op_worker_invoke(),
         op_script_try_start(),
         op_shadow_attach(),

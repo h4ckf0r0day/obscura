@@ -457,3 +457,115 @@ async fn worker_clones_foreign_errors_and_views_in_the_recipient_realm() {
         json!(["DataCloneError", true, "limits", true, true, 44])
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn worker_global_inherits_worker_interfaces_and_dispatches_events() {
+    let mut rt = runtime();
+    rt.execute_script("worker-global-prototypes", r#"
+        const source = `
+            let calls = 0, illegal = 0;
+            const target = new EventTarget();
+            target.addEventListener('test', () => calls++);
+            target.dispatchEvent(new Event('test'));
+            for (const ctor of [WorkerGlobalScope, DedicatedWorkerGlobalScope]) {
+                try { new ctor(); } catch (e) { if (e instanceof TypeError) illegal++; }
+            }
+            postMessage([self instanceof WorkerGlobalScope,
+                globalThis instanceof DedicatedWorkerGlobalScope, self instanceof EventTarget,
+                Object.getPrototypeOf(self) === DedicatedWorkerGlobalScope.prototype,
+                Object.getPrototypeOf(DedicatedWorkerGlobalScope.prototype) === WorkerGlobalScope.prototype,
+                self.constructor === DedicatedWorkerGlobalScope, Object.prototype.toString.call(self),
+                typeof self.appendChild, typeof self.document, calls, illegal]);
+        `;
+        const w = new Worker(URL.createObjectURL(new Blob([source])));
+        w.onmessage = e => { globalThis.result = e.data; w.terminate(); };
+    "#).unwrap();
+    rt.run_event_loop_bounded(300).await.unwrap();
+    assert_eq!(
+        rt.evaluate("result").unwrap(),
+        json!([true, true, true, true, true, true, "[object DedicatedWorkerGlobalScope]",
+            "undefined", "undefined", 1, 2])
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn worker_transfers_buffers_in_both_directions_and_preserves_shared_views() {
+    let mut rt = runtime();
+    rt.execute_script("worker-transfer", r#"
+        const source = `
+            onmessage = ({data}) => {
+                const {buffer, bytes, view} = data;
+                bytes[0]++;
+                postMessage(data, {transfer:[buffer]});
+                postMessage([buffer.byteLength, bytes.byteLength, view.buffer.detached]);
+            };
+        `;
+        const w = new Worker(URL.createObjectURL(new Blob([source])));
+        globalThis.results = [];
+        w.onmessage = ({data}) => {
+            if (Array.isArray(data)) { results.push(data); w.terminate(); return; }
+            results.push([data.buffer === data.bytes.buffer, data.buffer === data.view.buffer,
+                data.bytes.byteOffset, data.bytes.length, data.view.getUint8(0), data.last]);
+        };
+        const buffer = new ArrayBuffer(8), extra = new ArrayBuffer(4);
+        const bytes = new Uint8Array(buffer, 2, 3), view = new DataView(buffer, 2, 1);
+        let reads = 0;
+        w.postMessage({buffer, bytes, view, get last() { bytes[0] = 20; return ++reads; }},
+            [buffer, extra]);
+        results.push([buffer.detached, bytes.length, extra.detached, reads]);
+    "#).unwrap();
+    rt.run_event_loop_bounded(300).await.unwrap();
+    assert_eq!(
+        rt.evaluate("results").unwrap(),
+        json!([[true, 0, true, 1], [true, true, 2, 3, 21, 1], [0, 0, true]])
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn worker_rejects_invalid_transfers_without_detaching_other_buffers() {
+    let mut rt = runtime();
+    rt.execute_script("worker-invalid-transfers", r#"
+        const w = new Worker(URL.createObjectURL(new Blob([''])));
+        const first = new ArrayBuffer(4);
+        const detached = new ArrayBuffer(0);
+        detached.transfer();
+        const wasm = new WebAssembly.Memory({initial:1});
+        globalThis.errors = [];
+        for (const other of [first, detached, wasm.buffer, new Uint8Array(2), {}]) {
+            try { w.postMessage(null, [first, other]); } catch(e) { errors.push(e.name); }
+        }
+        try { w.postMessage({first, bad(){}}, {transfer:[first]}); }
+        catch (e) { errors.push(e.name); }
+        const later = new ArrayBuffer(1);
+        try { w.postMessage({get x(){ later.transfer(); return 1; }}, [first, later]); }
+        catch (e) { errors.push(e.name); }
+        errors.push(first.byteLength);
+        w.terminate();
+    "#).unwrap();
+    assert_eq!(
+        rt.evaluate("errors").unwrap(),
+        json!(["DataCloneError", "DataCloneError", "DataCloneError", "DataCloneError",
+            "DataCloneError", "DataCloneError", "DataCloneError", 4])
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn worker_transfers_a_raw_buffer_with_one_transfer_iterator_lookup() {
+    let mut rt = runtime();
+    rt.execute_script("worker-direct-buffer", r#"
+        const source = `onmessage = ({data}) => postMessage(data, [data])`;
+        const w = new Worker(URL.createObjectURL(new Blob([source])));
+        const bytes = new Uint8Array([3, 5, 7]);
+        let reads = 0;
+        const transfer = { get [Symbol.iterator]() {
+            reads++;
+            return function*() { yield bytes.buffer; };
+        }};
+        globalThis.results = [];
+        w.onmessage = ({data}) => { results.push(...new Uint8Array(data)); w.terminate(); };
+        w.postMessage(bytes.buffer, transfer);
+        results.push(reads, bytes.byteLength);
+    "#).unwrap();
+    rt.run_event_loop_bounded(300).await.unwrap();
+    assert_eq!(rt.evaluate("results").unwrap(), json!([1, 0, 3, 5, 7]));
+}
