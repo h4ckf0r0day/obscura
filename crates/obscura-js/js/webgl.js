@@ -623,10 +623,18 @@ const __obscuraCreateWebGL = (() => {
     const view = new DataView(reply.buffer, reply.byteOffset, reply.byteLength);
     const kind = view.getUint32(0, true), count = view.getUint32(4, true);
     if (kind === 4) return decoder.decode(reply.subarray(8, 8 + count));
+    return numericResult(s, view, kind, count);
+  }
+  function numericResult(s, view, kind, count) {
+    if ((kind !== 5 && (kind < 1 || kind > 3)) || !count || count > (view.byteLength - 8) / 4) return null;
     const out = [];
-    for (let i = 0; i < count; i++) out.push(kind === 2 ? view.getFloat32(8 + i * 4, true) : view.getInt32(8 + i * 4, true));
+    for (let i = 0; i < count; i++) {
+      const pos = 8 + i * 4;
+      out.push(kind === 2 ? view.getFloat32(pos, true) : kind === 5 ? readUint32(view, pos, true) : view.getInt32(pos, true));
+    }
     if (kind === 3) return count === 1 ? !!out[0] : s.owner.array(out.map(Boolean));
     if (count === 1) return out[0];
+    if (kind === 5) return s.owner.uintArray(out);
     return kind === 2 ? s.owner.floatArray(out) : s.owner.intArray(out);
   }
   function uniform(s, location) {
@@ -637,48 +645,52 @@ const __obscuraCreateWebGL = (() => {
     if (data.program !== s.program || data.generation !== program.generation) { error(s, INVALID_OPERATION); return undefined; }
     return data;
   }
-  function uniformFloats(gl, location, components, data) {
-    const s = context(gl);
-    if (!alive(s)) return;
-    const target = uniform(s, location);
-    if (!target) return;
-    const values = Array.from(data, Number);
-    if (!values.length) return;
-    if (values.length % components || values.length > 4096) { error(s, INVALID_VALUE); return; }
-    invoke(s, named(68, objectData(target.program).id, target.name, [words([components, values.length]), words(values, true)]));
-  }
-  function uniformIntegers(gl, location, components, data, argumentCount, sequence) {
-    const s = context(gl);
-    if (argumentCount < (sequence ? 2 : components + 1)) throw new TypeError('Missing uniform arguments');
+  function setUniform(gl, args, components, kind, rows = components) {
+    const matrix = kind === 'matrix', unsigned = kind === 'ui' || kind === 'uiv';
+    const s = unsigned || rows !== components ? context2(gl) : context(gl);
+    const integer = unsigned || kind === 'i' || kind === 'iv';
+    const scalar = kind === 'i' || kind === 'f' || kind === 'ui';
+    if (args.length < (matrix ? 3 : scalar ? components + 1 : 2)) throw new TypeError('Missing uniform arguments');
+    const location = args[0];
     if (location != null && objectData(location)?.kind !== 'UniformLocation') throw new TypeError('Expected WebGLUniformLocation');
-    let values;
-    if (sequence && data instanceof Int32Array) {
-      values = data;
-    } else {
-      if (data === null || (typeof data !== 'object' && typeof data !== 'function')) throw new TypeError('Expected an integer sequence');
+    let values, count, offset = 0;
+    if (scalar) {
       values = [];
-      for (const value of data) {
-        if (values.length === 4096) { error(s, INVALID_VALUE); return; }
-        values.push(value | 0);
+      for (let i = 1; i <= components; i++) values.push(unsigned ? args[i] >>> 0 : integer ? args[i] | 0 : +args[i]);
+      count = components;
+    } else {
+      const index = matrix ? 2 : 1, data = args[index];
+      const typed = typedArrayKind(data) === (unsigned ? 'Uint32Array' : integer ? 'Int32Array' : 'Float32Array');
+      if (typed) {
+        values = data;
+      } else {
+        if (data === null || (typeof data !== 'object' && typeof data !== 'function')) throw new TypeError('Expected a numeric sequence');
+        values = [];
+        for (const value of data) {
+          if (values.length === 4096) { error(s, INVALID_VALUE); return; }
+          values.push(unsigned ? value >>> 0 : integer ? value | 0 : +value);
+        }
       }
+      // WebGL2 ranges count scalar elements. Conversion of either argument
+      // can detach the input view, so take its intrinsic size afterwards.
+      if (s.webgl2 && args.length > index + 1) offset = signedOffset(args[index + 1]);
+      const requested = s.webgl2 && args.length > index + 2 ? args[index + 2] >>> 0 : 0;
+      const available = (typed ? byteLength(data) / 4 : values.length) - offset;
+      count = requested || available;
+      if (offset < 0 || count > available) { error(s, INVALID_VALUE); return; }
     }
     if (!alive(s)) return;
-    if (!values.length || values.length > 4096) { error(s, INVALID_VALUE); return; }
+    if (count <= 0 || count > 4096) { error(s, INVALID_VALUE); return; }
+    // Coercion can relink or switch programs. Check location validity after conversion.
     const target = uniform(s, location ?? null);
     if (!target) return;
-    if (values.length % components) { error(s, INVALID_VALUE); return; }
-    invoke(s, named(77, objectData(target.program).id, target.name, [words([components, values.length]), words(values)]));
-  }
-  function matrix(gl, location, transpose, data, dimension) {
-    const s = context(gl);
-    if (!alive(s)) return;
-    const target = uniform(s, location);
-    if (!target) return;
-    if (transpose) { error(s, INVALID_VALUE); return; }
-    const values = Array.from(data, Number);
-    if (!values.length) return;
-    if (values.length % (dimension * dimension) || values.length > 4096) { error(s, INVALID_VALUE); return; }
-    invoke(s, named(34, objectData(target.program).id, target.name, [words([dimension, 0, values.length]), words(values, true)]));
+    if ((matrix && !s.webgl2 && args[1]) || count % (matrix ? components * rows : components)) {
+      error(s, INVALID_VALUE); return;
+    }
+    const op = matrix ? (s.webgl2 ? 103 : 34) : unsigned ? 102 : integer ? 77 : 68;
+    const header = matrix ? (s.webgl2 ? [components, rows, +!!args[1], count] : [components, 0, count]) : [components, count];
+    invoke(s, named(op, objectData(target.program).id, target.name,
+      [words(header), words(values, !integer, count, offset)]));
   }
   class WebGLRenderingContext {
     constructor(key, state) {
@@ -793,6 +805,13 @@ const __obscuraCreateWebGL = (() => {
       const p = resource(s, program, 'Program'); if (!p) return;
       p.generation++; invoke(s, command(12, [p.id]));
     }
+    validateProgram(program) {
+      const s = context(this);
+      if (objectData(program)?.kind !== 'Program') throw new TypeError('Expected WebGLProgram');
+      if (!alive(s)) return;
+      const p = resource(s, program, 'Program');
+      if (p) invoke(s, command(133, [p.id]));
+    }
     useProgram(program) {
       const s = context(this); if (!alive(s)) return;
       const p = resource(s, program, 'Program', true); if (p === undefined) return;
@@ -802,7 +821,7 @@ const __obscuraCreateWebGL = (() => {
       const s = context(this); if (!alive(s)) return null;
       const p = resource(s, program, 'Program', false, true); if (!p) return null;
       if (pname === 0x8b80) return p.deleted;
-      if (![0x8b82, 0x8b83, 0x8b85, 0x8b86, 0x8b89].includes(pname)) { error(s, INVALID_ENUM); return null; }
+      if (!(s.webgl2 && (pname === 0x8a36 || pname === 0x8c7f || pname === 0x8c83)) && ![0x8b82, 0x8b83, 0x8b85, 0x8b86, 0x8b89].includes(pname)) { error(s, INVALID_ENUM); return null; }
       const value = intReply(s, command(64, [p.id, pname]));
       return pname === 0x8b82 || pname === 0x8b83 ? !!value : value;
     }
@@ -819,10 +838,26 @@ const __obscuraCreateWebGL = (() => {
     }
     getAttribLocation(program, name) { return locationQuery(this, program, name, 62); }
     getUniformLocation(program, name) {
-      const s = context(this); if (!alive(s)) return null;
+      const s = context(this);
+      if (arguments.length < 2) throw new TypeError('Missing uniform name');
+      if (objectData(program)?.kind !== 'Program') throw new TypeError('Expected WebGLProgram');
+      name = `${name}`;
       const location = locationQuery(this, program, name, 63); if (location < 0) return null;
       const p = objectData(program);
-      return s.owner.resource('UniformLocation', { __proto__: recordPrototype, context: s, kind: 'UniformLocation', program, name: String(name), generation: p.generation, location, deleted: false });
+      return s.owner.resource('UniformLocation', { __proto__: recordPrototype, context: s, kind: 'UniformLocation', program, name, generation: p.generation, location, deleted: false });
+    }
+    getUniform(program, location) {
+      const s = context(this);
+      if (objectData(program)?.kind !== 'Program') throw new TypeError('Expected WebGLProgram');
+      if (objectData(location)?.kind !== 'UniformLocation') throw new TypeError('Expected WebGLUniformLocation');
+      if (!alive(s)) return null;
+      const p = resource(s, program, 'Program'); if (!p) return null;
+      const data = resource(s, location, 'UniformLocation'); if (!data) return null;
+      if (data.program !== program || data.generation !== p.generation) { error(s, INVALID_OPERATION); return null; }
+      const reply = query(s, named(91, p.id, data.name));
+      if (reply?.length !== 72) return null;
+      const view = new DataView(reply.buffer, reply.byteOffset, reply.byteLength);
+      return numericResult(s, view, view.getUint32(0, true), view.getUint32(4, true));
     }
     getActiveAttrib(program, index) { return activeInfo(this, program, index, false); }
     getActiveUniform(program, index) { return activeInfo(this, program, index, true); }
@@ -833,29 +868,25 @@ const __obscuraCreateWebGL = (() => {
       const v = new DataView(reply.buffer, reply.byteOffset, reply.byteLength);
       return s.owner.precision(v.getInt32(0, true), v.getInt32(4, true), v.getInt32(8, true));
     }
-    uniform1i(location, value) {
-      const s = context(this); if (!alive(s)) return;
-      const target = uniform(s, location); if (!target) return;
-      invoke(s, named(29, objectData(target.program).id, target.name, [words([value | 0])]));
-    }
-    uniform1iv(location, values) { uniformIntegers(this, location, 1, values, arguments.length, true); }
-    uniform2i(location, x, y) { uniformIntegers(this, location, 2, [x, y], arguments.length, false); }
-    uniform3i(location, x, y, z) { uniformIntegers(this, location, 3, [x, y, z], arguments.length, false); }
-    uniform4i(location, x, y, z, w) { uniformIntegers(this, location, 4, [x, y, z, w], arguments.length, false); }
-    uniform2iv(location, values) { uniformIntegers(this, location, 2, values, arguments.length, true); }
-    uniform3iv(location, values) { uniformIntegers(this, location, 3, values, arguments.length, true); }
-    uniform4iv(location, values) { uniformIntegers(this, location, 4, values, arguments.length, true); }
-    uniform1f(location, x) { uniformFloats(this, location, 1, [x]); }
-    uniform2f(location, x, y) { uniformFloats(this, location, 2, [x, y]); }
-    uniform3f(location, x, y, z) { uniformFloats(this, location, 3, [x, y, z]); }
-    uniform4f(location, x, y, z, w) { uniformFloats(this, location, 4, [x, y, z, w]); }
-    uniform1fv(location, values) { uniformFloats(this, location, 1, values); }
-    uniform2fv(location, values) { uniformFloats(this, location, 2, values); }
-    uniform3fv(location, values) { uniformFloats(this, location, 3, values); }
-    uniform4fv(location, values) { uniformFloats(this, location, 4, values); }
-    uniformMatrix2fv(location, transpose, values) { matrix(this, location, transpose, values, 2); }
-    uniformMatrix3fv(location, transpose, values) { matrix(this, location, transpose, values, 3); }
-    uniformMatrix4fv(location, transpose, values) { matrix(this, location, transpose, values, 4); }
+    uniform1i(location, x) { setUniform(this, arguments, 1, 'i'); }
+    uniform2i(location, x, y) { setUniform(this, arguments, 2, 'i'); }
+    uniform3i(location, x, y, z) { setUniform(this, arguments, 3, 'i'); }
+    uniform4i(location, x, y, z, w) { setUniform(this, arguments, 4, 'i'); }
+    uniform1iv(location, values) { setUniform(this, arguments, 1, 'iv'); }
+    uniform2iv(location, values) { setUniform(this, arguments, 2, 'iv'); }
+    uniform3iv(location, values) { setUniform(this, arguments, 3, 'iv'); }
+    uniform4iv(location, values) { setUniform(this, arguments, 4, 'iv'); }
+    uniform1f(location, x) { setUniform(this, arguments, 1, 'f'); }
+    uniform2f(location, x, y) { setUniform(this, arguments, 2, 'f'); }
+    uniform3f(location, x, y, z) { setUniform(this, arguments, 3, 'f'); }
+    uniform4f(location, x, y, z, w) { setUniform(this, arguments, 4, 'f'); }
+    uniform1fv(location, values) { setUniform(this, arguments, 1, 'fv'); }
+    uniform2fv(location, values) { setUniform(this, arguments, 2, 'fv'); }
+    uniform3fv(location, values) { setUniform(this, arguments, 3, 'fv'); }
+    uniform4fv(location, values) { setUniform(this, arguments, 4, 'fv'); }
+    uniformMatrix2fv(location, transpose, values) { setUniform(this, arguments, 2, 'matrix'); }
+    uniformMatrix3fv(location, transpose, values) { setUniform(this, arguments, 3, 'matrix'); }
+    uniformMatrix4fv(location, transpose, values) { setUniform(this, arguments, 4, 'matrix'); }
     createBuffer() { return create(this, 'Buffer', 18); }
     bindBuffer(target, buffer) {
       const s = context(this); if (!alive(s)) return;
@@ -1300,7 +1331,7 @@ const __obscuraCreateWebGL = (() => {
     const s = context(gl); if (!alive(s)) return -1;
     const p = resource(s, program, 'Program'); name = String(name);
     if (!p || !nameValid(s, name)) return -1;
-    if (name.startsWith('gl_')) return -1;
+    if (op === 62 && name.startsWith('gl_')) return -1;
     return intReply(s, named(op, p.id, name), -1);
   }
   function activeInfo(gl, program, index, uniform) {

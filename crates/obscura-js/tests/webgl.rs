@@ -1089,6 +1089,76 @@ fn webgl_debug_renderer_extension_requires_enabling_and_follows_context_lifetime
 
 #[test]
 #[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl_uniforms_validate_arguments_before_location_and_program_state() {
+    let mut runtime = runtime();
+    let actual = runtime.evaluate(r#"(() => {
+        const gl=document.getElementById('canvas').getContext('webgl');
+        const p=gl.createProgram();
+        for(const [type,source] of [
+          [gl.VERTEX_SHADER, 'uniform mat2 m; void main(){gl_Position=vec4(m*vec2(1.),0.,1.);}'],
+          [gl.FRAGMENT_SHADER, 'precision mediump float;uniform vec4 x;void main(){gl_FragColor=x;}']
+        ]) {
+          const s=gl.createShader(type);
+          gl.shaderSource(s,source);gl.compileShader(s);gl.attachShader(p,s);
+        }
+        gl.linkProgram(p);gl.useProgram(p);
+        let count=0;
+        const x=gl.getUniformLocation(p,{toString(){count++; return 'x'}}),m=gl.getUniformLocation(p,'m');
+        const out={count};
+        function test(key,fn){try{fn();out[key]=gl.getError()}catch(e){out[key]=[e.name,gl.getError()]}}
+        test('uniform1iMissing',()=>gl.uniform1i(null));
+        test('uniform1iBigInt',()=>gl.uniform1i(null,1n));
+        test('uniform4fMissing',()=>gl.uniform4f(x,1,2,3));
+        test('uniform4fBigInt',()=>gl.uniform4f(null,1,2,3,4n));
+        test('uniform4fvEmpty',()=>gl.uniform4fv(x,[]));
+        test('uniform4fvNullEmpty',()=>gl.uniform4fv(null,[]));
+        test('uniform4fvNullShort',()=>gl.uniform4fv(null,[1]));
+        test('uniform4fvNullBigInt',()=>gl.uniform4fv(null,[1n]));
+        test('uniform4fvBigInt',()=>gl.uniform4fv(x,[1,2,3,4n]));
+        test('uniform4fvString',()=>gl.uniform4fv(x,'1234'));
+        test('uniform4fvArrayLike',()=>gl.uniform4fv(x,{length:4}));
+        test('uniform4fvUndefined',()=>gl.uniform4fv(undefined,[1,2,3,4]));
+        test('uniform4fvSet',()=>gl.uniform4fv(x,new Set([1,2,3,4])));
+        test('matrixEmpty',()=>gl.uniformMatrix2fv(m,false,[]));
+        test('matrixNullEmpty',()=>gl.uniformMatrix2fv(null,false,[]));
+        test('matrixNullTranspose',()=>gl.uniformMatrix2fv(null,true,[1,2,3,4]));
+        test('matrixNullMissing',()=>gl.uniformMatrix2fv(null,false));
+        test('matrixNullBigInt',()=>gl.uniformMatrix2fv(null,false,[1n]));
+        test('matrixTranspose',()=>gl.uniformMatrix2fv(m,true,[1,2,3,4]));
+        test('matrixBigInt',()=>gl.uniformMatrix2fv(m,false,[0,1,2,3n]));
+        test('matrixTyped',()=>gl.uniformMatrix2fv(m,false,new Float32Array([1,0,0,1])));
+        test('relink',()=>gl.uniform4fv(x,[{valueOf(){gl.linkProgram(p);return 1}},2,3,4]));
+        return out;
+    })()"#).unwrap();
+    assert_eq!(actual, json!({
+        "count": 1,
+        "uniform1iMissing": ["TypeError", 0],
+        "uniform1iBigInt": ["TypeError", 0],
+        "uniform4fMissing": ["TypeError", 0],
+        "uniform4fBigInt": ["TypeError", 0],
+        "uniform4fvEmpty": 1281,
+        "uniform4fvNullEmpty": 1281,
+        "uniform4fvNullShort": 0,
+        "uniform4fvNullBigInt": ["TypeError", 0],
+        "uniform4fvBigInt": ["TypeError", 0],
+        "uniform4fvString": ["TypeError", 0],
+        "uniform4fvArrayLike": ["TypeError", 0],
+        "uniform4fvUndefined": 0,
+        "uniform4fvSet": 0,
+        "matrixEmpty": 1281,
+        "matrixNullEmpty": 1281,
+        "matrixNullTranspose": 0,
+        "matrixNullMissing": ["TypeError", 0],
+        "matrixNullBigInt": ["TypeError", 0],
+        "matrixTranspose": 1281,
+        "matrixBigInt": ["TypeError", 0],
+        "matrixTyped": 0,
+        "relink": 1282,
+    }));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
 fn webgl_integer_uniforms_render_arrays_booleans_and_signed_conversions() {
     let mut runtime = runtime();
     assert_eq!(runtime.evaluate(r#"(() => {
