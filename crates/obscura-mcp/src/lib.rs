@@ -2653,9 +2653,10 @@ mod tests {
         });
         let mut state = BrowserState::new(None, None, false);
         state.page_mut().navigate("data:text/html,<p>Content</p>").await.unwrap();
-        assert_eq!(state.page_mut().evaluate("(function(){globalThis.savedStringify=JSON.stringify;JSON.stringify=function(){while(true){}};return true;})()"), json!(true));
+        // Native serialization still invokes the page's toJSON hook.
+        assert_eq!(state.page_mut().evaluate("(() => { Object.prototype.toJSON = function(){while(true){}}; return true; })()"), json!(true));
         let result = tool_extract(&json!({"schema":{"text":"p"}}), &mut state);
-        state.page_mut().evaluate("(function(){JSON.stringify=savedStringify;return true;})()");
+        assert_eq!(state.page_mut().evaluate("delete Object.prototype.toJSON"), json!(true));
         assert_eq!(state.page_mut().evaluate("6 * 7").as_f64(), Some(42.0), "the terminated page must remain usable");
         stop.send(()).unwrap();
         backstop.join().unwrap();

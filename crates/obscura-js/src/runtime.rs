@@ -437,6 +437,57 @@ struct CdpObjectRecord {
     frame: Option<(u32, v8::Global<v8::Context>)>,
 }
 
+// CDP clients often install the same helper after every navigation. Keep
+// one entry per owner thread, keyed by tab identity, origin and exact source.
+struct CdpHelper {
+    tab: std::sync::Weak<OriginStorage>,
+    origin: url::Origin,
+    expression: String,
+    bytecode: Option<Vec<u8>>,
+}
+
+thread_local! {
+    static CDP_HELPER: RefCell<Option<CdpHelper>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    static CDP_HELPER_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn compile_cdp_helper<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    source: v8::Local<'s, v8::String>,
+    script_origin: &v8::ScriptOrigin<'_>,
+    expression: &str,
+    tab: std::sync::Weak<OriginStorage>,
+    origin: url::Origin,
+) -> Option<v8::Local<'s, v8::Script>> {
+    use v8::script_compiler::{self, CachedData, CompileOptions, NoCacheReason, Source};
+    let entry = CDP_HELPER.take().filter(|entry| {
+        entry.tab.ptr_eq(&tab) && entry.origin == origin && entry.expression == expression
+    });
+    let Some(mut entry) = entry else {
+        // Only pay for eager compilation on the second identical request.
+        let script = v8::Script::compile(scope, source, Some(script_origin))?;
+        CDP_HELPER.set(Some(CdpHelper { tab, origin, expression: expression.into(), bytecode: None }));
+        return Some(script);
+    };
+    let (mut input, options) = match entry.bytecode.as_deref() {
+        Some(bytes) => (Source::new_with_cached_data(source, Some(script_origin), CachedData::new(bytes)),
+            CompileOptions::ConsumeCodeCache),
+        None => (Source::new(source, Some(script_origin)), CompileOptions::EagerCompile),
+    };
+    let script = script_compiler::compile(scope, &mut input, options, NoCacheReason::NoReason)?;
+    let hit = input.get_cached_data().is_some_and(|data| !data.rejected());
+    drop(input);
+    if !hit {
+        entry.bytecode = script.get_unbound_script(scope).create_code_cache()
+            .filter(|data| data.len() <= 256 * 1024).map(|data| data.to_vec());
+    }
+    #[cfg(test)]
+    if hit { CDP_HELPER_HITS.set(CDP_HELPER_HITS.get() + 1); }
+    if entry.bytecode.is_some() { CDP_HELPER.set(Some(entry)); }
+    Some(script)
+}
+
 /// Browser identity for a pristine page, before DOM and frame installation.
 /// Optional values leave the corresponding snapshot defaults untouched.
 pub struct InitialNavigator<'a> {
@@ -3535,6 +3586,13 @@ impl ObscuraJsRuntime {
         self.begin_javascript_task();
         let oid = self.make_oid(Some(self.cdp_context_id));
         // Compile the script itself, not a string passed through the page's eval.
+        let cache_key = if frame_id.is_none() && !return_by_value && (4096..=65536).contains(&expression.len()) {
+            let state = self.state.borrow();
+            url::Url::parse(&state.url).ok()
+                .filter(|url| matches!(url.scheme(), "http" | "https"))
+                .and_then(|url| state.session_storage.as_ref()
+                    .map(|tab| (std::sync::Arc::downgrade(tab), url.origin())))
+        } else { None };
         let record = (|| {
             let mut entered = self.runtime();
             v8::scope_with_context!(scope, entered.v8_isolate(), context.clone());
@@ -3544,8 +3602,11 @@ impl ObscuraJsRuntime {
             let origin = v8::ScriptOrigin::new(
                 scope, name.into(), 0, 0, false, 0, None, false, false, false, None,
             );
-            let result = v8::Script::compile(scope, source, Some(&origin))
-                .and_then(|script| script.run(scope));
+            let script = match cache_key {
+                Some((tab, site)) => compile_cdp_helper(scope, source, &origin, expression, tab, site),
+                None => v8::Script::compile(scope, source, Some(&origin)),
+            };
+            let result = script.and_then(|script| script.run(scope));
             if scope.is_execution_terminating() {
                 scope.cancel_terminate_execution();
                 return Err("JS error: Uncaught Error: execution terminated".to_string());
@@ -5631,23 +5692,12 @@ impl ObscuraJsRuntime {
             return Ok(serde_json::Value::String(s));
         }
 
-        let global = scope.get_current_context().global(scope);
-        let json_obj_str = deno_core::v8::String::new(scope, "JSON").unwrap();
-        if let Some(json_obj) = global.get(scope, json_obj_str.into()) {
-            if let Some(json_obj) = json_obj.to_object(scope) {
-                let stringify_str = deno_core::v8::String::new(scope, "stringify").unwrap();
-                if let Some(stringify_fn) = json_obj.get(scope, stringify_str.into()) {
-                    if let Ok(stringify_fn) =
-                        deno_core::v8::Local::<deno_core::v8::Function>::try_from(stringify_fn)
-                    {
-                        let args = [local];
-                        if let Some(result) = stringify_fn.call(scope, json_obj.into(), &args) {
-                            let json_str = result.to_rust_string_lossy(scope);
-                            if let Ok(val) = serde_json::from_str(&json_str) {
-                                return Ok(val);
-                            }
-                        }
-                    }
+        // The page can replace globalThis.JSON or its stringify method.
+        {
+            v8::tc_scope!(let scope, scope);
+            if let Some(json) = v8::json::stringify(scope, local) {
+                if let Ok(value) = serde_json::from_str(&json.to_rust_string_lossy(scope)) {
+                    return Ok(value);
                 }
             }
         }
@@ -6570,6 +6620,41 @@ mod tests {
             Some(&child_id), &[], true, false).is_err());
         assert_eq!(rt.evaluate("globalThis.__pwned").unwrap(), serde_json::Value::Null);
         drop(frame);
+    }
+
+    #[test]
+    fn cdp_helper_cache_preserves_tab_origin_source_and_fresh_execution() {
+        let tab = std::sync::Arc::new(OriginStorage::default());
+        let source = format!(r#"/*{}*/ (() => {{
+            globalThis.calls = (globalThis.calls || 0) + 1;
+            return {{ value() {{ return 123 + calls; }} }};
+        }})()"#, "x".repeat(4096));
+        let run = |tab: &std::sync::Arc<OriginStorage>, url: &str, expression: &str, expected: f64| {
+            let mut rt = ObscuraJsRuntime::new();
+            rt.set_url(url);
+            rt.set_session_storage(tab.clone());
+            let CdpEvaluation::Complete(handle) = rt.start_cdp_evaluation(expression, false, false).unwrap()
+                else { panic!("expected a handle") };
+            let id = handle.object_id.unwrap();
+            let CdpEvaluation::Complete(result) = rt.start_cdp_call(
+                "function() { return this.value(); }", Some(&id), &[], true, false,
+            ).unwrap() else { panic!("expected a number") };
+            assert_eq!(result.value.unwrap().as_f64(), Some(expected));
+            rt.release_object(&id);
+        };
+        let page = "https://helper.test/";
+        CDP_HELPER_HITS.set(0);
+        for path in ["a", "b", "c"] {
+            run(&tab, &format!("{page}{path}"), &source, 124.0);
+        }
+        assert_eq!(CDP_HELPER_HITS.get(), 1);
+        run(&tab, page, &source.replace("123", "456"), 457.0);
+        for _ in 0..2 { run(&tab, page, &source, 124.0); }
+        run(&tab, "https://other.test/", &source, 124.0);
+        run(&tab, "https://other.test/", &source, 124.0);
+        run(&std::sync::Arc::new(OriginStorage::default()), "https://other.test/", &source, 124.0);
+        for _ in 0..3 { run(&tab, "about:blank", &source, 124.0); }
+        assert_eq!(CDP_HELPER_HITS.get(), 1);
     }
 
     #[test]
