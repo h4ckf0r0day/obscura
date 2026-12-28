@@ -183,9 +183,26 @@ pub(crate) struct CanvasBackingSurface {
 pub(crate) type CanvasPixels = JsBuffer;
 
 #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TrackedGlObject {
+    Texture(u32),
+    Framebuffer(u32),
+    Sync(u32),
+}
+
+#[cfg(all(feature = "native-webgl", target_os = "linux"))]
 pub(crate) enum CanvasPixels {
     JavaScript(JsBuffer),
-    Native { bytes: Vec<u8>, session: Option<obscura_webgl::Session>, presentation: Option<(bool, bool, bool)>, resize_pending: bool, composited: std::cell::Cell<bool>, dirty: bool },
+    Native {
+        bytes: Vec<u8>,
+        session: Option<obscura_webgl::Session>,
+        presentation: Option<(bool, bool, bool)>,
+        resize_pending: bool,
+        composited: std::cell::Cell<bool>,
+        dirty: bool,
+        gl_handles: HashMap<TrackedGlObject, v8::Weak<v8::Object>>,
+        gl_last_pressure_gc: Option<std::time::Instant>,
+    },
 }
 
 #[cfg(all(feature = "native-webgl", target_os = "linux"))]

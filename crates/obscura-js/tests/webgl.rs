@@ -126,6 +126,47 @@ fn offscreen_canvas_does_not_claim_unbacked_webgl_support() {
 
 #[test]
 #[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn offscreen_canvas_2d_upload_retains_pixels_and_resets_on_resize() {
+    let mut runtime = runtime();
+    assert_eq!(runtime.evaluate(r#"
+        (() => {
+            const g = document.getElementById('canvas').getContext('webgl');
+            const image = new OffscreenCanvas(1, 1);
+            const ctx = image.getContext('2d');
+            ctx.canvas.height = 2;
+            ctx.fillStyle = '#ff0000';
+            ctx.fillRect(0, 0, 1, 1);
+            ctx.fillStyle = '#00ff00';
+            ctx.fillRect(0, 1, 1, 1);
+            const t = g.TEXTURE_2D, rgba = g.RGBA, b = g.UNSIGNED_BYTE;
+            const tex = g.createTexture();
+            g.bindTexture(t, tex);
+            g.bindFramebuffer(g.FRAMEBUFFER, g.createFramebuffer());
+            g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, t, tex, 0);
+            const pixels = () => {
+                const out = new Uint8Array(8);
+                g.readPixels(0, 0, 1, 2, rgba, b, out);
+                return Array.from(out);
+            };
+            g.texImage2D(t, 0, rgba, rgba, b, image);
+            const before = pixels();
+            g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL, true);
+            g.texSubImage2D(t, 0, 0, 0, rgba, b, image);
+            const flipped = pixels();
+            image.width = 1;
+            g.texSubImage2D(t, 0, 0, 0, rgba, b, image);
+            let forged = false;
+            try { g.texImage2D(t, 0, rgba, rgba, b, Object.create(image)); }
+            catch (e) { forged = e instanceof TypeError; }
+            return [ctx.canvas === image, image.height, ctx === image.getContext('2d'),
+                before, flipped, pixels(), forged, g.getError(), g.isContextLost()];
+        })()
+    "#).unwrap(), json!([true, 2, true, [255,0,0,255,0,255,0,255],
+        [0,255,0,255,255,0,0,255], [0,0,0,0,0,0,0,0], true, 0, false]));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
 fn webgl_clear_and_read_pixels_match_the_canvas_presentation() {
     let mut runtime = runtime();
     assert_eq!(runtime.evaluate(r#"(() => {
@@ -142,6 +183,100 @@ fn webgl_clear_and_read_pixels_match_the_canvas_presentation() {
         .unwrap();
     assert_eq!((width, height), (4, 4));
     assert_eq!(pixels, [0, 255, 0, 255].repeat(16));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl_read_pixels_converts_arguments_and_preserves_clipped_bytes() {
+    let mut runtime = runtime();
+    assert_eq!(runtime.evaluate(r#"(() => {
+        const gl = document.getElementById('canvas').getContext('webgl');
+        gl.clearColor(1,0,0,1); gl.clear(gl.COLOR_BUFFER_BIT);
+        const pixels = new Uint8Array(8).fill(17), order = [];
+        const arg = value => ({valueOf() { order.push(value); return value; }});
+        gl.readPixels(arg(-1.5),arg(0),arg('2'),arg(1.9),arg(gl.RGBA),arg(gl.UNSIGNED_BYTE),pixels);
+        const result = [order, Array.from(pixels), gl.getError()];
+        pixels.fill(17);
+        gl.readPixels(4,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+        result.push(Array.from(pixels), gl.getError());
+        gl.readPixels(4,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixels.subarray(0,3));
+        result.push(gl.getError());
+        gl.readPixels(0,0,1,1,gl.RGB,gl.UNSIGNED_BYTE,pixels);
+        result.push(gl.getError());
+        gl.readPixels(0,0,1,1,0xdead,gl.UNSIGNED_BYTE,pixels);
+        result.push(gl.getError(), Array.from(pixels));
+        const marker = {};
+        try { gl.readPixels({valueOf(){throw marker}},0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,{}); }
+        catch (error) { result.push(error === marker); }
+        return result;
+    })()"#).unwrap(), json!([
+        [-1.5,0,"2",1.9,6408,5121], [17,17,17,17,255,0,0,255], 0,
+        [17,17,17,17,17,17,17,17], 0, 0x0502, 0x0502, 0x0500,
+        [17,17,17,17,17,17,17,17], true
+    ]));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl_read_pixels_clips_to_current_attachment_with_padded_rows() {
+    let mut runtime = runtime();
+    assert_eq!(runtime.evaluate(r#"(() => {
+        const gl = document.getElementById('canvas').getContext('webgl');
+        gl.bindFramebuffer(gl.FRAMEBUFFER,gl.createFramebuffer());
+        gl.pixelStorei(gl.PACK_ALIGNMENT,8);
+        const bytes = new Uint8ClampedArray(48), dest = bytes.subarray(2,46);
+        function read(x,y) {
+            bytes.fill(17);
+            gl.readPixels(x,y,3,3,gl.RGBA,gl.UNSIGNED_BYTE,dest);
+            return [gl.getError(), Array.from(bytes.keys()).filter(i => bytes[i] !== 17)];
+        }
+        const result = [read(8,8)];
+        const texture = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D,texture);
+        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,texture,0);
+        gl.clearColor(0,1,0,1); gl.clear(gl.COLOR_BUFFER_BIT);
+        result.push(read(-1,-1), Array.from(bytes.subarray(22,26)));
+        const buffer = gl.createRenderbuffer();
+        gl.bindRenderbuffer(gl.RENDERBUFFER,buffer);
+        gl.renderbufferStorage(gl.RENDERBUFFER,gl.RGBA4,1,2);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.RENDERBUFFER,buffer);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        result.push(read(0,0));
+        gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        result.push(read(3,3));
+        return result;
+    })()"#).unwrap(), json!([
+        [0x0506,[]], [0,[22,23,24,25]], [0,255,0,255],
+        [0,[2,3,4,5,18,19,20,21]], [0,[2,3,4,5]]
+    ]));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl_read_pixels_borrowed_across_realms_uses_owner_bounds() {
+    let mut runtime = runtime();
+    runtime.set_url("http://example.com/");
+    let frame = obscura_js::frame::FrameRealm::new(
+        &mut runtime,
+        77,
+        0,
+        "http://example.com/frame",
+        "<html><body><canvas id='canvas' width='1' height='1'></canvas></body></html>",
+    ).unwrap();
+    frame.evaluate(&mut runtime, r#"(() => {
+        globalThis.childGL = document.getElementById('canvas').getContext('webgl', {preserveDrawingBuffer:true});
+        childGL.clearColor(0,1,0,1);
+        childGL.clear(childGL.COLOR_BUFFER_BIT);
+        return true;
+    })()"#).unwrap();
+    assert_eq!(runtime.evaluate(r#"(() => {
+        const gl = __obscura_frameObjects[77].window.childGL;
+        const dest = new Uint8Array(8).fill(17);
+        WebGLRenderingContext.prototype.readPixels.call(gl,0,0,2,1,gl.RGBA,gl.UNSIGNED_BYTE,dest);
+        return [gl.getError(),Array.from(dest)];
+    })()"#).unwrap(), json!([0,[0,255,0,255,17,17,17,17]]));
 }
 
 #[test]
@@ -190,6 +325,133 @@ fn webgl_texture_updates_validate_bounds_and_preserve_other_pixels() {
 
 #[test]
 #[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl_canvas_and_image_data_uploads_preserve_pixels_and_unpack_state() {
+    let mut runtime = runtime();
+    let actual = runtime.evaluate(r#"(() => {
+        const gl = document.getElementById('canvas').getContext('webgl');
+        const texture = gl.createTexture(), target = gl.TEXTURE_2D;
+        gl.bindTexture(target, texture);
+        gl.texImage2D(target, 0, gl.RGBA, 1, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, target, texture, 0);
+        const out = [];
+        function read() {
+            const p = new Uint8Array(8);
+            gl.readPixels(0, 0, 1, 2, gl.RGBA, gl.UNSIGNED_BYTE, p);
+            out.push([gl.getError(), Array.from(p)]);
+        }
+        function upload(source, sub = false) {
+            if (sub) gl.texSubImage2D(target, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, source);
+            else gl.texImage2D(target, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+            read();
+        }
+        const data = new Uint8ClampedArray(16).subarray(4, 12);
+        data.set([255,0,0,128,0,255,0,255]);
+        const image = new ImageData(data, 1, 2);
+        upload(image);
+        gl.texImage2D(target, 0, gl.RGBA, 1, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+        read();
+        const src = document.createElement('canvas');
+        src.width = 1; src.height = 2;
+        upload(src);
+        const ctx = src.getContext('2d');
+        ctx.fillStyle = 'red'; ctx.fillRect(0, 0, 1, 1);
+        ctx.fillStyle = 'blue'; ctx.fillRect(0, 1, 1, 1);
+        upload(src, true);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 8);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+        upload(src);
+        upload(image, true);
+        const copy = ctx.getImageData(0, 0, 1, 2);
+        upload(copy, true);
+        upload(ctx.createImageData(copy), true);
+        out.push(Array.from(data));
+        const other = document.createElement('canvas');
+        other.width = 1; other.height = 2;
+        const gl2 = other.getContext('webgl');
+        gl2.clearColor(0, 1, 1, 1); gl2.clear(gl2.COLOR_BUFFER_BIT);
+        gl2.enable(gl2.SCISSOR_TEST); gl2.scissor(0, 1, 1, 1);
+        gl2.clearColor(0, 0.25, 0, 0.5); gl2.clear(gl2.COLOR_BUFFER_BIT);
+        gl2._snapshotForCanvas = () => { throw Error("Author method called") };
+        upload(other);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+        upload(other);
+        src.width = 0;
+        gl.texImage2D(target, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+        out.push(gl.getError());
+        try { upload({width: 1, height: 2, data}); } catch (e) { out.push(e.name); }
+        read();
+        return out;
+    })()"#).unwrap();
+    assert_eq!(actual, json!([
+        [0, [255,0,0,128,0,255,0,255]],
+        [0, [255,0,0,128,0,255,0,255]],
+        [0, [0,0,0,0,0,0,0,0]],
+        [0, [255,0,0,255,0,0,255,255]],
+        [0, [0,0,255,255,255,0,0,255]],
+        [0, [0,255,0,255,128,0,0,128]],
+        [0, [0,0,255,255,255,0,0,255]],
+        [0, [0,0,0,0,0,0,0,0]],
+        [255,0,0,128,0,255,0,255],
+        [0, [0,255,255,255,0,64,0,128]],
+        [0, [0,128,0,128,0,255,255,255]],
+        0x0501, "TypeError",
+        [0, [0,128,0,128,0,255,255,255]],
+    ]));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl_texture_overloads_validate_source_brand_and_format_before_upload() {
+    let mut runtime = runtime();
+    let actual = runtime.evaluate(r#"(() => {
+        const gl = document.getElementById('canvas').getContext('webgl');
+        const t = gl.TEXTURE_2D, f = gl.RGBA, b = gl.UNSIGNED_BYTE;
+        const image = new ImageData(1, 1);
+        image.data.set([1, 2, 3, 4]);
+        const out = {};
+        function test(key, fn) {
+            try { fn(); out[key] = gl.getError(); }
+            catch (e) { out[key] = [e.name, gl.getError()]; }
+        }
+        const upload = x => gl.texImage2D(t, 0, f, f, b, x);
+        test('unboundObject', () => upload({}));
+        const texture = gl.createTexture();
+        gl.bindTexture(t, texture);
+        test('extra', () => gl.texImage2D(t, 0, f, 1, 1, 0, f, b, null, 1n));
+        test('nullSubimage', () => gl.texSubImage2D(t, 0, 0, 0, 1, 1, f, b, null));
+        test('imageMismatch', () => gl.texImage2D(t, 0, gl.RGB, f, b, image));
+        test('arrayMismatch', () => gl.texImage2D(t, 0, gl.RGB, 1, 1, 0, f, b, image.data));
+        test('reverseMismatch', () => gl.texImage2D(t, 0, f, gl.RGB, b, image));
+        test('unknown', () => gl.texImage2D(t, 0, 0xdead, f, b, image));
+        const fake = Object.create(ImageData.prototype, {
+            width: {value: 1}, height: {value: 1}, data: {value: image.data}
+        });
+        test('fake', () => upload(fake));
+        for (const key of ['width', 'height', 'data']) {
+            Object.defineProperty(image, key, {get() { throw Error('author getter'); }});
+        }
+        test('shadow', () => upload(image));
+        gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, t, texture, 0);
+        const pixels = new Uint8Array(4);
+        gl.readPixels(0, 0, 1, 1, f, b, pixels);
+        out.pixels = Array.from(pixels);
+        out.error = gl.getError();
+        return out;
+    })()"#).unwrap();
+    assert_eq!(actual, json!({
+        "unboundObject": ["TypeError", 0], "extra": 0, "nullSubimage": 0x0501,
+        "imageMismatch": 0x0502, "arrayMismatch": 0x0502, "reverseMismatch": 0x0502,
+        "unknown": 0x0501, "fake": ["TypeError", 0], "shadow": 0,
+        "pixels": [1, 2, 3, 4], "error": 0,
+    }));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
 fn webgl_texture_upload_larger_than_one_message_reaches_the_framebuffer() {
     let mut runtime = runtime();
     assert_eq!(runtime.evaluate(r#"(() => {
@@ -197,7 +459,13 @@ fn webgl_texture_upload_larger_than_one_message_reaches_the_framebuffer() {
         const texture=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,texture);
         const pixels=new Uint8Array(256*256*4);
         for(let i=0;i<pixels.length;i+=4){pixels[i]=255;pixels[i+3]=255;}
-        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,256,256,0,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+        const subarray = Uint8Array.prototype.subarray;
+        Uint8Array.prototype.subarray = () => { throw Error("Author method called during upload"); };
+        try {
+            gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,256,256,0,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+        } finally {
+            Uint8Array.prototype.subarray = subarray;
+        }
         const uploadError=gl.getError();
         const fb=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
         gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,texture,0);
@@ -206,6 +474,89 @@ fn webgl_texture_upload_larger_than_one_message_reaches_the_framebuffer() {
         return [gl.getParameter(gl.MAX_TEXTURE_SIZE)>=256,uploadError,
             gl.checkFramebufferStatus(gl.FRAMEBUFFER),Array.from(readback),gl.getError()];
     })()"#).unwrap(), json!([true,0,0x8cd5,[255,0,0,255],0]));
+}
+
+#[tokio::test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+async fn webgl2_syncs_are_context_local_and_visible_after_a_task() {
+    let mut runtime = runtime();
+    assert_eq!(
+        runtime.evaluate(r#"(() => {
+            const gl = globalThis.syncGL = document.getElementById('canvas').getContext('webgl2');
+            const other = document.createElement('canvas').getContext('webgl2');
+            const first = gl.fenceSync(0, 0), badCondition = gl.getError();
+            const second = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 1), badFlags = gl.getError();
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            const fence = globalThis.syncFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+            gl.waitSync(fence, 0, gl.TIMEOUT_IGNORED);
+            const poll = gl.clientWaitSync(fence, gl.SYNC_FLUSH_COMMANDS_BIT, 0);
+            globalThis.pollFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+            gl.finish();
+            return [
+                first, badCondition, second, badFlags, gl.getParameter(gl.MAX_CLIENT_WAIT_TIMEOUT_WEBGL),
+                fence instanceof WebGLSync, gl.isSync(fence), gl.isSync(null), other.isSync(fence),
+                other.getSyncParameter(fence, gl.SYNC_FLAGS), other.getError(),
+                gl.getSyncParameter(fence, gl.OBJECT_TYPE), gl.getSyncParameter(fence, gl.SYNC_CONDITION),
+                gl.getSyncParameter(fence, gl.SYNC_FLAGS), gl.getSyncParameter(fence, gl.SYNC_STATUS),
+                poll, gl.getError(), gl.clientWaitSync(fence, 0, 1), gl.getError(),
+                gl.clientWaitSync(fence, 2, 0), gl.getError(),
+                gl.getSyncParameter(fence, 0), gl.getError()
+            ];
+        })()"#).unwrap(),
+        json!([null, 0x0500, null, 0x0501, 0, true, true, false, false, null, 0x0502,
+               0x9116, 0x9117, 0, 0x9118, 0x911b, 0, 0x911d, 0x0502, 0x911d, 0x0502, null, 0x0500])
+    );
+    runtime.run_event_loop_bounded(50).await.unwrap();
+    assert_eq!(
+        runtime.evaluate(r#"(() => {
+            const gl = syncGL, fence = syncFence;
+            const status = gl.getSyncParameter(fence, gl.SYNC_STATUS);
+            const poll = gl.clientWaitSync(fence, 0, 0);
+            const direct = gl.clientWaitSync(pollFence, 0, 0);
+            gl.deleteSync(pollFence);
+            gl.waitSync(fence, 0, 0);
+            const badTimeout = gl.getError();
+            gl.deleteSync(fence);
+            gl.deleteSync(fence);
+            gl.deleteSync(null);
+            return [status, poll, direct, badTimeout, gl.isSync(fence), gl.getError(),
+                gl.clientWaitSync(fence, 0, 0), gl.getError()];
+        })()"#).unwrap(),
+        json!([0x9119, 0x911a, 0x911a, 0x0501, false, 0, 0x911d, 0x0502])
+    );
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl2_collected_fences_release_slots_without_invalidating_live_syncs() {
+    let mut runtime = runtime();
+    assert_eq!(
+        runtime.evaluate(r#"(() => {
+            const gl = globalThis.syncGL = document.getElementById('canvas').getContext('webgl2');
+            const kept = globalThis.syncs = Array.from({length: 512},
+                () => gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0));
+            const full = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) === null;
+            const allValid = kept.every(Boolean);
+            kept.length = 1;
+            return [allValid, full, gl.getError()];
+        })()"#).unwrap(),
+        json!([true, true, 0x0505])
+    );
+    runtime.collect_garbage();
+    assert_eq!(
+        runtime.evaluate(r#"(() => {
+            const gl = syncGL;
+            const replacement = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+            const live = gl.getSyncParameter(syncs[0], gl.OBJECT_TYPE);
+            gl.deleteSync(syncs[0]);
+            const lost = gl.getExtension('WEBGL_lose_context');
+            const ok = [live, gl.isSync(replacement), gl.getError()];
+            lost.loseContext();
+            const invalid = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+            return [...ok, invalid instanceof WebGLSync, gl.isSync(invalid), gl.isSync(replacement)];
+        })()"#).unwrap(),
+        json!([0x9116, true, 0, true, false, false])
+    );
 }
 
 #[test]
@@ -391,6 +742,28 @@ async fn webgl_preserve_drawing_buffer_clears_after_composition_not_microtasks()
             "preserve={preserve}"
         );
     }
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl_flush_and_finish_preserve_bindings_and_pending_errors() {
+    let mut runtime = runtime();
+    let result = runtime.evaluate(r#"
+        (() => {
+            const g = document.getElementById("canvas").getContext("webgl");
+            const fb = g.createFramebuffer();
+            g.bindFramebuffer(g.FRAMEBUFFER, fb);
+            // Synchronizing is valid even though a draw or read here would fail.
+            const out = [g.flush() === undefined, g.finish() === undefined, g.getError()];
+            g.clear(g.COLOR_BUFFER_BIT);
+            g.flush();
+            g.finish();
+            out.push(g.getParameter(g.FRAMEBUFFER_BINDING) === fb,
+                g.getError() === g.INVALID_FRAMEBUFFER_OPERATION, g.getError(), g.isContextLost());
+            return out;
+        })()
+    "#).unwrap();
+    assert_eq!(result, json!([true, true, 0, true, true, 0, false]));
 }
 
 #[test]
@@ -795,6 +1168,76 @@ fn webgl_debug_renderer_extension_requires_enabling_and_follows_context_lifetime
     })()"#).unwrap(),json!([true,null,null,null,null,0x9242,0,[0x9245,0x9246]]));
     drop(runtime);
     assert_eq!(children(), before_children);
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl_uniforms_validate_arguments_before_location_and_program_state() {
+    let mut runtime = runtime();
+    let actual = runtime.evaluate(r#"(() => {
+        const gl=document.getElementById('canvas').getContext('webgl');
+        const p=gl.createProgram();
+        for(const [type,source] of [
+          [gl.VERTEX_SHADER, 'uniform mat2 m; void main(){gl_Position=vec4(m*vec2(1.),0.,1.);}'],
+          [gl.FRAGMENT_SHADER, 'precision mediump float;uniform vec4 x;void main(){gl_FragColor=x;}']
+        ]) {
+          const s=gl.createShader(type);
+          gl.shaderSource(s,source);gl.compileShader(s);gl.attachShader(p,s);
+        }
+        gl.linkProgram(p);gl.useProgram(p);
+        let count=0;
+        const x=gl.getUniformLocation(p,{toString(){count++; return 'x'}}),m=gl.getUniformLocation(p,'m');
+        const out={count};
+        function test(key,fn){try{fn();out[key]=gl.getError()}catch(e){out[key]=[e.name,gl.getError()]}}
+        test('uniform1iMissing',()=>gl.uniform1i(null));
+        test('uniform1iBigInt',()=>gl.uniform1i(null,1n));
+        test('uniform4fMissing',()=>gl.uniform4f(x,1,2,3));
+        test('uniform4fBigInt',()=>gl.uniform4f(null,1,2,3,4n));
+        test('uniform4fvEmpty',()=>gl.uniform4fv(x,[]));
+        test('uniform4fvNullEmpty',()=>gl.uniform4fv(null,[]));
+        test('uniform4fvNullShort',()=>gl.uniform4fv(null,[1]));
+        test('uniform4fvNullBigInt',()=>gl.uniform4fv(null,[1n]));
+        test('uniform4fvBigInt',()=>gl.uniform4fv(x,[1,2,3,4n]));
+        test('uniform4fvString',()=>gl.uniform4fv(x,'1234'));
+        test('uniform4fvArrayLike',()=>gl.uniform4fv(x,{length:4}));
+        test('uniform4fvUndefined',()=>gl.uniform4fv(undefined,[1,2,3,4]));
+        test('uniform4fvSet',()=>gl.uniform4fv(x,new Set([1,2,3,4])));
+        test('matrixEmpty',()=>gl.uniformMatrix2fv(m,false,[]));
+        test('matrixNullEmpty',()=>gl.uniformMatrix2fv(null,false,[]));
+        test('matrixNullTranspose',()=>gl.uniformMatrix2fv(null,true,[1,2,3,4]));
+        test('matrixNullMissing',()=>gl.uniformMatrix2fv(null,false));
+        test('matrixNullBigInt',()=>gl.uniformMatrix2fv(null,false,[1n]));
+        test('matrixTranspose',()=>gl.uniformMatrix2fv(m,true,[1,2,3,4]));
+        test('matrixBigInt',()=>gl.uniformMatrix2fv(m,false,[0,1,2,3n]));
+        test('matrixTyped',()=>gl.uniformMatrix2fv(m,false,new Float32Array([1,0,0,1])));
+        test('relink',()=>gl.uniform4fv(x,[{valueOf(){gl.linkProgram(p);return 1}},2,3,4]));
+        return out;
+    })()"#).unwrap();
+    assert_eq!(actual, json!({
+        "count": 1,
+        "uniform1iMissing": ["TypeError", 0],
+        "uniform1iBigInt": ["TypeError", 0],
+        "uniform4fMissing": ["TypeError", 0],
+        "uniform4fBigInt": ["TypeError", 0],
+        "uniform4fvEmpty": 1281,
+        "uniform4fvNullEmpty": 1281,
+        "uniform4fvNullShort": 0,
+        "uniform4fvNullBigInt": ["TypeError", 0],
+        "uniform4fvBigInt": ["TypeError", 0],
+        "uniform4fvString": ["TypeError", 0],
+        "uniform4fvArrayLike": ["TypeError", 0],
+        "uniform4fvUndefined": 0,
+        "uniform4fvSet": 0,
+        "matrixEmpty": 1281,
+        "matrixNullEmpty": 1281,
+        "matrixNullTranspose": 0,
+        "matrixNullMissing": ["TypeError", 0],
+        "matrixNullBigInt": ["TypeError", 0],
+        "matrixTranspose": 1281,
+        "matrixBigInt": ["TypeError", 0],
+        "matrixTyped": 0,
+        "relink": 1282,
+    }));
 }
 
 #[test]

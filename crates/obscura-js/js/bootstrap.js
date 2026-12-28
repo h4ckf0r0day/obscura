@@ -20924,13 +20924,15 @@ const _canvasOperations = {
       }
       return this._ctx;
     }
-    if (type === 'webgl' || type === 'experimental-webgl') {
+    if (type === 'webgl' || type === 'experimental-webgl' || type === 'webgl2') {
       if (this._ctx) {
         const Context2D = _canvas2DClass ??= _createCanvas2DClass();
-        return this._ctx instanceof Context2D ? null : this._ctx;
+        if (this._ctx instanceof Context2D) return null;
+        return typeof __obscuraWebGL2Context === 'function' &&
+          __obscuraWebGL2Context(this._ctx) === (type === 'webgl2') ? this._ctx : null;
       }
       if (typeof __obscuraCreateWebGL === 'function') {
-        const context = __obscuraCreateWebGL(this, options);
+        const context = __obscuraCreateWebGL(this, options, type === 'webgl2');
         if (context) this._ctx = context;
         return context;
       }
