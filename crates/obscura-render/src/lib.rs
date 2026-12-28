@@ -25,6 +25,9 @@ pub use border::{
     ResolvedBorderRadii, Sides,
 };
 
+mod collapsed;
+#[cfg(feature = "paint")]
+mod table_layers;
 pub mod dom;
 pub use dom::{
     layout_dom, layout_dom_with_images, layout_dom_with_resources, AttributeStyleMutation,
@@ -1083,6 +1086,9 @@ pub struct LayoutStyle {
     /// until the parent's computed outer/inner display is known. The DOM
     /// top-down pass copies that provenance and then clears this marker.
     pub(crate) display_inherit: bool,
+    /// Only MathML elements retain the math inner display type at computed-value time.
+    pub(crate) is_mathml: bool,
+    pub(crate) math_display: bool,
     /// Inline outer display before absolute-position blockification. Retained
     /// styles need this provenance to reconstruct the hypothetical static box.
     pub(crate) static_position_inline: bool,
@@ -1497,6 +1503,10 @@ pub struct LayoutStyle {
     /// is still approximate, but collapsed tables must at minimum contribute
     /// no border-spacing to their geometry.
     pub border_collapse: Option<bool>,
+    /// Inherited CSS caption-side. None inherits the ancestor's value.
+    pub(crate) caption_below: Option<bool>,
+    /// Track inherited flow orientation so horizontal-only painters can opt out.
+    pub(crate) vertical_writing: Option<bool>,
 
     // Positioning. `position: absolute|fixed` takes the box out of normal flow.
     pub position: Option<taffy::Position>,

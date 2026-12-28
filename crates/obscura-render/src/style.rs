@@ -62,6 +62,8 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
         // still replace this default through the normal declaration parser.
         style.display = Display::Block;
         style.display_contents = true;
+    } else if tag == "caption" {
+        style.text_align = Some(taffy::AlignItems::CENTER);
     } else if tag == "center" {
         // Browser UA sheets keep <center> block-level and give it a special
         // inherited text alignment which also centers fixed-width block
@@ -168,6 +170,25 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
     } else if tag == "a" {
         style.color = Some([0, 0, 238, 255]); // blue
         style.underline = Some(true); // UA default: links are underlined
+    } else if tag == "fieldset" {
+        style.margin.left = 2.0;
+        style.margin.right = 2.0;
+        style.padding_relative = [0.35, 0.75, 0.625, 0.75]
+            .map(|em| Some(crate::Dimension::Em(em)));
+        style.border = Edges {
+            top: 2.0,
+            right: 2.0,
+            bottom: 2.0,
+            left: 2.0,
+        };
+        style.border_model.specified_widths = crate::Sides::all(2.0);
+        style.border_model.styles = crate::Sides::all(crate::BorderStyle::Groove);
+        style.border_model.colors = crate::Sides::all(Some([192, 192, 192, 255]));
+        style.border_color = Some([192, 192, 192, 255]);
+        style.flow_root = true;
+    } else if tag == "legend" {
+        style.padding.left = 2.0;
+        style.padding.right = 2.0;
     } else if tag == "iframe" {
         // HTML's UA sheet gives frames a two-pixel inset border. The paint
         // and geometry models share the same four-side used state.
@@ -667,6 +688,14 @@ fn parse_containment(value: &str) -> Option<u8> {
         != (CONTAIN_SIZE | CONTAIN_INLINE_SIZE)).then_some(flags)
 }
 
+fn vertical_writing_mode(value: &str) -> Option<bool> {
+    match value {
+        "horizontal-tb" => Some(false),
+        "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr" => Some(true),
+        _ => None,
+    }
+}
+
 fn parse_container_type(value: &str) -> Option<crate::ContainerType> {
     match value.trim().to_ascii_lowercase().as_str() {
         "normal" => Some(crate::ContainerType::Normal),
@@ -918,6 +947,35 @@ fn unitless_math_tokens<'i, 't>(
     Ok(())
 }
 
+/// Reduce supported display-outside/display-inside pairs to one spelling.
+/// Unrecognized combinations must leave the previous declaration intact.
+fn canonical_display(value: &str) -> &str {
+    let mut words = value.split_ascii_whitespace();
+    let first = words.next().unwrap_or_default();
+    let Some(second) = words.next() else {
+        return if first == "flow" { "block" } else { value };
+    };
+    if words.next().is_some() {
+        return value;
+    }
+    let (outer, inner) = match (first, second) {
+        ("inline" | "block", _) => (first, second),
+        (_, "inline" | "block") => (second, first),
+        _ => return value,
+    };
+    match (outer, inner) {
+        (_, "flow") => outer,
+        ("block", "flow-root" | "flex" | "grid" | "table") => inner,
+        ("inline", "flow-root") => "inline-block",
+        ("inline", "flex") => "inline-flex",
+        ("inline", "grid") => "inline-grid",
+        ("inline", "table") => "inline-table",
+        ("inline", "math") => "math",
+        ("block", "math") => "block math",
+        _ => value,
+    }
+}
+
 fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
     match name {
         "direction" => {
@@ -932,10 +990,13 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             resolve_logical_borders(style);
         }
         "display" => {
-            let value = value.trim().to_ascii_lowercase();
+            let lower = value.trim().to_ascii_lowercase();
+            let value = canonical_display(&lower);
             if matches!(
-                value.as_str(),
-                "none"
+                value,
+                "math"
+                    | "block math"
+                    | "none"
                     | "flex"
                     | "inline-flex"
                     | "inline"
@@ -970,16 +1031,17 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 style.flow_root = false;
                 style.display_contents = false;
                 style.display_inherit = false;
+                style.math_display = style.is_mathml && matches!(value, "math" | "block math");
                 style.webkit_box_display = None;
             }
-            match value.as_str() {
+            match value {
                 "none" => style.display = crate::Display::None,
                 "flex" => style.display = crate::Display::Flex,
                 "inline-flex" => {
                     style.display = crate::Display::Flex;
                     style.is_inline_block = true;
                 }
-                "inline" => style.display = crate::Display::Inline,
+                "inline" | "math" => style.display = crate::Display::Inline,
                 "inline-block" => {
                     style.display = crate::Display::Inline;
                     style.is_inline_block = true;
@@ -989,7 +1051,7 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                     style.display = crate::Display::Grid;
                     style.is_inline_block = true;
                 }
-                "block" => style.display = crate::Display::Block,
+                "block" | "block math" => style.display = crate::Display::Block,
                 "flow-root" => {
                     style.display = crate::Display::Block;
                     style.flow_root = true;
@@ -1010,7 +1072,7 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                     style.is_table_box = true;
                 }
                 "table-row" | "table-row-group" | "table-header-group" | "table-footer-group" => {
-                    style.table_row_display = Some(match value.as_str() {
+                    style.table_row_display = Some(match value {
                         "table-row" => crate::TableRowDisplay::Row,
                         "table-header-group" => crate::TableRowDisplay::Header,
                         "table-footer-group" => crate::TableRowDisplay::Footer,
@@ -2037,6 +2099,21 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 style.border_spacing = Some((h, *dims.get(1).unwrap_or(&h)));
             }
         }
+        "writing-mode" => match value.trim().to_ascii_lowercase().as_str() {
+            "initial" => style.vertical_writing = Some(false),
+            "inherit" | "unset" => style.vertical_writing = None,
+            mode => {
+                if let Some(vertical) = vertical_writing_mode(mode) {
+                    style.vertical_writing = Some(vertical);
+                }
+            }
+        },
+        "caption-side" => match value.trim().to_ascii_lowercase().as_str() {
+            "bottom" => style.caption_below = Some(true),
+            "top" | "initial" => style.caption_below = Some(false),
+            "inherit" | "unset" => style.caption_below = None,
+            _ => {}
+        },
         "border-collapse" => {
             style.border_collapse = match value.trim().to_ascii_lowercase().as_str() {
                 "collapse" => Some(true),
@@ -2243,6 +2320,7 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
         name.as_str(),
         "display"
             | "direction"
+            | "writing-mode"
             | "width"
             | "inline-size"
             | "height"
@@ -2453,6 +2531,7 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
             | "break-inside"
             | "-webkit-column-break-inside"
             | "border-spacing"
+            | "caption-side"
             | "border-collapse"
             | "table-layout"
             | "grid-template-columns"
@@ -2513,8 +2592,10 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
     }
     match name.as_str() {
         "display" => matches!(
-            value.to_ascii_lowercase().as_str(),
-            "none"
+            canonical_display(&value.to_ascii_lowercase()),
+            "math"
+                | "block math"
+                | "none"
                 | "flex"
                 | "inline-flex"
                 | "inline"
@@ -2534,6 +2615,7 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
                 | "contents"
         ),
         "direction" => matches!(value.to_ascii_lowercase().as_str(), "ltr" | "rtl"),
+        "writing-mode" => vertical_writing_mode(&value.to_ascii_lowercase()).is_some(),
         "position" => matches!(
             value.to_ascii_lowercase().as_str(),
             "static" | "relative" | "absolute" | "fixed" | "sticky"
@@ -3286,6 +3368,7 @@ fn supports_conservative_known_value(name: &str, value: &str) -> bool {
             lower.as_str(),
             "top" | "baseline" | "text-top" | "middle" | "bottom" | "text-bottom"
         ),
+        "caption-side" => matches!(lower.as_str(), "top" | "bottom"),
         "border-collapse" => matches!(lower.as_str(), "collapse" | "separate"),
         "border-spacing" => dimensions(value, false, 2),
         "column-count" | "-webkit-column-count" => {
@@ -9196,6 +9279,19 @@ mod tests {
     }
 
     #[test]
+    fn writing_mode_queries_follow_the_layout_parser() {
+        for mode in ["horizontal-tb", "vertical-lr", "vertical-rl", "sideways-lr", "sideways-rl"] {
+            assert!(supports_declaration("writing-mode", mode));
+            let style = compute_style("textarea", Some(&format!("writing-mode:{mode}")));
+            assert_eq!(style.vertical_writing, Some(mode != "horizontal-tb"));
+        }
+        assert!(supports_declaration("writing-mode", "VERTICAL-RL"));
+        assert!(supports_declaration("writing-mode", "inherit"));
+        assert!(!supports_declaration("writing-mode", "vertical"));
+        assert!(!supports_declaration("writing-mode", "horizontal-tb vertical-lr"));
+    }
+
+    #[test]
     fn direction_parses_inherited_state_and_supports_only_real_values() {
         assert_eq!(
             compute_style("div", Some("direction:rtl")).direction,
@@ -9608,6 +9704,66 @@ mod tests {
         let important = compute_style("div", Some("display:block!important;display:contents"));
         assert_eq!(important.display, Display::Block);
         assert!(!important.display_contents);
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn table_display_keeps_its_inner_type_during_blockification() {
+        for value in ["inline table", "table inline", "inline-table"] {
+            let mut style = compute_style("div", Some(&format!("display:{value}")));
+            assert_eq!(crate::paint::computed_display(&style), "inline-table");
+            crate::blockify_outer_display(&mut style);
+            assert_eq!(crate::paint::computed_display(&style), "table");
+        }
+    }
+
+    #[test]
+    fn display_math_respects_namespace_and_outer_type() {
+        for (value, outer) in [
+            ("math", Display::Inline),
+            ("inline math", Display::Inline),
+            ("math inline", Display::Inline),
+            ("math\tBLOCK", Display::Block),
+            ("block math", Display::Block),
+        ] {
+            assert!(supports_declaration("display", value));
+            for name in ["div", "svg"] {
+                let style = compute_style(name, Some(&format!("display:table;display:{value}")));
+                assert_eq!(style.display, outer);
+                assert!(!style.is_table_box);
+                assert!(!style.math_display);
+            }
+            let mut style = ua_style("math");
+            style.is_mathml = true;
+            apply_value(&mut style, "display", value);
+            assert_eq!(style.display, outer);
+            assert!(style.math_display);
+            apply_value(&mut style, "display", "inline");
+            assert!(!style.math_display);
+        }
+    }
+
+    #[test]
+    fn display_pairs_validate_before_resetting_the_previous_winner() {
+        for invalid in ["inline block", "math math", "math flex", "inline block math"] {
+            assert!(!supports_declaration("display", invalid));
+            let css = format!("display:inline-grid;display:{invalid}");
+            let style = compute_style("div", Some(&css));
+            assert_eq!(style.display, Display::Grid);
+            assert!(style.is_inline_block);
+        }
+        for (inner, inline) in [
+            ("flow", "inline"),
+            ("grid", "inline-grid"),
+            ("flex", "inline-flex"),
+            ("flow-root", "inline-block"),
+            ("table", "inline-table"),
+        ] {
+            for pair in [format!("inline {inner}"), format!("{inner} inline")] {
+                assert!(supports_declaration("display", &pair));
+                assert_eq!(canonical_display(&pair), inline);
+            }
+        }
     }
 
     #[test]

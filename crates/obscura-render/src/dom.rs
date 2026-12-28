@@ -333,10 +333,21 @@ impl OverflowClip {
 
 /// Per-element border boxes after layout, in viewport coordinates.
 pub struct DomLayout {
+    pub(crate) collapsed: crate::collapsed::Registry,
+    #[cfg(feature = "paint")]
+    pub(crate) table_underlays: HashMap<NodeId, crate::table_layers::Layer>,
+    /// Table decoration belongs to the grid, while CSSOM includes its captions.
+    #[cfg(feature = "paint")]
+    pub(crate) captioned_grids: HashMap<NodeId, Rect>,
+    #[cfg(feature = "paint")]
+    pub(crate) fieldset_legends: HashMap<NodeId, NodeId>,
     pub rects: HashMap<NodeId, Rect>,
     /// Native grid track extents beyond the content box, including unoccupied
     /// tracks. Only element scroll containers expose these through CSSOM.
     grid_overflow: HashMap<NodeId, Rect>,
+    /// Final CSS grid tracks before pixel rounding, excluding gutters.
+    #[cfg(feature = "paint")]
+    pub(crate) grid_tracks: HashMap<NodeId, [Box<[f32]>; 2]>,
     /// Per-line border-box fragments for ordinary non-replaced inline
     /// elements. `rects` retains their union for `getBoundingClientRect()`;
     /// this list is the source for background/border painting and
@@ -2186,6 +2197,22 @@ fn sync_positioned_pseudo_percentage_padding(
     }
 }
 
+struct TableRows {
+    minimums: Vec<Option<f32>>,
+    /// (first row, row count, minimum block size), in visual group order.
+    group_minimums: Vec<(usize, usize, f32)>,
+    has_intrinsic_tables: bool,
+    has_fixed_percentage_table: bool,
+    percentages: HashMap<taffy::NodeId, Vec<CellPercentage>>,
+}
+
+struct CellPercentage {
+    child: taffy::NodeId,
+    height: taffy::Dimension,
+    max_height: taffy::Dimension,
+    needs_cell_growth: bool,
+}
+
 /// Registry of cosmic-text inline formatting contexts created during the
 /// taffy-tree build: `whole` holds single-leaf containers keyed by the
 /// container's own DOM id, `runs` holds anonymous inline-run leaves keyed by
@@ -2193,6 +2220,11 @@ fn sync_positioned_pseudo_percentage_padding(
 /// rects are captured separately; see `compute_absolute_rects`).
 #[derive(Default)]
 struct IfcRegistry {
+    #[cfg(feature = "paint")]
+    fieldset_legends: HashMap<NodeId, NodeId>,
+    collapsed: crate::collapsed::Registry,
+    #[cfg(feature = "paint")]
+    table_underlays: HashMap<NodeId, crate::table_layers::Layer>,
     whole: HashMap<NodeId, usize>,
     runs: HashMap<NodeId, Vec<usize>>,
     word_items: HashMap<NodeId, Vec<usize>>,
@@ -2212,7 +2244,9 @@ struct IfcRegistry {
     /// Minimum row heights per table grid node, one entry per source row.
     /// The post-width row-sizing pass combines these with each cell's final
     /// content height and pins the tracks before vertical alignment.
-    table_rows: HashMap<taffy::NodeId, Vec<Option<f32>>>,
+    table_rows: HashMap<taffy::NodeId, TableRows>,
+    /// Anonymous caption wrapper to its inner table grid.
+    caption_wrappers: HashMap<taffy::NodeId, taffy::NodeId>,
     /// Floats whose direct block parent does not establish a block formatting
     /// context and whose exclusion can therefore continue through later
     /// descendant blocks of the same BFC. The first layout pass gives these
@@ -5755,6 +5789,10 @@ fn layout_dom_once(
 
     let mut rects = HashMap::with_capacity(styles.len());
     let mut grid_overflow = HashMap::new();
+    #[cfg(feature = "paint")]
+    let mut captioned_grids = HashMap::new();
+    #[cfg(feature = "paint")]
+    let mut grid_tracks = HashMap::new();
     let mut inline_fragments = HashMap::new();
     let mut text_runs = HashMap::new();
     // Final absolute rects of anonymous inline-run leaves, keyed by the
@@ -5775,6 +5813,8 @@ fn layout_dom_once(
             is_inline_block: bool,
             flow_root: bool,
             is_table_box: bool,
+            math_display: bool,
+            table_has_height: bool,
             is_table_cell_box: bool,
             table_row_display: Option<crate::TableRowDisplay>,
             color: Option<[u8; 4]>,
@@ -5806,6 +5846,8 @@ fn layout_dom_once(
             italic: bool,
             box_sizing: crate::BoxSizing,
             border_collapse: bool,
+            caption_below: bool,
+            vertical_writing: bool,
             table_vertical_align: Option<crate::VerticalAlign>,
             overflow_x: u8,
             overflow_y: u8,
@@ -5840,6 +5882,8 @@ fn layout_dom_once(
                     is_inline_block: false,
                     flow_root: false,
                     is_table_box: false,
+                    math_display: false,
+                    table_has_height: false,
                     is_table_cell_box: false,
                     table_row_display: None,
                     color: None,
@@ -5872,6 +5916,8 @@ fn layout_dom_once(
                     italic: false,
                     box_sizing: crate::BoxSizing::ContentBox,
                     border_collapse: false,
+                    caption_below: false,
+                    vertical_writing: false,
                     table_vertical_align: None,
                     overflow_x: 0,
                     overflow_y: 0,
@@ -6000,6 +6046,7 @@ fn layout_dom_once(
                     inh.is_inline_block = style.is_inline_block;
                     inh.flow_root = style.flow_root;
                     inh.is_table_box = style.is_table_box;
+                    inh.math_display = style.math_display;
                     inh.is_table_cell_box = style.is_table_cell_box;
                     inh.table_row_display = style.table_row_display;
                     inh.color = style.color.or(inh.color);
@@ -6064,6 +6111,10 @@ fn layout_dom_once(
                         inh.italic = value;
                     }
                     inh.box_sizing = style.box_sizing;
+                    inh.vertical_writing = style.vertical_writing.unwrap_or(inh.vertical_writing);
+                    if let Some(value) = style.caption_below {
+                        inh.caption_below = value;
+                    }
                     if let Some(value) = style.border_collapse {
                         inh.border_collapse = value;
                     }
@@ -6081,6 +6132,12 @@ fn layout_dom_once(
                         }
                     }
                     (inh.overflow_x, inh.overflow_y) = crate::style::computed_overflow_axes(style);
+                    if style.is_table_box {
+                        inh.table_has_height = matches!(style.height, crate::Dimension::Px(_));
+                    } else if style.is_table_cell_box && inh.table_has_height {
+                        // The table pass determines the cell's final percentage basis.
+                        child_cb_height_deferred |= style.height == crate::Dimension::Auto;
+                    }
                     child_cb_height_deferred |= inh.cb_height_deferred
                         && matches!(style.height, crate::Dimension::Percent(_));
                     child_cb_height_definite = !child_cb_height_deferred && matches!(
@@ -6206,6 +6263,7 @@ fn layout_dom_once(
                     style.is_inline_block = inh.is_inline_block;
                     style.flow_root = inh.flow_root;
                     style.is_table_box = inh.is_table_box;
+                    style.math_display = style.is_mathml && inh.math_display;
                     style.is_table_cell_box = inh.is_table_cell_box;
                     style.table_row_display = inh.table_row_display;
                     // Reconstruct the internal cell-content wrapper only when
@@ -6227,6 +6285,7 @@ fn layout_dom_once(
                 inh.is_inline_block = style.is_inline_block;
                 inh.flow_root = style.flow_root;
                 inh.is_table_box = style.is_table_box;
+                inh.math_display = style.math_display;
                 inh.is_table_cell_box = style.is_table_cell_box;
                 inh.table_row_display = style.table_row_display;
                 match style.color {
@@ -6438,6 +6497,12 @@ fn layout_dom_once(
                 {
                     style.height = crate::Dimension::Auto;
                 }
+                if style.is_table_box {
+                    inh.table_has_height = matches!(style.height, crate::Dimension::Px(_));
+                } else if style.is_table_cell_box && inh.table_has_height {
+                    // The table pass determines the cell's final percentage basis.
+                    child_cb_height_deferred |= style.height == crate::Dimension::Auto;
+                }
                 child_cb_height_deferred |= inh.cb_height_deferred
                     && matches!(style.height, crate::Dimension::Percent(_));
                 child_cb_height_definite = !child_cb_height_deferred && matches!(
@@ -6600,6 +6665,12 @@ fn layout_dom_once(
                     style.box_sizing = inh.box_sizing;
                 }
                 inh.box_sizing = style.box_sizing;
+                inh.vertical_writing = style.vertical_writing.unwrap_or(inh.vertical_writing);
+                style.vertical_writing = Some(inh.vertical_writing);
+                match style.caption_below {
+                    Some(value) => inh.caption_below = value,
+                    None => style.caption_below = Some(inh.caption_below),
+                }
                 match style.border_collapse {
                     Some(value) => inh.border_collapse = value,
                     None => style.border_collapse = Some(inh.border_collapse),
@@ -7667,7 +7738,7 @@ fn layout_dom_once(
                             if ncols == 0 {
                                 continue;
                             }
-                            let inline_outer_edges = table_inline_outer_edges(table_style);
+                            let inline_outer_edges = table_inline_outer_edges(table_style, ifc_items.collapsed.tables.get(&dom));
                             let (horizontal_spacing, _) = table_spacing(table_style);
                             let mut used_outer = match table_style.width {
                                 crate::Dimension::Px(width)
@@ -7730,7 +7801,7 @@ fn layout_dom_once(
                         if matches!(width_style, crate::Dimension::Percent(_)) {
                             continue;
                         }
-                        let inline_outer_edges = table_inline_outer_edges(table_style);
+                        let inline_outer_edges = table_inline_outer_edges(table_style, ifc_items.collapsed.tables.get(&dom));
                         let specified_outer = match width_style {
                             crate::Dimension::Px(w)
                                 if table_style.box_sizing == crate::BoxSizing::ContentBox =>
@@ -7750,8 +7821,36 @@ fn layout_dom_once(
                         // The grid may miss fixed descendants nested inside
                         // flex or absolute boxes. Keep their width as a floor
                         // even when no min-content probe is needed.
-                        let definite_floor =
+                        let mut definite_floor =
                             max_definite_table_content_width(tree, dom, &styles).unwrap_or(0.0);
+                        // An isolated intrinsic probe has no percentage basis. Resolve
+                        // the table minimum before distributing columns, or the grid
+                        // can grow around tracks that retain their intrinsic widths.
+                        if let crate::Dimension::Percent(fraction) = table_style.min_width {
+                            if let Some(basis) = reliable_table_containing_width(
+                                tree,
+                                dom,
+                                &styles,
+                                initial_cb_width,
+                            ) {
+                                let edges =
+                                    if table_style.box_sizing == crate::BoxSizing::ContentBox {
+                                        inline_outer_edges
+                                    } else {
+                                        0.0
+                                    };
+                                definite_floor = definite_floor.max(basis * fraction + edges);
+                            }
+                        }
+                        // A fixed-layout percentage table in a cell has an
+                        // unbounded preferred width while its basis is cyclic.
+                        // Resolve it at the next depth against the allocated track.
+                        if width_style == crate::Dimension::Auto
+                            && table_style.max_width == crate::Dimension::Auto
+                            && ifc_items.table_rows[&tnode].has_fixed_percentage_table
+                        {
+                            definite_floor = definite_floor.max(available_outer);
+                        }
                         let (mut used_outer, auto_limit) = table_used_outer_width(
                             specified_outer,
                             available_outer,
@@ -8239,6 +8338,15 @@ fn layout_dom_once(
                 &words,
                 &mut rects,
                 &mut grid_overflow,
+                #[cfg(feature = "paint")]
+                &mut |id, columns: &[f32], rows: &[f32]| {
+                    // Tables use a synthetic Taffy grid, not a CSS grid.
+                    if styles.get(&id).is_some_and(|style| {
+                        style.display == crate::Display::Grid && !style.is_table_box
+                    }) {
+                        grid_tracks.insert(id, [Box::from(columns), Box::from(rows)]);
+                    }
+                },
                 &mut text_runs,
                 &mut anon_rects,
                 &generated_nodes,
@@ -8246,6 +8354,18 @@ fn layout_dom_once(
             );
             inline_fragments = synthesize_ordinary_inline_fragments(&mut rects, &styles, &engine);
             synthesize_row_rects(tree, &styles, &mut rects);
+            for (&wrapper, &grid) in &ifc_items.caption_wrappers {
+                let Some(&dom) = id_map.get(&grid) else { continue };
+                let Some(rect) = rects.get_mut(&dom) else { continue };
+                let (Ok(inner), Ok(outer)) = (taffy_tree.layout(grid), taffy_tree.layout(wrapper))
+                else { continue };
+                #[cfg(feature = "paint")]
+                captioned_grids.insert(dom, *rect);
+                rect.x -= inner.location.x;
+                rect.y -= inner.location.y;
+                rect.width = outer.size.width;
+                rect.height = outer.size.height;
+            }
         }
     }
     sync_positioned_pseudo_percentage_padding(&rects, &mut styles);
@@ -8280,8 +8400,12 @@ fn layout_dom_once(
     #[cfg(feature = "paint")]
     for (nid, &idx) in &ifc_items.whole {
         if let (Some(rect), Some(style)) = (rects.get(nid), styles.get(nid)) {
-            let mut origin = crate::inline::content_origin(rect, style);
-            let cw = crate::inline::content_width(rect, style);
+            let border = ifc_items.collapsed.cells.get(nid).unwrap_or(&style.border);
+            let mut origin = (
+                rect.x + border.left + style.padding.left,
+                rect.y + border.top + style.padding.top,
+            );
+            let cw = (rect.width - border.left - border.right - style.padding.left - style.padding.right).max(0.0);
             // A table cell stretched taller than its text (row height from a
             // neighbor) aligns its content per vertical-align; the pure-text
             // leaf path has no inner box to align, so shift the pinned origin
@@ -8293,8 +8417,8 @@ fn layout_dom_once(
                 let content_h = rect.height
                     - style.padding.top
                     - style.padding.bottom
-                    - style.border.top
-                    - style.border.bottom;
+                    - border.top
+                    - border.bottom;
                 let free = (content_h - th).max(0.0);
                 origin.1 += if va == crate::VerticalAlign::Middle {
                     free / 2.0
@@ -8440,10 +8564,20 @@ fn layout_dom_once(
         })
         .collect();
 
+    ifc_items.collapsed.finish(&rects);
     (
         DomLayout {
+            collapsed: ifc_items.collapsed,
+            #[cfg(feature = "paint")]
+            table_underlays: ifc_items.table_underlays,
+            #[cfg(feature = "paint")]
+            captioned_grids,
+            #[cfg(feature = "paint")]
+            fieldset_legends: ifc_items.fieldset_legends,
             rects,
             grid_overflow,
+            #[cfg(feature = "paint")]
+            grid_tracks,
             inline_fragments,
             styles,
             custom_properties,
@@ -9592,6 +9726,7 @@ fn compute_absolute_rects(
     words: &HashMap<taffy::NodeId, (NodeId, String)>,
     rects: &mut HashMap<NodeId, Rect>,
     grid_overflow: &mut HashMap<NodeId, Rect>,
+    #[cfg(feature = "paint")] record_grid: &mut impl FnMut(NodeId, &[f32], &[f32]),
     text_runs: &mut HashMap<NodeId, Vec<(Rect, String)>>,
     anon_rects: &mut HashMap<usize, Rect>,
     generated_nodes: &HashMap<taffy::NodeId, usize>,
@@ -9610,6 +9745,8 @@ fn compute_absolute_rects(
         if let Some(dom_id) = id_map.get(&taffy_id) {
             rects.insert(*dom_id, rect);
             if let taffy::tree::DetailedLayoutInfo::Grid(info) = taffy_tree.detailed_layout_info(taffy_id) {
+                #[cfg(feature = "paint")]
+                record_grid(*dom_id, &info.columns.sizes, &info.rows.sizes);
                 let right = info.columns.end_offset;
                 let bottom = info.rows.end_offset;
                 if right + layout.padding.right > layout.size.width - layout.border.right
@@ -9647,6 +9784,8 @@ fn compute_absolute_rects(
                     words,
                     rects,
                     grid_overflow,
+                    #[cfg(feature = "paint")]
+                    record_grid,
                     text_runs,
                     anon_rects,
                     generated_nodes,
@@ -10067,7 +10206,20 @@ fn apply_table_row_geometry(
     ifc_items: &IfcRegistry,
 ) -> bool {
     let mut changed = false;
-    for (&table_node, row_minimums) in &ifc_items.table_rows {
+    // Use the grid's negotiated border-box width for auto-sized tables,
+    // without letting a caption enter the grid's track calculations.
+    for (&wrapper, &grid) in &ifc_items.caption_wrappers {
+        let width = taffy_tree.unrounded_layout(grid).size.width;
+        if taffy_tree.unrounded_layout(wrapper).size.width != width {
+            if let Ok(current) = taffy_tree.style(wrapper) {
+                let mut outer = current.clone();
+                outer.size.width = length(width);
+                changed |= taffy_tree.set_style(wrapper, outer).is_ok();
+            }
+        }
+    }
+    for (&table_node, table) in &ifc_items.table_rows {
+        let row_minimums = &table.minimums;
         let nrows = row_minimums.len();
         if nrows == 0 {
             continue;
@@ -10097,19 +10249,54 @@ fn apply_table_row_geometry(
                 + layout.padding.bottom
                 + layout.border.top
                 + layout.border.bottom;
-            // Taffy's content_size is the furthest content/child overflow in
-            // border-box coordinates (an empty padded cell reports its padding
-            // extent), so it is already the right natural border-box floor.
+            // Leaf measurements include padding but exclude borders. Use the
+            // actual grid item's border, including fractional collapsed shares.
+            // Containers report child overflow in border-box coordinates.
             let mut natural = layout.content_size.height.max(edges);
+            let zero = taffy::style::LengthPercentage::length(0.0);
+            if (cell_style.border.top != zero || cell_style.border.bottom != zero)
+                && taffy::TraversePartialTree::child_count(&*taffy_tree, cell) == 0
+            {
+                let leaf = taffy_tree.unrounded_layout(cell);
+                natural = leaf.content_size.height.max(leaf.padding.top + leaf.padding.bottom)
+                    + leaf.border.top
+                    + leaf.border.bottom;
+            }
+            // Scroll overflow ignores zero-area rectangles. A shrink-wrapped
+            // table with zero inline size still occupies space in normal flow.
+            if table.has_intrinsic_tables {
+                for index in 0..taffy::TraversePartialTree::child_count(&*taffy_tree, cell) {
+                    let Ok(child) = taffy_tree.child_at_index(cell, index) else {
+                        continue;
+                    };
+                    let Ok(inner) = taffy_tree.layout(child) else {
+                        continue;
+                    };
+                    if inner.size.width == 0.0
+                        && inner.size.height > 0.0
+                        && id_map
+                            .get(&child)
+                            .and_then(|id| styles.get(id))
+                            .is_some_and(|style| {
+                                style.is_table_box && is_in_flow_block_level(style)
+                            })
+                    {
+                        natural = natural.max(
+                            inner.location.y
+                                + inner.size.height
+                                + inner.margin.bottom
+                                + layout.padding.bottom
+                                + layout.border.bottom,
+                        );
+                    }
+                }
+            }
             if let Some(dom_id) = id_map.get(&cell) {
                 if let Some(style) = styles.get(dom_id) {
                     if let crate::Dimension::Px(height) = style.height {
                         let specified = if style.box_sizing == crate::BoxSizing::ContentBox {
-                            height
-                                + style.padding.top
-                                + style.padding.bottom
-                                + style.border.top
-                                + style.border.bottom
+                            let border = ifc_items.collapsed.cells.get(dom_id).unwrap_or(&style.border);
+                            height + style.padding.top + style.padding.bottom + border.top + border.bottom
                         } else {
                             height
                         };
@@ -10138,13 +10325,13 @@ fn apply_table_row_geometry(
             })
             .unwrap_or((0.0, false));
 
-        // A rowspan contributes only the shortfall beyond the rows and gaps
-        // it spans. Prefer unstyled rows; when they already have content,
-        // distribute proportionally, matching the table row-group algorithm.
-        for &(_, row, span, natural) in &cells {
-            if span <= 1 {
-                continue;
-            }
+        // Apply each group minimum after its spanning cells. Both cover
+        // just their own rows and internal spacing, and contribute only the
+        // shortfall left after sizing those rows to fit their content.
+        let rowspans = cells.iter().filter_map(|&(_, row, span, natural)| {
+            (span > 1).then_some((row, span, natural))
+        });
+        for (row, span, natural) in rowspans.chain(table.group_minimums.iter().copied()) {
             let end = row + span;
             let current: f32 =
                 row_heights[row..end].iter().sum::<f32>() + row_gap * span.saturating_sub(1) as f32;
@@ -10171,18 +10358,24 @@ fn apply_table_row_geometry(
 
         // A definite table height distributes surplus into rows; an auto
         // table must not preserve stale free space from the generic grid pass.
+        let mut row_floor = None;
         if table_has_height {
             if let Ok(table_layout) = taffy_tree.layout(table_node) {
-                let track_target = (table_layout.size.height
-                    - table_layout.padding.top
-                    - table_layout.padding.bottom
-                    - table_layout.border.top
-                    - table_layout.border.bottom
-                    - row_gap * nrows.saturating_sub(1) as f32)
-                    .max(0.0);
+                // Outer border-spacing is already included in layout padding.
+                let edges = table_layout.padding.top
+                    + table_layout.padding.bottom
+                    + table_layout.border.top
+                    + table_layout.border.bottom;
+                let gaps = row_gap * nrows.saturating_sub(1) as f32;
+                let track_target = (table_layout.size.height - edges - gaps).max(0.0);
                 let current: f32 = row_heights.iter().sum();
                 let extra = track_target - current;
-                if extra > 0.0 {
+                if current + gaps + edges > table_layout.size.height {
+                    // The declared height of a table is a minimum. Grow its
+                    // own box along with the rows so subsequent siblings
+                    // start below the last cell, even in a fixed-height grid.
+                    row_floor = Some((current + gaps, edges));
+                } else if extra > 0.0 {
                     let mut targets: Vec<usize> = (0..nrows)
                         .filter(|&index| row_minimums[index].is_none())
                         .collect();
@@ -10204,6 +10397,21 @@ fn apply_table_row_geometry(
 
         if let Ok(current) = taffy_tree.style(table_node) {
             let mut fixed = current.clone();
+            if let Some((content, edges)) = row_floor {
+                let needed = match fixed.box_sizing {
+                    taffy::BoxSizing::BorderBox => content + edges,
+                    taffy::BoxSizing::ContentBox => content,
+                };
+                // Keep a percentage minimum relative to its original basis.
+                // The table's own size here is always a definite length.
+                if fixed.min_size.height.is_auto() {
+                    fixed.min_size.height = taffy::Dimension::length(needed);
+                } else if let Some(min) = fixed.min_size.height.into_option() {
+                    fixed.min_size.height = taffy::Dimension::length(min.max(needed));
+                } else if let Some(height) = fixed.size.height.into_option() {
+                    fixed.size.height = taffy::Dimension::length(height.max(needed));
+                }
+            }
             fixed.grid_template_rows = row_heights
                 .iter()
                 .map(|height| {
@@ -10220,7 +10428,22 @@ fn apply_table_row_geometry(
         // A CSS height on a cell is a row minimum, not a smaller final cell
         // box. Once the tracks are pinned, restore auto block-size so every
         // cell stretches to its complete (possibly spanned) grid area.
-        for (cell, _, _, _) in cells {
+        for (cell, row, span, natural) in cells {
+            if let Some(items) = table.percentages.get(&cell) {
+                let used = row_heights[row..row + span].iter().sum::<f32>()
+                    + row_gap * span.saturating_sub(1) as f32;
+                for item in items {
+                    // An auto-height cell in a definite table supplies a
+                    // percentage basis only if it grew beyond its contents.
+                    if item.needs_cell_growth && used <= natural { continue; }
+                    if let Ok(current) = taffy_tree.style(item.child) {
+                        let mut resolved = current.clone();
+                        resolved.size.height = item.height;
+                        resolved.max_size.height = item.max_height;
+                        changed |= taffy_tree.set_style(item.child, resolved).is_ok();
+                    }
+                }
+            }
             if let Ok(current) = taffy_tree.style(cell) {
                 // set_style invalidates the cell's cached layout even if the
                 // style is identical. Most cells already stretch by default.
@@ -11836,7 +12059,7 @@ fn reliable_ratio_only_available_width(
     Some((containing_width - image.margin.left - image.margin.right - horizontal_edges).max(0.0))
 }
 
-fn reliable_table_available_width(
+fn reliable_table_containing_width(
     tree: &DomTree,
     id: NodeId,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
@@ -11872,6 +12095,17 @@ fn reliable_table_available_width(
         }
         _ => initial_cb_width,
     };
+    Some(containing_width)
+}
+
+fn reliable_table_available_width(
+    tree: &DomTree,
+    id: NodeId,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    initial_cb_width: f32,
+) -> Option<f32> {
+    let table_style = styles.get(&id)?;
+    let containing_width = reliable_table_containing_width(tree, id, styles, initial_cb_width)?;
     Some((containing_width - table_style.margin.left - table_style.margin.right).max(0.0))
 }
 
@@ -12053,8 +12287,13 @@ fn table_row_display(tree: &DomTree, id: NodeId, styles: &HashMap<NodeId, crate:
 
 /// Collect rows with the exclusive end of their originating group. Rowspans
 /// never cross a group boundary; rowspan=0 means the rest of that group.
-fn collect_table_rows(tree: &DomTree, id: NodeId, styles: &HashMap<NodeId, crate::LayoutStyle>,
-    rows: &mut Vec<(NodeId, usize)>) {
+fn collect_table_rows(
+    tree: &DomTree,
+    id: NodeId,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    rows: &mut Vec<(NodeId, usize)>,
+    group_minimums: &mut Vec<(usize, usize, f32)>,
+) {
     use crate::TableRowDisplay::{Row, Header, Footer};
     let mut direct_start: Option<usize> = None;
     let children = rendered_children(tree, id);
@@ -12089,6 +12328,11 @@ fn collect_table_rows(tree: &DomTree, id: NodeId, styles: &HashMap<NodeId, crate
                     }
                 }
                 let end = rows.len();
+                if let Some(crate::Dimension::Px(height)) = styles.get(&cid).map(|s| s.height) {
+                    if end > start && height > 0.0 {
+                        group_minimums.push((start, end - start, height));
+                    }
+                }
                 for entry in &mut rows[start..end] {
                     entry.1 = end;
                 }
@@ -12117,10 +12361,14 @@ fn table_spacing(style: &crate::LayoutStyle) -> (f32, f32) {
 /// Horizontal non-track area in the table's border box, excluding the gaps
 /// *between* columns: authored border/padding plus one border-spacing unit at
 /// each outer edge.
-fn table_inline_outer_edges(style: &crate::LayoutStyle) -> f32 {
+fn table_inline_outer_edges(
+    style: &crate::LayoutStyle,
+    table: Option<&crate::collapsed::Table>,
+) -> f32 {
     let (spacing, _) = table_spacing(style);
-    style.border.left
-        + style.border.right
+    let border = table.map_or(style.border, |table| table.outer);
+    border.left
+        + border.right
         + style.padding.left
         + style.padding.right
         + spacing * 2.0
@@ -12455,8 +12703,9 @@ fn build_table(
             .is_some_and(|element| element.local.as_ref() == "table")
     });
     let mut rows: Vec<(NodeId, usize)> = Vec::new();
+    let mut group_minimums = Vec::new();
     let authored_row_children = if native_html_table {
-        collect_table_rows(tree, id, styles, &mut rows);
+        collect_table_rows(tree, id, styles, &mut rows, &mut group_minimums);
         if rows.is_empty() { return None; }
         None
     } else {
@@ -12492,7 +12741,7 @@ fn build_table(
                 }
             });
             if !valid { return None; }
-            collect_table_rows(tree, id, styles, &mut rows);
+            collect_table_rows(tree, id, styles, &mut rows, &mut group_minimums);
             if rows.is_empty() { return None; }
             None
         }
@@ -12516,6 +12765,7 @@ fn build_table(
     const MAX_ROWS: usize = 10000;
     if rows.len() > MAX_ROWS {
         rows.truncate(MAX_ROWS);
+        group_minimums.retain(|&(start, count, _)| start + count <= MAX_ROWS);
     }
     let nrows = rows.len();
 
@@ -12604,7 +12854,14 @@ fn build_table(
         return None;
     }
 
+    if native_html_table && style.border_collapse == Some(true) {
+        let _ = ifc_items.collapsed.prepare(tree, id, &rows, ncols, &placed, styles);
+    }
+
     // Build each cell and pin it to its grid area.
+    let mut percentages = HashMap::new();
+    let mut has_intrinsic_tables = false;
+    let mut has_fixed_percentage_table = false;
     let mut children: Vec<taffy::NodeId> = Vec::with_capacity(placed.len());
     for (cid, r, c, rs, cs) in &placed {
         let Some(cell_node) = build(
@@ -12612,8 +12869,89 @@ fn build_table(
         ) else {
             continue;
         };
+        // Resolving a percentage against the cell's minimum too early can
+        // hide the child's intrinsic height behind an overflow clip. A
+        // scrollable percentage-height box can instead shrink to its scrollport.
+        for index in 0..taffy::TraversePartialTree::child_count(&*taffy_tree, cell_node) {
+            let Ok(child) = taffy_tree.child_at_index(cell_node, index) else { continue };
+            // A captioned nested table exposes an anonymous wrapper to the
+            // cell. Its inner grid owns the table style and intrinsic sizing.
+            let child = ifc_items.caption_wrappers.get(&child).copied().unwrap_or(child);
+            let Some(item) = id_map.get(&child).and_then(|id| styles.get(id)) else { continue };
+            let percent = matches!(item.height, crate::Dimension::Percent(_));
+            let capped = matches!(item.max_height, crate::Dimension::Percent(_));
+            if item.float.is_some() || item.position == Some(taffy::Position::Absolute) {
+                continue;
+            }
+            if item.is_table_box {
+                if ifc_items.table_rows.contains_key(&child) {
+                    has_fixed_percentage_table |= item.table_layout_fixed
+                        && matches!(item.width, crate::Dimension::Percent(value) if value > 0.0);
+                    continue;
+                }
+                has_intrinsic_tables |= item.width == crate::Dimension::Auto;
+            }
+            if !(percent || capped) {
+                continue;
+            }
+            let Some(cell) = styles.get(cid) else { continue };
+            if item.has_replaced_sizing {
+                // Replaced content contributes to the row before any excess
+                // table height is distributed. Use the specified cell content
+                // height, even when the final row is taller.
+                if let (crate::Dimension::Px(height), crate::Dimension::Percent(fraction)) =
+                    (cell.height, item.height)
+                {
+                    let edges = if cell.box_sizing == crate::BoxSizing::BorderBox {
+                        cell.padding.top + cell.padding.bottom + cell.border.top + cell.border.bottom
+                    } else {
+                        0.0
+                    };
+                    if let Ok(current) = taffy_tree.style(child) {
+                        let mut resolved = current.clone();
+                        resolved.size.height = Dimension::length((height - edges).max(0.0) * fraction);
+                        // The measurement callback also reports intrinsic dimensions
+                        // during final layout. A scaled leaf cannot spill that intrinsic
+                        // height into its parent and inflate the row a second time.
+                        if resolved.overflow.y == taffy::style::Overflow::Visible {
+                            resolved.overflow.y = taffy::style::Overflow::Clip;
+                        }
+                        if item.min_height == crate::Dimension::Auto {
+                            resolved.min_size.height = Dimension::length(0.0);
+                        }
+                        let _ = taffy_tree.set_style(child, resolved);
+                    }
+                }
+                continue;
+            }
+            let cell_height = matches!(cell.height, crate::Dimension::Px(_));
+            let definite = cell_height || matches!(style.height, crate::Dimension::Px(_));
+            let scrollable = matches!(item.computed_overflow_names().1, "auto" | "scroll");
+            let Ok(current) = taffy_tree.style(child) else { continue };
+            let mut measured = current.clone();
+            if definite {
+                percentages.entry(cell_node).or_insert_with(Vec::new).push(CellPercentage {
+                    child,
+                    height: current.size.height,
+                    max_height: current.max_size.height,
+                    needs_cell_growth: !cell_height,
+                });
+            }
+            if percent {
+                measured.size.height = if scrollable && definite {
+                    Dimension::length(0.0)
+                } else {
+                    Dimension::auto()
+                };
+            }
+            if capped { measured.max_size.height = Dimension::auto(); }
+            let _ = taffy_tree.set_style(child, measured);
+        }
         if let Ok(cur) = taffy_tree.style(cell_node) {
             let mut cstyle = cur.clone();
+            if let Some(&border) = ifc_items.collapsed.cells.get(cid) {
+                cstyle.border = crate::rect_lp(border);
+            }
             cstyle.grid_row = taffy::Line {
                 start: line((*r as i16) + 1),
                 end: span(*rs as u16),
@@ -12698,37 +13036,66 @@ fn build_table(
     };
     // <col> elements (direct or under <colgroup>), each spanning `span` columns.
     let mut next_col = 0usize;
-    let mut col_elems: Vec<NodeId> = Vec::new();
+    let mut col_elems = Vec::new();
+    let mut captions = Vec::new();
     for cid in tree.children(id) {
         match tree
             .borrow_node(cid)
             .and_then(|n| n.as_element().map(|e| e.local.to_string()))
             .as_deref()
         {
-            Some("col") => col_elems.push(cid),
+            Some("caption") if native_html_table => {
+                if let Some(caption) = styles.get(&cid).filter(|s| {
+                    s.display != crate::Display::None && s.position != Some(taffy::Position::Absolute)
+                }) {
+                    if let Some(node) = build(
+                        tree, cid, taffy_tree, id_map, words, engine, ifc_items, styles,
+                    ) {
+                        captions.push((node, caption.caption_below.unwrap_or(false)));
+                    }
+                }
+            }
+            Some("col") => col_elems.push((None, Some(cid))),
             Some("colgroup") => {
+                let start = col_elems.len();
                 for gc in tree.children(cid) {
                     if tree
                         .borrow_node(gc)
                         .and_then(|n| n.as_element().map(|e| e.local.as_ref() == "col"))
                         .unwrap_or(false)
                     {
-                        col_elems.push(gc);
+                        col_elems.push((Some(cid), Some(gc)));
                     }
+                }
+                if col_elems.len() == start {
+                    col_elems.push((Some(cid), None));
                 }
             }
             _ => {}
         }
     }
-    for col_el in &col_elems {
-        let span = tree
-            .borrow_node(*col_el)
-            .and_then(|n| {
-                n.get_attribute("span")
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-            })
-            .unwrap_or(1)
-            .clamp(1, MAX_SPAN);
+    let col_span = |id| span_attr(id, "span").clamp(1, MAX_SPAN);
+    #[cfg(feature = "paint")]
+    if native_html_table
+        && !col_elems.is_empty()
+        && style.border_collapse != Some(true)
+        && style.vertical_writing != Some(true)
+    {
+        let _ = crate::table_layers::collect(
+            tree,
+            id,
+            styles,
+            &mut ifc_items.table_underlays,
+            &col_elems,
+            col_span,
+            &rows,
+            ncols,
+            &placed,
+        );
+    }
+    for (_, column) in &col_elems {
+        let Some(col_el) = column else { continue };
+        let span = col_span(*col_el);
         let (px, pct) = style_width(*col_el);
         let (fixed_px, fixed_pct) = fixed_style_width(*col_el);
         for _ in 0..span {
@@ -12760,7 +13127,8 @@ fn build_table(
         // receive a particular cell's box edges.
         if let (Some(w), Some(s)) = (px, styles.get(cid)) {
             if s.box_sizing == crate::BoxSizing::ContentBox {
-                px = Some(w + s.padding.left + s.padding.right + s.border.left + s.border.right);
+                let border = ifc_items.collapsed.cells.get(cid).unwrap_or(&s.border);
+                px = Some(w + s.padding.left + s.padding.right + border.left + border.right);
             }
         }
         if let Some(w) = px {
@@ -12790,7 +13158,8 @@ fn build_table(
             let edges = cell_style
                 .filter(|cell| cell.box_sizing == crate::BoxSizing::ContentBox)
                 .map(|cell| {
-                    cell.padding.left + cell.padding.right + cell.border.left + cell.border.right
+                    let border = ifc_items.collapsed.cells.get(cid).unwrap_or(&cell.border);
+                    cell.padding.left + cell.padding.right + border.left + border.right
                 })
                 .unwrap_or(0.0);
             let outer_length = px.unwrap_or(0.0) + edges;
@@ -12867,6 +13236,9 @@ fn build_table(
     // layout padding while leaving the computed CSS padding unchanged.
     let (horizontal_spacing, vertical_spacing) = table_spacing(style);
     let mut grid_style = style.clone();
+    if let Some(table) = ifc_items.collapsed.tables.get(&id) {
+        grid_style.border = table.outer;
+    }
     grid_style.padding.left += horizontal_spacing;
     grid_style.padding.right += horizontal_spacing;
     grid_style.padding.top += vertical_spacing;
@@ -12885,14 +13257,72 @@ fn build_table(
         width: length(horizontal_spacing),
         height: length(vertical_spacing),
     };
+    // Keep spacing, borders, height and row sizing on the grid. Only the
+    // anonymous outer block participates in flow alongside the table's peers.
+    let wrapper = (!captions.is_empty()).then(|| {
+        let mut outer = taffy::Style {
+            display: Display::Block,
+            direction: tstyle.direction,
+            ..Default::default()
+        };
+        std::mem::swap(&mut outer.margin, &mut tstyle.margin);
+        std::mem::swap(&mut outer.position, &mut tstyle.position);
+        std::mem::swap(&mut outer.inset, &mut tstyle.inset);
+        // The wrapper is the parent's grid or flex item. The inner table
+        // keeps its own grid tracks, but has no item placement within a block.
+        std::mem::swap(&mut outer.grid_column, &mut tstyle.grid_column);
+        std::mem::swap(&mut outer.grid_row, &mut tstyle.grid_row);
+        std::mem::swap(&mut outer.justify_self, &mut tstyle.justify_self);
+        std::mem::swap(&mut outer.align_self, &mut tstyle.align_self);
+        std::mem::swap(&mut outer.flex_grow, &mut tstyle.flex_grow);
+        std::mem::swap(&mut outer.flex_shrink, &mut tstyle.flex_shrink);
+        std::mem::swap(&mut outer.flex_basis, &mut tstyle.flex_basis);
+        match style.width {
+            crate::Dimension::Percent(_) => {
+                outer.size.width = tstyle.size.width;
+                tstyle.size.width = Dimension::percent(1.0);
+                // These percentages share the authored width's containing
+                // block. Applying them to the grid would resolve them twice.
+                if matches!(style.min_width, crate::Dimension::Percent(_)) {
+                    std::mem::swap(&mut outer.min_size.width, &mut tstyle.min_size.width);
+                }
+                if matches!(style.max_width, crate::Dimension::Percent(_)) {
+                    std::mem::swap(&mut outer.max_size.width, &mut tstyle.max_size.width);
+                }
+            }
+            crate::Dimension::Px(w) if style.box_sizing == crate::BoxSizing::BorderBox => {
+                outer.size.width = length(w);
+            }
+            _ => {}
+        }
+        outer
+    });
     let table_node = taffy_tree.new_with_children(tstyle, &children).ok()?;
     id_map.insert(table_node, id);
-    ifc_items.table_rows.insert(table_node, row_min);
+    ifc_items.table_rows.insert(
+        table_node,
+        TableRows {
+            minimums: row_min,
+            group_minimums,
+            percentages,
+            has_intrinsic_tables,
+            has_fixed_percentage_table,
+        },
+    );
     if fixed_layout {
         ifc_items.fixed_table_cols.insert(table_node, fixed_columns);
     }
     if col_px.iter().any(Option::is_some) || col_pct.iter().any(Option::is_some) {
         ifc_items.table_cols.insert(table_node, (col_px, col_pct));
+    }
+    if let Some(outer) = wrapper {
+        let mut blocks = Vec::with_capacity(captions.len() + 1);
+        blocks.extend(captions.iter().filter_map(|&(node, below)| (!below).then_some(node)));
+        blocks.push(table_node);
+        blocks.extend(captions.iter().filter_map(|&(node, below)| below.then_some(node)));
+        let wrapper = taffy_tree.new_with_children(outer, &blocks).ok()?;
+        ifc_items.caption_wrappers.insert(wrapper, table_node);
+        return Some(wrapper);
     }
     Some(table_node)
 }
@@ -14541,7 +14971,16 @@ fn build(
                 .get(child)
                 .and_then(|dom_id| styles.get(dom_id))
                 .map_or(false, |child_style| {
-                    child_style.display == crate::Display::Block
+                    // A table without a grid uses the cell's intrinsic flex
+                    // alignment. Real grids need the available width snapshot
+                    // before their separate table sizing pass.
+                    let intrinsic_table = is_internal_table_cell
+                        && child_style.is_table_box
+                        && !ifc_items.table_rows.contains_key(child);
+                    !intrinsic_table
+                        && !child_style.has_replaced_sizing
+                        && (child_style.display == crate::Display::Block
+                            || (is_internal_table_cell && is_in_flow_block_level(child_style)))
                         && child_style.width == crate::Dimension::Auto
                         && child_style.float.is_none()
                         && !matches!(child_style.position, Some(taffy::Position::Absolute))
@@ -14554,6 +14993,59 @@ fn build(
                 }
                 let _ = taffy_tree.set_style(*child, block_item);
             }
+        }
+    }
+
+    if _name.local.as_ref() == "fieldset"
+        && _name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
+        && matches!(style.display, crate::Display::Block | crate::Display::Flex)
+        && style.height == crate::Dimension::Auto
+        && style.column_count.is_none()
+        && style.vertical_writing != Some(true)
+        && style.padding_percent[0].is_none()
+    {
+        let legend = child_ids.first().and_then(|child| id_map.get(child)).copied();
+        if let Some(legend) = legend.filter(|&legend| {
+            styles.get(&legend).is_some_and(|s| {
+                s.display == crate::Display::Block && s.float.is_none()
+                    && s.position != Some(taffy::Position::Absolute)
+            }) && tree.with_node(legend, |node| {
+                node.as_element().is_some_and(|tag| tag.local.as_ref() == "legend")
+                    && node.parent == Some(id)
+            }).unwrap_or(false)
+        }) {
+            // The rendered legend shrink-wraps at inline-start. The remaining
+            // children share the fieldset's inner formatting context, including
+            // its flex alignment and gaps. Top padding starts below the legend.
+            let mut row = taffy::Style {
+                display: taffy::Display::Flex,
+                direction: taffy_style.direction,
+                align_items: Some(taffy::AlignItems::CENTER),
+                ..Default::default()
+            };
+            row.min_size.height = length(style.border.top);
+            let header = taffy_tree.new_with_children(row, &child_ids[..1]).ok()?;
+            let mut content = taffy::Style {
+                display: taffy_style.display,
+                direction: taffy_style.direction,
+                item_is_flow_root: true,
+                flex_direction: taffy_style.flex_direction,
+                flex_wrap: taffy_style.flex_wrap,
+                align_items: taffy_style.align_items,
+                align_content: taffy_style.align_content,
+                justify_content: taffy_style.justify_content,
+                gap: taffy_style.gap,
+                ..Default::default()
+            };
+            content.padding.top = taffy_style.padding.top;
+            let body = taffy_tree.new_with_children(content, &child_ids[1..]).ok()?;
+            taffy_style.display = taffy::Display::Block;
+            taffy_style.padding.top = length(0.0_f32);
+            taffy_style.border.top = length(0.0_f32);
+            child_ids.clear();
+            child_ids.extend([header, body]);
+            #[cfg(feature = "paint")]
+            ifc_items.fieldset_legends.insert(id, legend);
         }
     }
 
