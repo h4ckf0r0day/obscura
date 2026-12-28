@@ -6168,6 +6168,14 @@ async fn fetch_url_inner(
 
         if !current_body.is_empty() {
             req = req.body(current_body.clone());
+        } else if matches!(current_method.as_str(), "POST" | "PUT")
+            && !current_headers.keys().any(|name| {
+                name.eq_ignore_ascii_case("content-length")
+                    || name.eq_ignore_ascii_case("transfer-encoding")
+            })
+        {
+            // Frame this hop only. A redirect may switch the request to GET.
+            req = req.header(reqwest::header::CONTENT_LENGTH, 0);
         }
 
         let resp = {
