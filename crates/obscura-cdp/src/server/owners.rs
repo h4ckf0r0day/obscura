@@ -56,7 +56,7 @@ impl<P> Session<P> {
 }
 pub(super) enum Transfer {
     Prepare(Option<tokio::sync::oneshot::Sender<bool>>),
-    Navigate(Box<Session<NavigationSeed>>, CdpMessage),
+    Navigate(Box<Session<NavigationSeed>>, RoutedNavigation),
     Commit,
     Restore {
         session: Box<Session<NavigationSeed>>,
@@ -274,7 +274,7 @@ impl Owner {
                     let mut session =
                         packet.map(|seed| Page::from_navigation_seed(seed, spare.take()));
                     let stopped = super::process_navigation(
-                        &command.text,
+                        command.request,
                         &mut session.ctx,
                         &command.reply_tx,
                         &mut session.rx,
