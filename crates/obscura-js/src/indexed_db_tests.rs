@@ -187,6 +187,49 @@ async fn indexeddb_waiting_upgrade_notifies_and_respects_closed_connections() {
 }
 
 #[tokio::test]
+async fn indexeddb_upgrade_complete_handler_can_start_a_transaction() {
+    let out = probe(r#"
+        const events = [], r = indexedDB.open('seeded',1);
+        const opening = new Promise((resolve,reject) => {
+            r.onsuccess = () => {events.push('open');resolve(r.result);}; r.onerror = () => reject(r.error);
+        });
+        await new Promise((resolve,reject) => {
+            r.onupgradeneeded = () => {
+                const db = r.result, store = db.createObjectStore('items');
+                store.transaction.oncomplete = () => {
+                    events.push('upgraded');
+                    try {
+                        const tx = db.transaction('items','readwrite');
+                        tx.objectStore('items').put('kept',1);
+                        tx.oncomplete = () => {events.push('stored');resolve();};
+                    } catch (e) {reject(e);}
+                };
+            };
+        });
+        const db = await opening;
+        return [events,await requested(db.transaction('items').objectStore('items').get(1))];
+    "#).await;
+    assert_eq!(out, json!([["upgraded","open","stored"],"kept"]));
+}
+
+#[tokio::test]
+async fn indexeddb_closing_in_upgrade_complete_releases_the_connection() {
+    let out = probe(r#"
+        const r = indexedDB.open('released',1);
+        await new Promise(resolve => {
+            r.onupgradeneeded = () => {
+                const db = r.result;
+                db.createObjectStore('items').transaction.oncomplete = () => db.close();
+            };
+            r.onsuccess = r.onerror = resolve;
+        });
+        const next = await opened('released',2,db => db.createObjectStore('second'));
+        return [next.version,next.objectStoreNames.contains('second')];
+    "#).await;
+    assert_eq!(out, json!([2,true]));
+}
+
+#[tokio::test]
 async fn indexeddb_transaction_is_inactive_in_unrelated_timer_tasks() {
     let out = probe(r#"
         const db = await opened('inactive');

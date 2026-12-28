@@ -331,6 +331,8 @@ function _idbRun(tx) {
     d.schema = s.schema;
     d.transactions.delete(tx);
     if (d.upgrade === tx) d.upgrade = null;
+    // Complete handlers may already use or close the connection.
+    if (s.connect) s.connect();
     _idbDispatch(tx,'complete');
     if (s.onCommit) s.onCommit();
     if (d.closePending && !d.transactions.size) _idbClose(s.db);
@@ -699,9 +701,11 @@ function _idbOpen(name, requestedVersion, deleting) {
       }
       if (version < live.version) throw _idbError('VersionError');
       const db = new IDBDatabase(_idbToken,name,version,live.schema,0);
-      const succeed = () => {
+      const connect = () => {
         const d = _idbSlot(db);
         d.connection = _idbOp('connect',{name}); _idbConnections.set(d.connection,db);
+      };
+      const succeed = () => {
         _idbSlot(request).transaction = null;
         _idbSettle(request,db); finish();
       };
@@ -712,12 +716,13 @@ function _idbOpen(name, requestedVersion, deleting) {
         t.oldVersion = live.version;
         d.upgrade = tx;
         Object.assign(_idbSlot(request),{result:db,readyState:'done',transaction:tx});
+        t.connect = connect;
         t.onCommit = succeed;
         t.onAbort = () => {d.closed = true; _idbSlot(request).transaction = null; _idbSettle(request,undefined,_idbError('AbortError')); finish();};
         const outcome = _idbDispatch(request,'upgradeneeded',{oldVersion:live.version,newVersion:version});
         if (outcome.threw) _idbAbort(tx,_idbError('AbortError'));
       } else {
-        _idbOp('abort',{id}); succeed();
+        _idbOp('abort',{id}); connect(); succeed();
       }
     } catch (error) {
       if (id !== null) { try { _idbOp('abort',{id}); } catch (_) {} }
