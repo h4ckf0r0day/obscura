@@ -3061,6 +3061,40 @@ fn op_dom_element_children(
     })).unwrap_or(-1)
 }
 
+/// Return IDs followed by interface codes in native Uint32Array order.
+/// The caller wraps the snapshot only after releasing the DOM borrow.
+#[op2]
+#[arraybuffer]
+fn op_dom_element_snapshot(
+    state: &OpState,
+    frame_id: u32,
+    parent: u32,
+    children: bool,
+    #[string] selector: &str,
+) -> Vec<u8> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let Ok(gs) = shared.try_borrow() else { return Vec::new() };
+        let Some(dom) = gs.dom.as_ref() else { return Vec::new() };
+        let ids = if children {
+            let mut ids = dom.children(NodeId::new(parent));
+            ids.retain(|&id| dom.with_node(id, |node| node.is_element()).unwrap_or(false));
+            ids
+        } else {
+            dom.query_selector_all(selector).unwrap_or_default()
+        };
+        let mut out = Vec::with_capacity(ids.len() * 8);
+        for id in &ids {
+            out.extend_from_slice(&id.raw().to_ne_bytes());
+        }
+        for id in ids {
+            let code = dom.with_node(id, html_wrapper_class).unwrap_or(0);
+            out.extend_from_slice(&code.to_ne_bytes());
+        }
+        out
+    })).unwrap_or_default()
+}
+
 /// Read live links without serializing command arguments or allocating a list.
 #[op2(fast)]
 fn op_dom_link(state: &OpState, nid: u32, link: u32, frame_id: u32) -> i32 {
@@ -3767,6 +3801,16 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         "get_element_by_id" => dom.document_element_by_id(&arg1)
             .map(|id| id.index().to_string())
             .unwrap_or("-1".into()),
+        "get_element_by_id_scoped" => {
+            // A fragment or detached document has its own tree order. Compare
+            // literal IDs, including characters that cannot appear in CSS strings.
+            let Ok(root) = arg1.parse::<u32>() else { return "-1".into() };
+            dom.descendants_iter(NodeId::new(root))
+                .find(|&id| dom.with_node(id, |node| {
+                    node.get_attribute_ns("", "id") == Some(arg2.as_str())
+                }).unwrap_or(false))
+                .map_or_else(|| "-1".into(), |id| id.index().to_string())
+        }
         "query_selector" => dom
             .query_selector(&arg1)
             .ok()
@@ -10447,6 +10491,7 @@ pub fn build_extension() -> Extension {
         op_dom_html_class(),
         op_dom_element_edge(),
         op_dom_element_children(),
+        op_dom_element_snapshot(),
         op_dom_next_element(),
         op_dom_create_node(),
         op_dom_build_batch(),
