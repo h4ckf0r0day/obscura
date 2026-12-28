@@ -4,7 +4,13 @@ use std::io::{Cursor, Read};
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 pub const MAX_SHADER_SOURCE_BYTES: usize = 64 * 1024;
 pub const MAX_BUFFER_BYTES: usize = 128 * 1024;
+pub fn buffer_transfer_target(target: u32) -> bool {
+    matches!(target, 0x8892 | 0x8893 | 0x8f36 | 0x8f37 | 0x8c8e | 0x8a11)
+}
 pub const MAX_TEXTURE_UPLOAD_BYTES: usize = 128 * 1024;
+pub const MAX_TEXTURES: usize = 128;
+pub const MAX_FRAMEBUFFERS: usize = 128;
+pub const MAX_SYNCS: usize = 512;
 pub const MAX_MATRIX_COMPONENTS: usize = 4096;
 const MAX_READBACK_BYTES: usize = 64 * 1024 * 1024;
 // Status byte zero is success; 1..=5 index these recoverable GL errors.
@@ -22,11 +28,16 @@ pub fn depth_storage_bytes(width: u32, height: u32) -> Result<usize> {
 }
 
 pub fn matrix_count(dimension: u32, transpose: bool, components: usize) -> Result<usize> {
+    ensure!(!transpose, "matrix transpose must be false");
+    matrix_count_2(dimension, dimension, components)
+}
+
+pub fn matrix_count_2(columns: u32, rows: u32, components: usize) -> Result<usize> {
     ensure!(
-        (2..=4).contains(&dimension) && !transpose,
-        "invalid matrix dimension or transpose"
+        (2..=4).contains(&columns) && (2..=4).contains(&rows),
+        "invalid matrix dimensions"
     );
-    let size = (dimension * dimension) as usize;
+    let size = (columns * rows) as usize;
     ensure!(
         components >= size
             && components <= MAX_MATRIX_COMPONENTS
