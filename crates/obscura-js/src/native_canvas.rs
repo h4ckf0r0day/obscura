@@ -138,7 +138,7 @@ fn create_native_canvas(
         );
     }
     let session = if let Some(attributes) = webgl_attributes {
-        Session::start_webgl_version(helper, runtime, width, height, timeout, attributes, webgl2)?
+        Session::start_webgl_context(helper, runtime, [width, height], timeout, attributes, webgl2, require_hardware)?
     } else {
         Session::start(helper, runtime, width, height, timeout)?
     };
