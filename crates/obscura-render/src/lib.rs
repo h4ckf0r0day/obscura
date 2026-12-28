@@ -291,6 +291,20 @@ pub mod inline {
         }
     }
 
+    pub(crate) fn control_line_height(style: &crate::LayoutStyle) -> f32 {
+        (style.font_size.unwrap_or(13.333_333) * 1.125).round()
+    }
+
+    pub(crate) fn textarea_columns_width(style: &crate::LayoutStyle, columns: f32) -> f32 {
+        let font_size = style.font_size.unwrap_or(13.333_333).max(1.0);
+        (columns * font_size * 0.6).round() + 1.0
+    }
+
+    pub(crate) fn text_input_width(style: &crate::LayoutStyle, columns: f32) -> f32 {
+        let font_size = style.font_size.unwrap_or(13.333_333).max(1.0);
+        (font_size * (columns * 0.6 + 1.25)).round()
+    }
+
     pub(crate) fn used_line_height(style: &crate::LayoutStyle) -> f32 {
         TextEngine::new().selected_line_height(style)
     }

@@ -6422,10 +6422,22 @@ fn paint_laid_dom_scrolled(
         // themselves are popup content (`display:none` in the layout tree),
         // so the label and disclosure arrow belong to the atomic control.
         if name.local.as_ref() == "select" {
+            let rtl = style.native_dropdown.is_some()
+                && style.direction == Some(taffy::Direction::Rtl);
             if let Some(label) = selected_option_label(tree, nid) {
                 let fsize = style.font_size.unwrap_or(13.333_333);
                 let line_height = laid.text_engine.selected_line_height(style);
-                let text_x = rect.x + style.border.left + style.padding.left;
+                let insets = style.dropdown_insets();
+                let left = rect.x + style.border.left + style.padding.left + insets.left;
+                let right = rect.x + rect.width - style.border.right - style.padding.right - insets.right;
+                let text_x = if rtl { right } else { left };
+                let text_clip = crate::Rect {
+                    x: left,
+                    width: (right - left).max(0.0),
+                    ..rect
+                }
+                .intersect(&visible_rect)
+                .unwrap_or_default();
                 let text_y = rect.y + (rect.height - line_height) / 2.0;
                 laid.text_engine.paint_direct_text(
                     &mut pixmap,
@@ -6435,19 +6447,26 @@ fn paint_laid_dom_scrolled(
                     style.color.unwrap_or([0, 0, 0, 255]),
                     fsize,
                     Some(style),
-                    false,
-                    Some(visible_rect),
+                    rtl,
+                    Some(text_clip),
                     element_clip_mask,
                     raster_scale,
                 );
             }
-            if rect.width >= 12.0 && rect.height >= 8.0 {
-                let center_x = rect.x + rect.width - style.border.right - 8.0;
+            if style.native_dropdown == Some(true) && rect.width >= 12.0 && rect.height >= 8.0 {
+                let center_x = if rtl {
+                    rect.x + style.border.left + 8.0
+                } else {
+                    rect.x + rect.width - style.border.right - 8.0
+                };
                 let center_y = rect.y + rect.height / 2.0;
                 let mut arrow = PathBuilder::new();
-                arrow.move_to(center_x - 3.5, center_y - 2.0);
-                arrow.line_to(center_x + 3.5, center_y - 2.0);
-                arrow.line_to(center_x, center_y + 2.5);
+                arrow.move_to(center_x - 5.0, center_y - 1.5);
+                arrow.line_to(center_x - 3.5, center_y - 3.0);
+                arrow.line_to(center_x, center_y + 0.5);
+                arrow.line_to(center_x + 3.5, center_y - 3.0);
+                arrow.line_to(center_x + 5.0, center_y - 1.5);
+                arrow.line_to(center_x, center_y + 3.5);
                 arrow.close();
                 if let Some(arrow) = arrow.finish() {
                     let mut arrow_paint = Paint::default();
@@ -18581,6 +18600,57 @@ mod tests {
             ink_rows.last().unwrap() - ink_rows.first().unwrap() <= 14,
             "only the generated label may paint; transparent host text leaked across rows {rows:?}"
         );
+    }
+
+    #[test]
+    fn fieldset_legend_precedes_the_block_or_flex_contents() {
+        for display in ["block", "flex"] {
+            let tree = parse_html(&format!(
+                r#"<!doctype html><style>
+                    body {{ margin:0; font:20px/24px Arial }}
+                    fieldset {{ display:{display}; gap:10px; border:2px solid blue }}
+                    legend {{ width:80px; height:24px; box-sizing:border-box }}
+                    div {{ width:60px; height:20px }}
+                </style><fieldset id="set"><legend id="title"></legend>
+                    <div id="a"></div><div id="b"></div></fieldset>"#
+            ));
+            let layout = crate::layout_dom(&tree, (400.0, 130.0));
+            let rect = |id| layout.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!((rect("set").x, rect("set").width), (2.0, 396.0));
+            assert_eq!((rect("title").x, rect("title").y), (19.0, 0.0));
+            assert_eq!((rect("a").x, rect("a").y), (19.0, 31.0));
+            let second = if display == "flex" { (89.0, 31.0) } else { (19.0, 51.0) };
+            assert_eq!((rect("b").x, rect("b").y), second);
+            let image = paint_dom(&tree, (400.0, 130.0), None).unwrap();
+            let rgb = |x, y| {
+                let p = image.pixel(x, y).unwrap();
+                (p.red(), p.green(), p.blue())
+            };
+            assert_eq!(rgb(120, 11), (0, 0, 255));
+            assert_eq!(rgb(40, 11), (255, 255, 255));
+            assert_eq!(rgb(120, 0), (255, 255, 255));
+        }
+    }
+
+    #[test]
+    fn select_disclosure_tracks_appearance_and_inline_end() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                select { display:block; width:80px; height:32px; border:0; padding:0;
+                         background:white; color:black }
+            </style>
+            <select></select>
+            <select style="direction:rtl"></select>
+            <select style="appearance:none"></select>"#,
+        );
+        let image = paint_dom(&tree, (80.0, 96.0), None).unwrap();
+        let ink = |x, y| {
+            (x..x + 16).any(|i| (y..y + 32).any(|j| image.pixel(i, j).unwrap().red() < 100))
+        };
+        assert!(!ink(0, 0) && ink(64, 0));
+        assert!(ink(0, 32) && !ink(64, 32));
+        assert!(!ink(0, 64) && !ink(64, 64));
     }
 
     #[test]

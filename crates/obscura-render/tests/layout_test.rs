@@ -4965,6 +4965,37 @@ fn positioned_generated_text_honors_text_alignment_inside_its_box() {
     );
 }
 
+#[cfg(feature = "paint")]
+#[test]
+fn native_button_edges_contribute_to_auto_size_before_author_resets() {
+    let tree = parse_html(
+        r#"<!doctype html><style>
+            body { margin:0 }
+            button { font:18px Arial; padding:6px }
+            #compact { padding:2px 18px }
+            #custom { border:0; background:#245575; color:white }
+        </style>
+        <button id="native">Find tickets</button>
+        <button id="compact">Find tickets</button>
+        <button id="custom">Find tickets</button>"#,
+    );
+    let layout = layout_dom(&tree, (800.0, 200.0));
+    let rect = |id| layout.rects[&tree.get_element_by_id(id).unwrap()];
+    for (id, width, height) in [
+        ("native", 107.0, 37.0),
+        ("compact", 131.0, 29.0),
+        ("custom", 103.0, 33.0),
+    ] {
+        let r = rect(id);
+        assert!((r.width - width).abs() <= 1.0, "{id}: {r:?}");
+        assert_eq!(r.height, height, "{id}");
+    }
+    let style = |id| &layout.styles[&tree.get_element_by_id(id).unwrap()];
+    assert_eq!(style("native").background_color, Some([239, 239, 239, 255]));
+    assert_eq!(style("custom").background_color, Some([36, 85, 117, 255]));
+    assert_eq!(style("custom").color, Some([255, 255, 255, 255]));
+}
+
 /// A percentage block size on an in-flow child resolves against the
 /// containing block's definite content box. Floating the containing block
 /// changes its outer inline participation, not that block-axis percentage
@@ -4981,6 +5012,7 @@ fn percentage_height_inside_floated_and_inline_block_controls_uses_content_box()
             width:50%;
             height:100%;
             padding-block:1px;
+            border:0;
           }
           #floated { float:left }
           #inline { display:inline-block }

@@ -738,6 +738,48 @@ fn used_line_height_with_metrics(style: &LayoutStyle, metrics: FaceMetrics) -> f
     }
 }
 
+/// A native single-line button uses its own font's normal line box even
+/// when the author changes the control's CSS line-height.
+pub(crate) fn control_line_height(style: &LayoutStyle) -> f32 {
+    let family = resolve_font_family(style.font_family.as_deref());
+    normal_line_height(
+        style.font_size.unwrap_or(13.333_333),
+        bundled_face_metrics(family),
+    )
+}
+
+/// Estimate the text editor's preferred width from the requested columns.
+/// Proportional faces reserve extra space for the widest glyph at the caret.
+pub(crate) fn text_input_width(style: &LayoutStyle, columns: f32) -> f32 {
+    let family = resolve_font_family(style.font_family.as_deref());
+    let font_size = style.font_size.unwrap_or(13.333_333).max(1.0);
+    let allowance = if family == MONO_FAMILY { 0.675 } else { 1.25 };
+    (font_size * (columns * 0.6 + allowance)).round()
+}
+
+/// OS/2 xAvgCharWidth in the Linux reference faces (2048 units per em).
+/// Round once after multiplying by the column count, before adding the gutter.
+pub(crate) fn textarea_columns_width(style: &LayoutStyle, columns: f32) -> f32 {
+    let family = resolve_font_family(style.font_family.as_deref());
+    let bold = crate::style::used_font_weight(style) >= 600;
+    let italic = style.font_style_italic.unwrap_or(false);
+    let average = match (family, bold, italic) {
+        (MONO_FAMILY, _, _) => 1229.0,
+        (SYSTEM_FAMILY, false, _) => 1038.0,
+        (SYSTEM_FAMILY, true, _) => 1173.0,
+        (SERIF_FAMILY, false, false) => 1124.0,
+        (SERIF_FAMILY, false, true) => 1098.0,
+        (SERIF_FAMILY, true, false) => 1180.0,
+        (SERIF_FAMILY, true, true) => 1141.0,
+        (_, false, false) => 1187.0,
+        (_, false, true) => 1185.0,
+        (_, true, false) => 1248.0,
+        (_, true, true) => 1249.0,
+    };
+    let font_size = style.font_size.unwrap_or(13.333_333).max(1.0);
+    (columns * font_size * (average / 2048.0)).ceil()
+}
+
 /// Computed used line-height shared by shaped inline runs and forced-break
 /// sentinels that cannot join a run.
 pub(crate) fn used_line_height(style: &LayoutStyle) -> f32 {

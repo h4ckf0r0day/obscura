@@ -220,6 +220,20 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
             bottom: 1.0,
             left: 6.0,
         };
+        style.font_size = Some(13.333_333);
+        style.line_height = Some(crate::LineHeight::Normal);
+        style.color = Some([0, 0, 0, 255]);
+        style.background_color = Some([239, 239, 239, 255]);
+        style.border = Edges {
+            top: 2.0,
+            right: 2.0,
+            bottom: 2.0,
+            left: 2.0,
+        };
+        style.border_model.specified_widths = crate::Sides::all(2.0);
+        style.border_model.styles = crate::Sides::all(crate::BorderStyle::Outset);
+        style.border_model.colors = crate::Sides::all(Some([118, 118, 118, 255]));
+        style.border_color = Some([118, 118, 118, 255]);
     } else if matches!(tag, "meter" | "progress") {
         // Native gauges are inline-level boxes. Their default dimensions
         // are CSS lengths resolved against the control's computed font, so
@@ -239,9 +253,10 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
         style.font_size = Some(13.333_333);
         style.font_family = Some("arial".to_string());
         style.line_height = Some(crate::LineHeight::Normal);
+        style.box_sizing = crate::BoxSizing::BorderBox;
         style.padding = Edges {
             top: 1.0,
-            right: 20.0,
+            right: 18.0,
             bottom: 1.0,
             left: 2.0,
         };
@@ -286,20 +301,15 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
         style.border_color = Some([118, 118, 118, 255]);
         style.background_color = Some([255, 255, 255, 255]);
     } else if tag == "textarea" {
-        // A native textarea is an atomic inline-block control whose
-        // intrinsic box comes from rows/cols (resolved in dom.rs once the
-        // attributes are readable), not from its text content. Unlike the
-        // other controls it keeps its content in the tree (the value is the
-        // text child), laid out inside the sized box; line breaks in the
-        // value must survive, hence pre-wrap. Chromium defaults the control
-        // to the fixed-pitch face and to border-box sizing.
+        // The text child supplies the value. Rows and columns determine the
+        // intrinsic size even when that value is empty.
         style.display = Display::Inline;
         style.is_inline_block = true;
         style.font_size = Some(13.333_333);
         style.font_family = Some("monospace".to_string());
         style.line_height = Some(crate::LineHeight::Normal);
         style.white_space = Some(crate::WhiteSpace::PreWrap);
-        style.box_sizing = crate::BoxSizing::BorderBox;
+        style.box_sizing = crate::BoxSizing::ContentBox;
         style.padding = Edges {
             top: 2.0,
             right: 2.0,
@@ -1757,6 +1767,23 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             style.overflow_axes_set = true;
             recompute_overflow(style);
         }
+        "appearance" | "-webkit-appearance" if style.native_dropdown.is_some() => {
+            match value.to_ascii_lowercase().as_str() {
+                "none" => style.native_dropdown = Some(false),
+                "auto" | "menulist" | "menulist-button" | "initial" | "unset" | "revert" => {
+                    style.native_dropdown = Some(true);
+                }
+                _ => {}
+            }
+        }
+        "scrollbar-width" => {
+            style.control_scrollbar_width = match value.to_ascii_lowercase().as_str() {
+                "auto" => None,
+                "none" => Some(0),
+                "thin" => Some(10),
+                _ => return,
+            };
+        }
         "scrollbar-gutter" => {
             let lower = value.to_ascii_lowercase();
             style.scrollbar_gutters = if lower
@@ -2501,6 +2528,7 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
             | "overflow-x"
             | "overflow-y"
             | "scrollbar-gutter"
+            | "scrollbar-width"
             | "visibility"
             | "pointer-events"
             | "opacity"
@@ -2707,6 +2735,7 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
             "visible" | "hidden" | "collapse"
         ),
         "pointer-events" => matches!(value.to_ascii_lowercase().as_str(), "auto" | "none"),
+        "scrollbar-width" => matches!(value.to_ascii_lowercase().as_str(), "auto" | "thin" | "none"),
         "scrollbar-gutter" => matches!(
             value.to_ascii_lowercase().as_str(),
             "auto" | "stable" | "stable both-edges"
