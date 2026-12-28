@@ -5338,11 +5338,8 @@ class Element extends Node {
   get id() { return this.getAttribute("id") || ""; }
   set id(v) { this.setAttribute("id", v); }
   get className() {
-    // SVG elements reflect class as an SVGAnimatedString (.baseVal/.animVal),
-    // not a plain string. Anti-fraud sensors read el.className.animVal.
     if (this.namespaceURI === "http://www.w3.org/2000/svg") {
-      if (!this._svgClassName) this._svgClassName = new SVGAnimatedString(this, "class");
-      return this._svgClassName;
+      return _svgAnimatedString(this, "class");
     }
     return this.getAttribute("class") || "";
   }
@@ -6385,8 +6382,7 @@ class Element extends Node {
         (ln === 'a' || ln === 'image' || ln === 'use' || ln === 'script' ||
          ln === 'pattern' || ln === 'filter' || ln === 'textPath' || ln === 'mpath' ||
          ln === 'linearGradient' || ln === 'radialGradient' || ln === 'feImage' || ln === 'tref')) {
-      if (!this._svgHref) this._svgHref = new SVGAnimatedString(this, "href", "xlink:href");
-      return this._svgHref;
+      return _svgAnimatedString(this, "href");
     }
     if (ln === 'a' || ln === 'area') {
       const raw = this.getAttribute('href');
@@ -17017,29 +17013,53 @@ for (const name of ['length', 'item', 'namedItem', 'remove']) {
 }
 _markNative(_optionIndexGetter);
 
-// SVGAnimatedString backs the className and href reflections on SVG elements.
-// baseVal and animVal both read the live attribute (no SMIL animation), and
-// baseVal is writable. Used by the SVG-aware get className()/get href() above.
-function SVGAnimatedString(el, attr, fallbackAttr) {
-  this._el = el;
-  this._attr = attr;
-  this._fallback = fallbackAttr || null;
+// SVG className and href share their live attributes until animation is supported.
+const _svgStrings = new WeakMap();
+const _svgStringsGet = WeakMap.prototype.get.bind(_svgStrings);
+const _svgStringsSet = WeakMap.prototype.set.bind(_svgStrings);
+const _svgReadAttr = Function.prototype.call.bind(Element.prototype.getAttributeNS);
+const _svgWriteAttr = Function.prototype.call.bind(Element.prototype.setAttribute);
+const _svgWriteNS = Function.prototype.call.bind(Element.prototype.setAttributeNS);
+const _svgXLink = 'http://www.w3.org/1999/xlink';
+function _svgAnimatedString(element, name) {
+  let strings = _svgStringsGet(element);
+  if (!strings) {
+    strings = { class: null, href: null };
+    _svgStringsSet(element, strings);
+  }
+  return strings[name] ??= new SVGAnimatedString(_svgAnimatedString, element, name);
 }
-SVGAnimatedString.prototype._read = function() {
-  let v = this._el.getAttribute(this._attr);
-  if (v === null && this._fallback) v = this._el.getAttribute(this._fallback);
-  return v == null ? '' : v;
-};
-Object.defineProperty(SVGAnimatedString.prototype, 'baseVal', {
-  get() { return this._read(); },
-  set(v) { this._el.setAttribute(this._attr, String(v)); },
-  configurable: true, enumerable: true,
-});
-Object.defineProperty(SVGAnimatedString.prototype, 'animVal', {
-  get() { return this._read(); },
-  configurable: true, enumerable: true,
-});
+class SVGAnimatedString {
+  #element;
+  #name;
+  constructor(token = null, element, name) {
+    if (token !== _svgAnimatedString) throw new TypeError('Illegal constructor');
+    this.#element = element;
+    this.#name = name;
+  }
+  #read() {
+    const value = _svgReadAttr(this.#element, null, this.#name);
+    if (value !== null) return value;
+    return this.#name === 'href' ? _svgReadAttr(this.#element, _svgXLink, 'href') ?? '' : '';
+  }
+  get baseVal() { return this.#read(); }
+  set baseVal(value) {
+    const element = this.#element;
+    const text = `${value}`;
+    if (this.#name === 'href' && _svgReadAttr(element, null, 'href') === null &&
+        _svgReadAttr(element, _svgXLink, 'href') !== null) {
+      _svgWriteNS(element, _svgXLink, 'xlink:href', text);
+    } else {
+      _svgWriteAttr(element, this.#name, text);
+    }
+  }
+  get animVal() { return this.#read(); }
+}
+for (const name of ['baseVal', 'animVal']) {
+  Object.defineProperty(SVGAnimatedString.prototype, name, { enumerable: true });
+}
 Object.defineProperty(SVGAnimatedString.prototype, Symbol.toStringTag, { value: 'SVGAnimatedString', configurable: true });
+Object.defineProperty(globalThis, 'SVGAnimatedString', { value: SVGAnimatedString, configurable: true, writable: true });
 _markNative(SVGAnimatedString);
 
 class SVGElement extends Element {
