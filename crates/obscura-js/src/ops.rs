@@ -10596,6 +10596,8 @@ pub fn build_extension() -> Extension {
         op_layout_hit_test(),
         op_layout_caret(),
         op_layout_caret_rect(),
+        op_layout_range_rects(),
+        op_svg_shape_bounds(),
         op_resize_observer_measurements(),
         op_intersection_observer_measurements(),
         op_computed_style(),
@@ -12041,6 +12043,39 @@ fn op_layout_caret_rect(state: &OpState, #[string] nid: String, offset: u32, fra
         let rect = gs.prepared_render.as_ref()?.caret_rect(gs.dom.as_ref()?, scroll, node, offset as usize)?;
         Some(serde_json::json!({"x": rect.x, "y": rect.y,
             "width": rect.width, "height": rect.height}).to_string())
+    })).ok().flatten().unwrap_or_default()
+}
+
+#[cfg(feature = "render")]
+#[op2]
+#[string]
+fn op_svg_shape_bounds(state: &OpState, nid: u32, frame_id: u32) -> String {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let mut gs = shared.borrow_mut();
+        sample_live_document_animations(&mut gs);
+        ensure_prepared_geometry(&mut gs)?;
+        let rect = gs.prepared_render.as_ref()?.svg_shape_bounds(gs.dom.as_ref()?, NodeId::new(nid))?;
+        serde_json::to_string(&[rect.x, rect.y, rect.width, rect.height]).ok()
+    })).ok().flatten().unwrap_or_default()
+}
+
+#[cfg(feature = "render")]
+#[op2]
+#[string]
+fn op_layout_range_rects(
+    state: &OpState, start: u32, from: u32, end: u32, to: u32, frame_id: u32,
+) -> String {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let mut gs = shared.borrow_mut();
+        sample_live_document_animations(&mut gs);
+        ensure_resolved_scroll_for_geometry(&mut gs)?;
+        let (_, scroll) = gs.resolved_scroll.as_ref()?;
+        let rects = gs.prepared_render.as_ref()?.range_rects(gs.dom.as_ref()?, scroll,
+            (NodeId::new(start), from as usize), (NodeId::new(end), to as usize));
+        let values: Vec<_> = rects.iter().map(|r| [r.x, r.y, r.width, r.height]).collect();
+        serde_json::to_string(&values).ok()
     })).ok().flatten().unwrap_or_default()
 }
 
