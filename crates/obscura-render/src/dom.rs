@@ -15598,8 +15598,71 @@ fn build_mixed_block(
                     // Whitespace-only run between blocks: no anonymous box.
                     continue;
                 }
+                let mut run_style = run_wrapper_style(style, has_text_strut);
+                #[cfg(feature = "paint")]
+                if has_text_strut || !tree.is_quirks() {
+                    if has_text_strut
+                        && !tree.is_quirks()
+                        && !join_before
+                        && !join_after
+                        && atoms.len() > 1
+                        && align_checkable_with_text(
+                            tree, run, &atoms, style, taffy_tree, id_map, styles, engine,
+                        ).is_some()
+                    {
+                        run_style.align_items = Some(taffy::AlignItems::FLEX_END);
+                    }
+                    let baseline_image = atoms.len() == 1
+                        && !tree.is_quirks()
+                        && style.vertical_writing != Some(true)
+                        && id_map.get(&atoms[0]).is_some_and(|id| {
+                            styles.get(id).is_some_and(|s| {
+                                s.display == crate::Display::Inline
+                                    && s.is_replaced_box
+                                    && s.vertical_align.is_none()
+                                    && s.align_self.is_none()
+                                    && s.float.is_none()
+                                    && (s.has_replaced_sizing || tree.with_node(*id, |node| {
+                                        node.as_element().is_some_and(|e| e.local.as_ref() == "svg")
+                                    }).unwrap_or(false))
+                            })
+                        });
+                    if baseline_image {
+                        // A replaced inline's baseline is its bottom margin
+                        // edge. Reserve the strut's descent below it, even
+                        // when its height is known only after flex sizing.
+                        let (baseline, line) = inline_strut(style, engine);
+                        run_style.min_size.height = length(line.max(0.0));
+                        run_style.padding.bottom = length((line - baseline).max(0.0));
+                        run_style.flex_wrap = taffy::FlexWrap::NoWrap;
+                        run_style.align_items = Some(taffy::AlignItems::FLEX_END);
+                    } else {
+                        let aligned = atoms.len() > 1
+                            && !tree.is_quirks()
+                            && !join_before
+                            && !join_after
+                            && matches!(style.width, crate::Dimension::Px(_))
+                            && tree.may_contain_element_named(&"textarea".into())
+                            && align_inline_controls(
+                                tree, id, &atoms, taffy_tree, id_map, words, styles, ifc_items, engine,
+                            ).is_some();
+                        if !aligned {
+                            align_short_inline_atoms(&atoms, style, taffy_tree, id_map, styles, engine);
+                        }
+                    }
+                }
+                if atoms.len() == 1
+                    && style.white_space.unwrap_or_default() == crate::WhiteSpace::Normal
+                    && ifc_items.float_aware_blocks.contains(&id)
+                {
+                    if let Some(width) = id_map.get(&atoms[0]).and_then(|id| styles.get(id))
+                        .and_then(atomic_line_width)
+                    {
+                        run_style.float_fit_width = width;
+                    }
+                }
                 let wrapper = taffy_tree
-                    .new_with_children(run_wrapper_style(style, has_text_strut), &atoms)
+                    .new_with_children(run_style, &atoms)
                     .ok()?;
                 child_ids.push(wrapper);
             }
@@ -15761,6 +15824,7 @@ fn inline_wraps_only_in_flow_blocks(
     };
     if style.display != crate::Display::Inline
         || style.is_inline_block
+        || style.is_replaced_box
         || style.before_pseudo.is_some()
         || style.after_pseudo.is_some()
         || style.float.is_some()
@@ -15856,6 +15920,296 @@ fn run_leaf_style() -> taffy::Style {
         },
         ..Default::default()
     }
+}
+
+#[cfg(feature = "paint")]
+fn inline_strut(parent: &crate::LayoutStyle, engine: &crate::inline::TextEngine) -> (f32, f32) {
+    let (ascent, descent) = engine.inline_font_box_metrics(parent);
+    let line = engine.selected_line_height(parent);
+    (ascent + ((line - ascent - descent) / 2.0).floor(), line)
+}
+
+/// A textarea aligns at its bottom edge. A button containing a single line
+/// of text aligns at the label's baseline. Only share a strut if the whole
+/// run has a known width and fits without wrapping.
+#[cfg(feature = "paint")]
+#[allow(clippy::too_many_arguments)]
+fn align_inline_controls(
+    tree: &DomTree,
+    parent: NodeId,
+    atoms: &[taffy::NodeId],
+    taffy_tree: &mut TaffyTree<usize>,
+    id_map: &HashMap<taffy::NodeId, NodeId>,
+    words: &HashMap<taffy::NodeId, (NodeId, String)>,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    ifc_items: &IfcRegistry,
+    engine: &mut crate::inline::TextEngine,
+) -> Option<()> {
+    let block = styles.get(&parent)?;
+    let crate::Dimension::Px(mut available) = block.width else {
+        return None;
+    };
+    if block.vertical_writing == Some(true)
+        || block.max_width != crate::Dimension::Auto
+        || block.column_count.is_some()
+        || block.size_expressions.iter().any(Option::is_some)
+        || ifc_items.float_aware_blocks.contains(&parent)
+        || rendered_parent(tree, parent)
+            .and_then(|id| styles.get(&id))
+            .is_some_and(|s| {
+                s.display_contents
+                    || matches!(s.display, crate::Display::Flex | crate::Display::Grid)
+            })
+    {
+        return None;
+    }
+    if block.box_sizing == crate::BoxSizing::BorderBox {
+        if block.padding_percent.iter().any(Option::is_some)
+            || block.padding_expressions.iter().any(Option::is_some)
+        {
+            return None;
+        }
+        available -=
+            block.padding.left + block.padding.right + block.border.left + block.border.right;
+    }
+    let mut controls = Vec::new();
+    let mut has_textarea = false;
+    let mut has_button = false;
+    for &atom in atoms {
+        let current = taffy_tree.style(atom).ok()?;
+        if words.get(&atom).is_some_and(|(_, word)| word == " ") {
+            available -= current.size.width.into_option()?;
+            continue;
+        }
+        let id = *id_map.get(&atom)?;
+        let node = tree.borrow_node(id)?;
+        let name = node.as_element()?.local.as_ref();
+        if !matches!(name, "textarea" | "button") {
+            return None;
+        }
+        let style = styles.get(&id)?;
+        if style.vertical_align.is_some()
+            || style.display != crate::Display::Inline
+            || style.size_expressions.iter().any(Option::is_some)
+            || style.vertical_writing == Some(true)
+            || style.aspect_ratio.is_some()
+            || style.margin.left < 0.0
+            || style.margin.right < 0.0
+            || current.align_self.is_some()
+            || current.min_size.height != taffy::Dimension::auto()
+            || current.max_size.height != taffy::Dimension::auto()
+            || current.margin.top != taffy::LengthPercentageAuto::length(0.0)
+            || current.margin.bottom != taffy::LengthPercentageAuto::length(0.0)
+            || [0, 2].iter().any(|&i| {
+                style.padding_percent[i].is_some() || style.padding_expressions[i].is_some()
+            })
+        {
+            return None;
+        }
+        let outer = atomic_line_width(style)?;
+        available -= outer;
+        let top = style.padding.top + style.border.top;
+        let bottom = style.padding.bottom + style.border.bottom;
+        let (ascent, descent) = if name == "textarea" {
+            has_textarea = true;
+            let h = current.size.height.into_option()?;
+            let height = if style.box_sizing == crate::BoxSizing::ContentBox {
+                h + top + bottom
+            } else {
+                h.max(top + bottom)
+            };
+            (height, 0.0)
+        } else {
+            has_button = true;
+            if !current.size.height.is_auto()
+                || tree
+                    .children(id)
+                    .iter()
+                    .any(|&child| tree.with_node(child, |n| n.is_element()).unwrap_or(false))
+            {
+                return None;
+            }
+            let item = *ifc_items.whole.get(&id)?;
+            let width = outer
+                - style.margin.left
+                - style.margin.right
+                - style.padding.left
+                - style.padding.right
+                - style.border.left
+                - style.border.right;
+            let (baseline, line) = inline_strut(style, engine);
+            if width <= 0.0 || (engine.measure(item, Some(width)).1 - line).abs() > 0.01 {
+                return None;
+            }
+            (top + baseline, bottom + line - baseline)
+        };
+        controls.push((atom, ascent, descent));
+    }
+    if !has_textarea || !has_button || available < 0.0 {
+        return None;
+    }
+    let (baseline, line) = inline_strut(block, engine);
+    let mut above = baseline;
+    let mut below = line - baseline;
+    for &(_, ascent, descent) in &controls {
+        above = above.max(ascent);
+        below = below.max(descent);
+    }
+    for (atom, ascent, descent) in controls {
+        let mut adjusted = taffy_tree.style(atom).ok()?.clone();
+        adjusted.margin.top = length(above - ascent);
+        adjusted.margin.bottom = length(below - descent);
+        taffy_tree.set_style(atom, adjusted).ok()?;
+    }
+    Some(())
+}
+
+/// Empty inline-blocks and replaced elements use their bottom margin edge
+/// as a baseline. Give short atoms the parent's strut on each flex line,
+/// including wrapped lines with no text leaf to supply the line height.
+#[cfg(feature = "paint")]
+fn align_short_inline_atoms(
+    atoms: &[taffy::NodeId],
+    parent: &crate::LayoutStyle,
+    taffy_tree: &mut TaffyTree<usize>,
+    id_map: &HashMap<taffy::NodeId, NodeId>,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    engine: &crate::inline::TextEngine,
+) {
+    let mut strut = None;
+    for &atom in atoms {
+        let Some(style) = id_map.get(&atom).and_then(|id| styles.get(id)) else {
+            continue;
+        };
+        let crate::Dimension::Px(height) = style.height else {
+            continue;
+        };
+        if height <= 0.0
+            || style.vertical_align.is_some()
+            || !(style.has_replaced_sizing
+                || (style.is_inline_block
+                    && !style.is_replaced_box
+                    && style.display == crate::Display::Inline
+                    && taffy::TraversePartialTree::child_count(&*taffy_tree, atom) == 0))
+        {
+            continue;
+        }
+        let Ok(current) = taffy_tree.style(atom) else {
+            continue;
+        };
+        // Only a definite, unconstrained border box has a known baseline
+        // before flex layout. Keep authored margins and alignment intact.
+        if current.size.height != taffy::Dimension::length(height)
+            || current.min_size.height != taffy::Dimension::auto()
+            || current.max_size.height != taffy::Dimension::auto()
+            || current.align_self.is_some()
+            || current.margin.top != taffy::LengthPercentageAuto::length(0.0)
+            || current.margin.bottom != taffy::LengthPercentageAuto::length(0.0)
+            || current.padding.top != taffy::LengthPercentage::length(0.0)
+            || current.padding.bottom != taffy::LengthPercentage::length(0.0)
+            || current.border.top != taffy::LengthPercentage::length(0.0)
+            || current.border.bottom != taffy::LengthPercentage::length(0.0)
+        {
+            continue;
+        }
+        let (baseline, line) = *strut.get_or_insert_with(|| inline_strut(parent, engine));
+        if height <= baseline && baseline <= line {
+            let mut adjusted = current.clone();
+            adjusted.margin.top = length(baseline - height);
+            adjusted.margin.bottom = length(line - baseline);
+            let _ = taffy_tree.set_style(atom, adjusted);
+        }
+    }
+}
+
+/// Checkbox and radio baselines are at the bottom border edge. The text
+/// supplies a minimum ascent and descent. End-align the word leaves so a
+/// tall control moves the text down on its own line, even in a wrapped run.
+#[cfg(feature = "paint")]
+#[allow(clippy::too_many_arguments)]
+fn align_checkable_with_text(
+    tree: &DomTree,
+    run: &[NodeId],
+    atoms: &[taffy::NodeId],
+    parent: &crate::LayoutStyle,
+    taffy_tree: &mut TaffyTree<usize>,
+    id_map: &HashMap<taffy::NodeId, NodeId>,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    engine: &crate::inline::TextEngine,
+) -> Option<()> {
+    let &[first, last] = run else { return None };
+    let (id, atom) = if tree.borrow_node(first)?.is_text() {
+        (last, *atoms.last()?)
+    } else if tree.borrow_node(last)?.is_text() {
+        (first, *atoms.first()?)
+    } else {
+        return None;
+    };
+    let node = tree.borrow_node(id)?;
+    if node.as_element()?.local.as_ref() != "input" || *id_map.get(&atom)? != id {
+        return None;
+    }
+    let kind = node.get_attribute("type")?.trim();
+    if !kind.eq_ignore_ascii_case("checkbox") && !kind.eq_ignore_ascii_case("radio") {
+        return None;
+    }
+    let style = styles.get(&id)?;
+    let current = taffy_tree.style(atom).ok()?;
+    let height = current.size.height.into_option()?;
+    if parent.vertical_writing == Some(true)
+        || style.box_sizing != crate::BoxSizing::BorderBox
+        || style.vertical_align.is_some()
+        || style.float.is_some()
+        || current.align_self.is_some()
+        || !current.min_size.height.is_auto()
+        || !current.max_size.height.is_auto()
+        || current.margin.top != length(style.margin.top)
+        || current.margin.bottom != length(style.margin.bottom)
+        || style.margin.top < 0.0
+        || style.margin.bottom < 0.0
+        || style.padding_percent[0].is_some()
+        || style.padding_percent[2].is_some()
+        || height
+            < style.padding.top + style.border.top + style.padding.bottom + style.border.bottom
+    {
+        return None;
+    }
+    let (baseline, line) = inline_strut(parent, engine);
+    if style.margin.bottom > line - baseline {
+        return None;
+    }
+    let mut aligned = current.clone();
+    aligned.margin.top = length(style.margin.top.max(baseline - height));
+    aligned.margin.bottom = length(line - baseline);
+    taffy_tree.set_style(atom, aligned).ok()
+}
+
+/// Only fixed outer widths can be compared with a float slot before layout.
+/// Let flexible widths and mixed runs keep their ordinary layout.
+fn atomic_line_width(style: &crate::LayoutStyle) -> Option<f32> {
+    let crate::Dimension::Px(width) = style.width else { return None };
+    if !(style.is_inline_block || style.is_replaced_box)
+        || style.float.is_some()
+        || style.position == Some(taffy::Position::Absolute)
+        || style.min_width != crate::Dimension::Auto
+        || style.max_width != crate::Dimension::Auto
+        || style.size_expressions[0].is_some()
+        || has_deferred_or_auto_margin(style)
+        || [1, 3].iter().any(|&i| {
+            style.margin_percent[i].is_some()
+                || style.padding_percent[i].is_some()
+                || style.padding_expressions[i].is_some()
+        })
+    {
+        return None;
+    }
+    let edges = style.padding.left + style.padding.right + style.border.left + style.border.right;
+    let outer = match style.box_sizing {
+        crate::BoxSizing::ContentBox => width + edges,
+        crate::BoxSizing::BorderBox => width.max(edges),
+        crate::BoxSizing::Inherit => return None,
+    };
+    Some((outer + style.margin.left + style.margin.right).max(0.0))
 }
 
 /// Style for an anonymous inline-run wrapper: a full-width block-level box
@@ -18956,6 +19310,125 @@ mod tests {
                 "{name} resolved its percentage constraint against the wrong box: {item:?}"
             );
         }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn table_cell_does_not_stretch_intrinsic_canvas_width() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                #table { display:table; width:100px }
+                #cell { display:table-cell }
+                canvas { display:block; height:100% }
+            </style>
+            <div id="table"><div id="cell">
+                <canvas id="bitmap" width="10" height="77"></canvas>
+            </div></div>"#,
+        );
+        let laid = layout_dom(&tree, (600.0, 900.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect("cell").width, rect("cell").height), (100.0, 77.0));
+        assert_eq!((rect("bitmap").width, rect("bitmap").height), (10.0, 77.0));
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn replaced_row_flex_minimum_keeps_auto_width_ratio_transfer() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                div { display:flex; height:100px }
+                video, iframe { aspect-ratio:2; border:0 }
+            </style>
+            <div><video id="video"></video><iframe id="frame"></iframe></div>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 300.0));
+        for id in ["video", "frame"] {
+            let rect = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!((rect.width, rect.height), (200.0, 100.0), "{id}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn tall_inline_image_keeps_descent_before_following_block() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                 body{margin:0;font:16px/18px Arial}
+                 img{padding:3px;border:2px solid}
+                 p{margin:0;height:10px}
+               </style><main id="line"><img id="img" width="80" height="40"><p id="after"></p></main>"#,
+        );
+        let laid = layout_dom(&tree, (400.0, 200.0));
+        let rect = |name| laid.rects[&tree.get_element_by_id(name).unwrap()];
+        assert_eq!((rect("img").y, rect("img").height), (0.0, 50.0));
+        assert_eq!(rect("after").y, 54.0);
+        assert_eq!(rect("line").height, 64.0);
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn inline_svg_uses_viewbox_ratio_and_parent_baseline() {
+        let tree = parse_html(
+            r#"<!doctype html><style>body{margin:0;font:18px/1.4 Arial}</style>
+               <main id="line"><svg id="icon" width="120" viewBox="0 0 60 24">
+                 <rect width="60" height="24"/>
+               </svg></main>"#,
+        );
+        let laid = layout_dom(&tree, (400.0, 200.0));
+        let rect = |name| laid.rects[&tree.get_element_by_id(name).unwrap()];
+        assert_eq!((rect("icon").width, rect("icon").height), (120.0, 48.0));
+        assert_eq!(rect("line").height, 55.0);
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn image_descent_does_not_apply_to_bottom_alignment_or_block_svg() {
+        let tree = parse_html(
+            r#"<!doctype html><style>body{margin:0;font:16px/18px Arial}</style>
+               <div id="a"><img style="vertical-align:bottom" width="80" height="36"></div>
+               <div id="b"><svg style="display:block" width="80" height="36"
+                 viewBox="0 0 80 36"></svg></div>"#,
+        );
+        let laid = layout_dom(&tree, (400.0, 200.0));
+        let rect = |name| laid.rects[&tree.get_element_by_id(name).unwrap()];
+        assert_eq!(rect("a").height, 36.0);
+        assert_eq!(rect("b").height, 36.0);
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn quirks_image_only_line_omits_parent_strut() {
+        let tree = parse_html(
+            r#"<style>body{margin:0;font:16px/18px Arial}</style>
+            <div id="line"><img id="image" width="20" height="10"></div>"#,
+        );
+        assert!(tree.is_quirks());
+        let laid = layout_dom(&tree, (400.0, 200.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("line").height, 10.0);
+        assert_eq!(rect("image").y, 0.0);
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn short_inline_atoms_keep_the_parent_strut_on_wrapped_lines() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { margin:0; font:16px/18px Arial }
+                div { width:60px }
+                i { display:inline-block; width:35px; height:10px }
+            </style>
+            <div id="line"><i id="first"></i><img id="second" width=35 height=8></div>
+            <div id="taller" style="line-height:30px"><i id="last"></i></div>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 200.0));
+        let rect = |name| laid.rects[&tree.get_element_by_id(name).unwrap()];
+        let line = rect("line");
+        assert_eq!(line.height, 36.0);
+        assert_eq!(rect("first").y - line.y, 4.0);
+        assert_eq!(rect("second").y - line.y, 24.0);
+        assert_eq!(rect("taller").height, 30.0);
+        assert_eq!(rect("last").y - rect("taller").y, 10.0);
     }
 
     #[test]
@@ -25565,6 +26038,134 @@ mod tests {
         let width = |id| laid.rects[&tree.get_element_by_id(id).unwrap()].width;
 
         assert!(width("keep") > width("normal"));
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn inline_controls_align_the_button_label_with_the_textarea_bottom() {
+        for (border, y, height) in [(2, 116.0, 143.0), (0, 118.0, 141.0)] {
+            let tree = parse_html(&format!(
+                r#"<!doctype html><style>
+                body {{margin:26px;font:18px/1.4 Arial}}
+                main {{padding:16px;width:492px}}
+                textarea,button {{font:18px Arial;padding:6px}}
+                button {{border:{border}px solid}}
+                </style>
+                <main id="host"><textarea id="field" rows="4" cols="22">A note</textarea> <button id="action">Send</button></main>"#
+            ));
+            let laid = layout_dom(&tree, (640.0, 420.0));
+            let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("field").y, 42.0);
+            assert_eq!(rect("field").height, 98.0);
+            assert_eq!(rect("action").y, y);
+            assert_eq!(rect("action").height, 33.0 + 2.0 * border as f32);
+            assert_eq!(rect("host").height, height);
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn inline_controls_preserve_explicit_alignment_and_line_breaks() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+            div {width:300px}
+            textarea,button {font:18px Arial;padding:6px}
+            textarea {width:100px;height:90px}
+            button {border:0}
+            #top button {vertical-align:top}
+            #narrow {width:120px}
+            </style>
+            <div id="top"><textarea id="first"></textarea> <button id="second">Go</button></div>
+            <div id="narrow"><textarea id="third"></textarea> <button id="fourth">Go</button></div>"#,
+        );
+        let laid = layout_dom(&tree, (640.0, 420.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("first").y, rect("second").y);
+        let gap = rect("fourth").y - (rect("third").y + rect("third").height);
+        assert!((0.0..=12.0).contains(&gap), "wrapped button gap {gap}");
+    }
+
+    #[test]
+    fn textarea_intrinsic_sizes_follow_the_writing_axes() {
+        for mode in ["horizontal-tb", "vertical-lr", "vertical-rl", "sideways-lr", "sideways-rl"] {
+            let tree = parse_html(&format!(
+                r#"<!doctype html><style>
+                body {{ writing-mode:{mode} }}
+                textarea {{ display:block; font:14px/20px monospace; padding:1px 6px; border:0 }}
+                </style>
+                <textarea id="plain" rows="2" cols="10"></textarea>
+                <textarea id="taller" rows="3" cols="10"></textarea>
+                <textarea id="wider" rows="2" cols="12"></textarea>
+                <textarea id="fixed" style="width:80px;height:100px"></textarea>
+                <textarea id="reset" rows="2" cols="10" style="writing-mode:horizontal-tb"></textarea>"#
+            ));
+            let laid = layout_dom(&tree, (800.0, 800.0));
+            let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            let horizontal = mode == "horizontal-tb";
+            let axes = |id| {
+                let box_rect = rect(id);
+                if horizontal {
+                    (box_rect.width, box_rect.height)
+                } else {
+                    (box_rect.height, box_rect.width)
+                }
+            };
+            let (inline, block) = axes("plain");
+            assert_eq!(block, if horizontal { 42.0 } else { 52.0 }, "{mode}");
+            assert_eq!(axes("taller"), (inline, block + 20.0), "{mode}");
+            assert_eq!(axes("wider").1, block, "{mode}");
+            assert!(axes("wider").0 > inline, "{mode}");
+            assert_eq!(rect("fixed").width, 92.0);
+            assert_eq!(rect("fixed").height, 102.0);
+            assert_eq!(rect("reset").height, 42.0);
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn textarea_columns_use_the_selected_font_average_advance() {
+        let tree = parse_html(
+            r#"<!doctype html><style>textarea{display:block}</style>
+            <textarea id="regular" style="font:16px Arial"></textarea>
+            <textarea id="editor" style="font:18px Arial;padding:6px" rows="4" cols="22"></textarea>
+            <textarea id="vertical" style="writing-mode:vertical-rl;font:18px Arial;padding:6px;overflow-x:hidden" rows="4" cols="22"></textarea>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 800.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("regular").width, 207.0);
+        assert_eq!(rect("editor").width, 259.0);
+        assert_eq!(rect("editor").height, 98.0);
+        assert_eq!(rect("vertical").width, 98.0);
+        assert_eq!(rect("vertical").height, 244.0);
+    }
+
+    #[test]
+    fn textarea_intrinsic_scrollbar_and_content_box_sizing() {
+        let tree = parse_html(
+            r#"<!doctype html><style>textarea{display:block}</style>
+            <textarea id="standard"></textarea>
+            <textarea id="thin" style="scrollbar-width:thin"></textarea>
+            <textarea id="hidden" style="overflow:hidden"></textarea>
+            <textarea id="none" style="scrollbar-width:none"></textarea>
+            <textarea id="small" cols="5"></textarea>
+            <textarea id="large" style="font:20px monospace"></textarea>
+            <textarea id="author" style="width:100px"></textarea>
+            <textarea id="border" style="width:100px;box-sizing:border-box"></textarea>"#,
+        );
+        let laid = layout_dom(&tree, (600.0, 600.0));
+        for (id, width) in [
+            ("standard", 182.0),
+            ("thin", 177.0),
+            ("hidden", 167.0),
+            ("none", 167.0),
+            ("small", 62.0),
+            ("large", 262.0),
+            ("author", 106.0),
+            ("border", 100.0),
+        ] {
+            let rect = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect.width, width, "{id}");
+        }
     }
 
     #[test]
