@@ -1176,8 +1176,13 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 "none" | "initial" | "unset" | "revert" | "revert-layer"
             ) {
                 style.clip_path = None;
+                style.basic_clip_shape = None;
             } else if let Some(polygon) = parse_clip_path_polygon(value) {
                 style.clip_path = Some(polygon);
+                style.basic_clip_shape = None;
+            } else if let Some(shape) = parse_basic_clip_shape(&lower) {
+                style.clip_path = None;
+                style.basic_clip_shape = Some(Box::new(shape));
             }
         }
         "border" => apply_border_shorthand(style, None, value),
@@ -1310,7 +1315,18 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         // ordinary source and participates in intrinsic sizing. String-valued
         // generated content is handled separately for pseudo-elements.
         "content" => style.content_image = parse_url(value),
-        "mask-image" | "-webkit-mask-image" => style.mask_image = parse_url(value),
+        "mask-image" | "-webkit-mask-image" => {
+            style.mask_image = parse_url(value);
+            style.gradient_mask = if style.mask_image.is_none() {
+                let (layers, geometries) =
+                    parse_background_gradient_layers(value, style.color_scheme_dark);
+                (!layers.is_empty()).then(|| {
+                    std::sync::Arc::new(GradientMask { layers, geometries })
+                })
+            } else {
+                None
+            };
+        }
         "mask-size" | "-webkit-mask-size" => style.mask_size = parse_background_size(value),
         "mask-repeat" | "-webkit-mask-repeat" => {
             style.mask_repeat = parse_image_repeat(value);
@@ -1654,7 +1670,16 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         "pointer-events" => {
             style.pointer_events_none = Some(value.eq_ignore_ascii_case("none"));
         }
-        "opacity" => style.opacity = value.trim().parse::<f32>().ok(),
+        "opacity" => {
+            if let Some(opacity) = parse_opacity(value) {
+                style.opacity = Some(opacity);
+            } else if matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "initial" | "unset" | "inherit" | "revert" | "revert-layer"
+            ) {
+                style.opacity = None;
+            }
+        }
         "animation" => apply_animation_shorthand(style, value),
         "animation-name" => {
             let first = split_top_level(value, ',')
@@ -2020,7 +2045,15 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         "rotate" => parse_individual_rotate(style, value),
         "scale" => parse_individual_scale(style, value),
         "filter" => {
-            set_containing_block_trigger(style, crate::CB_TRIGGER_FILTER, non_none_value(value))
+            if matches!(value.trim().to_ascii_lowercase().as_str(),
+                "initial" | "unset" | "revert" | "revert-layer")
+            {
+                style.color_filters = None;
+                set_containing_block_trigger(style, crate::CB_TRIGGER_FILTER, false);
+            } else if let Ok(filters) = parse_color_filters(value) {
+                style.color_filters = filters.map(std::sync::Arc::new);
+                set_containing_block_trigger(style, crate::CB_TRIGGER_FILTER, non_none_value(value));
+            }
         }
         "backdrop-filter" | "-webkit-backdrop-filter" => set_containing_block_trigger(
             style,
@@ -2054,7 +2087,24 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             value.trim().eq_ignore_ascii_case("auto"),
         ),
         "box-shadow" | "-webkit-box-shadow" => {
-            style.box_shadow = parse_box_shadow(value, style.color, style.color_scheme_dark);
+            if ["none", "initial", "unset", "revert", "revert-layer"]
+                .iter()
+                .any(|keyword| value.trim().eq_ignore_ascii_case(keyword))
+            {
+                style.box_shadow = None;
+                style.additional_box_shadows = None;
+            } else {
+                let mut layers = split_top_level(value, ',').into_iter().map(|layer| {
+                    parse_box_shadow(layer, style.color, style.color_scheme_dark)
+                });
+                if let Some(Some(first)) = layers.next() {
+                    if let Some(rest) = layers.collect::<Option<Vec<_>>>() {
+                        style.box_shadow = Some(first);
+                        style.additional_box_shadows =
+                            (!rest.is_empty()).then(|| std::sync::Arc::new(rest));
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -2468,13 +2518,17 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
         "animation-iteration-count" => parse_animation_iteration_count(value).is_some(),
         "animation-direction" => parse_animation_direction(value).is_some(),
         "clip-path" | "-webkit-clip-path" => {
-            value.eq_ignore_ascii_case("none") || parse_clip_path_polygon(value).is_some()
+            value.eq_ignore_ascii_case("none")
+                || parse_clip_path_polygon(value).is_some()
+                || parse_basic_clip_shape(&value.trim().to_ascii_lowercase()).is_some()
         }
+        "filter" => value.eq_ignore_ascii_case("none")
+            || matches!(parse_color_filters(value), Ok(Some(_))),
         // These properties currently participate only in containing-block
         // bookkeeping. Advertising an effect that is not painted is worse
         // than a conservative false result because feature queries commonly
         // use them to select the only visible implementation of an effect.
-        "filter" | "backdrop-filter" | "-webkit-backdrop-filter" | "perspective" => {
+        "backdrop-filter" | "-webkit-backdrop-filter" | "perspective" => {
             value.eq_ignore_ascii_case("none")
         }
         "contain" => value.eq_ignore_ascii_case("none"),
@@ -3157,7 +3211,7 @@ fn supports_conservative_known_value(name: &str, value: &str) -> bool {
         }
         "flex" => supports_flex_value(value),
         "order" => value.trim().parse::<i32>().is_ok(),
-        "opacity" => finite_number(value),
+        "opacity" => parse_opacity(value).is_some(),
         "z-index" => lower == "auto" || value.trim().parse::<i32>().is_ok(),
         "clear" => matches!(
             lower.as_str(),
@@ -3661,6 +3715,68 @@ fn content_alignment_pair(value: &str) -> Option<(taffy::AlignContent, taffy::Ju
     None
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ColorFilter {
+    Grayscale(f32),
+    Invert(f32),
+    Brightness(f32),
+    Contrast(f32),
+    Saturate(f32),
+}
+
+#[derive(Debug)]
+pub(crate) struct ColorFilters {
+    pub operations: Vec<ColorFilter>,
+    pub opacity: f32,
+}
+
+// Unsupported effects retain the existing containing-block behavior. Never
+// paint just a prefix of a list or replace a valid value with malformed input.
+fn parse_color_filters(value: &str) -> Result<Option<ColorFilters>, ()> {
+    let mut source = cssparser::ParserInput::new(value);
+    let mut parser = cssparser::Parser::new(&mut source);
+    if parser.try_parse(|p| p.expect_ident_matching("none")).is_ok() {
+        return parser.expect_exhausted().map(|_| None).map_err(|_| ());
+    }
+    let mut operations = Vec::new();
+    let mut opacity = 1.0;
+    if parser.is_exhausted() {
+        return Err(());
+    }
+    while !parser.is_exhausted() {
+        let name = match parser.next().map_err(|_| ())? {
+            cssparser::Token::Function(name) => name.to_ascii_lowercase(),
+            cssparser::Token::UnquotedUrl(_) => return Ok(None),
+            _ => return Err(()),
+        };
+        if matches!(name.as_str(), "blur" | "drop-shadow" | "hue-rotate" | "sepia" | "url") {
+            return Ok(None);
+        }
+        let amount = parser.parse_nested_block(|args| {
+            if args.is_exhausted() {
+                return Ok::<_, cssparser::ParseError<'_, ()>>(1.0);
+            }
+            if let Ok(number) = args.try_parse(|p| p.expect_number()) {
+                return Ok(number);
+            }
+            Ok(args.expect_percentage()?)
+        }).map_err(|_| ())?;
+        if !amount.is_finite() || amount < 0.0 {
+            return Err(());
+        }
+        match name.as_str() {
+            "grayscale" => operations.push(ColorFilter::Grayscale(amount.min(1.0))),
+            "invert" => operations.push(ColorFilter::Invert(amount.min(1.0))),
+            "brightness" => operations.push(ColorFilter::Brightness(amount)),
+            "contrast" => operations.push(ColorFilter::Contrast(amount)),
+            "saturate" => operations.push(ColorFilter::Saturate(amount)),
+            "opacity" => opacity *= amount.min(1.0),
+            _ => return Err(()),
+        }
+    }
+    Ok(Some(ColorFilters { operations, opacity }))
+}
+
 fn parse_transform(style: &mut LayoutStyle, value: &str) {
     let v = value.trim();
     if v.is_empty() {
@@ -4098,6 +4214,17 @@ fn transform_functions(value: &str) -> Vec<(String, String)> {
         cursor = end + 1;
     }
     out
+}
+
+fn parse_opacity(value: &str) -> Option<f32> {
+    let mut input = cssparser::ParserInput::new(value);
+    let mut parser = cssparser::Parser::new(&mut input);
+    let opacity = match *parser.next().ok()? {
+        cssparser::Token::Number { value, .. } => value,
+        cssparser::Token::Percentage { unit_value, .. } => unit_value,
+        _ => return None,
+    };
+    (opacity.is_finite() && parser.is_exhausted()).then_some(opacity)
 }
 
 /// Parse a unitless scale factor. A trailing `%` (`scale(50%)`) is accepted and
@@ -7515,24 +7642,90 @@ fn dimension_value(tok: &str) -> crate::Dimension {
     Dimension::Auto
 }
 
-/// Parse the currently painted basic-shape subset of `clip-path`.
-///
-/// The default (and only supported) geometry box is `border-box`. Rejecting
-/// the other reference boxes here keeps `@supports` aligned with the geometry
-/// we actually paint. Functional coordinates are likewise rejected until
-/// their unresolved math can be retained through computed style.
+/// Only border-box geometry and coordinates that remain resolvable at paint
+/// time participate in the cascade and in @supports.
+fn clip_dimension(token: &str) -> Option<crate::Dimension> {
+    use crate::Dimension;
+    if token.contains('(') {
+        return None;
+    }
+    let dim = dimension_value(token);
+    match dim.resolve(1.0, 1.0, 1.0, 1.0) {
+        Dimension::Px(n) | Dimension::Percent(n) if n.is_finite() => Some(dim),
+        _ => None,
+    }
+}
+
+fn clip_function(value: &str) -> Option<(&str, &str)> {
+    let (name, args) = value.split_once('(')?;
+    let (inner, suffix) = args.rsplit_once(')')?;
+    matches!(suffix.trim(), "" | "border-box").then_some((name, inner.trim()))
+}
+
+fn parse_basic_clip_shape(value: &str) -> Option<crate::BasicClipShape> {
+    use crate::{BasicClipShape, ClipRadius, Dimension};
+    let (name, inner) = clip_function(value)?;
+    if inner.contains(['(', ')']) {
+        return None;
+    }
+    let tokens: Vec<_> = inner.split_ascii_whitespace().collect();
+    if name == "inset" {
+        let (sides, radii) = match tokens.iter().position(|&t| t == "round") {
+            Some(i) => {
+                let corners = tokens[i + 1..].join(" ");
+                if corners.ends_with('/') || corners.starts_with('/') {
+                    return None;
+                }
+                (&tokens[..i], parsed_border_radii(&corners)?)
+            }
+            None => (tokens.as_slice(), crate::BorderRadii::default()),
+        };
+        let sides = sides.iter().map(|t| clip_dimension(t)).collect::<Option<Vec<_>>>()?;
+        let offsets = crate::border::expand_sides(&sides)?;
+        return Some(BasicClipShape::Inset { offsets, radii });
+    }
+    let position = |token: &str, start: &str, end: &str| match token {
+        "center" => Some(Dimension::Percent(0.5)),
+        t if t == start => Some(Dimension::Percent(0.0)),
+        t if t == end => Some(Dimension::Percent(1.0)),
+        _ => clip_dimension(token),
+    };
+    let mut center = (Dimension::Percent(0.5), Dimension::Percent(0.5));
+    let mut sizes = tokens.as_slice();
+    if let Some(i) = tokens.iter().position(|&t| t == "at") {
+        sizes = &tokens[..i];
+        let (x, y) = match &tokens[i + 1..] {
+            [y] if matches!(*y, "top" | "bottom") => ("center", *y),
+            [x] => (*x, "center"),
+            [y, x] if matches!(*y, "top" | "bottom" | "center")
+                && matches!(*x, "left" | "right" | "center") => (*x, *y),
+            [x, y] => (*x, *y),
+            _ => return None,
+        };
+        center = (position(x, "left", "right")?, position(y, "top", "bottom")?);
+    }
+    let radius = |t: &str| match t {
+        "closest-side" => Some(ClipRadius::ClosestSide),
+        "farthest-side" => Some(ClipRadius::FarthestSide),
+        _ if t.starts_with('-') => None,
+        _ => clip_dimension(t).map(ClipRadius::Length),
+    };
+    let default = ClipRadius::ClosestSide;
+    let (rx, ry) = match (name, sizes) {
+        ("circle", []) => (default, None),
+        ("circle", [r]) => (radius(r)?, None),
+        ("ellipse", []) => (default, Some(default)),
+        ("ellipse", [x, y]) => (radius(x)?, Some(radius(y)?)),
+        _ => return None,
+    };
+    Some(BasicClipShape::Oval { center, rx, ry })
+}
+
 fn parse_clip_path_polygon(value: &str) -> Option<crate::ClipPathPolygon> {
-    let value = value.trim();
-    let lower = value.to_ascii_lowercase();
-    if !lower.starts_with("polygon(") {
+    let lower = value.trim().to_ascii_lowercase();
+    let ("polygon", inner) = clip_function(&lower)? else {
         return None;
-    }
-    let close = value.rfind(')')?;
-    let suffix = value[close + 1..].trim();
-    if !suffix.is_empty() && !suffix.eq_ignore_ascii_case("border-box") {
-        return None;
-    }
-    let inner = value["polygon(".len()..close].trim();
+    };
     let mut components = split_top_level(inner, ',');
     let mut fill_rule = crate::ClipPathFillRule::Nonzero;
     if let Some(first) = components.first().map(|component| component.trim()) {
@@ -7552,30 +7745,7 @@ fn parse_clip_path_polygon(value: &str) -> Option<crate::ClipPathPolygon> {
         let [x, y] = coordinates.as_slice() else {
             return None;
         };
-        if x.contains('(') || y.contains('(') {
-            return None;
-        }
-        let x = dimension_value(x);
-        let y = dimension_value(y);
-        if matches!(x, crate::Dimension::Auto) || matches!(y, crate::Dimension::Auto) {
-            return None;
-        }
-        let finite = |coordinate: crate::Dimension| match coordinate {
-            crate::Dimension::Auto => false,
-            crate::Dimension::Px(value)
-            | crate::Dimension::Percent(value)
-            | crate::Dimension::Em(value)
-            | crate::Dimension::Ex(value)
-            | crate::Dimension::Rem(value)
-            | crate::Dimension::Vw(value)
-            | crate::Dimension::Vh(value)
-            | crate::Dimension::Vmin(value)
-            | crate::Dimension::Vmax(value) => value.is_finite(),
-        };
-        if !finite(x) || !finite(y) {
-            return None;
-        }
-        points.push((x, y));
+        points.push((clip_dimension(x)?, clip_dimension(y)?));
     }
     Some(crate::ClipPathPolygon { fill_rule, points })
 }
@@ -8632,196 +8802,54 @@ fn background_size_expression(value: &str) -> Option<String> {
     (!size.is_empty()).then(|| size.to_string())
 }
 
-/// Parse the first layer of `background-position`.
-///
-/// Percentages are retained as fractions of the space left after sizing the
-/// image, while lengths remain start-edge offsets. This distinction is
-/// essential for CSS sprites: centering a 48px image in a 24px owner moves it
-/// by -12px, whereas `background-position:0` must leave it at the start edge
-/// and `background-position:-24px` must select its second 24px frame.
-fn parse_background_position(value: &str) -> crate::BackgroundPosition {
-    use crate::{BackgroundPosition, BackgroundPositionAxis};
-
-    let first_layer = split_top_level(value, ',')
-        .into_iter()
-        .next()
-        .unwrap_or(value)
-        .trim();
-    let tokens = split_ws_paren(first_layer);
-    let center = BackgroundPositionAxis::percentage(0.5);
-    let start = BackgroundPositionAxis::percentage(0.0);
-    let end = BackgroundPositionAxis::percentage(1.0);
-
-    let numeric = |token: &str| {
-        let token = token.trim();
-        if let Some(number) = token.strip_suffix('%') {
-            let percentage = number.parse::<f32>().ok()? / 100.0;
-            return percentage
-                .is_finite()
-                .then(|| BackgroundPositionAxis::percentage(percentage));
-        }
-        px_value(token)
-            .filter(|length| length.is_finite())
-            .map(BackgroundPositionAxis::pixels)
-    };
-    let horizontal_keyword = |token: &str| match token {
-        "left" => Some(start),
-        "right" => Some(end),
-        _ => None,
-    };
-    let vertical_keyword = |token: &str| match token {
-        "top" => Some(start),
-        "bottom" => Some(end),
-        _ => None,
-    };
-
-    match tokens.as_slice() {
-        [] => BackgroundPosition::default(),
-        [one] => {
-            if let Some(y) = vertical_keyword(one) {
-                BackgroundPosition::new(center, y)
-            } else {
-                let x = horizontal_keyword(one)
-                    .or_else(|| (*one == "center").then_some(center))
-                    .or_else(|| numeric(one))
-                    .unwrap_or(center);
-                BackgroundPosition::new(x, center)
-            }
-        }
-        [first, second] => {
-            if let Some(y) = vertical_keyword(first) {
-                let x = horizontal_keyword(second)
-                    .or_else(|| (*second == "center").then_some(center))
-                    .unwrap_or(center);
-                return BackgroundPosition::new(x, y);
-            }
-            if let Some(x) = horizontal_keyword(first) {
-                let y = vertical_keyword(second)
-                    .or_else(|| (*second == "center").then_some(center))
-                    .or_else(|| numeric(second))
-                    .unwrap_or(center);
-                return BackgroundPosition::new(x, y);
-            }
-            if let Some(x) = horizontal_keyword(second) {
-                let y = vertical_keyword(first)
-                    .or_else(|| (*first == "center").then_some(center))
-                    .unwrap_or(center);
-                return BackgroundPosition::new(x, y);
-            }
-            let x = (*first == "center")
-                .then_some(center)
-                .or_else(|| numeric(first))
-                .unwrap_or(center);
-            let y = vertical_keyword(second)
-                .or_else(|| (*second == "center").then_some(center))
-                .or_else(|| numeric(second))
-                .unwrap_or(center);
-            BackgroundPosition::new(x, y)
-        }
-        _ => {
-            // Three/four-value syntax anchors an offset to a named edge:
-            // `right 10px bottom 20px` => `calc(100% - 10px)
-            // calc(100% - 20px)`.
-            let mut x = None;
-            let mut y = None;
-            let mut index = 0;
-            while index < tokens.len() {
-                let token = tokens[index];
-                let (axis, from_end) = match token {
-                    "left" => (Some(false), false),
-                    "right" => (Some(false), true),
-                    "top" => (Some(true), false),
-                    "bottom" => (Some(true), true),
-                    "center" => {
-                        if x.is_none() {
-                            x = Some(center);
-                        } else if y.is_none() {
-                            y = Some(center);
-                        }
-                        index += 1;
-                        continue;
-                    }
-                    _ => (None, false),
-                };
-                if let Some(vertical) = axis {
-                    let offset = tokens.get(index + 1).and_then(|next| numeric(next));
-                    let position = match offset {
-                        Some(offset) if from_end => BackgroundPositionAxis::from_end_offset(offset),
-                        Some(offset) => offset,
-                        None if from_end => end,
-                        None => start,
-                    };
-                    if vertical {
-                        y = Some(position);
-                    } else {
-                        x = Some(position);
-                    }
-                    index += usize::from(offset.is_some());
-                } else if let Some(position) = numeric(token) {
-                    if x.is_none() {
-                        x = Some(position);
-                    } else if y.is_none() {
-                        y = Some(position);
-                    }
-                }
-                index += 1;
-            }
-            BackgroundPosition::new(x.unwrap_or(center), y.unwrap_or(center))
-        }
-    }
-}
-
-/// Parse a `box-shadow` value into its first layer:
-/// `[inset]? <offset-x> <offset-y> <blur>? <spread>? <color>?`. The `inset`
-/// keyword and the color may each lead or trail the lengths; comma-separated
-/// multiples are accepted but only the first layer is stored. `current_color`
-/// supplies the default when the color is omitted (CSS `currentColor`).
+/// Parse one layer. A malformed layer invalidates the entire declaration.
 fn parse_box_shadow(
-    value: &str,
+    layer: &str,
     current_color: Option<[u8; 4]>,
     dark_scheme: bool,
 ) -> Option<crate::BoxShadow> {
-    let v = value.trim();
-    if v.is_empty() || v.eq_ignore_ascii_case("none") {
-        return None;
-    }
-    // Only the first comma-separated layer is modeled; split at paren depth 0 so
-    // the commas inside an rgba()/hsl() color are not treated as separators.
-    let layer = split_top_level(v, ',').into_iter().next()?;
     let mut inset = false;
     let mut color: Option<[u8; 4]> = None;
-    let mut lengths: Vec<f32> = Vec::new();
+    let mut lengths = [0.0; 4];
+    let mut count = 0;
+    let mut finished_lengths = false;
+    let current_color = current_color.unwrap_or([0, 0, 0, 255]);
     for tok in split_ws_paren(layer.trim()) {
         let t = tok.trim();
         if t.is_empty() {
             continue;
         }
-        if t.eq_ignore_ascii_case("inset") {
-            inset = true;
+        if let Some(px) = px_value(t) {
+            if finished_lengths || !px.is_finite() || t.ends_with('%') {
+                return None;
+            }
+            *lengths.get_mut(count)? = px;
+            count += 1;
             continue;
         }
-        // Try a length first so a bare `0` is an offset, not a failed color;
-        // px_value rejects color tokens (`#ccc`, `red`, `rgba(...)`) so they
-        // fall through to parse_color.
-        if lengths.len() < 4 {
-            if let Some(px) = px_value(t) {
-                lengths.push(px);
-                continue;
+        finished_lengths = count > 0;
+        if t.eq_ignore_ascii_case("inset") {
+            if inset {
+                return None;
             }
-        }
-        if let Some(c) = parse_color_for_scheme(t, dark_scheme) {
-            color = Some(c);
+            inset = true;
+        } else if color.is_some() {
+            return None;
+        } else if t.eq_ignore_ascii_case("currentcolor") {
+            color = Some(current_color);
+        } else {
+            color = Some(parse_color_for_scheme(t, dark_scheme)?);
         }
     }
-    if lengths.len() < 2 {
+    if count < 2 || lengths[2] < 0.0 {
         return None;
     }
     Some(crate::BoxShadow {
         offset_x: lengths[0],
         offset_y: lengths[1],
-        blur: lengths.get(2).copied().unwrap_or(0.0),
-        spread: lengths.get(3).copied().unwrap_or(0.0),
-        color: color.or(current_color).unwrap_or([0, 0, 0, 255]),
+        blur: lengths[2],
+        spread: lengths[3],
+        color: color.unwrap_or(current_color),
         inset,
     })
 }
@@ -8990,6 +9018,20 @@ mod tests {
     }
 
     #[test]
+    fn color_filter_lists_validate_as_a_whole() {
+        assert!(supports_declaration("filter", "Grayscale() saturate(2) opacity(25%)"));
+        for invalid in ["invert(-1)", "contrast(1 2)", "opacity(1px)", "brightness(1) blur(2px)"] {
+            assert!(!supports_declaration("filter", invalid), "{invalid}");
+        }
+        let style = compute_style("div", Some("filter:opacity(50%);filter:invert(-1)"));
+        assert_eq!(style.color_filters.unwrap().opacity, 0.5);
+        for reset in ["none", "initial", "unset", "revert", "revert-layer", "invert(100%) blur(1px)"] {
+            let css = format!("filter:invert(); filter:{reset}");
+            assert!(compute_style("div", Some(&css)).color_filters.is_none());
+        }
+    }
+
+    #[test]
     fn supports_reports_only_implemented_value_subsets() {
         for value in ["normal", "break-all", "keep-all", "break-word"] {
             assert!(supports_declaration("word-break", value), "{value}");
@@ -9107,7 +9149,7 @@ mod tests {
             "polygon(0, 100% 0)",
             "polygon(evenodd 0 0, 100% 0)",
             "polygon(0 0, calc(100% - 1px) 0, 0 100%)",
-            "circle(50%)",
+            "circle(50%) content-box",
         ] {
             assert!(
                 !supports_declaration("clip-path", unsupported),
@@ -9129,6 +9171,31 @@ mod tests {
                 (crate::Dimension::Percent(0.5), crate::Dimension::Em(2.0)),
             ]
         );
+    }
+
+    #[test]
+    fn clip_shapes_share_supports_and_cascade_rules() {
+        for valid in [
+            "circle()", "circle(50%)", "ellipse(at bottom left)",
+            "ellipse(closest-side 2em at 40% 50%)", "inset(-10% 2px round 4px / 25%) border-box",
+        ] {
+            assert!(supports_declaration("clip-path", valid), "{valid}");
+            assert!(supports_declaration("-webkit-clip-path", valid), "{valid}");
+        }
+        for invalid in [
+            "circle(1px 2px)", "circle(-10%)", "circle(at)", "ellipse(25px)",
+            "ellipse(1px 1px at left right)", "inset()", "inset(0 round -1px)",
+            "inset(0 0 0 0 0)", "inset(calc(50% - 1px))", "inset(0) padding-box",
+        ] {
+            assert!(!supports_declaration("clip-path", invalid), "{invalid}");
+        }
+        let style = compute_style(
+            "div",
+            Some("clip-path:polygon(0 0);clip-path:circle();clip-path:inset()"),
+        );
+        assert!(style.basic_clip_shape.is_some() && style.clip_path.is_none());
+        let style = compute_style("div", Some("clip-path:ellipse();clip-path:none"));
+        assert!(style.basic_clip_shape.is_none() && style.clip_path.is_none());
     }
 
     #[test]
@@ -10581,6 +10648,43 @@ mod tests {
     }
 
     #[test]
+    fn opacity_numbers_and_percentages_use_one_css_token() {
+        for (value, expected) in [("25%", 0.25), (".5", 0.5), ("+7.5e1%", 0.75), ("0%", 0.0)] {
+            assert!(supports_declaration("opacity", value));
+            let style = compute_style("div", Some(&format!("opacity:{value}")));
+            assert_eq!(style.opacity, Some(expected), "{value}");
+        }
+        assert_eq!(compute_style("div", Some("opacity:50%;opacity:initial")).opacity, None);
+        for value in ["25 %", "25%%", "25% 1", "25px", "NaN", "1e999"] {
+            assert!(!supports_declaration("opacity", value), "{value}");
+            let style = compute_style("div", Some(&format!("opacity:.5;opacity:{value}")));
+            assert_eq!(style.opacity, Some(0.5), "{value}");
+        }
+    }
+
+    #[test]
+    fn linear_gradient_angles_use_css_units_and_legacy_orientation() {
+        for (prefix, angle, expected) in [
+            ("", "90deg", 90.0),
+            ("", ".25turn", 90.0),
+            ("", "100grad", 90.0),
+            ("", "1.570796326795rad", 90.0),
+            ("", "-.25turn", 270.0),
+            ("repeating-", "1.25TURN", 90.0),
+            ("-webkit-", ".25turn", 0.0),
+            ("-webkit-repeating-", "50grad", 45.0),
+        ] {
+            let declaration = format!(
+                "background-image:{prefix}linear-gradient({angle}, red 0%, blue 100%)"
+            );
+            let style = compute_style("div", Some(&declaration));
+            let (actual, stops) = style.background_gradient.unwrap();
+            assert!((actual - expected).abs() < 0.001, "{declaration}: {actual}");
+            assert_eq!(stops.len(), 2);
+        }
+    }
+
+    #[test]
     fn background_clip_text_flag() {
         let s = compute_style(
             "h1",
@@ -11264,8 +11368,22 @@ mod tests {
 
     #[test]
     fn box_shadow_none_clears() {
-        let s = compute_style("div", Some("box-shadow: none"));
-        assert!(s.box_shadow.is_none());
+        let s = compute_style("div", Some("box-shadow: 1px 2px, inset 2px 3px; box-shadow: none"));
+        assert_eq!(s.box_shadows().count(), 0);
+    }
+
+    #[test]
+    fn box_shadow_lists_preserve_color_functions_and_reject_invalid_layers() {
+        let s = compute_style(
+            "div",
+            Some("color:red; box-shadow: 0 1px rgba(1, 2, 3, .2), inset 0 2px currentColor;
+                  box-shadow: 0 3px blue, 0 0 -2px red"),
+        );
+        let layers: Vec<_> = s.box_shadows().collect();
+        assert_eq!(layers.len(), 2);
+        assert_eq!(layers[0].color, [1, 2, 3, 51]);
+        assert_eq!(layers[1].color, [255, 0, 0, 255]);
+        assert!(layers[1].inset);
     }
 
     #[test]

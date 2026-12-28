@@ -10871,6 +10871,7 @@ fn is_flattenable_inline(
         && style.background_color.is_none()
         && style.background_image.is_none()
         && style.mask_image.is_none()
+        && style.gradient_mask.is_none()
         && style.border == crate::Edges::default()
         && style.position.is_none()
         && !style.overflow_hidden
@@ -11147,6 +11148,7 @@ fn pseudo_requires_generated_box(style: &crate::LayoutStyle, content: Option<&st
         || style.background_conic_gradient.is_some()
         || style.background_image.is_some()
         || style.mask_image.is_some()
+        || style.gradient_mask.is_some()
         || style.box_shadow.is_some()
         || !style.border_model.radii.is_zero()
         || style.overflow_hidden

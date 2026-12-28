@@ -887,7 +887,28 @@ pub enum ClipPathFillRule {
     Evenodd,
 }
 
-/// The supported CSS basic-shape clip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ClipRadius {
+    ClosestSide,
+    FarthestSide,
+    Length(Dimension),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum BasicClipShape {
+    Inset {
+        offsets: Sides<Dimension>,
+        radii: BorderRadii,
+    },
+    Oval {
+        center: (Dimension, Dimension),
+        rx: ClipRadius,
+        /// A circle has one radius, measured against the normalized diagonal.
+        ry: Option<ClipRadius>,
+    },
+}
+
+/// A CSS polygon clip.
 ///
 /// Coordinates retain their CSS length/percentage unit until paint, where
 /// percentages resolve independently against the border box width and height.
@@ -1212,8 +1233,9 @@ pub struct LayoutStyle {
     /// outlines never contribute to box geometry.
     pub outline: OutlineModel,
     /// `clip-path: polygon(...)`, resolved against the final border box at
-    /// paint time. `None` is the computed `none` value.
+    /// paint time. Other basic shapes are stored separately.
     pub clip_path: Option<ClipPathPolygon>,
+    pub(crate) basic_clip_shape: Option<Box<BasicClipShape>>,
     /// RGBA for the paint step. Parsed always (cheap), used only with `paint`.
     pub background_color: Option<[u8; 4]>,
     /// Color syntax that cannot be recovered from quantized raster channels.
@@ -1281,6 +1303,8 @@ pub struct LayoutStyle {
     /// `background-color`/`color` instead of carrying its own colors). Without
     /// this, every such icon paints as a solid filled square.
     pub mask_image: Option<String>,
+    /// CSS gradient masks apply to the finished subtree via their alpha channel.
+    pub(crate) gradient_mask: Option<std::sync::Arc<style::GradientMask>>,
     /// Explicit `mask-size` / `-webkit-mask-size` in CSS px.
     pub mask_size: Option<(f32, f32)>,
     /// Explicit `(repeat-x, repeat-y)` choice. `None` retains the CSS default
@@ -1494,6 +1518,10 @@ pub struct LayoutStyle {
     /// gutters reduce the initial containing block even when the scrollbar
     /// itself is visually hidden in a headless screenshot.
     pub scrollbar_gutters: u8,
+    /// Classic scrollbar width override used for intrinsic control sizing.
+    pub(crate) control_scrollbar_width: Option<u8>,
+    /// Only closed selects have a dropdown. CSS appearance controls its decoration.
+    pub(crate) native_dropdown: Option<bool>,
 
     /// `float: left|right`. True CSS float needs per-line reflow around the
     /// float's shape, which taffy's block/flex/grid modes do not do; see
@@ -1514,6 +1542,7 @@ pub struct LayoutStyle {
     /// `opacity`, own (non-inherited) value in 0.0-1.0. `None` means the
     /// default of 1.0.
     pub opacity: Option<f32>,
+    pub(crate) color_filters: Option<std::sync::Arc<style::ColorFilters>>,
     /// First CSS animation name and its timing contract. The stylesheet
     /// sampler contributes animated opacity after normal declarations and
     /// before author `!important`, matching the animation cascade origin.
@@ -1698,11 +1727,9 @@ pub struct LayoutStyle {
     /// Authored `transform-origin`, unresolved so percentages use the final
     /// border-box dimensions. `None` is the CSS initial value, 50% 50%.
     pub transform_origin: Option<(Dimension, Dimension)>,
-    /// `box-shadow` (first layer only). Painted behind the element's own
-    /// background/border box: cards, buttons, menus, and modals across the
-    /// modern web rely on it for depth, and without it those elements paint
-    /// flat. See [`BoxShadow`] and `paint::paint_box_shadow`.
+    /// First authored shadow. Keep the common single-layer case inline.
     pub box_shadow: Option<BoxShadow>,
+    pub(crate) additional_box_shadows: Option<std::sync::Arc<Vec<BoxShadow>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1819,6 +1846,32 @@ pub(crate) const CB_TRIGGER_ROTATE: u16 = 1 << 8;
 pub(crate) const CB_TRIGGER_SCALE: u16 = 1 << 9;
 
 impl LayoutStyle {
+    /// The native label inset and disclosure gutter are inside the CSS content box.
+    pub(crate) fn dropdown_insets(&self) -> Edges {
+        if self.native_dropdown != Some(true) {
+            return Edges::default();
+        }
+        let (left, right) = if self.direction == Some(taffy::Direction::Rtl) {
+            (16.0, 4.0)
+        } else {
+            (4.0, 16.0)
+        };
+        Edges { left, right, top: 1.0, bottom: 1.0 }
+    }
+
+    /// Shadows in CSS declaration order, front to back within each paint phase.
+    pub fn box_shadows(&self) -> impl DoubleEndedIterator<Item = &BoxShadow> {
+        self.box_shadow.iter().chain(
+            self.additional_box_shadows.iter().flat_map(|layers| layers.iter()),
+        )
+    }
+
+    #[cfg(feature = "paint")]
+    pub(crate) fn has_clip_path(&self) -> bool {
+        self.clip_path.is_some() || self.basic_clip_shape.is_some()
+    }
+
+
     /// Whether CSS box sizes compute normally but do not apply to this box's
     /// used geometry. The display value here is post-blockification, so roots,
     /// flex/grid items, floats, and out-of-flow boxes retain applicable sizes.
@@ -1895,8 +1948,7 @@ pub enum BoxSizing {
 /// One `box-shadow` layer. Offsets, blur, and spread are in CSS px; `color` is
 /// the resolved RGBA (falling back to the element's text color, per CSS
 /// `currentColor`, when the value omits a color); `inset` distinguishes an
-/// inner shadow from the default outer (drop) shadow. Only the first layer of a
-/// comma-separated list is modeled.
+/// inner shadow from the default outer (drop) shadow.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoxShadow {
     pub offset_x: f32,
