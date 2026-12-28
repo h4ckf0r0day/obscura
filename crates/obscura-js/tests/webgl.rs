@@ -1915,3 +1915,234 @@ fn webgl2_shader_300_es_draws_distinct_instances() {
     ]));
 }
 
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn collected_unbound_framebuffer_releases_deleted_texture_storage() {
+    let mut runtime = runtime();
+    assert_eq!(runtime.evaluate(r#"
+        (() => {
+            const g = globalThis.attachmentGL = document.getElementById("canvas").getContext("webgl");
+            const fb = globalThis.liveFramebuffer = g.createFramebuffer();
+            const tex = g.createTexture();
+            const next = g.createTexture();
+            g.bindTexture(g.TEXTURE_2D, tex);
+            g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, 2048, 1024, 0, g.RGBA, g.UNSIGNED_BYTE, null);
+            g.bindFramebuffer(g.FRAMEBUFFER, fb);
+            g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.TEXTURE_2D, tex, 0);
+            g.bindFramebuffer(g.FRAMEBUFFER, null);
+            g.deleteTexture(tex);
+            g.bindTexture(g.TEXTURE_2D, next);
+            return [g.getError()];
+        })()
+    "#).unwrap(), json!([0]));
+    runtime.collect_garbage();
+    assert_eq!(runtime.evaluate(r#"
+        (() => {
+            const g = attachmentGL;
+            g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, 1, 1, 0, g.RGBA, g.UNSIGNED_BYTE, null);
+            const result = [g.getError(), g.isFramebuffer(liveFramebuffer)];
+            globalThis.liveFramebuffer = null;
+            return result;
+        })()
+    "#).unwrap(), json!([1285, true]));
+    runtime.collect_garbage();
+    assert_eq!(runtime.evaluate(r#"
+        (() => {
+            const g = attachmentGL;
+            g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, 1, 1, 0, g.RGBA, g.UNSIGNED_BYTE, null);
+            return [g.getError(), g.getParameter(g.FRAMEBUFFER_BINDING), g.isContextLost()];
+        })()
+    "#).unwrap(), json!([0, null, false]));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn collected_texture_storage_is_reclaimed_on_upload_to_an_existing_texture() {
+    let mut runtime = runtime();
+    assert_eq!(runtime.evaluate(r#"
+        (() => {
+            const g = globalThis.storageGL = document.getElementById("canvas").getContext("webgl2");
+            const old = globalThis.oldTexture = g.createTexture();
+            const next = g.createTexture();
+            g.bindTexture(g.TEXTURE_2D, old);
+            g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, 2048, 1024, 0, g.RGBA, g.UNSIGNED_BYTE, null);
+            g.bindTexture(g.TEXTURE_2D, next);
+            return [g.getError()];
+        })()
+    "#).unwrap(), json!([0]));
+    runtime.collect_garbage();
+    assert_eq!(runtime.evaluate(r#"
+        (() => {
+            const g = storageGL;
+            g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, 1, 1, 0, g.RGBA, g.UNSIGNED_BYTE, null);
+            globalThis.oldTexture = null;
+            return [g.getError(), g.isContextLost()];
+        })()
+    "#).unwrap(), json!([1285, false]));
+    runtime.collect_garbage();
+    assert_eq!(runtime.evaluate(r#"
+        (() => {
+            const g = storageGL;
+            const bytes = new Uint8Array([11, 23, 31, 255]);
+            g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, 1, 1, 0, g.RGBA, g.UNSIGNED_BYTE, bytes);
+            const uploadError = g.getError();
+            g.bindFramebuffer(g.FRAMEBUFFER, g.createFramebuffer());
+            g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.TEXTURE_2D,
+                g.getParameter(g.TEXTURE_BINDING_2D), 0);
+            bytes.fill(0);
+            g.readPixels(0, 0, 1, 1, g.RGBA, g.UNSIGNED_BYTE, bytes);
+            return [uploadError, Array.from(bytes), g.getError(), g.isContextLost()];
+        })()
+    "#).unwrap(), json!([0, [11, 23, 31, 255], 0, false]));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn collected_texture_wrappers_release_slots_but_bindings_and_attachments_survive() {
+    let mut runtime = runtime();
+    assert_eq!(runtime.evaluate(r#"
+        (() => {
+            const g = globalThis.textureGL = document.getElementById("canvas").getContext("webgl");
+            const keep = globalThis.liveTextures = Array.from({ length: 128 }, () => g.createTexture());
+            g.bindTexture(g.TEXTURE_2D, keep[0]);
+            g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, 1, 1, 0, g.RGBA, g.UNSIGNED_BYTE, null);
+            g.bindFramebuffer(g.FRAMEBUFFER, g.createFramebuffer());
+            g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.TEXTURE_2D, keep[0], 0);
+            g.bindTexture(g.TEXTURE_2D, null);
+            g.bindTexture(g.TEXTURE_CUBE_MAP, keep[1]);
+            return [keep.every(Boolean), g.getError()];
+        })()
+    "#).unwrap(), json!([true, 0]));
+    runtime.collect_garbage();
+    assert_eq!(runtime.evaluate(r#"
+        (() => {
+            const g = textureGL;
+            const full = g.createTexture() === null;
+            liveTextures.length = 0;
+            return [full, g.getError(), g.isContextLost()];
+        })()
+    "#).unwrap(), json!([true, 1285, false]));
+    runtime.collect_garbage();
+    assert_eq!(runtime.evaluate(r#"
+        (() => {
+            const g = textureGL;
+            // 126 dead entries span two cleanup batches. The only remaining
+            // strong references to the first two textures are WebGL state.
+            for (let i = 0; i < 126; ++i) liveTextures.push(g.createTexture());
+            const cube = g.getParameter(g.TEXTURE_BINDING_CUBE_MAP);
+            const attached = g.getFramebufferAttachmentParameter(g.FRAMEBUFFER,
+                g.COLOR_ATTACHMENT0, g.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME);
+            const result = [liveTextures.every(Boolean), g.isTexture(cube), g.isTexture(attached),
+                g.checkFramebufferStatus(g.FRAMEBUFFER) === g.FRAMEBUFFER_COMPLETE,
+                g.getError(), g.createTexture() === null, g.getError()];
+            g.deleteTexture(cube);
+            result.push(!!g.createTexture(), g.getError(), g.isContextLost());
+            return result;
+        })()
+    "#).unwrap(), json!([true, true, true, true, 0, true, 1285, true, 0, false]));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn rgba4_premultiply_round_trips_the_four_bit_channel_and_alpha_lattice() {
+    let mut runtime = runtime();
+    let result = runtime.evaluate(r#"
+        (() => {
+            const g = document.getElementById("canvas").getContext("webgl");
+            const t = g.TEXTURE_2D, f = g.RGBA, type = g.UNSIGNED_SHORT_4_4_4_4;
+            g.bindTexture(t, g.createTexture());
+            g.bindFramebuffer(g.FRAMEBUFFER, g.createFramebuffer());
+            g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, t, g.getParameter(g.TEXTURE_BINDING_2D), 0);
+            const data = new Uint16Array(256);
+            for (let a = 0; a < 16; ++a) for (let c = 0; c < 16; ++c)
+                data[16*a+c] = (c << 12) | ((15-c) << 8) | (7 << 4) | a;
+            const result = [];
+            for (const mode of ["plain", "multiply", "sub"]) {
+                g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL, mode !== "plain");
+                if (mode === "sub") {
+                    g.texImage2D(t, 0, f, 16, 16, 0, f, type, null);
+                    g.texSubImage2D(t, 0, 0, 0, 16, 16, f, type, data);
+                } else g.texImage2D(t, 0, f, 16, 16, 0, f, type, data);
+                const out = new Uint8Array(1024);
+                g.readPixels(0, 0, 16, 16, f, g.UNSIGNED_BYTE, out);
+                let misses = 0;
+                for (let a = 0; a < 16; ++a) for (let c = 0; c < 16; ++c) {
+                    const i = 4*(16*a+c);
+                    const value = x => 17 * (mode === "plain" ? x : Math.floor(x*a*17 / 240));
+                    const expected = [value(c), value(15-c), value(7), 17*a];
+                    if (expected.some((v, j) => out[i+j] !== v)) ++misses;
+                }
+                result.push([misses, g.getError(), g.isContextLost()]);
+            }
+            return result;
+        })()
+    "#).unwrap();
+    assert_eq!(result, json!([[0, 0, false], [0, 0, false], [0, 0, false]]));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn cube_bindings_and_aligned_packed_uploads_remain_independent() {
+    let mut runtime = runtime();
+    let result = runtime.evaluate(r#"
+(() => {
+ const gl=document.getElementById('canvas').getContext('webgl');
+ const t=gl.TEXTURE_2D,c=gl.TEXTURE_CUBE_MAP,face=gl.TEXTURE_CUBE_MAP_POSITIVE_X;
+ const plane=gl.createTexture(), cube=gl.createTexture(),f=gl.RGBA;
+ gl.bindTexture(t,plane);gl.bindTexture(c,cube);
+ gl.texParameteri(c,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+ const out=[gl.getParameter(gl.TEXTURE_BINDING_2D)===plane,gl.getParameter(gl.TEXTURE_BINDING_CUBE_MAP)===cube,
+    gl.getTexParameter(c,gl.TEXTURE_MIN_FILTER),gl.getParameter(gl.MAX_CUBE_MAP_TEXTURE_SIZE)>0,gl.getError()];
+ gl.bindTexture(t,cube);out.push(gl.getError());
+ gl.pixelStorei(gl.UNPACK_ALIGNMENT,8);
+ for (let i=0;i<6;i++) gl.texImage2D(face+i,0,f,2,2,0,f,gl.UNSIGNED_BYTE,null);
+ gl.texSubImage2D(face+5,0,0,0,2,1,f,gl.UNSIGNED_BYTE,new Uint8Array(8));
+ out.push(gl.getError());
+ gl.texImage2D(face,0,f,2,1,0,f,gl.UNSIGNED_BYTE,null);out.push(gl.getError());
+ const fb=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
+ gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,t,plane,0);
+ for(const type of [gl.UNSIGNED_SHORT_4_4_4_4,gl.UNSIGNED_SHORT_5_5_5_1]){
+   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);
+   const data=type===gl.UNSIGNED_SHORT_4_4_4_4 ? [0xf00f,0,0,0,0x0f0f] : [0xf801,0,0,0,0x07c1];
+   gl.texImage2D(t,0,f,1,2,0,f,type,new Uint16Array(data));
+   gl.texSubImage2D(t,0,0,1,1,1,f,type,new Uint16Array([type===gl.UNSIGNED_SHORT_4_4_4_4?0xff:0x3f]));
+   const p=new Uint8Array(8);
+   gl.readPixels(0,0,1,2,f,gl.UNSIGNED_BYTE,p);
+   out.push(Array.from(p),gl.getError());
+   gl.texImage2D(t,0,f,1,2,0,f,type,new Uint16Array(4));out.push(gl.getError());
+ }
+ gl.deleteTexture(cube);out.push(gl.getParameter(gl.TEXTURE_BINDING_CUBE_MAP)===null,gl.getError());
+ return out;
+})()
+    "#).unwrap();
+    assert_eq!(result, json!([true,true,9728,true,0,1282,0,1281,
+        [0,255,0,255,0,0,255,255],0,1282,[0,255,0,255,0,0,255,255],0,1282,true,0]));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn texture_slot_pressure_collects_transient_wrappers_but_preserves_live_handles() {
+    let mut rt = runtime();
+    let result = rt.evaluate(r#"(() => {
+        const gl = document.getElementById('canvas').getContext('webgl');
+        const held = [];
+        function allocate(keep) {
+            const texture = gl.createTexture();
+            if (!texture) throw Error('allocation failed: ' + gl.getError());
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            if (keep) held.push(texture);
+        }
+        for (let i = 0; i < 384; i++) allocate(i % 48 === 0);
+        const retained = held.length === 8 && held.every(t => gl.isTexture(t));
+        const transientError = gl.getError();
+        while (held.length < 128) allocate(true);
+        const denied = gl.createTexture();
+        const limit = gl.getError();
+        gl.deleteTexture(held.pop());
+        allocate(true);
+        return [retained, transientError, denied === null, limit, held.every(t => gl.isTexture(t)),
+            gl.getError(), gl.isContextLost()];
+    })()"#).unwrap();
+    assert_eq!(result, json!([true, 0, true, 1285, true, 0, false]));
+}
+
