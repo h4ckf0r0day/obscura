@@ -2111,6 +2111,25 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 .into_iter()
                 .find_map(parse_column_count);
         }
+        "column-span" => {
+            style.column_span_all = value.trim().eq_ignore_ascii_case("all");
+        }
+        "column-fill" => {
+            style.column_fill_auto = value.trim().eq_ignore_ascii_case("auto");
+        }
+        "break-before" | "break-after" | "-webkit-column-break-before" | "-webkit-column-break-after" => {
+            let forced = match value.trim().to_ascii_lowercase().as_str() {
+                "column" if !name.starts_with("-webkit-") => true,
+                "always" => true,
+                "auto" | "avoid" | "avoid-column" | "initial" | "unset" => false,
+                _ => return,
+            };
+            if name.ends_with("before") {
+                style.column_break_before = forced;
+            } else {
+                style.column_break_after = forced;
+            }
+        }
         "break-inside" => {
             style.break_inside_avoid = matches!(
                 value.trim().to_ascii_lowercase().as_str(),
@@ -2556,6 +2575,8 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
             | "-webkit-column-count"
             | "columns"
             | "-webkit-columns"
+            | "column-span"
+            | "column-fill"
             | "break-inside"
             | "-webkit-column-break-inside"
             | "border-spacing"
@@ -3406,6 +3427,8 @@ fn supports_conservative_known_value(name: &str, value: &str) -> bool {
         "columns" | "-webkit-columns" => split_ws_paren(value)
             .into_iter()
             .any(|token| parse_column_count(token).is_some()),
+        "column-span" => matches!(lower.as_str(), "none" | "all"),
+        "column-fill" => matches!(lower.as_str(), "auto" | "balance"),
         "break-inside" => matches!(lower.as_str(), "auto" | "avoid" | "avoid-column"),
         "-webkit-column-break-inside" => matches!(lower.as_str(), "auto" | "avoid"),
         "grid-auto-flow" => {
@@ -9643,6 +9666,13 @@ mod tests {
         let shorthand = compute_style("div", Some("columns: 240px 3; break-inside: avoid-column"));
         assert_eq!(shorthand.column_count, Some(3));
         assert!(shorthand.break_inside_avoid);
+        let spanning = compute_style("div", Some("column-span:all;column-fill:auto"));
+        assert!(spanning.column_span_all && spanning.column_fill_auto);
+        let normal = compute_style(
+            "div",
+            Some("column-span:all;column-span:none;column-fill:auto;column-fill:balance"),
+        );
+        assert!(!normal.column_span_all && !normal.column_fill_auto);
 
         let reset = compute_style("div", Some("column-count: 4; columns: auto"));
         assert_eq!(reset.column_count, None);

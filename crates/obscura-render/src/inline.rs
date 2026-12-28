@@ -838,6 +838,8 @@ pub struct InlineItem {
     /// Repeated measurements must not accumulate synthetic hard breaks.
     source_buffer: Option<Buffer>,
     float_bands: Vec<Rect>,
+    // Byte offset immediately following each hard break with clearance.
+    clear_breaks: Box<[(usize, crate::Clear)]>,
     text_indent: Dimension,
     /// Used LTR paint offset for the first formatted line at the most recently
     /// shaped width. Later lines retain the ordinary content-box origin.
@@ -1890,6 +1892,7 @@ impl TextEngine {
             collector.owner_ranges,
             collector.owner_boxes,
             collector.boundary_events,
+            collector.clear_breaks,
         )
     }
 
@@ -1946,6 +1949,7 @@ impl TextEngine {
             collector.owner_ranges,
             collector.owner_boxes,
             collector.boundary_events,
+            collector.clear_breaks,
         )?;
         self.items[index].caret_run = Some((*run.first()?, *run.last()?));
         Some(index)
@@ -2008,6 +2012,7 @@ impl TextEngine {
             collector.owner_ranges,
             collector.owner_boxes,
             collector.boundary_events,
+            collector.clear_breaks,
         )
     }
 
@@ -2023,6 +2028,7 @@ impl TextEngine {
         mut owner_ranges: Vec<OwnerTextRange>,
         mut owner_boxes: Vec<InlineOwnerBox>,
         mut boundary_events: Vec<InlineBoundaryEvent>,
+        clear_breaks: Vec<(usize, crate::Clear)>,
     ) -> Option<usize> {
         let white_space = base.white_space.unwrap_or_default();
         let layout_wrap = if spans
@@ -2282,6 +2288,43 @@ impl TextEngine {
 
         let idx = self.items.len();
         let recyclable = recyclable.then(|| Box::new(spans[0].1.clone()));
+        // Zero-width boundaries need owner provenance, but no per-line
+        // advance adjustment. Keep the original paragraph and let the
+        // shaper wrap it without cloning and splitting the source buffer.
+        if !boundary_events.is_empty()
+            && !indented
+            && align.is_none()
+            && !balance_wrap
+            && line_clamp.is_none()
+            && !ellipsis_overflow
+            && base.vertical_writing != Some(true)
+            && base.direction != Some(taffy::Direction::Rtl)
+            && white_space == crate::WhiteSpace::Normal
+            && spans.iter().all(|(_, attrs)| {
+                attrs.white_space == crate::WhiteSpace::Normal
+                    && attrs.word_break == crate::WordBreak::Normal
+                    && attrs.overflow_wrap == crate::OverflowWrap::Normal
+            })
+            && boundary_events.iter().all(|event| {
+                let edge = event.edge;
+                edge.margin == 0.0 && edge.border == 0.0 && edge.padding == 0.0
+            })
+            && owner_text.as_ref().is_some_and(|text| {
+                text.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+                    && owner_boxes.iter().all(|owner| {
+                        owner.start < owner.end
+                            && text.as_bytes()[owner.start] != b' '
+                            && text.as_bytes()[owner.end - 1] != b' '
+                    })
+            })
+        {
+            boundary_events.clear();
+            // Each index counts the events preceding that side.
+            for owner in &mut owner_boxes {
+                owner.start_event = 0;
+                owner.end_event = 0;
+            }
+        }
         let source_buffer =
             (indented || !boundary_events.is_empty()).then(|| buffer.clone());
         self.items.push(InlineItem {
@@ -2290,6 +2333,7 @@ impl TextEngine {
             min_content_wrap,
             source_buffer,
             float_bands: Vec::new(),
+            clear_breaks: clear_breaks.into_boxed_slice(),
             text_indent,
             first_line_offset: 0.0,
             balance_wrap,
@@ -3173,6 +3217,7 @@ struct Collector {
     owner_ranges: Vec<OwnerTextRange>,
     owner_boxes: Vec<InlineOwnerBox>,
     boundary_events: Vec<InlineBoundaryEvent>,
+    clear_breaks: Vec<(usize, crate::Clear)>,
     text_len: usize,
     caret_boundaries: Option<Vec<CaretBoundary>>,
 }
@@ -3193,6 +3238,7 @@ impl Collector {
             owner_ranges: Vec::new(),
             owner_boxes: Vec::new(),
             boundary_events: Vec::new(),
+            clear_breaks: Vec::new(),
             text_len: 0,
             caret_boundaries: None,
         }
@@ -3413,6 +3459,9 @@ fn collect_node_spans(
                     },
                 ));
                 c.text_len = c.text_len.saturating_add(1);
+                if let Some(clear) = style.and_then(|s| s.clear) {
+                    c.clear_breaks.push((c.text_len, clear));
+                }
                 c.last_was_space = true;
                 return;
             }
@@ -3728,6 +3777,14 @@ fn run_cursor_x(run: &cosmic_text::LayoutRun<'_>, byte: usize) -> f32 {
     if let Some((x, _)) = run.highlight(cursor, cursor) {
         return x;
     }
+    // A wrapped line can start after byte zero without a preceding
+    // glyph. Its leading caret then exists only with downstream affinity.
+    if byte != 0 && run.glyphs.first().is_some_and(|glyph| glyph.start == byte) {
+        let start = Cursor::new_with_affinity(run.line_i, byte, cosmic_text::Affinity::After);
+        if let Some((x, _)) = run.highlight(start, start) {
+            return x;
+        }
+    }
     if byte == 0 {
         run.glyphs.first().map_or(0.0, |glyph| glyph.x)
     } else {
@@ -3741,6 +3798,13 @@ fn visual_line_source_bounds(item: &InlineItem, run: &cosmic_text::LayoutRun<'_>
     paragraph_start: usize) -> (usize, usize)
 {
     if item.float_bands.is_empty() {
+        // Ordinary edge-free LTR owners share a paragraph across soft
+        // wraps. Only the visible clusters on this line belong to it.
+        if item.boundary_events.is_empty() && !item.owner_boxes.is_empty() {
+            if let (Some(first), Some(last)) = (run.glyphs.first(), run.glyphs.last()) {
+                return (paragraph_start + first.start, paragraph_start + last.end);
+            }
+        }
         return (paragraph_start, paragraph_start + run.text.len());
     }
     (paragraph_start + run.glyphs.iter().map(|glyph| glyph.start).min().unwrap_or(0),
@@ -3789,10 +3853,29 @@ fn shape_with_floats(font_system: &mut FontSystem, item: &mut InlineItem, width:
     let tab_width = item.buffer.tab_width();
     let starts = item.owner_text.as_deref()
         .map(|text| source_line_starts(&item.buffer, text)).unwrap_or_default();
-    let mut paragraph_y = 0.0;
+    let mut paragraph_y = 0.0_f32;
+    let mut offset = 0;
+    let mut breaks = item.clear_breaks.iter().peekable();
     for paragraph in 0..item.buffer.lines.len() {
+        let mut start_y = paragraph_y;
+        while let Some(&&(at, clear)) = breaks.peek() {
+            if at > offset { break; }
+            breaks.next();
+            if at != offset { continue; }
+            for band in &item.float_bands {
+                if band.y > start_y { continue; }
+                let affected = match clear {
+                    crate::Clear::Left => band.x > 0.0,
+                    crate::Clear::Right => band.x + band.width < width,
+                    crate::Clear::Both => true,
+                };
+                if affected { start_y = start_y.max(band.y + band.height); }
+            }
+        }
+        offset += item.buffer.lines[paragraph].text().len() + 1;
         let mut widths = Vec::<f32>::new();
         let mut positions = Vec::<(f32, f32)>::new();
+        let mut cleared = HashMap::new();
         let mut end_y = paragraph_y;
         // Bound retries by text and exclusion boundaries, even for degenerate fonts.
         let retries = item.buffer.lines[paragraph].text().len() + item.float_bands.len() + 1;
@@ -3805,8 +3888,23 @@ fn shape_with_floats(font_system: &mut FontSystem, item: &mut InlineItem, width:
                 .collect::<Vec<_>>();
             let mut next_widths = Vec::with_capacity(layouts.len());
             let mut next_positions = Vec::with_capacity(layouts.len());
-            let mut y = paragraph_y;
+            let mut y = start_y;
             for (index, &(height, line_width, glyph_start, glyph_end)) in layouts.iter().enumerate() {
+                // Once a word has failed a narrow slot, retry it below
+                // that float. Resetting to the old slot after reshaping at
+                // full width would alternate between the two widths.
+                let line = (glyph_start, f32::to_bits(y), height.to_bits());
+                if let Some(&top) = cleared.get(&line) {
+                    y = top;
+                }
+                let indent = if paragraph == 0 && index == 0 {
+                    used_text_indent(item.text_indent, Some(width))
+                } else { 0.0 };
+                let line_start = starts.get(paragraph).copied().unwrap_or(0)
+                    + glyph_start;
+                let line_end = starts.get(paragraph).copied().unwrap_or(0)
+                    + glyph_end;
+                let edges = line_edge_advance(item, line_start, line_end);
                 let (x, available) = loop {
                     let mut left = 0.0f32;
                     let mut right = width;
@@ -3819,24 +3917,20 @@ fn shape_with_floats(font_system: &mut FontSystem, item: &mut InlineItem, width:
                         }
                     }
                     let available = (right - left).max(0.0);
+                    let usable = (available - indent - edges).max(0.0);
                     let long_word = widths.get(index).is_some_and(|prior|
-                        (*prior - available).abs() < 0.01 && line_width > available + 0.01);
+                        (*prior - usable).abs() < 0.01 && line_width > usable + 0.01);
                     if next_bottom.is_finite() && next_bottom > y
                         && (available <= 0.0 || long_word)
                     {
+                        if long_word {
+                            cleared.insert(line, next_bottom);
+                        }
                         y = next_bottom;
                         continue;
                     }
                     break (left, available);
                 };
-                let indent = if paragraph == 0 && index == 0 {
-                    used_text_indent(item.text_indent, Some(width))
-                } else { 0.0 };
-                let line_start = starts.get(paragraph).copied().unwrap_or(0)
-                    + glyph_start;
-                let line_end = starts.get(paragraph).copied().unwrap_or(0)
-                    + glyph_end;
-                let edges = line_edge_advance(item, line_start, line_end);
                 next_widths.push((available - indent - edges).max(0.0));
                 let indent_offset = indent * match item.align {
                     Some(Align::Center) => 0.5,
@@ -4195,6 +4289,11 @@ pub(crate) fn inline_child_ok(
                 return true; // removed from flow; ignore its subtree
             }
             if elem.local.as_ref() == "br" {
+                if style.float.is_some()
+                    || style.position == Some(taffy::Position::Absolute)
+                {
+                    return false;
+                }
                 *has_text = true;
                 return true;
             }
@@ -5006,6 +5105,144 @@ mod tests {
             engine.measure(first_item, Some(120.0)),
             engine.measure(second_item, Some(120.0))
         );
+    }
+
+    #[test]
+    fn zero_edge_owners_follow_visual_lines_without_splitting_the_paragraph() {
+        let tree = obscura_dom::parse_html(
+            "<p id='p'><strong id='a'>red</strong> <span id='b'>blue gold</span> <em id='c'>tan</em></p>",
+        );
+        let id = |name| tree.get_element_by_id(name).unwrap();
+        let p = id("p");
+        let owners = [id("a"), id("b"), id("c")];
+        let base = LayoutStyle {
+            display: Display::Block,
+            font_family: Some("monospace".into()),
+            font_size: Some(16.0),
+            line_height: Some(crate::LineHeight::Px(20.0)),
+            ..Default::default()
+        };
+        let child = LayoutStyle {
+            display: Display::Inline,
+            ..base.clone()
+        };
+        let mut styles = HashMap::from([
+            (p, base),
+            (
+                owners[0],
+                LayoutStyle {
+                    font_weight: Some("bold".into()),
+                    ..child.clone()
+                },
+            ),
+            (
+                owners[1],
+                LayoutStyle {
+                    color: Some(RED),
+                    ..child.clone()
+                },
+            ),
+            (
+                owners[2],
+                LayoutStyle {
+                    font_style_italic: Some(true),
+                    ..child
+                },
+            ),
+        ]);
+        let mut engine = TextEngine::new();
+        let item = engine.try_build(&tree, p, &styles).unwrap();
+        assert!(engine.items[item].source_buffer.is_none());
+        // An unresolved indent takes the source-buffer route but adds no pixels.
+        styles.get_mut(&p).unwrap().text_indent = Some(Dimension::Percent(0.0));
+        let mut reference = TextEngine::new();
+        let control = reference.try_build(&tree, p, &styles).unwrap();
+        assert!(reference.items[control].source_buffer.is_some());
+        styles.get_mut(&p).unwrap().text_indent = None;
+
+        let middle = tree.children(owners[1])[0];
+        for width in [52.0, 200.0, 52.0] {
+            assert_eq!(
+                engine.measure(item, Some(width)),
+                reference.measure(control, Some(width))
+            );
+            engine.finalize(item, (0.0, 0.0), width, None);
+            reference.finalize(control, (0.0, 0.0), width, None);
+            assert_eq!(engine.items[item].buffer.lines.len(), 1);
+            let fragments = engine.inline_owner_line_fragments();
+            let actual: Vec<_> = fragments.iter().map(|f| (f.owner, f.line_index)).collect();
+            if width == 52.0 {
+                assert_eq!(
+                    actual,
+                    [
+                        (owners[0], 0),
+                        (owners[1], 1),
+                        (owners[1], 2),
+                        (owners[2], 3)
+                    ]
+                );
+            } else {
+                assert_eq!(actual, [(owners[0], 0), (owners[1], 0), (owners[2], 0)]);
+            }
+            let mut ranges = Vec::new();
+            engine.range_fragments(
+                item,
+                p,
+                &tree,
+                &styles,
+                &HashMap::from([(middle, (0, 0, 9))]),
+                |_, rect| ranges.push(rect),
+            );
+            let middle_boxes: Vec<_> = fragments.iter().filter(|f| f.owner == owners[1]).collect();
+            assert_eq!(middle_boxes.len(), ranges.len());
+            for (fragment, rect) in middle_boxes.iter().zip(&ranges) {
+                assert!((fragment.x - rect.x).abs() < 0.01);
+                assert!((fragment.width - rect.width).abs() < 0.01);
+            }
+            let caret = engine
+                .caret_rect(item, p, &tree, &styles, middle, 5)
+                .unwrap();
+            let last = ranges.last().unwrap();
+            assert!((caret.y - last.y).abs() < 0.01);
+            if width == 52.0 {
+                assert!((caret.x - last.x).abs() < 0.01);
+            }
+            let mut actual = tiny_skia::Pixmap::new(220, 100).unwrap();
+            let mut expected = tiny_skia::Pixmap::new(220, 100).unwrap();
+            engine.paint_item(item, &mut actual, (0.0, 0.0));
+            reference.paint_item(control, &mut expected, (0.0, 0.0));
+            assert!(actual.data() == expected.data());
+        }
+    }
+
+    #[test]
+    fn empty_owners_and_cancelling_edges_keep_boundary_layout() {
+        let tree = obscura_dom::parse_html(
+            "<p id='one'>a<span id='empty'></span>b</p><p id='two'>a<span id='box'>x</span>b</p>",
+        );
+        let id = |name| tree.get_element_by_id(name).unwrap();
+        let parent = LayoutStyle {
+            display: Display::Block,
+            ..Default::default()
+        };
+        let child = LayoutStyle {
+            display: Display::Inline,
+            ..Default::default()
+        };
+        let mut decorated = child.clone();
+        decorated.margin.left = -3.0;
+        decorated.padding.left = 3.0;
+        let styles = HashMap::from([
+            (id("one"), parent.clone()),
+            (id("two"), parent),
+            (id("empty"), child),
+            (id("box"), decorated),
+        ]);
+        let mut engine = TextEngine::new();
+        for name in ["one", "two"] {
+            let item = engine.try_build(&tree, id(name), &styles).unwrap();
+            assert!(engine.items[item].source_buffer.is_some());
+        }
     }
 
     #[test]

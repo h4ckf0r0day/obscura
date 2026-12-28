@@ -1499,6 +1499,13 @@ pub struct LayoutStyle {
     // bounded balancing pass then distributes them in column-major order.
     // `None` is the initial `auto` column count.
     pub column_count: Option<u16>,
+    /// A leading spanning block precedes the first row of columns.
+    pub(crate) column_span_all: bool,
+    /// Use sequential fill in a column set with a definite block size.
+    pub(crate) column_fill_auto: bool,
+    /// Forced column boundaries are not soft fragmentation opportunities.
+    pub(crate) column_break_before: bool,
+    pub(crate) column_break_after: bool,
     /// `break-inside: avoid` makes this box an atomic balancing unit. The
     /// current box-level multicol implementation cannot fragment the inside
     /// of a child yet, but retaining the computed value makes that limitation
