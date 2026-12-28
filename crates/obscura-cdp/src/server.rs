@@ -264,6 +264,13 @@ struct CdpMessage {
     reply_tx: mpsc::UnboundedSender<String>,
 }
 
+// Only an active owner can hand off a navigation. Keep queued wire frames
+// unchanged and move the already parsed request with the parked session.
+struct RoutedNavigation {
+    request: CdpRequest,
+    reply_tx: mpsc::UnboundedSender<String>,
+}
+
 enum ServerMessage {
     Cdp(CdpMessage),
     NewConnection {
@@ -1550,7 +1557,7 @@ async fn drive_session(
     shutdown_notify: Arc<Notify>,
     mut owner: Option<&mut owners::Owner>,
     mut standby: Option<Box<WaitingJsRuntime>>,
-) -> Option<(owners::Session, CdpMessage)> {
+) -> Option<(owners::Session, RoutedNavigation)> {
     let owners::Session {
         mut ctx, mut rx, mut intercept_rx, mut intercepted_paused,
         mut deferred, mut connection_reply_tx,
@@ -1742,9 +1749,9 @@ async fn drive_session(
                 // unrelated requests get deferred only briefly and are drained
                 // as soon as the nav settles.
                 let mut offered_startup = false;
+                let mut parsed = serde_json::from_str::<CdpRequest>(&cdp_msg.text).ok();
                 let (is_navigation, is_fetch_resolution, capture_session, first_target) = {
-                    let command = serde_json::from_str::<CdpRequest>(&cdp_msg.text).ok();
-                    if let Some(command) = command.as_ref() {
+                    if let Some(command) = parsed.as_ref() {
                         if command.method == "Page.navigate" && ctx.pages.len() == 1
                             && pending_runtime.is_empty() && intercepted_paused.is_empty()
                             && !ctx.fetch_intercept.enabled && !has_active_screencast(&ctx)
@@ -1755,7 +1762,10 @@ async fn drive_session(
                             if owner.as_deref_mut().is_some_and(|lane| lane.should_switch(&ctx.pages[0], command)) {
                                 return Some((owners::Session {
                                     ctx, rx, intercept_rx, intercepted_paused, deferred, connection_reply_tx,
-                                }, cdp_msg));
+                                }, RoutedNavigation {
+                                    request: parsed?,
+                                    reply_tx: cdp_msg.reply_tx,
+                                }));
                             }
                             if standby.is_some() && owner.is_none()
                                 && command.params.get("url").and_then(|v| v.as_str())
@@ -1784,10 +1794,11 @@ async fn drive_session(
                 };
 
                 if is_navigation {
-                    process_with_interception(
-                        &cdp_msg.text, &mut ctx, &cdp_msg.reply_tx, &mut rx,
+                    process_navigation(
+                        parsed?,
+                        &mut ctx, &cdp_msg.reply_tx, &mut rx,
                         &mut intercept_rx, &mut intercepted_paused,
-                        &mut deferred, true,
+                        &mut deferred, true, None,
                     ).await;
                     if offered_startup {
                         if let [page] = ctx.pages.as_mut_slice() {
@@ -1795,6 +1806,11 @@ async fn drive_session(
                         }
                     }
                 } else {
+                    // The interception pump owns its wire decode. Do not
+                    // duplicate a large fulfillment payload in memory.
+                    if is_fetch_resolution {
+                        drop(parsed.take());
+                    }
                     let fetch_was_resolved = is_fetch_resolution
                         && handle_fetch_resolution(
                             &cdp_msg.text,
@@ -1803,10 +1819,14 @@ async fn drive_session(
                         );
                     if !fetch_was_resolved {
                         if let Some(session) = capture_session {
+                            drop(parsed);
                             process_capture_with_interception(&cdp_msg.text, &session, &mut ctx, &cdp_msg.reply_tx, &mut rx,
                                 &mut intercept_rx, &mut intercepted_paused, &mut deferred, &mut pending_runtime).await;
                         } else {
-                            process_cdp_message_with_pending(&cdp_msg.text, &mut ctx, &cdp_msg.reply_tx, Some(&mut pending_runtime)).await;
+                            match parsed {
+                                Some(req) => process_parsed_cdp_message(req, &mut ctx, &cdp_msg.reply_tx, Some(&mut pending_runtime)).await,
+                                None => process_cdp_message_with_pending(&cdp_msg.text, &mut ctx, &cdp_msg.reply_tx, Some(&mut pending_runtime)).await,
+                            }
                             if first_target {
                                 if let (Some(lane), [page]) = (owner.as_deref_mut(), ctx.pages.as_slice()) {
                                     lane.prepare_blank_target(page);
@@ -2401,13 +2421,20 @@ async fn process_with_interception(
     deferred: &mut std::collections::VecDeque<ServerMessage>,
     send_command_response: bool,
 ) {
-    process_navigation(text, ctx, reply_tx, rx, intercept_rx, intercepted_paused, deferred,
+    let req = match serde_json::from_str(text) {
+        Ok(req) => req,
+        Err(e) => {
+            warn!("Invalid CDP: {}", e);
+            return;
+        }
+    };
+    process_navigation(req, ctx, reply_tx, rx, intercept_rx, intercepted_paused, deferred,
         send_command_response, None).await;
 }
 
 /// Returns true when a pre-commit stop must also be applied to a parked document.
 async fn process_navigation(
-    text: &str,
+    req: CdpRequest,
     ctx: &mut CdpContext,
     reply_tx: &mpsc::UnboundedSender<String>,
     rx: &mut mpsc::UnboundedReceiver<ServerMessage>,
@@ -2417,14 +2444,6 @@ async fn process_navigation(
     send_command_response: bool,
     retire: Option<mpsc::UnboundedSender<owners::Transfer>>,
 ) -> bool {
-    let req: CdpRequest = match serde_json::from_str(text) {
-        Ok(r) => r,
-        Err(e) => {
-            warn!("Invalid CDP: {}", e);
-            return false;
-        }
-    };
-
     tracing::info!("INTERCEPTION navigate: {} (id={})", req.method, req.id);
 
     let session_id = &req.session_id;
@@ -2436,7 +2455,7 @@ async fn process_navigation(
     let page_id = match page_id {
         Some(id) => id,
         None => {
-            process_cdp_message(text, ctx, reply_tx).await;
+            process_parsed_cdp_message(req, ctx, reply_tx, None).await;
             return false;
         }
     };
@@ -2445,7 +2464,7 @@ async fn process_navigation(
     let mut page = match page_index {
         Some(idx) => ctx.pages.remove(idx),
         None => {
-            process_cdp_message(text, ctx, reply_tx).await;
+            process_parsed_cdp_message(req, ctx, reply_tx, None).await;
             return false;
         }
     };
@@ -2473,7 +2492,7 @@ async fn process_navigation(
     // Preserve the regular handler's file-access gate on this async path.
     if crate::util::url_is_file_scheme(&url_owned) && !page.context.allow_file_access {
         ctx.pages.push(page);
-        process_cdp_message(text, ctx, reply_tx).await;
+        process_parsed_cdp_message(req, ctx, reply_tx, None).await;
         return false;
     }
     let wait_until = crate::domains::page::parse_wait_until(&req.params);
@@ -2949,6 +2968,7 @@ async fn process_capture_with_interception(
     }
 }
 
+#[cfg(test)]
 async fn process_cdp_message(
     text: &str,
     ctx: &mut CdpContext,
@@ -2971,6 +2991,15 @@ async fn process_cdp_message_with_pending(
         }
     };
 
+    process_parsed_cdp_message(req, ctx, reply_tx, pending_runtime).await;
+}
+
+async fn process_parsed_cdp_message(
+    req: CdpRequest,
+    ctx: &mut CdpContext,
+    reply_tx: &mpsc::UnboundedSender<String>,
+    pending_runtime: Option<&mut Vec<PendingRuntimeReply>>,
+) {
     tracing::debug!("CDP: {} (id={}, s={:?})", req.method, req.id, req.session_id);
 
     service_live_page_render_resources(ctx);
@@ -3342,6 +3371,40 @@ mod tests {
 
     fn is_navigate_method(text: &str) -> bool {
         serde_json::from_str::<super::CdpRequest>(text).as_ref().is_ok_and(super::is_navigate_method)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn typed_dispatch_keeps_errors_and_order_after_invalid_frames() {
+        use super::{CdpContext, CdpMessage, ServerMessage};
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (wire_tx, mut wire) = tokio::sync::mpsc::unbounded_channel();
+        let (reference_tx, mut reference) = tokio::sync::mpsc::unbounded_channel();
+        let mut ctx = CdpContext::new();
+        let session = super::new_session(rx, ctx.default_context.clone(), Default::default());
+        let large = json!({"id":9, "method":"Page.reload", "sessionId":"missing",
+            "params":{"unused":"X".repeat(2048)}}).to_string();
+        for text in [
+            "{",
+            r#"{"id":8,"method":"Page.navig\u0061te","sessionId":"missing","params":{"url":"about:blank"}}"#,
+            &large,
+            r#"{"id":10,"method":"DOM.getDocument","sessionId":"missing"}"#,
+        ] {
+            super::process_cdp_message(text, &mut ctx, &reference_tx).await;
+            tx.send(ServerMessage::Cdp(CdpMessage {
+                text: text.to_owned(), reply_tx: wire_tx.clone(),
+            })).unwrap();
+        }
+        drop(tx);
+        assert!(super::drive_session(session, Default::default(), None, None).await.is_none());
+        for id in 8..=10 {
+            let reply = wire.try_recv().unwrap();
+            assert_eq!(reply, reference.try_recv().unwrap());
+            let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(parsed["id"], id);
+            assert!(parsed["error"].is_object());
+        }
+        assert!(wire.try_recv().is_err());
+        assert!(reference.try_recv().is_err());
     }
 
     #[test]
