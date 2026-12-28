@@ -1676,3 +1676,242 @@ fn webgl_dimensions_follow_reflected_canvas_fallbacks() {
         return {created:true,before,after:[c.width,gl.drawingBufferWidth,gl.isContextLost(),gl.getError()]};
     })()"#).unwrap(),json!({"created":true,"before":[300,"4294967295",300,1],"after":[300,300,false,0]}));
 }
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl2_uniform_source_ranges_unsigned_values_and_matrix_shapes() {
+    let mut runtime = runtime();
+    let actual = runtime.evaluate(r#"(() => {
+        const gl = document.getElementById("canvas").getContext("webgl2");
+        const p = gl.createProgram();
+        for (const [type, source] of [
+            [gl.VERTEX_SHADER, `#version 300 es
+                uniform mat2x3 m;
+                uniform mat2 s;
+                void main() { gl_Position = vec4(m * s * vec2(1.), 1.); }`],
+            [gl.FRAGMENT_SHADER, `#version 300 es
+                precision highp float;
+                precision highp int;
+                uniform vec2 f[2];
+                uniform ivec2 i;
+                uniform uvec2 u;
+                uniform uint k;
+                out vec4 color;
+                void main() { color = vec4(f[0] + f[1] + vec2(i), vec2(u + k)); }`],
+        ]) {
+            const shader = gl.createShader(type);
+            gl.shaderSource(shader, source); gl.compileShader(shader);
+            if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader));
+            gl.attachShader(p, shader);
+        }
+        gl.linkProgram(p);
+        if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(p));
+        gl.useProgram(p);
+        const loc = name => gl.getUniformLocation(p, name);
+        const read = name => Array.from(gl.getUniform(p, loc(name)));
+        const f = loc('f'), m = loc('m'), u = loc('u');
+        const data = new Float32Array(4100);
+        data.set([1,2,3,4], 4096);
+        Object.defineProperty(data, "length", {get() {throw Error("shadowed length")}});
+        gl.uniform2fv(f, data, 4096, 0);
+        gl.uniform2iv(loc('i'), [0,-5,6,0], 1, 2);
+        gl.uniform2uiv(u, new Uint32Array([4,0xffffffff,0x80000000]), 1);
+        gl.uniform1ui(loc('k'), -1);
+        gl.uniformMatrix2x3fv(m, true, new Float32Array([0,1,2,3,4,5,6,0]), 1, 6);
+        gl.uniformMatrix2fv(loc('s'), true, [0,1,2,3,4], 1);
+        const result = [
+            gl.getError(), read('f[0]'), read('f[1]'), read('i'),
+            gl.getUniform(p, u) instanceof Uint32Array, read('u'), gl.getUniform(p, loc('k')),
+            read('m'), read('s'), gl.getError()
+        ];
+        gl.uniform2ui(u, -1, 0x100000001);
+        result.push(read('u'), gl.getError());
+        for (const [offset, length] of [[-1, 1], [1, 2], [2, 0], [0, 1], [0, -1], [2**32, 2]]) {
+            gl.uniform2uiv(u, [6,7], offset, length);
+            result.push(gl.getError());
+        }
+        gl.uniformMatrix2x3fv(m, false, [1,2,3,4,5,6,7], 0, 5);
+        result.push(gl.getError(), read('u'), read('m'));
+        gl.uniform2fv(f, [1,2], { valueOf() { gl.linkProgram(p); return 0; } });
+        result.push(gl.getError());
+        const gl1 = document.createElement('canvas').getContext('webgl');
+        result.push(typeof gl1.uniform1ui, typeof gl1.uniformMatrix2x3fv);
+        for (const op of [
+            () => gl.uniform2uiv.call(gl1, null, [1,2]),
+            () => gl.uniformMatrix2x3fv.call(gl1, null, false, [1,2,3,4,5,6]),
+            () => gl.getUniformLocation(null, 'f'),
+            () => gl.uniform2fv(null, [1,2], 1n),
+        ]) {
+            try { op(); result.push("no throw"); } catch (e) { result.push(e.name); }
+        }
+        result.push(gl.getError(), gl1.getError());
+        return result;
+    })()"#).unwrap();
+    assert_eq!(actual, json!([
+        0, [1,2], [3,4], [-5,6], true, [4294967295u32,2147483648u32], 4294967295u32,
+        [1,3,5,2,4,6], [1,3,2,4], 0, [4294967295u32,1], 0,
+        1281, 1281, 1281, 1281, 1281, 1281, 1281, [4294967295u32,1], [1,3,5,2,4,6], 1282,
+        "undefined", "undefined", "TypeError", "TypeError", "TypeError", "TypeError", 0, 0
+    ]));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl_uniform_values_reflect_native_types_and_program_lifetimes() {
+    let mut runtime = runtime();
+    let actual = runtime.evaluate(r#"(() => {
+    const gl = document.getElementById('canvas').getContext('webgl');
+    function make(g) {
+        const p = g.createProgram();
+        for (const [type, src] of [
+            [g.VERTEX_SHADER, 'uniform mat2 m; void main(){gl_Position=vec4(m*vec2(1.),0.,1.);}'],
+            [g.FRAGMENT_SHADER, `precision mediump float;
+                uniform vec4 c[2]; uniform ivec2 i; uniform bvec3 b; uniform bool enabled;
+                uniform sampler2D t; uniform int n; uniform float f;
+                void main(){gl_FragColor = (enabled ? c[0] : c[1]) +
+                    vec4(vec3(b), float(n)) + texture2D(t, vec2(i)) * f;}`]
+        ]) {
+            const shader = g.createShader(type);
+            g.shaderSource(shader, src); g.compileShader(shader); g.attachShader(p, shader);
+        }
+        g.linkProgram(p);
+        if (!g.getProgramParameter(p, g.LINK_STATUS)) throw Error(g.getProgramInfoLog(p));
+        return p;
+    }
+    const p = make(gl), q = make(gl), loc = name => gl.getUniformLocation(p, name);
+    const out = [], c = loc('c'), i = loc('i');
+    function read(program, location) {
+        let value;
+        try {
+            value = gl.getUniform(program, location);
+            if (value && typeof value === 'object') value = [value.constructor.name, Array.from(value)];
+        } catch (e) { value = e.name; }
+        out.push([value, gl.getError()]);
+    }
+    read(p, c);
+    gl.useProgram(p);
+    const data = new Float32Array([1,2,3,4,5,6,7,8]);
+    Object.defineProperty(data, 'length', {get() { throw Error('shadowed length'); }});
+    gl.uniform4fv(c, data);
+    gl.uniform2i(i, -7, 11);
+    gl.uniform3i(loc('b'), 0, 1, 2);
+    gl.uniform1i(loc('enabled'), 1);
+    gl.uniform1i(loc('n'), -9);
+    gl.uniform1f(loc('f'), 1.25);
+    gl.uniform1i(loc('t'), 3);
+    gl.uniformMatrix2fv(loc('m'), false, [1, 2, 3, 4]);
+    gl.useProgram(q);
+    for (const name of ['c', 'c[0]', 'c[1]', 'b', 'enabled', 'i', 'n', 'f', 't', 'm']) read(p, loc(name));
+    read(q, c);
+    read(p, null);
+    read(null, c);
+    read({}, c);
+    read(p, {});
+    const other = document.createElement('canvas').getContext('webgl'), otherP = make(other);
+    read(p, other.getUniformLocation(otherP, 'c'));
+    gl.useProgram(null);
+    read(p, c);
+    gl.linkProgram(p);
+    read(p, c);
+    const fresh = loc('c');
+    read(p, fresh);
+    gl.useProgram(p); gl.deleteProgram(p);
+    read(p, fresh);
+    gl.useProgram(null);
+    read(p, fresh);
+    return out;
+})()"#).unwrap();
+    assert_eq!(
+        actual,
+        json!([
+            [["Float32Array", [0, 0, 0, 0]], 0],
+            [["Float32Array", [1, 2, 3, 4]], 0],
+            [["Float32Array", [1, 2, 3, 4]], 0],
+            [["Float32Array", [5, 6, 7, 8]], 0],
+            [["Array", [false, true, true]], 0],
+            [true, 0], [["Int32Array", [-7, 11]], 0],
+            [-9, 0], [1.25, 0], [3, 0],
+            [["Float32Array", [1, 2, 3, 4]], 0],
+            [null, 1282], ["TypeError", 0], ["TypeError", 0],
+            ["TypeError", 0], ["TypeError", 0], [null, 1282],
+            [["Float32Array", [1, 2, 3, 4]], 0],
+            [null, 1282],
+            [["Float32Array", [0, 0, 0, 0]], 0],
+            [["Float32Array", [0, 0, 0, 0]], 0],
+            [null, 1281]
+        ])
+    );
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl2_shader_300_es_draws_distinct_instances() {
+    let mut runtime = runtime();
+    let result = runtime.evaluate(r#"(() => {
+  const canvas = document.getElementById('canvas');
+  const gl = canvas.getContext('webgl2',{preserveDrawingBuffer:true});
+  if (!gl) return 'no context';
+  const program = gl.createProgram();
+  const compile = (type, source) => {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader,gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader));
+    gl.attachShader(program,shader);
+  };
+  compile(gl.VERTEX_SHADER, `#version 300 es
+    flat out int instance;
+    void main() {
+      instance = gl_InstanceID;
+      float x = gl_VertexID == 1 ? 3.0 : -1.0;
+      float y = gl_VertexID == 2 ? 3.0 : -1.0;
+      gl_Position = vec4(x,y,0.0,1.0);
+    }`);
+  compile(gl.FRAGMENT_SHADER, `#version 300 es
+    precision highp float;
+    flat in int instance;
+    out vec4 color;
+    void main() {
+      if ((gl_FragCoord.x < 2.0) != (instance == 0)) discard;
+      color = (instance == 0) ? vec4(1,0,0,1) : vec4(0,1,0,1);
+    }`);
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program,gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
+  gl.useProgram(program);
+  gl.vertexAttribDivisor(1,3);
+  const divisor = gl.getVertexAttrib(1,gl.VERTEX_ATTRIB_ARRAY_DIVISOR);
+  gl.drawArraysInstanced(gl.TRIANGLES,0,3,2);
+  const pixels = new Uint8Array(16);
+  gl.readPixels(0,0,4,1,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+  const err = gl.getError();
+  gl.drawArraysInstanced(gl.TRIANGLES,0,3,-1);
+  const invalidCount = gl.getError();
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,gl.createBuffer());
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array([99,0,1,2]),gl.STATIC_DRAW);
+  gl.drawElementsInstanced(gl.TRIANGLES,3,gl.UNSIGNED_INT,4,2);
+  const indexed = new Uint8Array(16);
+  gl.readPixels(0,0,4,1,gl.RGBA,gl.UNSIGNED_BYTE,indexed);
+  const indexedError = gl.getError();
+  // GLintptr is a signed Web IDL long long, including on indexed draws.
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array([0,1,2]),gl.STATIC_DRAW);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.drawElementsInstanced(gl.TRIANGLES,3,gl.UNSIGNED_INT,2**64,2);
+  const wrapped = new Uint8Array(16);
+  gl.readPixels(0,0,4,1,gl.RGBA,gl.UNSIGNED_BYTE,wrapped);
+  if (gl.getError() || !wrapped.every((v,i)=>v===pixels[i])) throw Error('wrapped GLintptr');
+  gl.drawElementsInstanced(gl.TRIANGLES,3,gl.UNSIGNED_INT,2**63,2);
+  if (gl.getError() !== gl.INVALID_VALUE) throw Error('negative GLintptr');
+  gl.drawElementsInstanced(gl.TRIANGLES,3,gl.UNSIGNED_INT,2,2);
+  return [gl instanceof WebGL2RenderingContext, !(gl instanceof WebGLRenderingContext),
+    gl === canvas.getContext('webgl2'), canvas.getContext('webgl') === null, canvas.getContext('2d') === null,
+    gl.getParameter(gl.VERSION).startsWith('WebGL 2.0'), gl.getParameter(gl.SHADING_LANGUAGE_VERSION).startsWith('WebGL GLSL ES 3.00'),
+    gl.getParameter(gl.MAX_DRAW_BUFFERS) >= 4, gl.getParameter(gl.MAX_COLOR_ATTACHMENTS) >= 4, divisor,
+    Array.from(pixels), err, invalidCount, indexed.every((v,i)=>v===pixels[i]), indexedError, gl.getError(), gl.getError()];
+})()"#).unwrap();
+    assert_eq!(result, json!([
+        true,true,true,true,true,true,true,true,true,3,
+        [255,0,0,255,255,0,0,255,0,255,0,255,0,255,0,255],0,1281,true,0,1282,0
+    ]));
+}
+
