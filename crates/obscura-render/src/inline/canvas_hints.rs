@@ -12,7 +12,10 @@ use tiny_skia::{Path, PathBuilder};
 /// Per TextEngine, so font IDs never outlive their database. Cache the
 /// expensive per-face classification across sizes, but cap retained outlines.
 #[derive(Default)]
-pub(super) struct Hints(Vec<HintFace>);
+pub(super) struct Hints {
+    faces: Vec<HintFace>,
+    bundled_limits: Option<(usize, usize)>,
+}
 
 struct HintFace {
     id: fontdb::ID,
@@ -23,10 +26,53 @@ struct HintFace {
 }
 
 impl Hints {
-    const FACES: usize = 4;
+    pub(super) const FACES: usize = 4;
     const SEGMENTS: usize = 8192;
 
     pub(super) fn path(&mut self, font: &Font, size: f32, glyph: u16) -> Option<Cow<'_, Path>> {
+        self.path_with_limits(font, size, glyph, Self::SEGMENTS, 256)
+    }
+
+    // A new physical face is rare. Rebalance only then, so using several
+    // sizes of one face does not reserve space for three unused fonts.
+    pub(super) fn set_bundled_faces(&mut self, count: usize) {
+        debug_assert!((1..=Self::FACES).contains(&count));
+        let (segments, paths) = (16_384 / count, 512 / count);
+        self.bundled_limits = Some((segments, paths));
+        for face in &mut self.faces {
+            if face.segments > segments || face.paths.len() > paths {
+                let mut kept = 0;
+                let mut used = 0;
+                face.paths.retain(|_, path| {
+                    if kept == paths || used + path.len() > segments {
+                        return false;
+                    }
+                    kept += 1;
+                    used += path.len();
+                    true
+                });
+                face.segments = used;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn bundled_usage(&self) -> (usize, usize) {
+        self.faces.iter().fold((0, 0), |(segments, paths), face| {
+            (segments + face.segments, paths + face.paths.len())
+        })
+    }
+
+    pub(super) fn bundled_path(
+        &mut self, font: &Font, size: f32, glyph: u16,
+    ) -> Option<Cow<'_, Path>> {
+        let (segments, paths) = self.bundled_limits?;
+        self.path_with_limits(font, size, glyph, segments, paths)
+    }
+
+    fn path_with_limits(
+        &mut self, font: &Font, size: f32, glyph: u16, segments: usize, paths: usize,
+    ) -> Option<Cow<'_, Path>> {
         // Avoid quantizing subpixel text or overflowing fixed-point scalers.
         // Preserve the original path for variable, collection and CFF fonts.
         let face: &cosmic_text::ttf_parser::Face<'_> = font.rustybuzz().as_ref();
@@ -34,16 +80,16 @@ impl Hints {
             return None;
         }
         let key = (size.to_bits(), glyph);
-        let entry = if let Some(i) = self.0.iter().position(|f| f.id == font.id()) {
-            self.0.swap(0, i);
-            &mut self.0[0]
+        let entry = if let Some(i) = self.faces.iter().position(|f| f.id == font.id()) {
+            self.faces.swap(0, i);
+            &mut self.faces[0]
         } else {
             let outlines = FontRef::new(font.data()).ok()?.outline_glyphs();
             let styles = GlyphStyles::new(&outlines);
-            if self.0.len() == Self::FACES {
-                self.0.pop();
+            if self.faces.len() == Self::FACES {
+                self.faces.pop();
             }
-            self.0.insert(
+            self.faces.insert(
                 0,
                 HintFace {
                     id: font.id(),
@@ -53,7 +99,7 @@ impl Hints {
                     segments: 0,
                 },
             );
-            &mut self.0[0]
+            &mut self.faces[0]
         };
         if entry.paths.contains_key(&key) {
             return entry.paths.get(&key).map(Cow::Borrowed);
@@ -76,10 +122,10 @@ impl Hints {
             .draw(settings, &mut pen)
             .ok()?;
         let path = pen.0.finish()?;
-        if path.len() > Self::SEGMENTS {
+        if path.len() > segments {
             return Some(Cow::Owned(path));
         }
-        if entry.segments + path.len() > Self::SEGMENTS || entry.paths.len() >= 256 {
+        if entry.segments + path.len() > segments || entry.paths.len() >= paths {
             entry.paths.clear();
             entry.segments = 0;
         }
@@ -115,9 +161,9 @@ fn canvas_hints_follow_only_the_same_recycled_font_database() {
     use super::{TextEngine, WebFont};
     let mut engine = TextEngine::new();
     let _ = engine.canvas_glyph_run("20px sans-serif", "g", false);
-    assert_eq!(engine.canvas_hints.0.len(), 1);
+    assert_eq!(engine.canvas_hints.faces.len(), 1);
     let same = TextEngine::new_with_recycled_text(&[], false, Some(engine.into_recycled()));
-    assert_eq!(same.canvas_hints.0[0].paths.len(), 1);
+    assert_eq!(same.canvas_hints.faces[0].paths.len(), 1);
 
     let face = WebFont {
         data: std::sync::Arc::new(super::SERIF_R.to_vec()),
@@ -126,5 +172,5 @@ fn canvas_hints_follow_only_the_same_recycled_font_database() {
         italic: None,
     };
     let changed = TextEngine::new_with_recycled_text(&[face], false, Some(same.into_recycled()));
-    assert!(changed.canvas_hints.0.is_empty());
+    assert!(changed.canvas_hints.faces.is_empty());
 }
