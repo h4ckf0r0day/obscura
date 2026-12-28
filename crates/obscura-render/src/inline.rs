@@ -1997,7 +1997,7 @@ impl TextEngine {
                         crate::WhiteSpace::Normal
                             | crate::WhiteSpace::NoWrap
                             | crate::WhiteSpace::PreLine
-                    ) && text.trim().is_empty()
+                    ) && text.trim_ascii().is_empty()
                         && !text.contains('\n'))
             })
         {
@@ -2035,7 +2035,7 @@ impl TextEngine {
                 if ch == '\n' {
                     forced_breaks += 1;
                     visible_after_last_break = false;
-                } else if !ch.is_whitespace() {
+                } else if !ch.is_ascii_whitespace() {
                     visible_after_last_break = true;
                 }
             }
@@ -3308,7 +3308,9 @@ fn normalize_text(
     let mut offset = 0;
     boundary(0, 0);
     for ch in raw.chars() {
-        if ch.is_whitespace() {
+        // Non-ASCII separators have their own glyph advances and line
+        // breaking rules. Keep them in both shaping and DOM offset maps.
+        if ch.is_ascii_whitespace() {
             match white_space {
                 crate::WhiteSpace::Pre
                 | crate::WhiteSpace::PreWrap
@@ -3332,7 +3334,7 @@ fn normalize_text(
                 _ => buf.push(ch),
             }
             *last_was_space = false;
-            at_word_start = false;
+            at_word_start = matches!(transform, TextTransform::Capitalize) && ch.is_whitespace();
         }
         offset += ch.len_utf16();
         boundary(buf.len(), offset);
@@ -3720,7 +3722,7 @@ fn shape_with_text_indent(
                 let Some(ch) = text[split..].chars().next() else {
                     break;
                 };
-                if !ch.is_whitespace() {
+                if !ch.is_ascii_whitespace() {
                     break;
                 }
                 split += ch.len_utf8();
@@ -3748,7 +3750,7 @@ fn shape_with_text_indent(
                 let Some(ch) = text[split..].chars().next() else {
                     break;
                 };
-                if !ch.is_whitespace() {
+                if !ch.is_ascii_whitespace() {
                     break;
                 }
                 split += ch.len_utf8();
@@ -3933,7 +3935,7 @@ pub(crate) fn inline_child_ok(
     };
     match &node.data {
         obscura_dom::tree::NodeData::Text { contents } => {
-            if !contents.trim().is_empty() {
+            if !contents.trim_ascii().is_empty() {
                 *has_text = true;
             }
             true
@@ -4672,6 +4674,33 @@ mod tests {
             .unwrap();
         engine.finalize(item, (0.0, 10.0), 200.0, None);
         (engine, item)
+    }
+
+    #[test]
+    fn collapsed_ascii_spaces_and_unicode_separators_keep_utf16_boundaries() {
+        for space in ['\u{00a0}', '\u{202f}', '\u{2009}', '\u{3000}'] {
+            let raw = format!("{space}a{space}{space}b{space}");
+            let mut boundaries = Vec::new();
+            let normalized = normalize_text(
+                &raw, TextTransform::None, crate::WhiteSpace::Normal, &mut true,
+                |byte, offset| boundaries.push((byte, offset)),
+            );
+            assert_eq!(normalized, raw);
+            let bytes = space.len_utf8();
+            assert_eq!(boundaries[3], (2 * bytes + 1, 3));
+            assert_eq!(boundaries[4], (3 * bytes + 1, 4));
+        }
+        for (mode, expected) in [
+            (crate::WhiteSpace::Normal, "a b"),
+            (crate::WhiteSpace::NoWrap, "a b"),
+            (crate::WhiteSpace::PreLine, "a\nb"),
+            (crate::WhiteSpace::Pre, "a \t\n b"),
+            (crate::WhiteSpace::PreWrap, "a \t\n b"),
+            (crate::WhiteSpace::BreakSpaces, "a \t\n b"),
+        ] {
+            assert_eq!(normalize_text("a \t\n b", TextTransform::None, mode,
+                &mut true, |_, _| {}), expected);
+        }
     }
 
     #[test]

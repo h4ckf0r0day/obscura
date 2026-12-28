@@ -10495,7 +10495,7 @@ fn has_inline_content(
             return false;
         };
         match &node.data {
-            obscura_dom::tree::NodeData::Text { contents } => !contents.trim().is_empty(),
+            obscura_dom::tree::NodeData::Text { contents } => !contents.trim_ascii().is_empty(),
             _ => styles
                 .get(&cid)
                 .map(|s| {
@@ -10774,7 +10774,7 @@ fn build_flex_grid_children(
     effective_children.retain(|child| match child {
         EffectiveGridChild::Dom(node) => {
             tree.borrow_node(*node).is_some_and(|node| node.is_element())
-                || !tree.text_content(*node).trim().is_empty()
+                || !tree.text_content(*node).trim_ascii().is_empty()
         }
         EffectiveGridChild::Generated { .. } => true,
     });
@@ -10906,7 +10906,7 @@ fn build_text_words(
     let mut display_text = String::new();
     let mut in_space = false;
     for c in contents.chars() {
-        if c.is_whitespace() {
+        if c.is_ascii_whitespace() {
             if !in_space {
                 display_text.push(' ');
                 in_space = true;
@@ -10983,7 +10983,7 @@ fn build_shaped_word_leaves(
 ) -> Vec<taffy::NodeId> {
     let mut leaves = Vec::new();
     for token in tokenize_with_spaces(text) {
-        if token.trim().is_empty() {
+        if token.trim_ascii().is_empty() {
             continue;
         }
         // A token normally retains one trailing collapsed space. Shape it as
@@ -11077,7 +11077,7 @@ fn build_word_leaves(
             // height, so it never adds a spurious blank row when it lands
             // between block-level siblings (e.g. formatting whitespace
             // around a run of now-collapsed, display:none list items).
-            let height = if token.trim().is_empty() {
+            let height = if token.trim_ascii().is_empty() {
                 0.0
             } else {
                 line_height.max(0.0)
@@ -13034,7 +13034,7 @@ fn definite_row_flex_intrinsic_width(
             let node = tree.borrow_node(child)?;
             if matches!(
                 &node.data,
-                obscura_dom::tree::NodeData::Text { contents } if contents.trim().is_empty()
+                obscura_dom::tree::NodeData::Text { contents } if contents.trim_ascii().is_empty()
             ) {
                 continue;
             }
@@ -13942,7 +13942,7 @@ fn build(
         dom_children = flat;
         dom_children.retain(|&cid| {
             tree.borrow_node(cid).map_or(false, |n| n.is_element())
-                || !tree.text_content(cid).trim().is_empty()
+                || !tree.text_content(cid).trim_ascii().is_empty()
         });
         // Flex and grid placement consume the order-modified document order.
         // Rust's stable sort preserves source order for equal values, exactly
@@ -13964,7 +13964,7 @@ fn build(
         if !has_inline_ish_content {
             dom_children.retain(|&cid| {
                 tree.with_node(cid, |node| node.is_element()).unwrap_or(false)
-                    || !tree.text_content(cid).trim().is_empty()
+                    || !tree.text_content(cid).trim_ascii().is_empty()
             });
         }
         // A float nested directly in a transparent inline wrapper (the common
@@ -14511,7 +14511,7 @@ fn build_mixed_block(
                 let is_whitespace_text = |cid: NodeId| {
                     tree.borrow_node(cid).map_or(false, |node| {
                         matches!(node.data, obscura_dom::tree::NodeData::Text { .. })
-                            && tree.text_content(cid).trim().is_empty()
+                            && tree.text_content(cid).trim_ascii().is_empty()
                     })
                 };
                 let start = run
@@ -14701,7 +14701,7 @@ fn needs_column_flex_text_fit_content_cap(
             matches!(
                 &node.data,
                 obscura_dom::tree::NodeData::Text { contents }
-                    if !contents.trim().is_empty()
+                    if !contents.trim_ascii().is_empty()
             )
         })
     });
@@ -14794,7 +14794,7 @@ fn inline_wraps_only_in_flow_blocks(
             continue;
         };
         if let obscura_dom::tree::NodeData::Text { contents } = &node.data {
-            if !contents.trim().is_empty() {
+            if !contents.trim_ascii().is_empty() {
                 return false;
             }
             continue;
