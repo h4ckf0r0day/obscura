@@ -5403,6 +5403,53 @@ fn nested_grid_input_contributes_intrinsic_height_without_preventing_stretch() {
 }
 
 #[test]
+fn fallback_media_sizes_keep_auto_axes_independent() {
+    let tree = parse_html(r#"
+        <style>
+          body { margin:0; width:600px }
+          video, iframe { display:block; border:0 }
+        </style>
+        <video id="wide" style="width:600px"></video>
+        <video id="fluid" style="width:100%"></video>
+        <video id="tall" style="height:300px"></video>
+        <video id="default"></video>
+        <video id="constrained" style="height:220px; max-width:180px"></video>
+        <iframe id="frame" style="width:400px"></iframe>
+        <iframe id="frame-tall" style="height:200px; border:2px solid"></iframe>
+    "#);
+    let layout = layout_dom(&tree, (800.0, 1600.0));
+    for (id, width, height) in [
+        ("wide", 600.0, 150.0),
+        ("fluid", 600.0, 150.0),
+        ("tall", 300.0, 300.0),
+        ("default", 300.0, 150.0),
+        ("constrained", 180.0, 220.0),
+        ("frame", 400.0, 150.0),
+        ("frame-tall", 304.0, 204.0),
+    ] {
+        let rect = layout.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect.width, rect.height), (width, height), "{id}");
+    }
+}
+
+#[cfg(feature = "paint")]
+#[test]
+fn fallback_media_sizes_respect_author_poster_and_bitmap_ratios() {
+    let tree = parse_html(r#"
+        <style>body { margin:0 } video, canvas { display:block; width:240px }</style>
+        <video id="author" style="aspect-ratio:4/1"></video>
+        <video id="poster"></video>
+        <canvas id="bitmap"></canvas>
+    "#);
+    let poster = tree.get_element_by_id("poster").unwrap();
+    let layout = layout_dom_with_images(&tree, (800.0, 500.0), &HashMap::from([(poster, (300.0, 100.0))]));
+    for (id, height) in [("author", 60.0), ("poster", 80.0), ("bitmap", 120.0)] {
+        let rect = layout.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect.width, rect.height), (240.0, height), "{id}");
+    }
+}
+
+#[test]
 fn grid_replaced_classification_keeps_controls_stretched_and_media_natural() {
     let tree = parse_html(
         r#"

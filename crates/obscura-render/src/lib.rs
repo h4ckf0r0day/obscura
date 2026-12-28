@@ -188,7 +188,7 @@ pub mod inline {
             Self::default()
         }
 
-        pub(crate) fn register_native_control(
+        pub(crate) fn register_independent_axes(
             &mut self, width: f32, height: f32, style: &crate::LayoutStyle,
         ) -> usize {
             let index = self.controls.len();
@@ -1207,6 +1207,9 @@ pub struct LayoutStyle {
     /// as buttons are atomic inline boxes but still use ordinary grid `normal`
     /// stretch behavior in Chromium and Gecko.
     pub(crate) has_replaced_sizing: bool,
+    /// Direct media items use their intrinsic contribution for the
+    /// automatic minimum in a row flex container.
+    pub(crate) row_flex_media: bool,
     pub margin: Edges,
     /// Which margin sides are `auto` (top, right, bottom, left). `margin: 0
     /// auto` / `margin-inline: auto` centering needs a real Auto margin, which

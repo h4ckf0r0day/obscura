@@ -352,7 +352,7 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
         if tag == "th" {
             style.font_weight = Some("bold".to_string());
         }
-    } else if tag == "img" {
+    } else if matches!(tag, "img" | "svg") {
         // Images are inline-level replaced elements by default. Replacement
         // already makes the box atomic; `is_inline_block` is reserved for an
         // authored inline-block outer display and native controls. Chromium's
