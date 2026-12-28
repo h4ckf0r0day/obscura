@@ -6974,13 +6974,7 @@ class Element extends Node {
     return null;
   }
   _rectFromRenderGeometry(geometry) {
-    const x = geometry.x, y = geometry.y;
-    const width = geometry.width, height = geometry.height;
-    const rect = {
-      x, y, width, height,
-      top: y, right: x + width, bottom: y + height, left: x,
-      toJSON() { return this; },
-    };
+    const rect = new DOMRect(geometry.x, geometry.y, geometry.width, geometry.height);
     Object.defineProperty(rect, "__obscuraViewportFixed", {
       value: !!geometry.viewportFixed,
       enumerable: false,
@@ -7152,11 +7146,7 @@ class Element extends Node {
       if (geometry) return this._rectFromRenderGeometry(geometry);
       // CSSOM View: an element without an associated box has an all-zero
       // bounding rect. Do not leak the non-render 100x20 compatibility cell.
-      return {
-        x: 0, y: 0, width: 0, height: 0,
-        top: 0, right: 0, bottom: 0, left: 0,
-        toJSON() { return this; },
-      };
+      return new DOMRect();
     }
     // Default (non-render) builds keep viewport-sized roots. Without this
     // synthetic fallback every hit test against them clips down to a 100x20
@@ -7164,11 +7154,7 @@ class Element extends Node {
     if (this._isViewportRoot()) {
       const vw = globalThis.innerWidth || 1280;
       const vh = globalThis.innerHeight || 720;
-      return {
-        x: 0, y: 0, width: vw, height: vh,
-        top: 0, right: vw, bottom: vh, left: 0,
-        toJSON() { return this; },
-      };
+      return new DOMRect(0, 0, vw, vh);
     }
     // No layout engine (default build): synthesize a deterministic position
     // from the node id so Playwright's actionability polling still gets a
@@ -7181,27 +7167,23 @@ class Element extends Node {
     const row = (((cell * 13) | 0) >> 0) % rowsPerScreen;
     const x = 10 + col * GX;
     const y = 10 + row * GY;
-    return {
-      x, y, width: CW, height: CH,
-      top: y, right: x + CW, bottom: y + CH, left: x,
-      toJSON() { return this; },
-    };
+    return new DOMRect(x, y, CW, CH);
   }
   getClientRects() {
     const geometry = this._renderBoxGeometry();
-    if (geometry === null) return new DOMRectList([]);
+    if (geometry === null) return new DOMRectList(_rectListToken, []);
     if (geometry !== undefined) {
       if (Array.isArray(geometry.clientRects)) {
-        return new DOMRectList(geometry.clientRects.map(
+        return new DOMRectList(_rectListToken, geometry.clientRects.map(
           rect => this._rectFromRenderGeometry({
             ...rect,
             viewportFixed: geometry.viewportFixed,
           })
         ));
       }
-      return new DOMRectList([this._rectFromRenderGeometry(geometry)]);
+      return new DOMRectList(_rectListToken, [this._rectFromRenderGeometry(geometry)]);
     }
-    return new DOMRectList([this.getBoundingClientRect()]);
+    return new DOMRectList(_rectListToken, [this.getBoundingClientRect()]);
   }
   // CSSOM View checkVisibility(). Box existence is judged from display along
   // the flattened ancestor chain rather than from geometry, since some
@@ -13098,11 +13080,7 @@ function _runIntersectionRenderCheckpoint() {
   }
 }
 function _ioRect(x, y, width, height) {
-  return {
-    x, y, width, height,
-    top: y, left: x, right: x + width, bottom: y + height,
-    toJSON() { return this; },
-  };
+  return new DOMRectReadOnly(x, y, width, height);
 }
 function _ioMargins(value) {
   const parts = String(value || "0px").trim().split(/\s+/);
@@ -18489,18 +18467,20 @@ globalThis.Range = class Range extends AbstractRange {
   }
   detach() {}
   getBoundingClientRect() {
-    if (this.collapsed) return new DOMRect();
-    let cac = this.commonAncestorContainer;
-    while (cac && cac.nodeType !== 1 && cac.nodeType !== 9) cac = cac.parentNode;
-    if (cac && cac.getBoundingClientRect) {
-      const r = cac.getBoundingClientRect();
-      return new DOMRect(r.x, r.y, r.width, r.height);
+    const rects = _rangeRectValues(this);
+    if (!rects.length) return new DOMRect();
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    for (const [x, y, width, height] of rects) {
+      if (!width || !height) continue;
+      left = Math.min(left, x);
+      top = Math.min(top, y);
+      right = Math.max(right, x + width);
+      bottom = Math.max(bottom, y + height);
     }
-    return new DOMRect();
+    return left === Infinity ? new DOMRect(...rects[0]) : new DOMRect(left, top, right - left, bottom - top);
   }
   getClientRects() {
-    if (this.collapsed) return new DOMRectList([]);
-    return new DOMRectList([this.getBoundingClientRect()]);
+    return new DOMRectList(_rectListToken, _rangeRectValues(this).map(values => new DOMRect(...values)));
   }
   static get START_TO_START() { return 0; }
   static get START_TO_END() { return 1; }
@@ -21673,68 +21653,372 @@ if (!globalThis.crypto.subtle) {
   globalThis.crypto.subtle = subtle;
 }
 
-if (typeof DOMRect === 'undefined') {
-  globalThis.DOMRect = class DOMRect {
-    constructor(x=0,y=0,w=0,h=0) { this.x=x;this.y=y;this.width=w;this.height=h;this.top=y;this.right=x+w;this.bottom=y+h;this.left=x; }
-    toJSON() { return {x:this.x,y:this.y,width:this.width,height:this.height,top:this.top,right:this.right,bottom:this.bottom,left:this.left}; }
-    static fromRect(r={}) { return new DOMRect(r.x,r.y,r.width,r.height); }
-  };
+function _geometryDictionary(value) {
+  if (value == null) return {};
+  if (typeof value !== 'object' && typeof value !== 'function') throw new TypeError('Expected a dictionary');
+  return value;
 }
 
-if (typeof DOMRectList === 'undefined') {
-  globalThis.DOMRectList = class DOMRectList {
-    constructor(arr=[]) {
-      this.length = arr.length;
-      for (let i = 0; i < arr.length; i++) this[i] = arr[i];
-    }
-    item(i) { return this[i] || null; }
-    [Symbol.iterator]() {
-      let i = 0, self = this;
-      return { next() { const done = i >= self.length; return { value: done ? undefined : self[i++], done }; } };
-    }
-  };
+function _rectFromDict(C, init) {
+  const {height=0, width=0, x=0, y=0} = _geometryDictionary(init);
+  return new C(x, y, width, height);
 }
-if (typeof DOMPoint === 'undefined') {
-  globalThis.DOMPoint = class DOMPoint {
-    constructor(x=0,y=0,z=0,w=1) { this.x=x;this.y=y;this.z=z;this.w=w; }
-    static fromPoint(p={}) { return new DOMPoint(p.x,p.y,p.z,p.w); }
-  };
+
+let DOMRect;
+class DOMRectReadOnly {
+  #x; #y; #width; #height;
+  constructor(x=0, y=0, width=0, height=0) {
+    this.#x = +x; this.#y = +y; this.#width = +width; this.#height = +height;
+  }
+  static fromRect(init={}) { return _rectFromDict(DOMRectReadOnly, init); }
+  get x() { return this.#x; }
+  get y() { return this.#y; }
+  get width() { return this.#width; }
+  get height() { return this.#height; }
+  get top() { return Math.min(this.#y, this.#y + this.#height); }
+  get right() { return Math.max(this.#x, this.#x + this.#width); }
+  get bottom() { return Math.max(this.#y, this.#y + this.#height); }
+  get left() { return Math.min(this.#x, this.#x + this.#width); }
+  toJSON() {
+    return {x: this.#x, y: this.#y, width: this.#width, height: this.#height,
+      top: this.top, right: this.right, bottom: this.bottom, left: this.left};
+  }
+  static {
+    DOMRect = class DOMRect extends DOMRectReadOnly {
+      static fromRect(init={}) { return _rectFromDict(DOMRect, init); }
+      get x() { return this.#x; } set x(v) { this.#x = +v; }
+      get y() { return this.#y; } set y(v) { this.#y = +v; }
+      get width() { return this.#width; } set width(v) { this.#width = +v; }
+      get height() { return this.#height; } set height(v) { this.#height = +v; }
+    };
+  }
 }
+
+const _rectListToken = {};
+class DOMRectList {
+  #rects;
+  constructor(token=undefined, rects) {
+    if (token !== _rectListToken) throw new TypeError('Illegal constructor');
+    this.#rects = rects;
+    for (let i = 0; i < rects.length; i++) {
+      Object.defineProperty(this, i, {value: rects[i], enumerable: true, configurable: true});
+    }
+  }
+  get length() { return this.#rects.length; }
+  item(i) {
+    if (!arguments.length) throw new TypeError('An index is required');
+    return this.#rects[i >>> 0] ?? null;
+  }
+  [Symbol.iterator]() { return this.#rects.values(); }
+}
+
+function _pointFromDict(C, init) {
+  const {w=1, x=0, y=0, z=0} = _geometryDictionary(init);
+  return new C(x, y, z, w);
+}
+
+let DOMPoint;
+class DOMPointReadOnly {
+  #x; #y; #z; #w;
+  constructor(x=0, y=0, z=0, w=1) {
+    this.#x = +x; this.#y = +y; this.#z = +z; this.#w = +w;
+  }
+  static fromPoint(init={}) { return _pointFromDict(DOMPointReadOnly, init); }
+  get x() { return this.#x; }
+  get y() { return this.#y; }
+  get z() { return this.#z; }
+  get w() { return this.#w; }
+  matrixTransform(init={}) {
+    const m = _geometryDictionary(init);
+    const [a,b,c,d,e,f] = _canvasMatrixInit(m);
+    const {is2D, m13=0, m14=0, m23=0, m24=0, m31=0, m32=0, m33=1, m34=0, m43=0, m44=1} = m;
+    const [xz,xw,yz,yw,zx,zy,zz,zw,wz,ww] =
+      [+m13,+m14,+m23,+m24,+m31,+m32,+m33,+m34,+m43,+m44];
+    const planar = xz===0 && xw===0 && yz===0 && yw===0 && zx===0 && zy===0 &&
+      zz===1 && zw===0 && wz===0 && ww===1;
+    if (is2D && !planar) throw new TypeError('Inconsistent 2D matrix');
+    const x = this.#x, y = this.#y, z = this.#z, w = this.#w;
+    if (planar && is2D !== false && z === 0 && w === 1) return new DOMPoint(a*x+c*y+e, b*x+d*y+f);
+    return new DOMPoint(a*x+c*y+zx*z+e*w, b*x+d*y+zy*z+f*w,
+      xz*x+yz*y+zz*z+wz*w, xw*x+yw*y+zw*z+ww*w);
+  }
+  toJSON() { return {x: this.#x, y: this.#y, z: this.#z, w: this.#w}; }
+  static {
+    DOMPoint = class DOMPoint extends DOMPointReadOnly {
+      static fromPoint(init={}) { return _pointFromDict(DOMPoint, init); }
+      get x() { return this.#x; } set x(v) { this.#x = +v; }
+      get y() { return this.#y; } set y(v) { this.#y = +v; }
+      get z() { return this.#z; } set z(v) { this.#z = +v; }
+      get w() { return this.#w; } set w(v) { this.#w = +v; }
+    };
+  }
+}
+
+class DOMQuad {
+  #p1; #p2; #p3; #p4;
+  constructor(p1={}, p2={}, p3={}, p4={}) {
+    this.#p1 = _pointFromDict(DOMPoint, p1);
+    this.#p2 = _pointFromDict(DOMPoint, p2);
+    this.#p3 = _pointFromDict(DOMPoint, p3);
+    this.#p4 = _pointFromDict(DOMPoint, p4);
+  }
+  static fromQuad(init={}) {
+    const {p1,p2,p3,p4} = _geometryDictionary(init);
+    return new DOMQuad(p1,p2,p3,p4);
+  }
+  static fromRect(init={}) {
+    const {x,y,width,height} = _rectFromDict(DOMRect, init);
+    return new DOMQuad({x,y}, {x:x+width,y}, {x:x+width,y:y+height}, {x,y:y+height});
+  }
+  get p1() { return this.#p1; }
+  get p2() { return this.#p2; }
+  get p3() { return this.#p3; }
+  get p4() { return this.#p4; }
+  getBounds() {
+    const a = this.#p1, b = this.#p2, c = this.#p3, d = this.#p4;
+    const x = Math.min(a.x,b.x,c.x,d.x), y = Math.min(a.y,b.y,c.y,d.y);
+    return new DOMRect(x, y, Math.max(a.x,b.x,c.x,d.x)-x, Math.max(a.y,b.y,c.y,d.y)-y);
+  }
+  toJSON() { return {p1:this.#p1, p2:this.#p2, p3:this.#p3, p4:this.#p4}; }
+}
+
+for (const C of [DOMRectReadOnly, DOMRect, DOMRectList, DOMPointReadOnly, DOMPoint, DOMQuad]) {
+  Object.defineProperty(globalThis, C.name, {value: C, writable: true, configurable: true});
+  Object.defineProperty(C.prototype, Symbol.toStringTag, {value: C.name, configurable: true});
+  for (const key of Object.getOwnPropertyNames(C.prototype)) {
+    if (key !== 'constructor') Object.defineProperty(C.prototype, key, {enumerable: true});
+  }
+  for (const key of ['fromRect','fromQuad','fromPoint']) {
+    if (Object.hasOwn(C, key)) Object.defineProperty(C, key, {enumerable: true});
+  }
+}
+
 if (typeof DOMMatrix === 'undefined') {
-  globalThis.DOMMatrix = class DOMMatrix {
-    constructor(values) {
-      const m = values && values.length === 6 ? Array.from(values, Number) : _canvasIdentity;
-      [this.a,this.b,this.c,this.d,this.e,this.f] = m;
-      this.is2D = true;
+  const identity = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+  const aliases = ['a','b',null,null, 'c','d',null,null, null,null,null,null, 'e','f',null,null];
+  const names = identity.map((_, i) => 'm' + (1 + (i >> 2)) + (1 + i % 4));
+  const expand = ([a,b,c,d,e,f]) => [a,b,0,0, c,d,0,0, 0,0,1,0, e,f,0,1];
+  const affine = m => [m[0],m[1],m[4],m[5],m[12],m[13]];
+
+  function product(a, b) {
+    const result = new Array(16);
+    for (let c = 0; c < 16; c += 4) {
+      for (let r = 0; r < 4; r++) {
+        result[c+r] = a[r]*b[c] + a[4+r]*b[c+1] + a[8+r]*b[c+2] + a[12+r]*b[c+3];
+      }
     }
-    get isIdentity() { return this.a===1 && this.d===1 && this.b===0 && this.c===0 && this.e===0 && this.f===0; }
-    get m11() { return this.a; } set m11(n) { this.a = +n; }
-    get m12() { return this.b; } set m12(n) { this.b = +n; }
-    get m21() { return this.c; } set m21(n) { this.c = +n; }
-    get m22() { return this.d; } set m22(n) { this.d = +n; }
-    get m41() { return this.e; } set m41(n) { this.e = +n; }
-    get m42() { return this.f; } set m42(n) { this.f = +n; }
-    static fromMatrix(m) { return new DOMMatrix(_canvasMatrixInit(m)); }
-    static fromFloat32Array(m) { return new DOMMatrix(m); }
-    static fromFloat64Array(m) { return new DOMMatrix(m); }
-    multiply(m) { return new DOMMatrix(_canvasMultiply(_canvasMatrixInit(this), _canvasMatrixInit(m))); }
-    inverse() {
-      const m = _canvasInverse(_canvasMatrixInit(this));
-      if (m) return new DOMMatrix(m);
-      const invalid = new DOMMatrix(Array(6).fill(NaN));
-      invalid.is2D = false;
-      return invalid;
+    return result;
+  }
+
+  // Column operations on a column-major matrix, with partial pivoting.
+  function inverse4(values) {
+    const a = values.slice(), out = identity.slice();
+    for (let i = 0; i < 4; i++) {
+      let pivot = i;
+      for (let j = i+1; j < 4; j++) {
+        if (Math.abs(a[4*j+i]) > Math.abs(a[4*pivot+i])) pivot = j;
+      }
+      const divisor = a[4*pivot+i];
+      if (!divisor || !Number.isFinite(divisor)) return null;
+      for (let r = 0; r < 4; r++) {
+        const x = 4*i+r, y = 4*pivot+r;
+        [a[x], a[y]] = [a[y], a[x]];
+        [out[x], out[y]] = [out[y], out[x]];
+        a[x] /= divisor;
+        out[x] /= divisor;
+      }
+      for (let j = 0; j < 4; j++) {
+        if (j === i) continue;
+        const factor = a[4*j+i];
+        for (let r = 0; r < 4; r++) {
+          a[4*j+r] -= factor*a[4*i+r];
+          out[4*j+r] -= factor*out[4*i+r];
+        }
+      }
     }
-    translate(x=0, y=0) { return this.multiply({e:x, f:y}); }
-    scale(x=1, y=x) { return this.multiply({a:x, d:y}); }
-    rotate(angle=0) {
-      const radians = angle * Math.PI/180, c = Math.cos(radians), s = Math.sin(radians);
-      return this.multiply({a:c, b:s, c:-s, d:c});
+    return out;
+  }
+
+  let Mutable;
+  class DOMMatrixReadOnly {
+    #values; #planar;
+    constructor(init = _canvasIdentity) {
+      if (init instanceof DOMMatrixReadOnly) {
+        this.#values = init.#values.slice();
+        this.#planar = init.#planar;
+        return;
+      }
+      if (typeof init === 'string') {
+        const text = init.trim();
+        if (!text || /^none$/i.test(text)) init = _canvasIdentity;
+        else {
+          const match = /^matrix(3d)?\(([^()]*)\)$/i.exec(text);
+          const fields = match && match[2].split(',').map(s => s.trim());
+          if (!fields || fields.length !== (match[1] ? 16 : 6) ||
+              !fields.every(s => /^[+-]?(?:\d*\.)?\d+(?:e[+-]?\d+)?$/i.test(s))) {
+            throw new DOMException('Invalid matrix', 'SyntaxError');
+          }
+          init = fields;
+        }
+      }
+      const values = Array.from(init, n => +n);
+      if (values.length !== 6 && values.length !== 16) throw new TypeError('Expected 6 or 16 entries');
+      this.#planar = values.length === 6;
+      this.#values = this.#planar ? expand(values) : values;
     }
-    transformPoint({x=0,y=0,z=0,w=1}={}) {
-      return new DOMPoint(this.a*x+this.c*y+this.e*w, this.b*x+this.d*y+this.f*w, z, w);
+    static fromMatrix(init = {}) {
+      const dict = _geometryDictionary(init);
+      const matrix = new this(_canvasMatrixInit(dict));
+      const planar = dict.is2D;
+      for (let i = 0; i < 16; i++) {
+        if (aliases[i]) continue;
+        const value = dict[names[i]];
+        if (value !== undefined) matrix.#set(i, +value);
+      }
+      if (planar && !matrix.#planar) throw new TypeError('Inconsistent 2D matrix');
+      if (planar !== undefined) matrix.#planar = !!planar;
+      return matrix;
     }
-  };
+    static fromFloat32Array(values) {
+      if (!(values instanceof Float32Array)) throw new TypeError('Expected Float32Array');
+      return new this(values);
+    }
+    static fromFloat64Array(values) {
+      if (!(values instanceof Float64Array)) throw new TypeError('Expected Float64Array');
+      return new this(values);
+    }
+    #set(i, value) {
+      this.#values[i] = value;
+      if (!aliases[i] && value !== identity[i]) this.#planar = false;
+    }
+    #compose(other, planar, pre = false) {
+      const [a,b] = pre ? [other,this.#values] : [this.#values,other];
+      this.#planar &&= planar;
+      this.#values = this.#planar ? expand(_canvasMultiply(affine(a), affine(b))) : product(a, b);
+      return this;
+    }
+    get is2D() { return this.#planar; }
+    get isIdentity() { return this.#values.every((x,i) => x === identity[i]); }
+    multiply(other = {}) { return new Mutable(this).multiplySelf(other); }
+    translate(...args) { return new Mutable(this).translateSelf(...args); }
+    scale(...args) { return new Mutable(this).scaleSelf(...args); }
+    scaleNonUniform(x = 1, y = 1) { return this.scale(x,y); }
+    scale3d(...args) { return new Mutable(this).scale3dSelf(...args); }
+    rotate(...args) { return new Mutable(this).rotateSelf(...args); }
+    rotateFromVector(...args) { return new Mutable(this).rotateFromVectorSelf(...args); }
+    rotateAxisAngle(...args) { return new Mutable(this).rotateAxisAngleSelf(...args); }
+    skewX(...args) { return new Mutable(this).skewXSelf(...args); }
+    skewY(...args) { return new Mutable(this).skewYSelf(...args); }
+    flipX() { return this.scale(-1,1); }
+    flipY() { return this.scale(1,-1); }
+    inverse() { return new Mutable(this).invertSelf(); }
+    transformPoint(init = {}) {
+      const {x=0,y=0,z=0,w=1} = _geometryDictionary(init);
+      const a = this.#values, u = +x, v = +y, t = +z, s = +w;
+      if (this.#planar && t === 0 && s === 1) return new DOMPoint(a[0]*u+a[4]*v+a[12], a[1]*u+a[5]*v+a[13]);
+      const row = r => a[r]*u + a[4+r]*v + a[8+r]*t + a[12+r]*s;
+      return new DOMPoint(row(0),row(1),row(2),row(3));
+    }
+    toFloat32Array() { return new Float32Array(this.#values); }
+    toFloat64Array() { return new Float64Array(this.#values); }
+    toString() {
+      if (!this.#values.every(Number.isFinite)) throw new DOMException('Non-finite matrix', 'InvalidStateError');
+      return this.#planar ? 'matrix(' + affine(this.#values).join(', ') + ')' : 'matrix3d(' + this.#values.join(', ') + ')';
+    }
+    toJSON() {
+      const [a,b,c,d,e,f] = affine(this.#values);
+      const result = {a,b,c,d,e,f};
+      names.forEach((name,i) => { result[name] = this.#values[i]; });
+      return {...result, is2D:this.#planar, isIdentity:this.isIdentity};
+    }
+    static {
+      Mutable = class DOMMatrix extends DOMMatrixReadOnly {
+        multiplySelf(init = {}) {
+          const m = DOMMatrixReadOnly.fromMatrix(init);
+          return this.#compose(m.#values, m.#planar);
+        }
+        preMultiplySelf(init = {}) {
+          const m = DOMMatrixReadOnly.fromMatrix(init);
+          return this.#compose(m.#values, m.#planar, true);
+        }
+        translateSelf(x=0,y=0,z=0) {
+          const m = identity.slice();
+          m[12] = +x; m[13] = +y; m[14] = +z;
+          return this.#compose(m, m[14] === 0);
+        }
+        scaleSelf(x=1,y=undefined,z=1,ox=0,oy=0,oz=0) {
+          const m = identity.slice();
+          m[0] = +x; m[5] = y === undefined ? m[0] : +y; m[10] = +z;
+          m[12] = +ox*(1-m[0]); m[13] = +oy*(1-m[5]);
+          const originZ = +oz;
+          m[14] = originZ*(1-m[10]);
+          return this.#compose(m, m[10] === 1 && originZ === 0);
+        }
+        scale3dSelf(scale=1,ox=0,oy=0,oz=0) {
+          const value = +scale;
+          return this.scaleSelf(value,value,value,ox,oy,oz);
+        }
+        rotateSelf(x=0,y=undefined,z=undefined) {
+          if (y === undefined && z === undefined) return this.rotateAxisAngleSelf(0,0,1,x);
+          x = +x; y = y === undefined ? 0 : +y; z = z === undefined ? 0 : +z;
+          if (z !== 0) this.rotateAxisAngleSelf(0,0,1,z);
+          if (y !== 0) this.rotateAxisAngleSelf(0,1,0,y);
+          if (x !== 0) this.rotateAxisAngleSelf(1,0,0,x);
+          return this;
+        }
+        rotateFromVectorSelf(x=0,y=0) {
+          x = +x; y = +y;
+          return this.rotateSelf(x === 0 && y === 0 ? 0 : Math.atan2(y,x)*180/Math.PI);
+        }
+        rotateAxisAngleSelf(x=0,y=0,z=0,degrees=0) {
+          x = +x; y = +y; z = +z;
+          const angle = +degrees*Math.PI/180, n = Math.hypot(x,y,z);
+          if (n === 0) return this;
+          x /= n; y /= n; z /= n;
+          const c = Math.cos(angle), s = Math.sin(angle), t = 1-c;
+          return this.#compose([
+            t*x*x+c, t*x*y+s*z, t*x*z-s*y, 0,
+            t*x*y-s*z, t*y*y+c, t*y*z+s*x, 0,
+            t*x*z+s*y, t*y*z-s*x, t*z*z+c, 0,
+            0,0,0,1,
+          ], x === 0 && y === 0);
+        }
+        skewXSelf(degrees=0) {
+          const m = identity.slice();
+          m[4] = Math.tan(+degrees*Math.PI/180);
+          return this.#compose(m, true);
+        }
+        skewYSelf(degrees=0) {
+          const m = identity.slice();
+          m[1] = Math.tan(+degrees*Math.PI/180);
+          return this.#compose(m, true);
+        }
+        invertSelf() {
+          const inv = this.#planar ? _canvasInverse(affine(this.#values)) : inverse4(this.#values);
+          if (inv) this.#values = this.#planar ? expand(inv) : inv;
+          else { this.#values.fill(NaN); this.#planar = false; }
+          return this;
+        }
+      };
+
+      for (const C of [DOMMatrixReadOnly, Mutable]) {
+        Object.defineProperty(globalThis, C.name, {value:C, writable:true, configurable:true});
+        Object.defineProperty(C.prototype, Symbol.toStringTag, {value:C.name, configurable:true});
+        for (const key of Object.getOwnPropertyNames(C.prototype)) {
+          if (key !== 'constructor') Object.defineProperty(C.prototype, key, {enumerable:true});
+        }
+        for (let i = 0; i < 16; i++) {
+          const descriptor = {
+            enumerable:true, configurable:true,
+            get() { return this.#values[i]; },
+          };
+          if (C === Mutable) descriptor.set = function(value) { this.#set(i, +value); };
+          Object.defineProperty(C.prototype, names[i], descriptor);
+          if (aliases[i]) Object.defineProperty(C.prototype, aliases[i], descriptor);
+        }
+      }
+    }
+  }
 }
 
 if (typeof Image === 'undefined') {
@@ -22154,7 +22438,7 @@ if (typeof Range === 'undefined') {
     setStart(n,o){this.startContainer=n;this.startOffset=o;} setEnd(n,o){this.endContainer=n;this.endOffset=o;}
     collapse(){} selectNode(){} selectNodeContents(){} cloneContents(){return document?.createDocumentFragment();}
     deleteContents(){} insertNode(){} getBoundingClientRect(){return new DOMRect();}
-    getClientRects(){return new DOMRectList([]);} cloneRange(){return new Range();} toString(){return '';}
+    getClientRects(){return new DOMRectList(_rectListToken, []);} cloneRange(){return new Range();} toString(){return '';}
   };
 }
 
