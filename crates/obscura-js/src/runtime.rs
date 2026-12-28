@@ -6710,6 +6710,30 @@ mod tests {
     }
 
     #[test]
+    fn collection_indices_ignore_page_regexp_hooks() {
+        let mut rt = setup_runtime("<table><tbody><tr></tr></tbody></table>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const rows = document.querySelector('table').rows;
+            const children = document.querySelector('tbody').childNodes;
+            const row = rows[0];
+            const original = RegExp.prototype.test;
+            try {
+                RegExp.prototype.test = () => { throw new Error('unexpected regexp'); };
+                for (const list of [rows, children]) {
+                    if (list[0] !== row || !(0 in list) ||
+                        Object.getOwnPropertyDescriptor(list, '0').value !== row ||
+                        Reflect.set(list, '0', null) || Reflect.deleteProperty(list, '0')) return false;
+                    list['01'] = 'expando';
+                    if (list['01'] !== 'expando' || list[1] !== undefined) return false;
+                }
+                return true;
+            } finally {
+                RegExp.prototype.test = original;
+            }
+        })()"#).unwrap(), serde_json::json!(true));
+    }
+
+    #[test]
     fn table_rows_are_live_ordered_readonly_collections() {
         let mut rt = setup_runtime("<html><body></body></html>");
         assert_eq!(rt.evaluate(r#"(() => {

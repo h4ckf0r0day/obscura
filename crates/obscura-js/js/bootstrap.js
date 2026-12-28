@@ -17638,15 +17638,23 @@ function _liveNamed(t, key) {
   if (!key || typeof key !== 'string' || Reflect.has(t, key)) return undefined;
   return _collectionNamedItem(_LiveCollectionTarget.read(t), key) || undefined;
 }
+// An array index must round-trip to the same string and exclude 2^32 - 1.
+function _collectionIndex(key) {
+  if (typeof key !== 'string' || !key.length || key.length > 10) return -1;
+  const index = key >>> 0;
+  return index !== 4294967295 && '' + index === key ? index : -1;
+}
 const _liveCollectionHandler = {
   get(t, key, receiver) {
     if (key === 'length') return _LiveCollectionTarget.read(t).length;
-    if (_childListIndex(key)) return _LiveCollectionTarget.at(t, +key);
+    const index = _collectionIndex(key);
+    if (index >= 0) return _LiveCollectionTarget.at(t, index);
     if (Reflect.has(t, key)) return Reflect.get(t, key, receiver);
     return _liveNamed(t, key);
   },
   has(t, key) {
-    if (_childListIndex(key)) return +key < _LiveCollectionTarget.read(t).length;
+    const index = _collectionIndex(key);
+    if (index >= 0) return index < _LiveCollectionTarget.read(t).length;
     return Reflect.has(t, key) || !!_liveNamed(t, key);
   },
   ownKeys(t) {
@@ -17662,10 +17670,11 @@ const _liveCollectionHandler = {
     return [...keys];
   },
   getOwnPropertyDescriptor(t, key) {
-    if (_childListIndex(key)) {
+    const index = _collectionIndex(key);
+    if (index >= 0) {
       const rows = _LiveCollectionTarget.read(t);
-      return +key < rows.length
-        ? {value: rows[key], writable: false, enumerable: true, configurable: true} : undefined;
+      return index < rows.length
+        ? {value: rows[index], writable: false, enumerable: true, configurable: true} : undefined;
     }
     const descriptor = Reflect.getOwnPropertyDescriptor(t, key);
     if (descriptor) return descriptor;
@@ -17673,15 +17682,16 @@ const _liveCollectionHandler = {
     return row ? {value: row, writable: false, enumerable: false, configurable: true} : undefined;
   },
   set(t, key, value, receiver) {
-    if (key === 'length' || _childListIndex(key) || _liveNamed(t, key)) return false;
+    if (key === 'length' || _collectionIndex(key) >= 0 || _liveNamed(t, key)) return false;
     return Reflect.set(t, key, value, receiver);
   },
   defineProperty(t, key, descriptor) {
-    if (key === 'length' || _childListIndex(key) || _liveNamed(t, key)) return false;
+    if (key === 'length' || _collectionIndex(key) >= 0 || _liveNamed(t, key)) return false;
     return Reflect.defineProperty(t, key, descriptor);
   },
   deleteProperty(t, key) {
-    if (_childListIndex(key)) return +key >= _LiveCollectionTarget.read(t).length;
+    const index = _collectionIndex(key);
+    if (index >= 0) return index >= _LiveCollectionTarget.read(t).length;
     return !_liveNamed(t, key) && Reflect.deleteProperty(t, key);
   },
   preventExtensions() { return false; },
@@ -17957,7 +17967,6 @@ const _proxyChildLists = new WeakMap();
 const _childListOwner = new WeakMap();
 const _childListGet = Function.prototype.call.bind(WeakMap.prototype.get);
 const _childListSet = Function.prototype.call.bind(WeakMap.prototype.set);
-const _childListIndex = key => typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key) && +key < 4294967295;
 const _emptyChildIds = [];
 // Keep recently traversed sibling lists across recursive walks. The list object
 // retains its owner ID, so an evicted entry can always be read from the tree.
@@ -17980,28 +17989,32 @@ class _ChildListTarget {
 }
 const _childListHandler = {
   get(t, key, receiver) {
-    if (!_childListIndex(key)) return Reflect.get(t, key, receiver);
-    const id = _childListIds(_ChildListTarget.owner(t))[key];
+    const index = _collectionIndex(key);
+    if (index < 0) return Reflect.get(t, key, receiver);
+    const id = _childListIds(_ChildListTarget.owner(t))[index];
     return id === undefined ? undefined : _wrap(id);
   },
   has(t, key) {
-    return _childListIndex(key) ? +key < _childListIds(_ChildListTarget.owner(t)).length : Reflect.has(t, key);
+    const index = _collectionIndex(key);
+    return index >= 0 ? index < _childListIds(_ChildListTarget.owner(t)).length : Reflect.has(t, key);
   },
   ownKeys(t) { return _childListIds(_ChildListTarget.owner(t)).map((_, i) => String(i)).concat(Reflect.ownKeys(t)); },
   getOwnPropertyDescriptor(t, key) {
-    if (!_childListIndex(key)) return Reflect.getOwnPropertyDescriptor(t, key);
-    const id = _childListIds(_ChildListTarget.owner(t))[key];
+    const index = _collectionIndex(key);
+    if (index < 0) return Reflect.getOwnPropertyDescriptor(t, key);
+    const id = _childListIds(_ChildListTarget.owner(t))[index];
     return id === undefined ? undefined :
       {value: _wrap(id), enumerable: true, configurable: true, writable: false};
   },
   set(t, key, value, receiver) {
-    return !_childListIndex(key) && Reflect.set(t, key, value, receiver);
+    return _collectionIndex(key) < 0 && Reflect.set(t, key, value, receiver);
   },
   defineProperty(t, key, desc) {
-    return !_childListIndex(key) && Reflect.defineProperty(t, key, desc);
+    return _collectionIndex(key) < 0 && Reflect.defineProperty(t, key, desc);
   },
   deleteProperty(t, key) {
-    return _childListIndex(key) ? +key >= _childListIds(_ChildListTarget.owner(t)).length : Reflect.deleteProperty(t, key);
+    const index = _collectionIndex(key);
+    return index >= 0 ? index >= _childListIds(_ChildListTarget.owner(t)).length : Reflect.deleteProperty(t, key);
   },
   preventExtensions() { return false; },
 };
