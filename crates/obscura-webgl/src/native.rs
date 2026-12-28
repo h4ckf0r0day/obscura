@@ -102,6 +102,7 @@ pub(crate) struct Context {
     texture_bytes: usize,
     last_texture_id: u32,
     texture_units: Vec<u32>,
+    cube_units: Vec<u32>,
     texture_api: TextureApi,
     framebuffers: HashMap<u32, Framebuffer>,
     current_framebuffer: u32,
@@ -132,6 +133,7 @@ struct ImageStorage {
     extent: [u32; 2],
     format: u32,
     mip_levels: Option<Box<[u32; 12]>>,
+    cube_sizes: [u32; 6],
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ColorAttachment {
@@ -183,6 +185,8 @@ struct TextureApi {
     delete: unsafe extern "C" fn(i32, *const u32),
     active: unsafe extern "C" fn(u32),
     bind: unsafe extern "C" fn(u32, u32),
+    copy: unsafe extern "C" fn(u32, i32, u32, i32, i32, i32, i32, i32),
+    copy_sub: unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, i32, i32),
     image: unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
     sub_image: unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
     parameter: unsafe extern "C" fn(u32, u32, i32),
@@ -698,6 +702,8 @@ impl Context {
             viewport: proc!("glViewport", unsafe extern "C" fn(i32, i32, i32, i32)),
         };
         let texture_api = TextureApi {
+            copy: proc!("glCopyTexImage2D", unsafe extern "C" fn(u32, i32, u32, i32, i32, i32, i32, i32)),
+            copy_sub: proc!("glCopyTexSubImage2D", unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, i32, i32)),
             create: proc!("glGenTextures", unsafe extern "C" fn(i32, *mut u32)),
             delete: proc!("glDeleteTextures", unsafe extern "C" fn(i32, *const u32)),
             active: proc!("glActiveTexture", unsafe extern "C" fn(u32)),
@@ -799,6 +805,7 @@ impl Context {
             texture_bytes: 0,
             last_texture_id: 0,
             texture_units: vec![0; units as usize],
+            cube_units: vec![0; units as usize],
             texture_api,
             framebuffers: HashMap::new(),
             current_framebuffer: 0,
@@ -1553,7 +1560,7 @@ impl Context {
             id > self.last_texture_id,
             "texture handle is stale or reused"
         );
-        if self.textures.len() >= 128 {
+        if self.textures.len() >= obscura_webgl::protocol::MAX_TEXTURES {
             return Err(GlError(0x0505).into());
         }
         self.textures.try_reserve(1).map_err(|_| GlError(0x0505))?;
@@ -1581,6 +1588,7 @@ impl Context {
                 extent: [0; 2],
                 format: 0,
                 mip_levels: None,
+                cube_sizes: [0; 6],
             },
         );
         self.last_texture_id = id;
@@ -1588,6 +1596,10 @@ impl Context {
     }
 
     pub(crate) fn bind_texture_2d(&mut self, unit: u32, id: u32) -> Result<()> {
+        self.bind_texture(unit, id, false)
+    }
+
+    pub(crate) fn bind_texture(&mut self, unit: u32, id: u32, cube: bool) -> Result<()> {
         ensure!(
             (unit as usize) < self.texture_units.len(),
             "invalid texture unit"
@@ -1601,16 +1613,21 @@ impl Context {
         };
         unsafe {
             (self.texture_api.active)(0x84c0 + unit);
-            (self.texture_api.bind)(0x0de1, native);
+            (self.texture_api.bind)(if cube { 0x8513 } else { 0x0de1 }, native);
         }
         self.check_error()?;
-        self.texture_units[unit as usize] = id;
+        let units = if cube { &mut self.cube_units } else { &mut self.texture_units };
+        units[unit as usize] = id;
         Ok(())
     }
 
     fn bound_texture(&self, unit: u32) -> Result<u32> {
-        let id = *self
-            .texture_units
+        self.bound_image(unit, false)
+    }
+
+    fn bound_image(&self, unit: u32, cube: bool) -> Result<u32> {
+        let units = if cube { &self.cube_units } else { &self.texture_units };
+        let id = *units
             .get(unit as usize)
             .context("invalid texture unit")?;
         ensure!(id != 0, "no texture bound");
@@ -1629,6 +1646,44 @@ impl Context {
             "texture byte count mismatch"
         );
         self.texture_storage_2d(unit, width, height, data.as_ptr().cast())
+    }
+
+    pub(crate) fn copy_texture_2d(
+        &mut self, unit: u32, [x, y]: [i32; 2], destination: Option<[u32; 2]>, [w, h]: [u32; 2],
+    ) -> Result<()> {
+        let bytes = obscura_webgl::protocol::texture_storage_bytes(w, h)?;
+        let id = self.bound_texture(unit)?;
+        if self.framebuffer_status()? != 0x8cd5 { return Err(GlError(0x0506).into()); }
+        if self.framebuffers.get(&self.current_framebuffer)
+            .is_some_and(|fb| fb.color == ColorAttachment::Texture(id))
+        {
+            return Err(GlError(0x0502).into());
+        }
+        let [width, height] = self.textures[&id].extent;
+        let old = width as usize * height as usize * 4;
+        if let Some([dx, dy]) = destination {
+            if dx > width || dy > height || w > width - dx || h > height - dy {
+                return Err(GlError(0x0501).into());
+            }
+        } else if self.texture_bytes - old + bytes > 8 * 1024 * 1024 {
+            return Err(GlError(0x0505).into());
+        }
+        unsafe {
+            (self.texture_api.active)(0x84c0 + unit);
+            if let Some([dx, dy]) = destination {
+                (self.texture_api.copy_sub)(0x0de1, 0, dx as i32, dy as i32, x, y, w as i32, h as i32);
+            } else {
+                (self.texture_api.copy)(0x0de1, 0, 0x1908, x, y, w as i32, h as i32, 0);
+            }
+        }
+        self.check_error()?;
+        if destination.is_none() {
+            let texture = self.textures.get_mut(&id).unwrap();
+            texture.bytes = texture.bytes - old + bytes;
+            texture.extent = [w, h];
+            self.texture_bytes = self.texture_bytes - old + bytes;
+        }
+        Ok(())
     }
 
     pub(crate) fn texture_allocate_2d(&mut self, unit: u32, width: u32, height: u32) -> Result<()> {
@@ -1670,6 +1725,35 @@ impl Context {
         // Replacing level zero does not release existing higher mip levels.
         texture.bytes = texture.bytes - old_base + bytes;
         texture.extent = [width, height];
+        self.texture_bytes = total;
+        Ok(())
+    }
+
+    pub(crate) fn cube_image(&mut self, unit: u32, face: u32, size: u32, pixels: Option<&[u8]>) -> Result<()> {
+        ensure!((0x8515..=0x851a).contains(&face), "invalid cube face");
+        let index = (face - 0x8515) as usize;
+        let bytes = obscura_webgl::protocol::texture_storage_bytes(size, size)?;
+        let data = if let Some(pixels) = pixels {
+            ensure!(pixels.len() == obscura_webgl::protocol::texture_upload_bytes(size, size)?, "cube image size mismatch");
+            pixels.as_ptr().cast()
+        } else {
+            ptr::null()
+        };
+        let id = self.bound_image(unit, true)?;
+        let previous = self.textures[&id].cube_sizes[index] as usize;
+        let old_bytes = previous * previous * 4;
+        let total = self.texture_bytes - old_bytes + bytes;
+        if total > 8 * 1024 * 1024 {
+            return Err(GlError(0x0505).into());
+        }
+        unsafe {
+            (self.texture_api.active)(0x84c0 + unit);
+            (self.texture_api.image)(face, 0, 0x1908, size as i32, size as i32, 0, 0x1908, 0x1401, data);
+        }
+        self.check_error()?;
+        let texture = self.textures.get_mut(&id).unwrap();
+        texture.cube_sizes[index] = size;
+        texture.bytes = texture.bytes - old_bytes + bytes;
         self.texture_bytes = total;
         Ok(())
     }
@@ -1722,15 +1806,23 @@ impl Context {
         height: u32,
         data: &[u8],
     ) -> Result<()> {
+        self.texture_patch(unit, 0x0de1, x, y, width, height, data)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn texture_patch(
+        &mut self, unit: u32, target: u32, x: i32, y: i32, width: u32, height: u32, data: &[u8],
+    ) -> Result<()> {
+        ensure!(matches!(target, 0x0de1 | 0x8515..=0x851a), "invalid patch target");
         ensure!(
             data.len() == obscura_webgl::protocol::texture_upload_bytes(width, height)?,
             "texture byte count mismatch"
         );
-        self.bound_texture(unit)?;
+        self.bound_image(unit, target != 0x0de1)?;
         unsafe {
             (self.texture_api.active)(0x84c0 + unit);
             (self.texture_api.sub_image)(
-                0x0de1,
+                target,
                 0,
                 x,
                 y,
@@ -1745,14 +1837,18 @@ impl Context {
     }
 
     pub(crate) fn texture_parameter(&mut self, unit: u32, pname: u32, value: u32) -> Result<()> {
-        self.bound_texture(unit)?;
+        self.set_texture_parameter(unit, pname, value, false)
+    }
+
+    pub(crate) fn set_texture_parameter(&mut self, unit: u32, pname: u32, value: u32, cube: bool) -> Result<()> {
+        self.bound_image(unit, cube)?;
         ensure!(
             matches!(pname, 0x2800..=0x2803),
             "unsupported texture parameter"
         );
         unsafe {
             (self.texture_api.active)(0x84c0 + unit);
-            (self.texture_api.parameter)(0x0de1, pname, value as i32);
+            (self.texture_api.parameter)(if cube { 0x8513 } else { 0x0de1 }, pname, value as i32);
         }
         self.check_error()
     }
@@ -1773,7 +1869,7 @@ impl Context {
                 self.textures.get_mut(&id).unwrap().attachments -= 1;
             }
         }
-        for bound in &mut self.texture_units {
+        for bound in self.texture_units.iter_mut().chain(&mut self.cube_units) {
             if *bound == id {
                 *bound = 0;
             }
@@ -1795,7 +1891,7 @@ impl Context {
             id > self.last_framebuffer_id,
             "framebuffer handle is stale or reused"
         );
-        if self.framebuffers.len() >= 128 {
+        if self.framebuffers.len() >= obscura_webgl::protocol::MAX_FRAMEBUFFERS {
             return Err(GlError(0x0505).into());
         }
         self.framebuffers
@@ -2025,6 +2121,7 @@ impl Context {
                 extent: [0; 2],
                 format: 0,
                 mip_levels: None,
+                cube_sizes: [0; 6],
             },
         );
         self.last_depth_id = id;
@@ -3688,6 +3785,50 @@ mod tests {
         assert!(context.draw_elements(2, 4, 1, 0x1401, 0).is_err());
         context.delete_buffer(2).unwrap();
         assert!(context.draw_elements(2, 4, 3, 0x1401, 0).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires OBSCURA_WEBGL_RUNTIME_DIR and native Linux graphics support"]
+    fn cube_faces_share_storage_budget_and_release_charges_independently() {
+        let runtime = std::env::var_os("OBSCURA_WEBGL_RUNTIME_DIR").unwrap();
+        let mut context = Context::new(Path::new(&runtime), 1, 1).unwrap();
+        context.create_texture(1).unwrap();
+        context.create_texture(2).unwrap();
+        context.bind_texture(0, 1, true).unwrap();
+        context.bind_texture(1, 1, true).unwrap();
+        context.bind_texture_2d(0, 2).unwrap();
+
+        const FACE: u32 = 0x8515;
+        const BYTES: usize = 1024 * 1024 * 4;
+        context.cube_image(0, FACE, 1024, None).unwrap();
+        context.cube_image(1, FACE + 1, 1024, None).unwrap();
+        assert_eq!(context.texture_bytes, 2 * BYTES);
+        for result in [
+            context.cube_image(1, FACE + 2, 1, None),
+            context.texture_allocate_2d(0, 1, 1),
+        ] {
+            assert_eq!(result.unwrap_err().downcast_ref::<GlError>().unwrap().0, 0x0505);
+        }
+        assert_eq!(context.textures[&1].cube_sizes, [1024, 1024, 0, 0, 0, 0]);
+        assert_eq!(context.textures[&2].bytes, 0);
+        assert_eq!(context.texture_bytes, 2 * BYTES);
+
+        // Replace the first face on another unit. A patch changes pixels
+        // without changing the charge, and failed allocations can now retry.
+        context.cube_image(1, FACE, 2, Some(&[99; 16])).unwrap();
+        context.texture_patch(0, FACE, 1, 1, 1, 1, &[255; 4]).unwrap();
+        context.cube_image(0, FACE + 2, 1, None).unwrap();
+        context.texture_allocate_2d(0, 1, 1).unwrap();
+        assert_eq!(context.textures[&1].cube_sizes, [2, 1024, 1, 0, 0, 0]);
+        assert_eq!(context.textures[&1].bytes, BYTES + 20);
+        assert_eq!(context.texture_bytes, BYTES + 24);
+
+        context.delete_texture(1).unwrap();
+        assert_eq!(&context.cube_units[..2], &[0, 0]);
+        assert_eq!(context.texture_units[0], 2);
+        assert_eq!(context.texture_bytes, 4);
+        context.delete_texture(2).unwrap();
+        assert_eq!(context.texture_bytes, 0);
     }
 
     #[test]
