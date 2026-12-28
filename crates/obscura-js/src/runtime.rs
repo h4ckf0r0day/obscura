@@ -1724,7 +1724,6 @@ impl ObscuraJsRuntime {
             gs.pending_style_mutations.clear();
             let render_resources = crate::ops::fresh_render_resources(&gs);
             gs.render_resources = render_resources;
-            #[cfg(feature = "native-webgl")]
             gs.webgl_image_provenance.clear();
             gs.render_image_in_flight.clear();
             for task in gs.render_resource_tasks.drain(..) {
@@ -5112,7 +5111,6 @@ impl ObscuraJsRuntime {
             state.pending_style_mutations.clear();
             let render_resources = crate::ops::fresh_render_resources(&state);
             state.render_resources = render_resources;
-            #[cfg(feature = "native-webgl")]
             state.webgl_image_provenance.clear();
             for task in state.render_resource_tasks.drain(..) {
                 task.abort();

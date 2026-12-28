@@ -693,7 +693,7 @@ pub struct ObscuraState {
     /// relayout of the same document reuses it without refetching.
     #[cfg(feature = "render")]
     pub render_resources: obscura_render::RenderResourceCache,
-    #[cfg(feature = "native-webgl")]
+    #[cfg(feature = "render")]
     pub(crate) webgl_image_provenance: HashMap<(String, ImageRequestProfile), WebGlImageProvenance>,
     /// Cancellation handle and waiters sharing an HTMLImageElement request. The key keeps
     /// navigation identity and request credentials separate so neither stale
@@ -989,7 +989,7 @@ impl ObscuraState {
             pending_style_mutations: Vec::new(),
             #[cfg(feature = "render")]
             render_resources: obscura_render::RenderResourceCache::default(),
-            #[cfg(feature = "native-webgl")]
+            #[cfg(feature = "render")]
             webgl_image_provenance: HashMap::new(),
             #[cfg(feature = "render")]
             render_image_in_flight: HashMap::new(),
@@ -11241,7 +11241,7 @@ pub(crate) fn image_request_profile(dom: &DomTree, node_id: NodeId) -> ImageRequ
     }
 }
 
-#[cfg(feature = "native-webgl")]
+#[cfg(feature = "render")]
 pub(crate) struct WebGlImageProvenance {
     bytes: std::sync::Weak<[u8]>,
     document_generation: u64,
@@ -11251,7 +11251,7 @@ pub(crate) struct WebGlImageProvenance {
 /// Only the exact successful response bytes carry an origin-clean decision.
 /// Cache eviction, replacement, a different request profile, or a new document
 /// must not inherit the previous response's permission to expose pixels.
-#[cfg(feature = "native-webgl")]
+#[cfg(feature = "render")]
 pub(crate) fn webgl_image_origin_clean(
     state: &ObscuraState,
     node: NodeId,
@@ -11272,7 +11272,7 @@ pub(crate) fn webgl_image_origin_clean(
     })
 }
 
-#[cfg(feature = "native-webgl")]
+#[cfg(feature = "render")]
 fn record_webgl_image_provenance(
     state: &mut ObscuraState,
     url: String,
@@ -11292,7 +11292,7 @@ fn record_webgl_image_provenance(
     }
 }
 
-#[cfg(all(test, feature = "native-webgl"))]
+#[cfg(all(test, feature = "render"))]
 #[test]
 fn webgl_image_provenance_cannot_transfer_to_replaced_bytes_documents_or_frames() {
     let mut state = ObscuraState::new();
@@ -11566,10 +11566,7 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
     page_in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let _page_in_flight = PageImageInFlightGuard(page_in_flight);
 
-    #[cfg(feature = "native-webgl")]
-    let webgl_origin = if std::env::var("OBSCURA_WEBGL_ENABLE").as_deref() == Ok("1") {
-        resource_request.initiator.as_ref().map(url::Url::origin)
-    } else { None };
+    let webgl_origin = resource_request.initiator.as_ref().map(url::Url::origin);
     let parsed_url = url::Url::parse(&selected_url).ok();
     let fetch = async { if blocked || parsed_url.is_none() {
         (None, None)
@@ -11590,7 +11587,6 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
             });
         }
     }
-    #[cfg(feature = "native-webgl")]
     let webgl_origin_clean = webgl_origin.as_ref().map(|origin| {
         // CORS-mode transport validates each response, including redirects.
         request_profile != ImageRequestProfile::NoCorsInclude || (
@@ -11613,12 +11609,10 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
                 Some(bytes) => {
                     if obscura_render::image_intrinsic_dimensions(&bytes).is_some() {
                         let bytes: Arc<[u8]> = Arc::from(bytes);
-                        #[cfg(feature = "native-webgl")]
                         let provenance = webgl_origin_clean.map(|clean| (Arc::downgrade(&bytes), clean));
                         gs.render_resources.seed_image_shared_for_request(
                             selected_url.clone(), request_profile, bytes, image_request_generation,
                         );
-                        #[cfg(feature = "native-webgl")]
                         if let Some((bytes, clean)) = provenance {
                             record_webgl_image_provenance(&mut gs, selected_url.clone(), request_profile, bytes, clean);
                         }
