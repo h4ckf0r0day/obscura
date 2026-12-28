@@ -1,7 +1,7 @@
 //! Alignment of tracks and final positioning of items
 use super::types::GridTrack;
 use crate::compute::common::alignment::{
-    apply_alignment_fallback, compute_alignment_offset, resolve_self_alignment_safety,
+    apply_alignment_fallback, compute_alignment_offset, resolve_absolute_margin, resolve_self_alignment_safety,
 };
 use crate::geometry::{InBothAbsAxis, Line, Point, Rect, Size};
 use crate::style::{
@@ -279,6 +279,17 @@ pub(super) fn align_and_position_item(
 
     let Size { width, height } = resolved_size;
 
+    let margin = if position == Position::Absolute {
+        let inset = Rect {
+            left: inset_horizontal.start,
+            right: inset_horizontal.end,
+            top: inset_vertical.start,
+            bottom: inset_vertical.end,
+        };
+        resolve_absolute_margin(margin, inset, grid_area_size, resolved_size).map(Some)
+    } else {
+        margin
+    };
     let (x, x_margin) = align_item_within_area(
         Line { start: grid_area.left, end: grid_area.right },
         alignment_styles.horizontal,
