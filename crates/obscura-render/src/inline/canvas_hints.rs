@@ -161,9 +161,9 @@ fn canvas_hints_follow_only_the_same_recycled_font_database() {
     use super::{TextEngine, WebFont};
     let mut engine = TextEngine::new();
     let _ = engine.canvas_glyph_run("20px sans-serif", "g", false);
-    assert_eq!(engine.canvas_hints.0.len(), 1);
+    assert_eq!(engine.canvas_hints.faces.len(), 1);
     let same = TextEngine::new_with_recycled_text(&[], false, Some(engine.into_recycled()));
-    assert_eq!(same.canvas_hints.0[0].paths.len(), 1);
+    assert_eq!(same.canvas_hints.faces[0].paths.len(), 1);
 
     let face = WebFont {
         data: std::sync::Arc::new(super::SERIF_R.to_vec()),
@@ -172,5 +172,5 @@ fn canvas_hints_follow_only_the_same_recycled_font_database() {
         italic: None,
     };
     let changed = TextEngine::new_with_recycled_text(&[face], false, Some(same.into_recycled()));
-    assert!(changed.canvas_hints.0.is_empty());
+    assert!(changed.canvas_hints.faces.is_empty());
 }
