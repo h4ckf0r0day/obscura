@@ -2146,3 +2146,256 @@ fn texture_slot_pressure_collects_transient_wrappers_but_preserves_live_handles(
     assert_eq!(result, json!([true, 0, true, 1285, true, 0, false]));
 }
 
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl2_vertex_arrays_preserve_bindings_and_restore_default_on_delete() {
+    let mut runtime = runtime();
+    let actual = runtime.evaluate(r#"
+(() => {
+    const g = document.getElementById('canvas').getContext('webgl2');
+    const a = g.createVertexArray(), b = g.createVertexArray();
+    const result = [a instanceof WebGLVertexArrayObject, g.isVertexArray(a)];
+    const vertices = g.createBuffer(), indices = g.createBuffer();
+    const snapshot = expected => [
+      g.getParameter(g.VERTEX_ARRAY_BINDING) === expected,
+      g.getParameter(g.ARRAY_BUFFER_BINDING) === vertices,
+      g.getParameter(g.ELEMENT_ARRAY_BUFFER_BINDING) === indices,
+      g.getVertexAttrib(2, g.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING) === vertices,
+      g.getVertexAttrib(2, g.VERTEX_ATTRIB_ARRAY_ENABLED),
+      g.getVertexAttrib(2, g.VERTEX_ATTRIB_ARRAY_DIVISOR),
+      g.getVertexAttribOffset(2, g.VERTEX_ATTRIB_ARRAY_POINTER),
+      g.getError()
+    ];
+    g.bindVertexArray(a);
+    g.bindBuffer(g.ARRAY_BUFFER, vertices);
+    g.bufferData(g.ARRAY_BUFFER, 64, g.STATIC_DRAW);
+    g.vertexAttribPointer(2, 2, g.FLOAT, false, 8, 4);
+    g.enableVertexAttribArray(2);
+    g.vertexAttribDivisor(2, 3);
+    g.bindBuffer(g.ELEMENT_ARRAY_BUFFER, indices);
+    g.bufferData(g.ELEMENT_ARRAY_BUFFER, 16, g.STATIC_DRAW);
+    result.push(g.isVertexArray(a), snapshot(a));
+    g.bindVertexArray(b);
+    result.push(snapshot(b));
+    g.bindVertexArray(a);
+    result.push(snapshot(a));
+    g.deleteVertexArray(a);
+    result.push(snapshot(null), g.isVertexArray(a));
+    g.bindVertexArray(a);
+    result.push(g.getError(), g.isContextLost());
+    return result;
+})()
+"#).unwrap();
+    let bound = json!([true, true, true, true, true, 3, 4, 0]);
+    let empty = json!([true, true, false, false, false, 0, 0, 0]);
+    assert_eq!(actual, json!([true, false, true, bound, empty, bound, empty, false, 1282, false]));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl2_buffer_copy_aliases_and_class_restrictions() {
+    let mut rt = runtime();
+    let actual = rt.evaluate(r#"(() => {
+        const g = document.getElementById('canvas').getContext('webgl2');
+        const r = g.COPY_READ_BUFFER, w = g.COPY_WRITE_BUFFER;
+        const a = g.ARRAY_BUFFER, e = g.ELEMENT_ARRAY_BUFFER, t = g.TRANSFORM_FEEDBACK_BUFFER;
+        const from = g.createBuffer(), to = g.createBuffer(), index = g.createBuffer();
+        const out = [g.getParameter(g.COPY_READ_BUFFER_BINDING), g.getParameter(g.COPY_WRITE_BUFFER_BINDING)];
+        const read = target => {
+            const result = new Uint8Array(6);
+            g.getBufferSubData(target, 0, result);
+            return Array.from(result);
+        };
+        g.bindBuffer(r, from);
+        g.bufferData(r, new Uint8Array([1,2,3,4,5,6]), g.STATIC_COPY);
+        g.bindBuffer(w, to);
+        g.bufferData(w, 6, g.STREAM_READ);
+        g.bufferSubData(r, 1, new Uint8Array([8,9]));
+        g.copyBufferSubData(r,w,1,2,3);
+        g.bindBuffer(a, to);
+        out.push(g.getParameter(r)===from, g.getParameter(w)===to, g.getBufferParameter(a, g.BUFFER_SIZE),
+                 g.getBufferParameter(w,g.BUFFER_USAGE)===g.STREAM_READ, read(a),g.getError());
+        g.copyBufferSubData(a,w,2,0,2);
+        g.copyBufferSubData(w,w,6,6,0);
+        out.push(read(w),g.getError());
+        g.bindBuffer(e,index);
+        g.bufferData(e,6,g.DYNAMIC_DRAW);
+        for (const run of [
+            () => g.copyBufferSubData(a,w,0,1,2),
+            () => g.copyBufferSubData(r,w,-1,0,1),
+            () => g.copyBufferSubData(r,w,0,5,2),
+            () => g.copyBufferSubData(r,w,0,0,-1),
+            () => g.copyBufferSubData(0,w,0,0,1),
+            () => g.bindBuffer(e,from),
+            () => g.copyBufferSubData(e,w,0,0,1)
+        ]) {run();out.push(g.getError());}
+        g.bindBuffer(w,index);
+        g.bindBuffer(e,g.createBuffer());
+        const other=g.getParameter(g.ELEMENT_ARRAY_BUFFER_BINDING);
+        g.bufferData(w,new Uint8Array([6,5,4,3,2,1]),g.STATIC_COPY);
+        g.bufferData(e,6,g.STATIC_DRAW);
+        g.copyBufferSubData(w,e,0,0,6);
+        out.push(g.getParameter(g.ELEMENT_ARRAY_BUFFER_BINDING)===other,read(e),g.getError());
+        g.bindBuffer(t,to);
+        g.bufferData(t,6,g.STREAM_COPY);
+        g.copyBufferSubData(r,t,0,0,6);
+        out.push(read(t),g.getError());
+        g.deleteBuffer(from);
+        out.push(g.getParameter(r));
+        g.bindBuffer(r,from);out.push(g.getError());
+        g.copyBufferSubData(r,a,0,0,1);out.push(g.getError());
+        g.deleteBuffer(to);g.deleteBuffer(index);
+        out.push(g.getParameter(w),g.getParameter(g.ARRAY_BUFFER_BINDING),g.getError(),g.isContextLost());
+        const one = document.createElement('canvas').getContext('webgl');
+        one.bindBuffer(r,one.createBuffer());
+        out.push(typeof one.COPY_READ_BUFFER,typeof one.copyBufferSubData,one.getError());
+        return out;
+    })()"#).unwrap();
+    assert_eq!(actual, json!([
+        null,null,true,true,6,true,[0,0,8,9,4,0],0,[8,9,8,9,4,0],0,
+        1281,1281,1281,1281,1280,1282,1282,true,[6,5,4,3,2,1],0,
+        [1,8,9,4,5,6],0,null,1282,1282,null,null,0,false,"undefined","undefined",1280
+    ]));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl2_buffer_ranges_use_view_elements_and_preserve_destination_guards() {
+    let mut rt = runtime();
+    let result = rt.evaluate(r#"(() => {
+        const gl = document.getElementById('canvas').getContext('webgl2');
+        const a = gl.ARRAY_BUFFER, e = gl.ELEMENT_ARRAY_BUFFER;
+        gl.bindBuffer(a, gl.createBuffer());
+        const source = new Uint16Array([99,11,22,33,44,99]).subarray(1,5);
+        const guards = new Uint16Array(7).fill(77);
+        const destination = guards.subarray(1,6);
+        for (const view of [source, destination]) {
+            for (const key of ['length','byteLength','byteOffset','buffer','BYTES_PER_ELEMENT'])
+                Object.defineProperty(view, key, {get() { throw Error('author getter ' + key); }});
+        }
+        gl.bufferData(a, source, gl.DYNAMIC_READ, 1, 2);
+        const out = [gl.getBufferParameter(a,gl.BUFFER_SIZE), gl.getBufferParameter(a,gl.BUFFER_USAGE) === gl.DYNAMIC_READ];
+        gl.getBufferSubData(a, 0, destination, 2, 2);
+        out.push(Array.from(guards), gl.getError());
+        const extra = new Uint16Array([1,2,55]);
+        gl.bufferSubData(a, 2, extra, {valueOf() { extra.buffer.transfer(); return 2; }}, 0);
+        out.push(gl.getError());
+        gl.bufferSubData(a, 2, new Uint16Array([55]), 2**64, 0);
+        gl.getBufferSubData(a, 2, destination, 4);
+        out.push(Array.from(guards), gl.getError());
+        for (const call of [
+            () => gl.bufferData(a, source, gl.STATIC_DRAW, 3, 2),
+            () => gl.bufferSubData(a, 3, source, 1, 1),
+            () => gl.getBufferSubData(a, 1, destination, 1, 2),
+            () => gl.getBufferSubData(a, 0, destination, 4, 2),
+            () => gl.getBufferSubData(a, 0, destination, -1),
+            () => gl.bufferData(a, source, gl.STATIC_DRAW, 2**32, 1),
+            () => gl.bufferSubData(a, 0, source, 2**32, 1),
+            () => gl.getBufferSubData(a, 0, destination, 2**32, 1),
+            () => gl.getBufferSubData(a, -1, destination, 0, 1),
+            () => gl.getBufferSubData(e, 0, destination, 0, 1),
+            () => gl.getBufferSubData(a, 0, new ArrayBuffer(4)),
+            () => gl.bufferData(a, new ArrayBuffer(4), gl.STATIC_DRAW, 0),
+            () => gl.bufferSubData(a, 0, new ArrayBuffer(4), 0),
+            () => gl.bufferSubData(a, 0, source, 1n),
+        ]) {
+            try { call(); out.push(gl.getError()); } catch (error) { out.push(error.name); }
+        }
+        out.push(Array.from(guards), gl.getBufferParameter(a, gl.BUFFER_SIZE));
+        gl.getBufferSubData(a, 4, destination, 5);
+        gl.bufferData(a, source, gl.STATIC_DRAW, 4);
+        out.push(gl.getBufferParameter(a, gl.BUFFER_SIZE), gl.getError());
+        gl.bindBuffer(e, gl.createBuffer());
+        gl.bufferData(e, 4, gl.STATIC_DRAW);
+        const bytes = new Uint8Array([88, 1, 2, 3, 4, 88]);
+        gl.bufferSubData(e, 1, new DataView(bytes.buffer, 1, 4), 1, 2);
+        gl.getBufferSubData(e, 0, new DataView(bytes.buffer, 1, 4));
+        out.push(Array.from(bytes), gl.getError());
+        const gl1 = document.createElement('canvas').getContext('webgl');
+        gl1.bindBuffer(a, gl1.createBuffer());
+        gl1.bufferData(a, source, gl1.STATIC_DRAW, 1n);
+        out.push(gl1.getBufferParameter(a, gl1.BUFFER_SIZE), typeof gl1.getBufferSubData,
+                 gl1.getError(), gl.isContextLost());
+        return out;
+    })()"#).unwrap();
+    let guarded = json!([77,77,77,22,33,55,77]);
+    assert_eq!(result, json!([
+        4, true, [77,77,77,22,33,77,77], 0, 1281, guarded, 0,
+        1281,1281,1281,1281,1281,1281,1281,1281,1281,1282,"TypeError","TypeError","TypeError","TypeError",
+        guarded, 4, 0, 0, [88,0,2,3,0,88], 0, 8, "undefined", 0, false
+    ]));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl2_inactive_vao_retains_index_data_without_rebinding_a_deleted_name() {
+    let mut rt = runtime();
+    let result = rt.evaluate(r#"(() => {
+        const gl = document.getElementById('canvas').getContext('webgl2');
+        const t = gl.ELEMENT_ARRAY_BUFFER, b = gl.createBuffer(), vao = gl.createVertexArray();
+        const current = () => gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING);
+        gl.bindVertexArray(vao);
+        gl.bindBuffer(t, b);
+        gl.bufferData(t, new Uint8Array([1,2,3,4]), gl.STATIC_DRAW);
+        gl.bindVertexArray(null);
+        gl.deleteBuffer(b);
+        const out = [current() === null, gl.isBuffer(b), gl.getError()];
+        gl.bindVertexArray(vao);
+        const data = new Uint8Array(4);
+        gl.getBufferSubData(t, 0, data);
+        out.push(current() === b, gl.isBuffer(b), gl.getBufferParameter(t, gl.BUFFER_SIZE), Array.from(data), gl.getError());
+        gl.bindBuffer(t, b);
+        out.push(gl.getError());
+        gl.bufferSubData(t, 0, new Uint8Array([5,6]));
+        gl.getBufferSubData(t, 0, data);
+        out.push(Array.from(data), gl.getError());
+        gl.bufferData(t, new Uint8Array([7,8,9,10,11]), gl.STATIC_DRAW);
+        gl.getBufferSubData(t, 0, data);
+        out.push(gl.getBufferParameter(t, gl.BUFFER_SIZE), Array.from(data), gl.getError());
+        gl.bindBuffer(t, null);
+        gl.bindVertexArray(null);
+        gl.bindVertexArray(vao);
+        gl.getBufferSubData(t, 0, data);
+        out.push(current() === null, gl.getError(), Array.from(data), gl.isContextLost());
+        return out;
+    })()"#).unwrap();
+    assert_eq!(result, json!([
+        true, false, 0, true, false, 4, [1,2,3,4], 0, 1282,
+        [5,6,3,4], 0, 5, [7,8,9,10], 0, true, 1282, [7,8,9,10], false
+    ]));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl2_vertex_array_switches_drive_native_vertex_fetch() {
+    let mut runtime = runtime();
+    let actual = runtime.evaluate(r#"
+(() => {
+ const g = document.getElementById('canvas').getContext('webgl2', {preserveDrawingBuffer:true});
+ if(!g)return null;
+ const p = g.createProgram();
+ for(const [type,src] of [
+   [g.VERTEX_SHADER,'#version 300 es\nlayout(location=0) in vec2 position;void main(){gl_Position=vec4(position,0.,1.);}'],
+   [g.FRAGMENT_SHADER,'#version 300 es\nprecision highp float;out vec4 c;void main(){c=vec4(1.,0.,0.,1.);}']]){
+    const s=g.createShader(type);g.shaderSource(s,src);g.compileShader(s);
+    if(!g.getShaderParameter(s,g.COMPILE_STATUS))throw Error(g.getShaderInfoLog(s));g.attachShader(p,s);
+ }
+ g.linkProgram(p);g.useProgram(p);
+ function make(data){
+  const a=g.createVertexArray();g.bindVertexArray(a);
+  g.bindBuffer(g.ARRAY_BUFFER,g.createBuffer());g.bufferData(g.ARRAY_BUFFER,new Float32Array(data),g.STATIC_DRAW);
+  g.vertexAttribPointer(0,2,g.FLOAT,false,0,0);g.enableVertexAttribArray(0);
+  return a;
+ }
+ const a=make([-1,-1,3,-1,-1,3]), b=make([0,0,0,0,0,0]), out=[];
+ for(const vao of [a,b,a]){
+  g.bindVertexArray(vao);g.clearColor(0,0,1,1);g.clear(g.COLOR_BUFFER_BIT);g.drawArrays(g.TRIANGLES,0,3);
+  const bytes=new Uint8Array(4);g.readPixels(1,1,1,1,g.RGBA,g.UNSIGNED_BYTE,bytes);
+  out.push([...bytes,g.getError()]);
+ }
+ return out;
+})()
+"#).unwrap();
+    assert_eq!(actual, json!([[255,0,0,255,0], [0,0,255,255,0], [255,0,0,255,0]]));
+}
+
