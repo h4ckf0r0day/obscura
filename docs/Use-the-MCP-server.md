@@ -82,7 +82,7 @@ Read the page:
   are separately capped at 256 characters each; `max_chars: 0` returns only that
   metadata. Descriptions preview at most 80 characters per name or value and
   do not include password control values.
-- `browser_markdown`, `browser_links`, `browser_extract`: page as markdown, link list, or structured content.
+- `browser_markdown`, `browser_links`, `browser_extract`: page as markdown, link list, or structured content. `browser_extract` also accepts `urls` (plus `waitFor`) to run the same schema on each URL and emit one JSON line per URL, in input order, without moving the active tab.
 - `browser_interactive_elements`, `browser_detect_forms`: actionable elements and form fields.
 
 Snapshots and interactive-element listings exclude HTML/ARIA-hidden content;
@@ -93,7 +93,7 @@ compact browsing context, not a claim of complete accessibility conformance.
 
 Interact:
 
-- `browser_click`, `browser_fill`, `browser_fill_form`, `browser_type`, `browser_press_key`, `browser_select_option`, `browser_scroll`
+- `browser_click`, `browser_fill`, `browser_fill_form`, `browser_type`, `browser_press_key`, `browser_select_option`, `browser_scroll`: `browser_press_key` synthesizes real Chromium event fields (`code`, `keyCode`, `which`, cancelable keydown), so handlers that test legacy keys fire.
 
 Wait and run JS:
 
