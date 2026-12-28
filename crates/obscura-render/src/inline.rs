@@ -1234,11 +1234,14 @@ struct ReplacedItem {
     /// flex-item contribution pass. Only populated for ratio-only auto/auto
     /// replaced boxes; decoded raster dimensions never use it.
     ratio_only_available_width: Option<f32>,
-    /// CSS Sizing's cyclic-percentage rule makes a proper replaced element's
-    /// inline min-content contribution zero when its preferred or maximum
-    /// inline size contains a percentage. The natural size still participates
-    /// in max-content sizing and in the final definite layout.
-    zero_inline_min_content: bool,
+    inline_minimum: ReplacedMinimum,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReplacedMinimum {
+    Measured,
+    CyclicPercentage,
+    NaturalWidth,
 }
 
 impl ReplacedItem {
@@ -1292,10 +1295,28 @@ impl ReplacedItem {
                 && intrinsic.height.is_none()
                 && explicit_ratio.is_some(),
             ratio_only_available_width: style.ratio_only_available_width,
-            zero_inline_min_content: matches!(style.width, Dimension::Percent(_))
+            inline_minimum: if style.row_flex_media {
+                // The flex algorithm caps this contribution by the resolved
+                // preferred and maximum widths. Ignore provisional height
+                // transferred from a width that may still shrink.
+                if (style.width != Dimension::Auto || style.size_expressions[0].is_some())
+                    && style.height == Dimension::Auto
+                    && style.min_height == Dimension::Auto
+                    && style.max_height == Dimension::Auto
+                {
+                    ReplacedMinimum::NaturalWidth
+                } else {
+                    ReplacedMinimum::Measured
+                }
+            } else if matches!(style.width, Dimension::Percent(_))
                 || matches!(style.max_width, Dimension::Percent(_))
                 || expression_has_percentage(0)
-                || expression_has_percentage(4),
+                || expression_has_percentage(4)
+            {
+                ReplacedMinimum::CyclicPercentage
+            } else {
+                ReplacedMinimum::Measured
+            },
         }
     }
 
@@ -2344,7 +2365,7 @@ impl TextEngine {
         )
     }
 
-    pub(crate) fn register_native_control(
+    pub(crate) fn register_independent_axes(
         &mut self, width: f32, height: f32, style: &LayoutStyle,
     ) -> usize {
         let mut item = ReplacedItem::from_style(width, height, style);
@@ -2391,11 +2412,14 @@ impl TextEngine {
                 width: known.width.or(stretch_width),
                 height: known.height,
             });
-            if replaced.zero_inline_min_content
-                && known.width.is_none()
+            if known.width.is_none()
                 && matches!(available.width, taffy::AvailableSpace::MinContent)
             {
-                size.width = 0.0;
+                size.width = match replaced.inline_minimum {
+                    ReplacedMinimum::NaturalWidth => replaced.intrinsic_width.unwrap_or(size.width),
+                    ReplacedMinimum::CyclicPercentage => 0.0,
+                    ReplacedMinimum::Measured => size.width,
+                };
             }
             return size;
         }

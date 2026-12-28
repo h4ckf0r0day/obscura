@@ -3265,6 +3265,19 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
     let mut out = HashMap::new();
 
     out.insert("display", computed_display(style).to_string());
+    if let Some(pair) = style.contain_intrinsic.as_deref() {
+        let [width, height] = pair.map(|item| match item {
+            crate::ContainedSize::Fallback { length, auto } => {
+                let value = dimension_css(length, "none");
+                if auto { format!("auto {value}") } else { value }
+            }
+            _ => "none".to_owned(),
+        });
+        let size = if width == height { width.clone() } else { format!("{width} {height}") };
+        out.insert("contain-intrinsic-size", size);
+        out.insert("contain-intrinsic-width", width);
+        out.insert("contain-intrinsic-height", height);
+    }
     out.insert(
         "float",
         match style.float {
@@ -5736,15 +5749,14 @@ fn paint_laid_dom_scrolled(
             },
             None => cull_rect,
         };
-        let box_rect = match Rect::from_xywh(
+        if Rect::from_xywh(
             visible_rect.x,
             visible_rect.y,
             visible_rect.width,
             visible_rect.height,
-        ) {
-            Some(rect) => rect,
-            None => continue,
-        };
+        ).is_none() {
+            continue;
+        }
         let surface = paint_surface_rect(&pixmap, raster_scale);
         let box_on_surface = visible_rect.intersect(&surface).is_some();
         let ink_bounds = non_text_ink_bounds(&rect, style);
@@ -6060,22 +6072,8 @@ fn paint_laid_dom_scrolled(
 
         if box_on_surface && name.local.as_ref() == "canvas" {
             if let Some(surface) = canvas_surfaces.surface(nid) {
-                // A canvas bitmap is replaced content: CSS sizing and
-                // object-fit operate on the content box, never the padding or
-                // border box. Keep padding available for the element's own
-                // background and inset the rounded clip to the same edge.
-                let content_insets = crate::Sides {
-                    top: style.border.top + style.padding.top,
-                    right: style.border.right + style.padding.right,
-                    bottom: style.border.bottom + style.padding.bottom,
-                    left: style.border.left + style.padding.left,
-                };
-                let content_rect = crate::Rect {
-                    x: rect.x + content_insets.left,
-                    y: rect.y + content_insets.top,
-                    width: (rect.width - content_insets.left - content_insets.right).max(0.0),
-                    height: (rect.height - content_insets.top - content_insets.bottom).max(0.0),
-                };
+                let content_insets = replaced_content_insets(style);
+                let content_rect = inset_rect(&rect, content_insets);
                 let content_visible = content_rect.intersect(&visible_rect).unwrap_or_default();
                 paint_canvas_surface(
                     surface,
@@ -6096,26 +6094,28 @@ fn paint_laid_dom_scrolled(
         paint_css_outline(&mut pixmap, &rect, style, element_clip_mask, raster_scale);
 
         if box_on_surface && matches!(name.local.as_ref(), "img" | "video") {
-            if let Some(source) = selected_images.get(&nid) {
-                // `visible_rect` is the border box already intersected with the
-                // ancestor overflow clip: the raster must not paint past it (a
-                // half-scrolled carousel slide's image otherwise bleeds over
-                // the viewport edge).
+            // Fit to the full content box. Ancestor overflow clips the result
+            // without changing the object's size, position or corner centers.
+            let insets = replaced_content_insets(style);
+            let content = inset_rect(&rect, insets);
+            if let (Some(source), Some(visible)) =
+                (selected_images.get(&nid), content.intersect(&visible_rect))
+            {
                 let failed = name.local.as_ref() == "img"
                     && style.content_image.is_none()
                     && image_cache.failed_html_image(tree, nid, &source.resolved_url, source.profile);
                 let painted = !failed && paint_image(
                     &source.resolved_url,
                     None,
-                    &rect,
-                    &visible_rect,
+                    &content,
+                    &content,
                     style.object_fit,
                     style.object_position,
                     &mut pixmap,
                     image_cache,
                     Some(source.profile),
                     None,
-                    radius,
+                    radius.inset(insets),
                     element_clip_mask,
                 );
                 // Fall back when the image itself did not paint, following
@@ -6123,36 +6123,36 @@ fn paint_laid_dom_scrolled(
                 // renders as text in place of the image (no placeholder box),
                 // alt="" renders nothing at all (the author declared the
                 // image decorative), and only a MISSING alt keeps the neutral
-                // grey placeholder. box_rect/visible_rect are already
-                // clip-intersected, so none of this paints outside an
-                // overflow:hidden clip.
+                // grey placeholder.
                 if !painted && name.local.as_ref() == "img" {
                     match node.get_attribute("alt") {
                         Some(alt) if !alt.trim().is_empty() => {
                             laid.text_engine.paint_direct_text(
                                 &mut pixmap,
                                 &alt,
-                                rect.x,
-                                rect.y,
+                                content.x,
+                                content.y,
                                 [0, 0, 0, 255],
                                 12.0,
                                 None,
                                 false,
-                                clip,
+                                Some(visible),
                                 element_clip_mask,
                                 raster_scale,
                             );
                         }
                         Some(_) => {}
                         None => {
-                            if visible_rect.width >= 4.0 && visible_rect.height >= 4.0 {
+                            if let Some(placeholder) = Rect::from_xywh(
+                                visible.x, visible.y, visible.width, visible.height,
+                            ).filter(|r| r.width() >= 4.0 && r.height() >= 4.0) {
                                 let mut ph = Paint::default();
                                 ph.set_color(Color::from_rgba8(0xE9, 0xEA, 0xEC, 0xFF));
                                 pixmap.fill_rect(
-                                    box_rect,
+                                    placeholder,
                                     &ph,
                                     raster_transform(raster_scale),
-                                    None,
+                                    element_clip_mask,
                                 );
                             }
                         }
@@ -9655,6 +9655,15 @@ struct BackgroundGeometry {
     clip_radii: crate::ResolvedBorderRadii,
 }
 
+fn replaced_content_insets(style: &crate::LayoutStyle) -> crate::Sides<f32> {
+    crate::Sides {
+        top: style.border.top + style.padding.top,
+        right: style.border.right + style.padding.right,
+        bottom: style.border.bottom + style.padding.bottom,
+        left: style.border.left + style.padding.left,
+    }
+}
+
 fn inset_rect(rect: &crate::Rect, insets: crate::Sides<f32>) -> crate::Rect {
     crate::Rect {
         x: rect.x + insets.left,
@@ -11583,10 +11592,47 @@ fn paint_canvas_surface(
         return false;
     }
 
-    // Straight-alpha ImageData needs conversion; native premultiplied canvases
-    // can be borrowed directly without losing channels greater than alpha.
+    let dest = object_fit_dest_positioned(
+        rect,
+        surface.width as f32,
+        surface.height as f32,
+        object_fit,
+        object_position,
+    );
+    if dest.width <= 0.0 || dest.height <= 0.0 {
+        return false;
+    }
+
+    // Source-over with full alpha is an exact copy at a 1:1 integer offset.
+    // Keep all filtering, fractional placement and clipping in tiny-skia.
+    let (x, y) = (dest.x as u32, dest.y as u32);
+    let aligned = extra_clip.is_none()
+        && clip_radius.is_zero()
+        && dest == *visible_rect
+        && dest.width == surface.width as f32
+        && dest.height == surface.height as f32
+        && x as f32 == dest.x && y as f32 == dest.y
+        && x.checked_add(surface.width).is_some_and(|right| right <= pixmap.width())
+        && y.checked_add(surface.height).is_some_and(|bottom| bottom <= pixmap.height());
+    let opaque = (aligned || !surface.premultiplied)
+        && surface.rgba.last() == Some(&255)
+        && surface.rgba.chunks_exact(4).all(|pixel| pixel[3] == 255);
+    if aligned && opaque {
+        let stride = pixmap.width() as usize * 4;
+        let row = surface.width as usize * 4;
+        let offset = y as usize * stride + x as usize * 4;
+        let output = pixmap.data_mut();
+        for (i, source) in surface.rgba.chunks_exact(row).enumerate() {
+            let start = offset + i * stride;
+            output[start..start + row].copy_from_slice(source);
+        }
+        return true;
+    }
+
+    // Opaque straight-alpha samples are already premultiplied. For native
+    // premultiplied input preserve even channels greater than alpha.
     let mut converted;
-    let pixels = if surface.premultiplied {
+    let pixels = if surface.premultiplied || opaque {
         surface.rgba
     } else {
         converted = surface.rgba.to_vec();
@@ -11603,17 +11649,6 @@ fn paint_canvas_surface(
     else {
         return false;
     };
-
-    let dest = object_fit_dest_positioned(
-        rect,
-        surface.width as f32,
-        surface.height as f32,
-        object_fit,
-        object_position,
-    );
-    if dest.width <= 0.0 || dest.height <= 0.0 {
-        return false;
-    }
 
     let has_radius = !clip_radius.is_zero();
     let needs_box_clip = has_radius
@@ -11766,10 +11801,8 @@ fn paint_image(
     };
     let Some(content) = content else { return false };
 
-    // The raster may not paint past `visible_rect` (the border box already
-    // intersected with the ancestor overflow clip): `Cover`/`None` can size
-    // the image past the box, and an ancestor clip can cut into the box
-    // itself. Only the fully-inside case takes the unmasked fast path.
+    // Cover and none can extend beyond the supplied clip box. Ancestors
+    // with an independent clip are represented by extra_clip.
     let has_radius = !clip_radius.is_zero();
     let needs_box_clip = has_radius
         || dest.width > visible_rect.width + 0.5
@@ -13689,6 +13722,44 @@ mod tests {
                     "{placement}, point ({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn opaque_canvas_copy_preserves_row_offsets_and_respects_masks() {
+        let rgba = [
+            11, 27, 41, 255, 55, 67, 89, 255, 93, 100, 127, 255,
+            0, 45, 199, 255, 211, 231, 250, 255, 255, 249, 1, 255,
+        ];
+        let rect = crate::Rect { x: 2., y: 1., width: 3., height: 2. };
+        let paint = |surface: CanvasSurface<'_>, mask: Option<&tiny_skia::Mask>| {
+            let mut output = Pixmap::new(5, 3).unwrap();
+            output.fill(Color::from_rgba8(1, 2, 3, 255));
+            assert!(paint_canvas_surface(surface, &rect, &rect, crate::ObjectFit::Fill,
+                crate::ObjectPosition::default(), &mut output,
+                crate::ResolvedBorderRadii::default(), mask));
+            output
+        };
+        let mut mask = tiny_skia::Mask::new(5, 3).unwrap();
+        mask.data_mut().fill(255);
+        for surface in [
+            CanvasSurface::from_rgba8(3, 2, &rgba).unwrap(),
+            CanvasSurface::from_premultiplied_rgba8(3, 2, &rgba).unwrap(),
+        ] {
+            let direct = paint(surface, None);
+            let filtered = paint(surface, Some(&mask));
+            assert_eq!(direct.data(), filtered.data());
+            let mut expected = [1, 2, 3, 255].repeat(15);
+            expected[28..40].copy_from_slice(&rgba[..12]);
+            expected[48..60].copy_from_slice(&rgba[12..]);
+            assert_eq!(direct.data(), expected);
+        }
+        let surface = CanvasSurface::from_rgba8(3, 2, &rgba).unwrap();
+        mask.data_mut().fill(0);
+        assert_eq!(paint(surface, Some(&mask)).data(), [1, 2, 3, 255].repeat(15));
+        let mut translucent = rgba;
+        translucent[23] = 0;
+        let surface = CanvasSurface::from_rgba8(3, 2, &translucent).unwrap();
+        assert_eq!(&paint(surface, None).data()[56..60], &[1, 2, 3, 255]);
     }
 
     #[test]
@@ -19124,6 +19195,35 @@ mod tests {
         assert!(painted.red() > 220 && painted.green() < 40);
         let empty = pixmap.pixel(5, 5).unwrap();
         assert_eq!((empty.red(), empty.green(), empty.blue()), (255, 255, 255));
+    }
+
+    #[test]
+    fn replaced_image_and_poster_fit_inside_asymmetric_padding() {
+        const SRC: &str = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2072%2024'%20preserveAspectRatio='none'%3E%3Crect%20width='72'%20height='24'%20fill='blue'/%3E%3C/svg%3E";
+        let tree = parse_html(&format!(
+            r#"<!doctype html><style>
+                body {{ margin:0 }}
+                img,video {{ position:absolute; left:0; top:0; width:36px; height:24px;
+                             padding:5px 6px 7px 8px; border:4px solid red; background:lime }}
+                video {{ top:50px; object-fit:cover }}
+                #empty {{ left:65px; width:0 }}
+            </style><img src="{SRC}"><video poster="{SRC}"></video><img id="empty" src="{SRC}">"#
+        ));
+        let image = paint_dom(&tree, (100.0, 100.0), None).unwrap();
+        let rgb = |x, y| {
+            let p = image.pixel(x, y).unwrap();
+            (p.red(), p.green(), p.blue())
+        };
+        for top in [0, 50] {
+            assert_eq!(rgb(2, top + 20), (255, 0, 0));
+            for (x, y) in [(11, 20), (48, 20), (30, 8), (30, 33)] {
+                assert_eq!(rgb(x, top + y), (0, 255, 0));
+            }
+            for (x, y) in [(12, 20), (47, 20), (30, 9), (30, 32)] {
+                assert_eq!(rgb(x, top + y), (0, 0, 255));
+            }
+        }
+        assert_eq!(rgb(76, 20), (0, 255, 0));
     }
 
     #[test]

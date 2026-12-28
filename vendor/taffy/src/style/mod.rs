@@ -445,6 +445,11 @@ pub struct Style<S: CheapCloneStr = DefaultCheapStr> {
     /// Whether a child is display:table or not. This affects children of block layouts.
     /// This should really be part of `Display`, but it is currently seperate because table layout isn't implemented
     pub item_is_table: bool,
+    /// Whether the item explicitly establishes an independent block formatting context.
+    pub item_is_flow_root: bool,
+    /// Width needed to place an atomic line beside a float, zero for ordinary boxes.
+    #[cfg(feature = "float_layout")]
+    pub float_fit_width: f32,
     /// Is it a replaced element like an image or form field?
     /// <https://drafts.csswg.org/css-sizing-3/#min-content-zero>
     pub item_is_replaced: bool,
@@ -603,6 +608,9 @@ impl<S: CheapCloneStr> Style<S> {
         dummy: core::marker::PhantomData,
         display: Display::DEFAULT,
         item_is_table: false,
+        item_is_flow_root: false,
+        #[cfg(feature = "float_layout")]
+        float_fit_width: 0.0,
         item_is_replaced: false,
         item_aspect_ratio_is_intrinsic: false,
         intrinsic_size_containment: Size { width: false, height: false },
@@ -834,6 +842,12 @@ impl<T: CoreStyle> CoreStyle for &'_ T {
 
 #[cfg(feature = "block_layout")]
 impl<S: CheapCloneStr> BlockContainerStyle for Style<S> {
+    #[cfg(feature = "grid")]
+    #[inline(always)]
+    fn block_justify_items(&self) -> Option<AlignSelf> {
+        self.justify_items
+    }
+
     #[inline(always)]
     fn text_align(&self) -> TextAlign {
         self.text_align
@@ -848,6 +862,11 @@ impl<S: CheapCloneStr> BlockContainerStyle for Style<S> {
 #[cfg(feature = "block_layout")]
 impl<T: BlockContainerStyle> BlockContainerStyle for &'_ T {
     #[inline(always)]
+    fn block_justify_items(&self) -> Option<AlignSelf> {
+        (*self).block_justify_items()
+    }
+
+    #[inline(always)]
     fn text_align(&self) -> TextAlign {
         (*self).text_align()
     }
@@ -860,9 +879,32 @@ impl<T: BlockContainerStyle> BlockContainerStyle for &'_ T {
 
 #[cfg(feature = "block_layout")]
 impl<S: CheapCloneStr> BlockItemStyle for Style<S> {
+    #[cfg(feature = "grid")]
+    #[inline(always)]
+    fn block_justify_self(&self) -> Option<AlignSelf> {
+        self.justify_self
+    }
+
+    #[cfg(any(feature = "grid", feature = "flexbox"))]
+    #[inline(always)]
+    fn block_align_self(&self) -> Option<AlignSelf> {
+        self.align_self
+    }
+
     #[inline(always)]
     fn is_table(&self) -> bool {
         self.item_is_table
+    }
+
+    #[inline(always)]
+    fn is_flow_root(&self) -> bool {
+        self.item_is_flow_root
+    }
+
+    #[cfg(feature = "float_layout")]
+    #[inline(always)]
+    fn float_fit_width(&self) -> f32 {
+        self.float_fit_width
     }
 
     #[cfg(feature = "float_layout")]
@@ -881,8 +923,29 @@ impl<S: CheapCloneStr> BlockItemStyle for Style<S> {
 #[cfg(feature = "block_layout")]
 impl<T: BlockItemStyle> BlockItemStyle for &'_ T {
     #[inline(always)]
+    fn block_justify_self(&self) -> Option<AlignSelf> {
+        (*self).block_justify_self()
+    }
+
+    #[inline(always)]
+    fn block_align_self(&self) -> Option<AlignSelf> {
+        (*self).block_align_self()
+    }
+
+    #[inline(always)]
     fn is_table(&self) -> bool {
         (*self).is_table()
+    }
+
+    #[inline(always)]
+    fn is_flow_root(&self) -> bool {
+        (*self).is_flow_root()
+    }
+
+    #[cfg(feature = "float_layout")]
+    #[inline(always)]
+    fn float_fit_width(&self) -> f32 {
+        (*self).float_fit_width()
     }
 
     #[cfg(feature = "float_layout")]
@@ -1238,6 +1301,9 @@ mod tests {
             dummy: core::marker::PhantomData,
             display: Default::default(),
             item_is_table: false,
+            item_is_flow_root: false,
+            #[cfg(feature = "float_layout")]
+            float_fit_width: 0.0,
             item_is_replaced: false,
             item_aspect_ratio_is_intrinsic: false,
             intrinsic_size_containment: Size { width: false, height: false },

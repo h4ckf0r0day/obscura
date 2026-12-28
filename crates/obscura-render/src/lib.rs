@@ -188,7 +188,7 @@ pub mod inline {
             Self::default()
         }
 
-        pub(crate) fn register_native_control(
+        pub(crate) fn register_independent_axes(
             &mut self, width: f32, height: f32, style: &crate::LayoutStyle,
         ) -> usize {
             let index = self.controls.len();
@@ -713,6 +713,13 @@ pub enum ContainerType {
     Size,
 }
 
+/// The intrinsic measurement requested by a non-fitting preferred width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntrinsicWidth {
+    MinContent,
+    MaxContent,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum Dimension {
     #[default]
@@ -1055,6 +1062,14 @@ pub(crate) struct WaapiSampleState {
     pub opacity_fast_path: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) enum ContainedSize {
+    #[default]
+    None,
+    Inherit,
+    Fallback { length: Dimension, auto: bool },
+}
+
 /// The subset of CSS that influences box layout. Expanded in later phases.
 #[derive(Debug, Clone, Default)]
 pub struct LayoutStyle {
@@ -1088,6 +1103,8 @@ pub struct LayoutStyle {
     pub(crate) container_type_inherit: bool,
     /// Explicit `contain` flags, independent of size-query eligibility.
     pub(crate) containment: u8,
+    /// Physical width and height fallbacks for size-contained content.
+    pub(crate) contain_intrinsic: Option<Box<[ContainedSize; 2]>>,
     /// Computed CSS `container-name`; empty represents `none` (not inherited).
     pub container_names: Vec<String>,
     /// The specified `container-name` value was CSS-wide `inherit`.
@@ -1126,6 +1143,10 @@ pub struct LayoutStyle {
     /// so `width` remains `Auto` while the DOM layout convergence pass applies
     /// the CSS shrink-to-fit formula from min/max-content measurements.
     pub width_fit_content: bool,
+    /// An exact intrinsic width uses a single measurement, independent of available space.
+    pub width_intrinsic: Option<IntrinsicWidth>,
+    /// Preferred, minimum and maximum block sizes that fill the margin box.
+    pub(crate) block_stretch: [bool; 3],
     pub height: Dimension,
     /// Which box edge `width`/`height` and min/max sizes describe. CSS starts
     /// at `content-box`; many modern reset sheets opt into `border-box`.
@@ -1186,6 +1207,9 @@ pub struct LayoutStyle {
     /// as buttons are atomic inline boxes but still use ordinary grid `normal`
     /// stretch behavior in Chromium and Gecko.
     pub(crate) has_replaced_sizing: bool,
+    /// Direct media items use their intrinsic contribution for the
+    /// automatic minimum in a row flex container.
+    pub(crate) row_flex_media: bool,
     pub margin: Edges,
     /// Which margin sides are `auto` (top, right, bottom, left). `margin: 0
     /// auto` / `margin-inline: auto` centering needs a real Auto margin, which
@@ -1418,10 +1442,10 @@ pub struct LayoutStyle {
     /// non-inherited, so only the keyword copies the parent's computed list.
     pub(crate) grid_auto_columns_inherit: bool,
     pub(crate) grid_auto_rows_inherit: bool,
-    /// `grid-template-columns: subgrid`. Taffy has no native subgrid track
-    /// component, so `dom` resolves the safe full-span column subset after
-    /// measuring the non-subgridded ancestor's intrinsic track contributions.
+    /// Subgrid axes inherit definite tracks before layout. Intrinsic
+    /// full-span columns require a second pass after measuring descendants.
     pub grid_template_columns_subgrid: bool,
+    pub grid_template_rows_subgrid: bool,
     pub grid_auto_flow: Option<taffy::GridAutoFlow>,
     pub grid_areas: Option<Vec<Vec<String>>>,
     pub grid_area_name: Option<String>,
@@ -2762,6 +2786,7 @@ fn read_node(tree: &TaffyTree, id: NodeId) -> NodeRect {
 pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
     let mut s = Style::DEFAULT;
     s.direction = style.direction.unwrap_or(taffy::Direction::Ltr);
+    s.item_is_flow_root = style.flow_root;
     s.item_is_replaced = style.has_replaced_sizing;
     s.item_aspect_ratio_is_intrinsic = style.aspect_ratio_is_intrinsic;
     s.box_sizing = match style.box_sizing {

@@ -5403,6 +5403,53 @@ fn nested_grid_input_contributes_intrinsic_height_without_preventing_stretch() {
 }
 
 #[test]
+fn fallback_media_sizes_keep_auto_axes_independent() {
+    let tree = parse_html(r#"
+        <style>
+          body { margin:0; width:600px }
+          video, iframe { display:block; border:0 }
+        </style>
+        <video id="wide" style="width:600px"></video>
+        <video id="fluid" style="width:100%"></video>
+        <video id="tall" style="height:300px"></video>
+        <video id="default"></video>
+        <video id="constrained" style="height:220px; max-width:180px"></video>
+        <iframe id="frame" style="width:400px"></iframe>
+        <iframe id="frame-tall" style="height:200px; border:2px solid"></iframe>
+    "#);
+    let layout = layout_dom(&tree, (800.0, 1600.0));
+    for (id, width, height) in [
+        ("wide", 600.0, 150.0),
+        ("fluid", 600.0, 150.0),
+        ("tall", 300.0, 300.0),
+        ("default", 300.0, 150.0),
+        ("constrained", 180.0, 220.0),
+        ("frame", 400.0, 150.0),
+        ("frame-tall", 304.0, 204.0),
+    ] {
+        let rect = layout.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect.width, rect.height), (width, height), "{id}");
+    }
+}
+
+#[cfg(feature = "paint")]
+#[test]
+fn fallback_media_sizes_respect_author_poster_and_bitmap_ratios() {
+    let tree = parse_html(r#"
+        <style>body { margin:0 } video, canvas { display:block; width:240px }</style>
+        <video id="author" style="aspect-ratio:4/1"></video>
+        <video id="poster"></video>
+        <canvas id="bitmap"></canvas>
+    "#);
+    let poster = tree.get_element_by_id("poster").unwrap();
+    let layout = layout_dom_with_images(&tree, (800.0, 500.0), &HashMap::from([(poster, (300.0, 100.0))]));
+    for (id, height) in [("author", 60.0), ("poster", 80.0), ("bitmap", 120.0)] {
+        let rect = layout.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect.width, rect.height), (240.0, height), "{id}");
+    }
+}
+
+#[test]
 fn grid_replaced_classification_keeps_controls_stretched_and_media_natural() {
     let tree = parse_html(
         r#"
@@ -5807,5 +5854,70 @@ fn a_functional_zero_basis_preserves_intrinsic_column_content() {
         let layout = layout_dom(&tree, (1400.0, 900.0));
         let rect = layout.rects[&tree.get_element_by_id("item").unwrap()];
         assert_eq!(rect.height, 100.0, "{basis}: {rect:?}");
+    }
+}
+
+#[test]
+fn fixed_subgrid_shares_partial_columns_and_rows() {
+    let tree = parse_html(
+        r#"<style>
+        body { margin:0 }
+        main { display:grid; grid-template:50px 70px / 20px 60px 80px; gap:8px 12px }
+        article { display:grid; grid-template:subgrid / subgrid;
+                  grid-column:2 / -1; grid-row:1 / span 2 }
+        </style>
+        <main><article><div id="a"></div><div></div><div></div><div id="b"></div></article></main>"#,
+    );
+    let layout = layout_dom(&tree, (800.0, 600.0));
+    let a = layout.rects[&tree.get_element_by_id("a").unwrap()];
+    let b = layout.rects[&tree.get_element_by_id("b").unwrap()];
+    assert_eq!((a.x, a.y, a.width, a.height), (32.0, 0.0, 60.0, 50.0));
+    assert_eq!((b.x, b.y, b.width, b.height), (104.0, 58.0, 80.0, 70.0));
+}
+
+#[test]
+fn fixed_subgrid_centers_custom_gap_and_accounts_for_padding() {
+    let tree = parse_html(
+        r#"<style>
+        body { margin:0 }
+        main { display:grid; grid-template-columns:100px 60px; column-gap:20px }
+        article { display:grid; grid-template-columns:subgrid; grid-column:1 / -1;
+                  padding:0 5px; column-gap:10px }
+        </style><main><article><div id="a"></div><div id="b"></div></article></main>"#,
+    );
+    let layout = layout_dom(&tree, (800.0, 600.0));
+    let a = layout.rects[&tree.get_element_by_id("a").unwrap()];
+    let b = layout.rects[&tree.get_element_by_id("b").unwrap()];
+    assert_eq!((a.x, a.width, b.x, b.width), (5.0, 100.0, 115.0, 60.0));
+}
+
+#[test]
+fn stretched_flex_item_transfers_definite_cross_size_before_flexing() {
+    for (container, item, expected) in [
+        ("", "", (200.0, 100.0)),
+        ("", "margin:10px", (160.0, 80.0)),
+        ("", "padding:10px", (180.0, 100.0)),
+        ("", "padding:10px;box-sizing:border-box", (200.0, 100.0)),
+        ("", "max-height:40px", (80.0, 40.0)),
+        ("", "max-width:120px", (120.0, 100.0)),
+        ("", "flex-basis:40px", (200.0, 100.0)),
+        ("", "flex-basis:40px;min-width:0", (40.0, 100.0)),
+        ("", "width:40px", (40.0, 100.0)),
+        ("", "width:40px;min-height:80px", (40.0, 100.0)),
+        ("", "min-height:20px;flex-basis:40px", (200.0, 100.0)),
+        ("min-height:100px;height:auto", "", (0.0, 100.0)),
+        ("", "align-self:center", (0.0, 0.0)),
+        ("", "margin-top:auto", (0.0, 0.0)),
+        ("flex-wrap:wrap", "", (0.0, 100.0)),
+        ("flex-direction:column", "", (300.0, 150.0)),
+        ("height:auto", "", (0.0, 0.0)),
+    ] {
+        let tree = parse_html(&format!(
+            "<!doctype html><div style='display:flex;width:300px;height:100px;{container}'>\
+             <div id='item' style='aspect-ratio:2;{item}'></div></div>"
+        ));
+        let layout = layout_dom(&tree, (800.0, 600.0));
+        let rect = layout.rects[&tree.get_element_by_id("item").unwrap()];
+        assert_eq!((rect.width, rect.height), expected, "{container} {item}");
     }
 }
