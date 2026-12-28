@@ -47,6 +47,7 @@ pub(crate) fn source_type_supported(value: &str) -> bool {
         .trim();
     [
         "image/apng",
+        "image/avif",
         "image/bmp",
         "image/gif",
         "image/jpeg",
@@ -69,6 +70,7 @@ mod image_capability_tests {
     fn image_mime_filter_uses_case_insensitive_essence_and_parameters() {
         for supported in [
             "image/apng",
+            "image/avif",
             "image/bmp",
             "image/gif",
             "image/jpeg",
@@ -78,6 +80,7 @@ mod image_capability_tests {
             "image/vnd.microsoft.icon",
             "image/webp",
             "image/x-icon",
+            " IMAGE/AVIF ; codecs=av01 ",
             " IMAGE/WEBP ; codecs=lossless ",
             "Image/Svg+Xml;charset=utf-8",
         ] {
@@ -85,7 +88,6 @@ mod image_capability_tests {
         }
         for unsupported in [
             "",
-            "image/avif",
             "image/jxl",
             "image/png,image/webp",
             "text/html",
