@@ -46,9 +46,10 @@ fn matching_subscribers(subscriptions: &[FetchSubscription], configured: bool,
     page_id: &str, url: &str, resource_type: &str) -> Option<Vec<Option<String>>> {
     if !configured { return None; }
     Some(subscriptions.iter().rev().filter(|subscription|
-        subscription.page_id == page_id && subscription.patterns.iter().any(|(pattern, kind)|
-            kind.as_deref().is_none_or(|kind| kind == resource_type)
-                && obscura_browser::url_matches_cdp_pattern(pattern, url)))
+        (subscription.page_id == "*" || subscription.page_id == page_id)
+            && subscription.patterns.iter().any(|(pattern, kind)|
+                kind.as_deref().is_none_or(|kind| kind == resource_type)
+                    && obscura_browser::url_matches_cdp_pattern(pattern, url)))
         .map(|subscription| subscription.session_id.clone()).collect())
 }
 
@@ -101,7 +102,7 @@ impl FetchInterceptState {
     pub(crate) fn sync_page(&self, page: &mut obscura_browser::Page) {
         if !self.configured { return; }
         page.intercept_block_patterns = self.subscriptions.iter()
-            .filter(|subscription| subscription.page_id == page.id)
+            .filter(|subscription| subscription.page_id == "*" || subscription.page_id == page.id)
             .flat_map(|subscription| subscription.patterns.iter().map(|(pattern, _)| pattern.clone())).collect();
         page.enable_intercept(!page.intercept_block_patterns.is_empty());
     }
@@ -120,8 +121,10 @@ pub async fn handle(
 ) -> Result<Value, String> {
     match method {
         "enable" => {
-            let page_id = session_id.as_ref().and_then(|session| ctx.sessions.get(session))
-                .cloned().ok_or("No page")?;
+            let page_id = match session_id {
+                Some(session) => ctx.sessions.get(session).cloned().ok_or("No page")?,
+                None => "*".to_string(),
+            };
             let patterns = params.get("patterns").and_then(Value::as_array)
                 .filter(|patterns| !patterns.is_empty())
                 .map(|patterns| patterns.iter().map(|pattern| (
@@ -134,7 +137,7 @@ pub async fn handle(
             ctx.fetch_intercept.enabled = true;
             ctx.fetch_intercept.patterns = ctx.fetch_intercept.subscriptions.iter().flat_map(|subscription|
                 subscription.patterns.iter().map(|(pattern, _)| pattern.clone())).collect();
-            if let Some(page) = ctx.pages.iter_mut().find(|page| page.id == page_id) {
+            for page in ctx.pages.iter_mut().filter(|page| page_id == "*" || page.id == page_id) {
                 if let Some(tx) = &ctx.intercept_tx { page.set_intercept_tx(tx.clone()); }
                 ctx.fetch_intercept.sync_page(page);
             }
@@ -142,10 +145,9 @@ pub async fn handle(
         }
         "disable" => {
             ctx.fetch_intercept.remove_session(session_id);
-            if let Some(page_id) = session_id.as_ref().and_then(|session| ctx.sessions.get(session)) {
-                if let Some(page) = ctx.pages.iter_mut().find(|page| &page.id == page_id) {
-                    ctx.fetch_intercept.sync_page(page);
-                }
+            let page_id = session_id.as_ref().and_then(|session| ctx.sessions.get(session));
+            for page in ctx.pages.iter_mut().filter(|page| page_id.is_none_or(|id| &page.id == id)) {
+                ctx.fetch_intercept.sync_page(page);
             }
             let paused: Vec<_> = ctx.fetch_intercept.paused.drain().collect();
             for (_, req) in paused {
