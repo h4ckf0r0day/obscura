@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
 
-// Budgets for the one-shot qualification helper, not future browser contexts.
+// Both one-shot diagnostics and persistent sessions have the same hard limits.
 // AS includes driver mappings, JIT reservations and every worker thread's stack.
 pub fn apply() -> Result<()> {
     for (resource, ceiling) in [
@@ -32,8 +32,54 @@ pub fn apply() -> Result<()> {
     Ok(())
 }
 
+/// Limit parallel CPU consumption before SwiftShader starts its worker pool.
+/// Busy workers all charge the same cumulative RLIMIT_CPU, even between draws.
+/// The scheduler has already selected an allowed CPU for this helper. New
+/// threads inherit its affinity. The browser and other helpers are unaffected.
+pub fn restrict_software_session_affinity() {
+    let cpu = unsafe { libc::sched_getcpu() };
+    if cpu < 0 || cpu as usize >= libc::CPU_SETSIZE as usize {
+        return;
+    }
+    // Scheduling is best effort. If a host disallows pinning or the selected
+    // CPU goes offline, the inherited affinity and all hard limits still apply.
+    unsafe {
+        let mut mask: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpu as usize, &mut mask);
+        libc::sched_setaffinity(0, std::mem::size_of_val(&mask), &mask);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn software_session_affinity_is_inherited_only_by_its_workers() {
+        fn affinity() -> libc::cpu_set_t {
+            unsafe {
+                let mut mask = std::mem::zeroed();
+                assert_eq!(libc::sched_getaffinity(0, std::mem::size_of_val(&mask), &mut mask), 0);
+                mask
+            }
+        }
+
+        let caller = affinity();
+        std::thread::spawn(|| {
+            let allowed = affinity();
+            super::restrict_software_session_affinity();
+            let helper = affinity();
+            let worker = std::thread::spawn(affinity).join().unwrap();
+            unsafe {
+                assert_eq!(libc::CPU_COUNT(&helper), 1);
+                let cpu = libc::sched_getcpu();
+                assert!(cpu >= 0 && libc::CPU_ISSET(cpu as usize, &allowed));
+                assert!(libc::CPU_EQUAL(&helper, &worker));
+            }
+        })
+        .join()
+        .unwrap();
+        assert!(unsafe { libc::CPU_EQUAL(&caller, &affinity()) });
+    }
+
     #[test]
     fn bounds_address_space_and_descriptor_allocation() {
         super::apply().unwrap();

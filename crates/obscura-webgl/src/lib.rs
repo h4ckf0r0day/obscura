@@ -10,6 +10,7 @@
 //! The backend caps context count, memory, command sizes and helper CPU time.
 //! It retains at most four contexts per document; removing a canvas does not
 //! free its context while the document is alive.
+//! Software sessions request a single allowed CPU before starting the driver.
 //! The five-second CPU budget is cumulative for each helper, so long-running
 //! graphics pages can lose their context. WebGL 2 and some WebGL 1 operations,
 //! including video textures, are not implemented. The JavaScript binding
