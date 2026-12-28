@@ -14056,6 +14056,40 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
+    async fn computed_font_axes_track_inline_validation_and_shorthand_resets() {
+        let mut rt = setup_runtime("<!doctype html><div id='target'></div>");
+        let values = rt
+            .evaluate(
+                r#"(() => {
+                    const e = document.getElementById("target");
+                    const c = getComputedStyle(e);
+                    const supported = "font-variation-settings" in c;
+                    e.style.fontOpticalSizing = "none";
+                    e.style.fontVariationSettings = '"wght" 300, "wdth" 80, "wght" 500';
+                    const axes = c.getPropertyValue("font-variation-settings");
+                    e.style.fontVariationSettings = '"wght" calc(10px + 2px)';
+                    e.style.fontOpticalSizing = "enabled";
+                    const retained = [c.fontOpticalSizing, c.fontVariationSettings,
+                        e.style.fontOpticalSizing, e.style.fontVariationSettings];
+                    e.style.font = "16px serif";
+                    return [supported, axes, retained, c.fontOpticalSizing, c.fontVariationSettings];
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            values,
+            serde_json::json!([
+                true,
+                r#""wdth" 80, "wght" 500"#,
+                ["none", r#""wdth" 80, "wght" 500"#, "none", r#""wght" 300, "wdth" 80, "wght" 500"#],
+                "auto",
+                "normal"
+            ])
+        );
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
     async fn computed_style_uses_renderer_stylesheet_cascade_and_invalidates() {
         let dom = parse_html(
             r#"<html><head><style>
@@ -15481,6 +15515,28 @@ mod tests {
             .evaluate("document.querySelectorAll('li').length")
             .unwrap();
         assert_eq!(count.as_f64().unwrap() as i64, 3);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn css_gradient_assignment_keeps_the_last_valid_image() {
+        let mut rt = setup_runtime("<html><body><div id='box'></div></body></html>");
+        let result = rt.evaluate(r#"(() => {
+            const box = document.getElementById("box");
+            const good = "linear-gradient(in hsl longer hue 20deg, lime, navy)";
+            const bad = "linear-gradient(in srgb longer hue, lime, navy)";
+            box.style.backgroundImage = good;
+            box.style.setProperty("background-image", bad);
+            if (!CSS.supports("background-image", good) || CSS.supports("background-image", bad)
+                || box.style.backgroundImage !== good) return false;
+            const image = getComputedStyle(box).backgroundImage;
+            if (image !== "linear-gradient(20deg in hsl longer hue, rgb(0, 255, 0), rgb(0, 0, 128))") return false;
+            box.style.cssText = "background-image: " + bad;
+            if (box.style.backgroundImage !== "") return false;
+            box.style.backgroundImage = "linear-gradient(var(--direction), aqua, yellow)";
+            return box.style.backgroundImage.includes("var(--direction)");
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!(true));
     }
 
     #[test]
