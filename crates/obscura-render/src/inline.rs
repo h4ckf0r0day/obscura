@@ -838,6 +838,8 @@ pub struct InlineItem {
     /// Repeated measurements must not accumulate synthetic hard breaks.
     source_buffer: Option<Buffer>,
     float_bands: Vec<Rect>,
+    // Byte offset immediately following each hard break with clearance.
+    clear_breaks: Box<[(usize, crate::Clear)]>,
     text_indent: Dimension,
     /// Used LTR paint offset for the first formatted line at the most recently
     /// shaped width. Later lines retain the ordinary content-box origin.
@@ -1890,6 +1892,7 @@ impl TextEngine {
             collector.owner_ranges,
             collector.owner_boxes,
             collector.boundary_events,
+            collector.clear_breaks,
         )
     }
 
@@ -1946,6 +1949,7 @@ impl TextEngine {
             collector.owner_ranges,
             collector.owner_boxes,
             collector.boundary_events,
+            collector.clear_breaks,
         )?;
         self.items[index].caret_run = Some((*run.first()?, *run.last()?));
         Some(index)
@@ -2008,6 +2012,7 @@ impl TextEngine {
             collector.owner_ranges,
             collector.owner_boxes,
             collector.boundary_events,
+            collector.clear_breaks,
         )
     }
 
@@ -2023,6 +2028,7 @@ impl TextEngine {
         mut owner_ranges: Vec<OwnerTextRange>,
         mut owner_boxes: Vec<InlineOwnerBox>,
         mut boundary_events: Vec<InlineBoundaryEvent>,
+        clear_breaks: Vec<(usize, crate::Clear)>,
     ) -> Option<usize> {
         let white_space = base.white_space.unwrap_or_default();
         let layout_wrap = if spans
@@ -2327,6 +2333,7 @@ impl TextEngine {
             min_content_wrap,
             source_buffer,
             float_bands: Vec::new(),
+            clear_breaks: clear_breaks.into_boxed_slice(),
             text_indent,
             first_line_offset: 0.0,
             balance_wrap,
@@ -3210,6 +3217,7 @@ struct Collector {
     owner_ranges: Vec<OwnerTextRange>,
     owner_boxes: Vec<InlineOwnerBox>,
     boundary_events: Vec<InlineBoundaryEvent>,
+    clear_breaks: Vec<(usize, crate::Clear)>,
     text_len: usize,
     caret_boundaries: Option<Vec<CaretBoundary>>,
 }
@@ -3230,6 +3238,7 @@ impl Collector {
             owner_ranges: Vec::new(),
             owner_boxes: Vec::new(),
             boundary_events: Vec::new(),
+            clear_breaks: Vec::new(),
             text_len: 0,
             caret_boundaries: None,
         }
@@ -3450,6 +3459,9 @@ fn collect_node_spans(
                     },
                 ));
                 c.text_len = c.text_len.saturating_add(1);
+                if let Some(clear) = style.and_then(|s| s.clear) {
+                    c.clear_breaks.push((c.text_len, clear));
+                }
                 c.last_was_space = true;
                 return;
             }
@@ -3841,10 +3853,29 @@ fn shape_with_floats(font_system: &mut FontSystem, item: &mut InlineItem, width:
     let tab_width = item.buffer.tab_width();
     let starts = item.owner_text.as_deref()
         .map(|text| source_line_starts(&item.buffer, text)).unwrap_or_default();
-    let mut paragraph_y = 0.0;
+    let mut paragraph_y = 0.0_f32;
+    let mut offset = 0;
+    let mut breaks = item.clear_breaks.iter().peekable();
     for paragraph in 0..item.buffer.lines.len() {
+        let mut start_y = paragraph_y;
+        while let Some(&&(at, clear)) = breaks.peek() {
+            if at > offset { break; }
+            breaks.next();
+            if at != offset { continue; }
+            for band in &item.float_bands {
+                if band.y > start_y { continue; }
+                let affected = match clear {
+                    crate::Clear::Left => band.x > 0.0,
+                    crate::Clear::Right => band.x + band.width < width,
+                    crate::Clear::Both => true,
+                };
+                if affected { start_y = start_y.max(band.y + band.height); }
+            }
+        }
+        offset += item.buffer.lines[paragraph].text().len() + 1;
         let mut widths = Vec::<f32>::new();
         let mut positions = Vec::<(f32, f32)>::new();
+        let mut cleared = HashMap::new();
         let mut end_y = paragraph_y;
         // Bound retries by text and exclusion boundaries, even for degenerate fonts.
         let retries = item.buffer.lines[paragraph].text().len() + item.float_bands.len() + 1;
@@ -3857,8 +3888,23 @@ fn shape_with_floats(font_system: &mut FontSystem, item: &mut InlineItem, width:
                 .collect::<Vec<_>>();
             let mut next_widths = Vec::with_capacity(layouts.len());
             let mut next_positions = Vec::with_capacity(layouts.len());
-            let mut y = paragraph_y;
+            let mut y = start_y;
             for (index, &(height, line_width, glyph_start, glyph_end)) in layouts.iter().enumerate() {
+                // Once a word has failed a narrow slot, retry it below
+                // that float. Resetting to the old slot after reshaping at
+                // full width would alternate between the two widths.
+                let line = (glyph_start, f32::to_bits(y), height.to_bits());
+                if let Some(&top) = cleared.get(&line) {
+                    y = top;
+                }
+                let indent = if paragraph == 0 && index == 0 {
+                    used_text_indent(item.text_indent, Some(width))
+                } else { 0.0 };
+                let line_start = starts.get(paragraph).copied().unwrap_or(0)
+                    + glyph_start;
+                let line_end = starts.get(paragraph).copied().unwrap_or(0)
+                    + glyph_end;
+                let edges = line_edge_advance(item, line_start, line_end);
                 let (x, available) = loop {
                     let mut left = 0.0f32;
                     let mut right = width;
@@ -3871,24 +3917,20 @@ fn shape_with_floats(font_system: &mut FontSystem, item: &mut InlineItem, width:
                         }
                     }
                     let available = (right - left).max(0.0);
+                    let usable = (available - indent - edges).max(0.0);
                     let long_word = widths.get(index).is_some_and(|prior|
-                        (*prior - available).abs() < 0.01 && line_width > available + 0.01);
+                        (*prior - usable).abs() < 0.01 && line_width > usable + 0.01);
                     if next_bottom.is_finite() && next_bottom > y
                         && (available <= 0.0 || long_word)
                     {
+                        if long_word {
+                            cleared.insert(line, next_bottom);
+                        }
                         y = next_bottom;
                         continue;
                     }
                     break (left, available);
                 };
-                let indent = if paragraph == 0 && index == 0 {
-                    used_text_indent(item.text_indent, Some(width))
-                } else { 0.0 };
-                let line_start = starts.get(paragraph).copied().unwrap_or(0)
-                    + glyph_start;
-                let line_end = starts.get(paragraph).copied().unwrap_or(0)
-                    + glyph_end;
-                let edges = line_edge_advance(item, line_start, line_end);
                 next_widths.push((available - indent - edges).max(0.0));
                 let indent_offset = indent * match item.align {
                     Some(Align::Center) => 0.5,
@@ -4247,6 +4289,11 @@ pub(crate) fn inline_child_ok(
                 return true; // removed from flow; ignore its subtree
             }
             if elem.local.as_ref() == "br" {
+                if style.float.is_some()
+                    || style.position == Some(taffy::Position::Absolute)
+                {
+                    return false;
+                }
                 *has_text = true;
                 return true;
             }

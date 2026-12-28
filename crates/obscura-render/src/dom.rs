@@ -11806,6 +11806,11 @@ fn build_in_flow_pseudo(
     } else {
         taffy_tree.new_with_children(taffy_style, &children).ok()?
     };
+    if pseudo.float.is_some() && ifc_items.float_aware_blocks.contains(&host) {
+        // Generated floats in a block that shares the parent's float
+        // context must narrow adjacent lines without taking a row.
+        set_native_float_clear(taffy_tree, node, pseudo, true);
+    }
     ifc_items
         .generated
         .push(GeneratedBoxBuild { host, kind, node });
@@ -14936,8 +14941,28 @@ fn build(
                 s.float.is_some() && s.display != crate::Display::None
             })
         });
-    let native_float_band =
-        has_float_child && can_use_native_float_band(tree, style, &dom_children, styles);
+    // A float followed by a shaped run needs a new available width on
+    // each line. Let the text measure callback see the float context.
+    let trailing_run = if has_float_child
+        && !(style.float.is_some() && style.width == crate::Dimension::Auto)
+        && style.before_pseudo.is_none()
+        && style.after_pseudo.is_none()
+        && style.white_space.unwrap_or_default() == crate::WhiteSpace::Normal
+    {
+        dom_children.iter().position(|cid| {
+            styles.get(cid).is_some_and(|s| s.float.is_some() && s.display != crate::Display::None)
+        }).and_then(|index| {
+            let (prefix, run) = dom_children.split_at(index + 1);
+            if run.is_empty() || !can_use_native_float_band(tree, style, prefix, styles, true) {
+                return None;
+            }
+            engine.try_build_run(tree, id, run, styles).map(|item| (prefix, item))
+        })
+    } else {
+        None
+    };
+    let native_float_band = trailing_run.is_some()
+        || (has_float_child && can_use_native_float_band(tree, style, &dom_children, styles, false));
     let has_in_flow_block_child = dom_children
         .iter()
         .any(|cid| styles.get(cid).map_or(false, is_in_flow_block_level));
@@ -15039,18 +15064,26 @@ fn build(
     }
 
     let mut child_ids: Vec<taffy::NodeId> = if native_float_band {
-        build_children_with_native_float_band(
+        let mut children = build_children_with_native_float_band(
             tree,
             id,
             style,
-            &dom_children,
+            trailing_run.map_or(dom_children.as_slice(), |(prefix, _)| prefix),
             taffy_tree,
             id_map,
             words,
             engine,
             ifc_items,
             styles,
-        )
+        );
+        if let Some((_, item)) = trailing_run {
+            let mut run_style = run_leaf_style();
+            run_style.display = taffy::Display::Block;
+            let leaf = taffy_tree.new_leaf_with_context(run_style, item).ok()?;
+            ifc_items.runs.entry(id).or_default().push(item);
+            children.push(leaf);
+        }
+        children
     } else if has_float_child {
         build_children_with_float_zone(
             tree,
@@ -15513,9 +15546,15 @@ fn build_mixed_block(
                 // pseudo-content word leaves must share its lines.
                 if !join_before && !join_after {
                     if let Some(item) = engine.try_build_run(tree, id, run, styles) {
-                        let leaf = taffy_tree
-                            .new_leaf_with_context(run_leaf_style(), item)
-                            .ok()?;
+                        let mut run_style = run_leaf_style();
+                        if style.white_space.unwrap_or_default() == crate::WhiteSpace::Normal
+                            && ifc_items.float_aware_blocks.contains(&id)
+                        {
+                            // A shaped run shares its block's float context. Narrow
+                            // each intersecting line, keeping the block full width.
+                            run_style.display = taffy::Display::Block;
+                        }
+                        let leaf = taffy_tree.new_leaf_with_context(run_style, item).ok()?;
                         ifc_items.runs.entry(id).or_default().push(item);
                         child_ids.push(leaf);
                         continue;
@@ -16543,14 +16582,14 @@ fn is_structural_native_float_pseudo(style: &crate::LayoutStyle) -> bool {
 
 /// Native taffy floats are currently sound for a deliberately small structural
 /// subset: a flat block band made from boxed direct floats, boxed block flow,
-/// and empty generated/direct clearance boxes. Text nodes directly in the
-/// parent, transparent wrappers, independent formatting contexts, and tables
-/// retain the synthetic float-zone path.
+/// and empty generated/direct clearance boxes. A trailing inline run may
+/// join the band if every node folds into a single measured text leaf.
 fn can_use_native_float_band(
     tree: &DomTree,
     parent_style: &crate::LayoutStyle,
     dom_children: &[NodeId],
     styles: &HashMap<NodeId, crate::LayoutStyle>,
+    has_trailing_run: bool,
 ) -> bool {
     if parent_style.display != crate::Display::Block
         || parent_style.internal_flex_container
@@ -16691,7 +16730,7 @@ fn can_use_native_float_band(
     // distinct taffy-side representation, so they are not an escape signal.
     let parent_is_native_bfc =
         parent_style.overflow_scroll_container && !parent_style.overflow_propagated_to_viewport;
-    saw_float && (saw_flow_after_floats || saw_clear_after_floats || parent_is_native_bfc)
+    saw_float && (has_trailing_run || saw_flow_after_floats || saw_clear_after_floats || parent_is_native_bfc)
 }
 
 fn set_native_float_clear(
@@ -20102,6 +20141,174 @@ mod tests {
             (container.height - 150.0).abs() < 0.01,
             "one float band must be as tall as its tallest float: {container:?}"
         );
+    }
+
+    #[test]
+    fn flow_root_contains_floats_without_leaking_into_siblings() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                .row { display:flow-root; width:300px; margin-bottom:3px }
+                .left { float:left; width:100px; height:40px }
+                .short { height:18px }
+            </style>
+            <div class="row" id="first"><div class="left"></div><div class="short"></div></div>
+            <div class="row" id="second"><div class="left" id="float"></div></div>
+            <div id="after" class="short"></div>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 300.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("first").height, 40.0);
+        assert_eq!(rect("second").height, 40.0);
+        assert_eq!((rect("float").x, rect("float").y), (0.0, 43.0));
+        assert_eq!(rect("after").y, 86.0);
+    }
+
+    #[test]
+    fn flow_root_keeps_child_margins_inside_the_box() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                #root { display:flow-root; width:100px }
+                #wide { margin:12px 0 8px; width:160px; height:20px }
+            </style><div id="root"><div id="wide"></div></div>"#,
+        );
+        let laid = layout_dom(&tree, (400.0, 300.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect("root").y, rect("root").height), (0.0, 40.0));
+        assert_eq!((rect("wide").y, rect("wide").width), (12.0, 160.0));
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn wrapping_atom_retries_a_float_slot_without_moving_nowrap() {
+        for (side, whitespace, width, x, below) in [
+            ("left", "normal", 250, 0.0, true),
+            ("right", "normal", 250, 0.0, true),
+            ("left", "nowrap", 250, 100.0, false),
+            ("left", "normal", 196, 100.0, false),
+        ] {
+            let tree = parse_html(&format!(r#"<!doctype html>
+                <style>
+                    html,body {{ margin:0;font:16px/18px Arial }}
+                    #box {{ width:300px }}
+                    i {{ float:{side};width:100px;height:40px }}
+                    #line {{ white-space:{whitespace} }}
+                    input {{ border:0;padding:1px 2px;width:{width}px;box-sizing:content-box }}
+                </style>
+                <div id="box"><i></i><div id="line"><input id="field"></div></div>
+                <div id="next" style="height:10px"></div>"#));
+            let laid = layout_dom(&tree, (800.0, 300.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("field").x, x, "{side} {whitespace} {width}");
+            assert_eq!(rect("field").y >= 40.0, below);
+            assert_eq!(rect("next").y >= 40.0, below);
+            assert_eq!(rect("line").width, 300.0);
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn generated_float_shares_the_paragraphs_float_context() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                 body,p{margin:0;font:16px/20px Arial}
+                 main{width:320px}aside{float:left;width:70px;height:60px}
+                 p::before{content:"New";float:right;padding:10px}
+                 footer{clear:both;height:10px}
+               </style><main><aside></aside><p id="copy">Short text</p>
+               <footer id="next"></footer></main>"#,
+        );
+        let laid = layout_dom(&tree, (360.0, 180.0));
+        let copy = tree.get_element_by_id("copy").unwrap();
+        let badge = laid.generated_boxes.iter()
+            .find(|b| b.host == copy && b.kind == GeneratedBoxKind::Before)
+            .unwrap().rect;
+        assert!(badge.x > 240.0 && (badge.x + badge.width - 320.0).abs() <= 1.0);
+        assert_eq!((badge.y, badge.height), (0.0, 40.0));
+        assert_eq!(laid.rects[&copy].height, 20.0);
+        assert_eq!(laid.rects[&tree.get_element_by_id("next").unwrap()].y, 60.0);
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn paragraph_beside_float_recovers_full_line_width_below_it() {
+        for (side, start) in [("left", 100.0), ("right", 0.0)] {
+            let tree = parse_html(&format!(
+                r#"<!doctype html><style>
+                    html,body,p {{ margin:0 }}
+                    main {{ width:200px;font:16px/20px monospace }}
+                    aside {{ float:{side};width:92px;margin-right:8px;height:40px }}
+                </style><main><aside></aside><p id="copy"><span id="first">aaaa</span> bbbb cccc dddd <span id="below">eeee</span> ffff gggg hhhh</p><footer id="next">End</footer></main>"#
+            ));
+            let laid = layout_dom(&tree, (400.0, 200.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            let copy = rect("copy");
+            assert_eq!((copy.x, copy.width, copy.height), (0.0, 200.0, 60.0), "{side}");
+            assert!((rect("first").x - start).abs() < 0.01, "{side}");
+            assert!(rect("below").x.abs() < 0.01, "{side}");
+            assert!((rect("below").y - rect("first").y - 40.0).abs() < 0.01, "{side}");
+            assert_eq!(rect("next").y, 60.0, "{side}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn direct_inline_run_clears_a_float_only_if_the_first_word_cannot_fit() {
+        for side in ["left", "right"] {
+            for (text, below) in [("fit", false), ("WWWWWWWWWWWWW", true), ("WWWWWWWWWWWWWW", true)] {
+                let tree = parse_html(&format!(r#"<!doctype html>
+                    <style>
+                        html,body {{ margin:0 }}
+                        #box {{ display:flow-root;width:300px;font:16px/20px Arial }}
+                        i {{ float:{side};width:200px;height:40px }}
+                    </style>
+                    <div id="box"><i></i><span id="run">{text}</span></div>"#));
+                let laid = layout_dom(&tree, (800.0, 300.0));
+                let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+                let x = if below || side == "right" { 0.0 } else { 200.0 };
+                assert!((rect("run").x - x).abs() < 1.0, "{side} {text}");
+                assert_eq!(rect("box").height, if below { 60.0 } else { 40.0 }, "{side} {text}");
+            }
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn direct_inline_run_break_clears_only_the_specified_float_side() {
+        for (side, clear, next) in [
+            ("left", "left", 50.0), ("left", "right", 20.0),
+            ("right", "left", 20.0), ("right", "both", 50.0),
+        ] {
+            let tree = parse_html(&format!(r#"<!doctype html>
+                <style>
+                    #box {{ display:flow-root;width:300px;font:16px/20px Arial }}
+                    i {{ float:{side};width:200px;height:50px }}
+                </style>
+                <div id="box"><i></i><span id="a">fit</span><br style="clear:{clear}"><span id="b">more</span></div>"#));
+            let laid = layout_dom(&tree, (800.0, 300.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert_eq!(rect("b").y - rect("a").y, next, "{side} {clear}");
+        }
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn direct_inline_run_retries_a_later_word_below_a_float() {
+        let tree = parse_html(r#"<!doctype html>
+            <style>
+                html,body { margin:0 }
+                #box { width:300px;font:16px/20px Arial }
+                i { float:left;width:200px;height:50px }
+            </style>
+            <div id="box"><i></i><span id="lead">fit</span> <span id="tail"
+                style="white-space:nowrap">some rather long text</span></div>"#);
+        let laid = layout_dom(&tree, (800.0, 300.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert!((rect("lead").x - 200.0).abs() < 1.0);
+        assert!(rect("tail").x.abs() < 1.0);
+        assert!((rect("tail").y - rect("lead").y - 50.0).abs() < 1.0);
+        assert_eq!(rect("box").height, 70.0);
     }
 
     #[test]
