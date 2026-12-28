@@ -2765,6 +2765,7 @@ impl ObscuraJsRuntime {
         }
         let base_url = document_base_url(&state);
         let mut urls = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for id in dom.descendants(dom.document()) {
             // Read in place: `get_node` clones the node, and this scan visits
             // every node of the document while only images and videos matter.
@@ -2797,12 +2798,10 @@ impl ObscuraJsRuntime {
             let Some((url, profile, known)) = candidate else {
                 continue;
             };
-            if !known && !url.starts_with("data:") {
+            if !known && !url.starts_with("data:") && seen.insert((url.clone(), profile)) {
                 urls.push((url, profile));
             }
         }
-        urls.sort();
-        urls.dedup();
         urls
     }
 
