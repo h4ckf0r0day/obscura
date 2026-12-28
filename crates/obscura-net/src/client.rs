@@ -956,6 +956,7 @@ pub struct ObscuraHttpClient {
     pub cookie_jar: Arc<CookieJar>,
     pub user_agent: RwLock<String>,
     pub accept_language: RwLock<String>,
+    accepted_client_hints: RwLock<HashMap<String, Vec<String>>>,
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub interceptor: RwLock<Option<Box<dyn RequestInterceptor + Send + Sync>>>,
     pub timeout: Duration,
@@ -1224,6 +1225,18 @@ pub(crate) fn chrome_client_hints(ua: &str) -> (String, String, &'static str) {
     (sec_ch_ua, format!("\"{}\"", platform.ua_platform()), if mobile { "?1" } else { "?0" })
 }
 
+const MAX_ACCEPT_CH_ORIGINS: usize = 256;
+const MAX_CLIENT_HINTS_PER_ORIGIN: usize = 16;
+
+fn is_trustworthy_client_hint_origin(url: &Url) -> bool {
+    url.scheme() == "https"
+        || (url.scheme() == "http"
+            && matches!(
+                url.host_str(),
+                Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+            ))
+}
+
 impl ObscuraHttpClient {
     pub fn new() -> Self {
         Self::with_cookie_jar(Arc::new(CookieJar::new()))
@@ -1251,6 +1264,7 @@ impl ObscuraHttpClient {
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36".to_string(),
             ),
             accept_language: RwLock::new("en-US,en;q=0.9".to_string()),
+            accepted_client_hints: RwLock::new(HashMap::new()),
             extra_headers: RwLock::new(HashMap::new()),
             interceptor: RwLock::new(None),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -1725,6 +1739,12 @@ impl ObscuraHttpClient {
                 HeaderValue::from_str(&sec_ch_ua_platform)
                     .unwrap_or_else(|_| HeaderValue::from_static("\"Windows\"")),
             );
+            for (name, val) in self
+                .high_entropy_client_hint_headers(&current_url, &ua, &sec_ch_ua)
+                .await
+            {
+                headers.insert(name, val);
+            }
             if request.mode == RequestMode::Navigate {
                 headers.insert(HeaderName::from_static("upgrade-insecure-requests"), HeaderValue::from_static("1"));
             }
@@ -1862,6 +1882,8 @@ impl ObscuraHttpClient {
                 }
             }
 
+            self.record_accept_ch(&current_url, resp.headers()).await;
+
             let mut response_headers: HashMap<String, String> = HashMap::new();
             for (k, v) in resp.headers().iter() {
                 merge_response_header(
@@ -1945,6 +1967,159 @@ impl ObscuraHttpClient {
 
     pub async fn set_extra_headers(&self, headers: HashMap<String, String>) {
         *self.extra_headers.write().await = headers;
+    }
+
+    async fn record_accept_ch(&self, url: &Url, resp_headers: &reqwest::header::HeaderMap) {
+        if !is_trustworthy_client_hint_origin(url) {
+            return;
+        }
+        let has_accept_ch = resp_headers.contains_key("accept-ch");
+        let has_critical_ch = resp_headers.contains_key("critical-ch");
+        if !has_accept_ch && !has_critical_ch {
+            return;
+        }
+        let mut requested: Vec<String> = Vec::new();
+        for header_name in ["accept-ch", "critical-ch"] {
+            for val in resp_headers.get_all(header_name) {
+                if let Ok(raw) = val.to_str() {
+                    for token in raw.split(',') {
+                        let norm = token.trim().to_ascii_lowercase();
+                        if !norm.is_empty()
+                            && !requested.contains(&norm)
+                            && requested.len() < MAX_CLIENT_HINTS_PER_ORIGIN
+                        {
+                            requested.push(norm);
+                        }
+                    }
+                }
+            }
+        }
+        let origin = url.origin().ascii_serialization();
+        let mut map = self.accepted_client_hints.write().await;
+        if requested.is_empty() {
+            if has_accept_ch {
+                map.remove(&origin);
+            }
+            return;
+        }
+        if map.len() >= MAX_ACCEPT_CH_ORIGINS && !map.contains_key(&origin) {
+            if let Some(first_key) = map.keys().next().cloned() {
+                map.remove(&first_key);
+            }
+        }
+        if has_accept_ch {
+            map.insert(origin, requested);
+        } else {
+            let entry = map.entry(origin).or_default();
+            for hint in requested {
+                if !entry.contains(&hint) && entry.len() < MAX_CLIENT_HINTS_PER_ORIGIN {
+                    entry.push(hint);
+                }
+            }
+        }
+    }
+
+    async fn high_entropy_client_hint_headers(
+        &self,
+        url: &Url,
+        ua: &str,
+        sec_ch_ua: &str,
+    ) -> Vec<(HeaderName, HeaderValue)> {
+        if !is_trustworthy_client_hint_origin(url) {
+            return Vec::new();
+        }
+        let origin = url.origin().ascii_serialization();
+        let requested = {
+            let map = self.accepted_client_hints.read().await;
+            match map.get(&origin) {
+                Some(list) if !list.is_empty() => list.clone(),
+                _ => return Vec::new(),
+            }
+        };
+        let platform = crate::StealthPlatform::from_user_agent(ua);
+        let plat_ver = format!("\"{}\"", platform.ua_platform_version());
+        let arch = match platform {
+            crate::StealthPlatform::MacOS | crate::StealthPlatform::Android => "\"arm\"",
+            crate::StealthPlatform::Windows | crate::StealthPlatform::Linux => "\"x86\"",
+        };
+        let full_ver = ua
+            .split_whitespace()
+            .find_map(|tok| {
+                let (name, ver) = tok.split_once('/')?;
+                if name.eq_ignore_ascii_case("chrome")
+                    || name.eq_ignore_ascii_case("chromium")
+                    || name.eq_ignore_ascii_case("headlesschrome")
+                {
+                    Some(ver.to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| "145.0.0.0".to_string());
+        let full_list: String = sec_ch_ua
+            .split(',')
+            .filter_map(|part| {
+                let (brand, ver) = part.split_once(";v=")?;
+                let b = brand.trim().trim_matches('"');
+                let v = ver.trim().trim_matches('"');
+                let expanded = if v.contains('.') {
+                    v.to_string()
+                } else if b.contains("Brand") {
+                    format!("{v}.0.0.0")
+                } else {
+                    full_ver.clone()
+                };
+                Some(format!("\"{b}\";v=\"{expanded}\""))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let mut out = Vec::new();
+        for hint in requested {
+            match hint.as_str() {
+                "sec-ch-ua-platform-version" => {
+                    if let Ok(val) = HeaderValue::from_str(&plat_ver) {
+                        out.push((HeaderName::from_static("sec-ch-ua-platform-version"), val));
+                    }
+                }
+                "sec-ch-ua-model" => {
+                    out.push((
+                        HeaderName::from_static("sec-ch-ua-model"),
+                        HeaderValue::from_static("\"\""),
+                    ));
+                }
+                "sec-ch-ua-arch" => {
+                    out.push((
+                        HeaderName::from_static("sec-ch-ua-arch"),
+                        HeaderValue::from_static(arch),
+                    ));
+                }
+                "sec-ch-ua-bitness" => {
+                    out.push((
+                        HeaderName::from_static("sec-ch-ua-bitness"),
+                        HeaderValue::from_static("\"64\""),
+                    ));
+                }
+                "sec-ch-ua-wow64" => {
+                    out.push((
+                        HeaderName::from_static("sec-ch-ua-wow64"),
+                        HeaderValue::from_static("?0"),
+                    ));
+                }
+                "sec-ch-ua-full-version" => {
+                    if let Ok(val) = HeaderValue::from_str(&format!("\"{full_ver}\"")) {
+                        out.push((HeaderName::from_static("sec-ch-ua-full-version"), val));
+                    }
+                }
+                "sec-ch-ua-full-version-list" => {
+                    if let Ok(val) = HeaderValue::from_str(&full_list) {
+                        out.push((HeaderName::from_static("sec-ch-ua-full-version-list"), val));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     pub fn active_requests(&self) -> u32 {
@@ -3913,5 +4088,26 @@ mod proxy_validation_tests {
                 result = tokio::time::timeout(Duration::from_secs(2), requests) => result.unwrap(),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn accept_ch_ignores_non_trustworthy_plain_http_origins() {
+        let client = ObscuraHttpClient::new();
+        let plain_http = Url::parse("http://example.com/page").unwrap();
+        let mut resp_headers = reqwest::header::HeaderMap::new();
+        resp_headers.insert(
+            HeaderName::from_static("accept-ch"),
+            HeaderValue::from_static("Sec-CH-UA-Platform-Version, Sec-CH-UA-Arch"),
+        );
+        client.record_accept_ch(&plain_http, &resp_headers).await;
+        let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36";
+        let headers = client
+            .high_entropy_client_hint_headers(
+                &plain_http,
+                ua,
+                "\"Not:A-Brand\";v=\"99\", \"Chromium\";v=\"145\"",
+            )
+            .await;
+        assert!(headers.is_empty(), "plain HTTP non-loopback must not emit high-entropy hints");
     }
 }
