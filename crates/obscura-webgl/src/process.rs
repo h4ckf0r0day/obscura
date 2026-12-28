@@ -1,4 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
+#[path = "radv.rs"]
+mod radv;
 use std::io::{Cursor, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
@@ -29,6 +31,7 @@ pub struct WebGlAttributes {
 /// One sandboxed context, retained until dropped or a transport failure occurs.
 pub struct Session {
     child: Option<OwnedChild>,
+    hardware: bool,
     input: std::process::ChildStdin,
     output: std::process::ChildStdout,
     errors: std::process::ChildStderr,
@@ -43,7 +46,7 @@ impl Session {
         height: u32,
         timeout: Duration,
     ) -> Result<Self> {
-        Self::start_profile(helper, runtime, width, height, timeout, None)
+        Self::start_profile(helper, runtime, width, height, timeout, None, false)
     }
     pub fn start_webgl(
         helper: &Path,
@@ -76,6 +79,18 @@ impl Session {
         timeout: Duration,
         attributes: WebGlAttributes,
     ) -> Result<Self> {
+        Self::start_webgl_version(helper, runtime, width, height, timeout, attributes, false)
+    }
+
+    pub fn start_webgl_version(
+        helper: &Path,
+        runtime: &Path,
+        width: u32,
+        height: u32,
+        timeout: Duration,
+        attributes: WebGlAttributes,
+        webgl2: bool,
+    ) -> Result<Self> {
         Self::start_profile(
             helper,
             runtime,
@@ -84,6 +99,7 @@ impl Session {
             timeout,
             Some(u32::from(attributes.alpha) | (u32::from(attributes.depth) << 1)
                 | (u32::from(attributes.stencil) << 2)),
+            webgl2,
         )
     }
     fn start_profile(
@@ -93,6 +109,7 @@ impl Session {
         height: u32,
         timeout: Duration,
         webgl: Option<u32>,
+        webgl2: bool,
     ) -> Result<Self> {
         ensure!(!timeout.is_zero(), "helper deadline must be positive");
         crate::protocol::Batch {
@@ -101,24 +118,52 @@ impl Session {
             commands: vec![],
         }
         .pixel_bytes()?;
-        let child = sandbox_command(&helper.canonicalize()?, &runtime.canonicalize()?)
-            .args(["--session", "--runtime-dir", "/runtime"])
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .context("start graphics session")?;
-        let mut session = Self::from_child(child, width, height)?;
-        let mut request = (if webgl.is_some() { b"OGW1" } else { b"OGS2" }).to_vec();
-        request.extend(width.to_le_bytes());
-        request.extend(height.to_le_bytes());
-        if let Some(flags) = webgl {
-            request.extend(flags.to_le_bytes());
+        let helper = helper.canonicalize()?;
+        let runtime = runtime.canonicalize()?;
+        let started = Instant::now();
+        let launch = |gpu: Option<&radv::Device>| -> Result<Self> {
+            let mut command = sandbox_for(&helper, &runtime, gpu);
+            let mode = if gpu.is_some() { "--session-radv" } else { "--session" };
+            let child = command
+                .args([mode, "--runtime-dir", "/runtime"])
+                .env_clear()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .context("start graphics session")?;
+            let mut session = Self::from_child(child, width, height)?;
+            let mut request = (if webgl2 { b"OGW2" } else if webgl.is_some() { b"OGW1" } else { b"OGS2" }).to_vec();
+            request.extend(width.to_le_bytes());
+            request.extend(height.to_le_bytes());
+            if let Some(flags) = webgl {
+                request.extend(flags.to_le_bytes());
+            }
+            session.exchange(&request, 0, timeout.saturating_sub(started.elapsed()))?;
+            session.hardware = gpu.is_some();
+            Ok(session)
+        };
+        // A fresh software helper is safe only before the page obtains a
+        // context. Never replay commands on another device after context loss.
+        if webgl.is_some() {
+            match std::env::var("OBSCURA_WEBGL_BACKEND").as_deref() {
+                Ok("radv") => return launch(Some(&radv::Device::discover()?)),
+                Ok("auto") => {
+                    if let Ok(session) = radv::Device::discover().and_then(|device| launch(Some(&device))) {
+                        return Ok(session);
+                    }
+                }
+                Ok("software") | Err(_) => {}
+                Ok(_) => bail!("unknown WebGL backend"),
+            }
         }
-        session.exchange(&request, 0, timeout)?;
-        Ok(session)
+        launch(None)
+    }
+
+    /// True only after successful device and renderer validation in the helper.
+    pub fn hardware_accelerated(&self) -> bool {
+        self.hardware
     }
 
     pub fn resize(&mut self, width: u32, height: u32, timeout: Duration) -> Result<()> {
@@ -154,6 +199,7 @@ impl Session {
         nonblocking(&errors)?;
         Ok(Self {
             child: Some(child),
+            hardware: false,
             input,
             output,
             errors,
@@ -483,6 +529,10 @@ fn validate_probe(result: &serde_json::Value) -> Result<()> {
 }
 
 fn sandbox_command(helper: &Path, runtime: &Path) -> Command {
+    sandbox_for(helper, runtime, None)
+}
+
+fn sandbox_for(helper: &Path, runtime: &Path, gpu: Option<&radv::Device>) -> Command {
     let mut command = Command::new("bwrap");
     command.args([
         "--unshare-all",
@@ -510,6 +560,9 @@ fn sandbox_command(helper: &Path, runtime: &Path) -> Command {
             .arg("--ro-bind")
             .arg(runtime.join(name))
             .arg(Path::new("/runtime").join(name));
+    }
+    if let Some(device) = gpu {
+        device.bind(&mut command);
     }
     command
         .arg("--ro-bind")

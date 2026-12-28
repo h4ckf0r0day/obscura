@@ -165,7 +165,7 @@ unsafe fn native_self_test(context: &mut native::Context) -> Result<serde_json::
     }))
 }
 
-fn serve_session(directory: &Path) -> Result<()> {
+fn serve_session(directory: &Path, radv: bool) -> Result<()> {
     use obscura_webgl::protocol::{Batch, Command, GL_ERRORS, MAX_REQUEST_BYTES};
     use std::io::{Read, Write};
     #[cfg(target_os = "linux")]
@@ -175,12 +175,13 @@ fn serve_session(directory: &Path) -> Result<()> {
     let mut header = [0; 12];
     input.read_exact(&mut header)?;
     ensure!(
-        &header[..4] == b"OGS2" || &header[..4] == b"OGW1",
+        &header[..4] == b"OGS2" || &header[..4] == b"OGW1" || &header[..4] == b"OGW2",
         "unsupported session protocol"
     );
     let mut width = u32::from_le_bytes(header[4..8].try_into().unwrap());
     let mut height = u32::from_le_bytes(header[8..12].try_into().unwrap());
-    let webgl = &header[..4] == b"OGW1";
+    let webgl2 = &header[..4] == b"OGW2";
+    let webgl = webgl2 || &header[..4] == b"OGW1";
     let flags = if webgl {
         let mut flags = [0; 4];
         input.read_exact(&mut flags)?;
@@ -189,13 +190,20 @@ fn serve_session(directory: &Path) -> Result<()> {
         1
     };
     ensure!(flags <= 7, "invalid WebGL context flags");
-    let mut context = native::Context::new_with_stencil(
+    #[cfg(target_os = "linux")]
+    if !radv {
+        limits::restrict_software_session_affinity();
+    }
+    ensure!(!radv || webgl, "GPU mode requires a WebGL session");
+    let mut context = native::Context::new_with_profile(
         directory,
         width,
         height,
         flags & 1 != 0,
         flags & 2 != 0,
         flags & 4 != 0,
+        webgl2,
+        radv,
     )?;
     if webgl {
         context.reset_drawing_buffer()?;
@@ -556,15 +564,15 @@ fn serve_session(directory: &Path) -> Result<()> {
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() != 3
-        || (args[0] != "--self-test" && args[0] != "--probe" && args[0] != "--session")
+        || (args[0] != "--self-test" && args[0] != "--probe" && args[0] != "--session" && args[0] != "--session-radv")
         || args[1] != "--runtime-dir"
     {
         bail!(
-            "usage: obscura-webgl-helper (--probe|--self-test|--session) --runtime-dir DIRECTORY"
+            "usage: obscura-webgl-helper (--probe|--self-test|--session|--session-radv) --runtime-dir DIRECTORY"
         );
     }
-    if args[0] == "--session" {
-        return serve_session(Path::new(&args[2]));
+    if args[0] == "--session" || args[0] == "--session-radv" {
+        return serve_session(Path::new(&args[2]), args[0] == "--session-radv");
     }
     let result = if args[0] == "--probe" {
         #[cfg(target_os = "linux")]
