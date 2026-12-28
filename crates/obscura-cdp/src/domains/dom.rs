@@ -1006,10 +1006,10 @@ fn node_value(dom: &DomTree, node_id: NodeId, expand: bool,
             result["localName"] = json!(""); result["nodeValue"] = json!("");
             result["documentURL"] = json!(""); result["baseURL"] = json!(""); result["xmlVersion"] = json!("");
         }
-        NodeData::Doctype { name, public_id, system_id } => {
-            result["nodeType"] = json!(10); result["nodeName"] = json!(name);
+        NodeData::Doctype(dt) => {
+            result["nodeType"] = json!(10); result["nodeName"] = json!(dt.name);
             result["localName"] = json!(""); result["nodeValue"] = json!("");
-            result["publicId"] = json!(public_id); result["systemId"] = json!(system_id);
+            result["publicId"] = json!(dt.public_id); result["systemId"] = json!(dt.system_id);
         }
         NodeData::Element { name, attrs, .. } => {
             result["nodeType"] = json!(1);

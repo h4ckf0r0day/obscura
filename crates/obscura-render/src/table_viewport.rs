@@ -236,7 +236,7 @@ impl Prefix {
             let item = src.borrow_node(id)?;
             next = item.next_sibling;
             let (name, attrs) = match &item.data {
-                NodeData::Doctype { .. } | NodeData::Comment { .. } => continue,
+                NodeData::Doctype(_) | NodeData::Comment { .. } => continue,
                 NodeData::Text { contents } => {
                     match tag {
                         "script" | "title" => {}

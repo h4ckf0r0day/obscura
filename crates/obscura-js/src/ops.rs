@@ -3861,16 +3861,11 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         "document_doctype" => {
             for cid in dom.children(dom.document()) {
                 if let Some(n) = dom.get_node(cid) {
-                    if let obscura_dom::NodeData::Doctype {
-                        name,
-                        public_id,
-                        system_id,
-                    } = &n.data
-                    {
+                    if let obscura_dom::NodeData::Doctype(dt) = &n.data {
                         return serde_json::json!({
-                            "name": name,
-                            "publicId": public_id,
-                            "systemId": system_id,
+                            "name": dt.name,
+                            "publicId": dt.public_id,
+                            "systemId": dt.system_id,
                             "nodeId": cid.index(),
                         })
                         .to_string();
@@ -3936,7 +3931,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 NodeData::Element { .. } => "1",
                 NodeData::Text { .. } => "3",
                 NodeData::Comment { .. } => "8",
-                NodeData::Doctype { .. } => "10",
+                NodeData::Doctype(_) => "10",
                 NodeData::ProcessingInstruction { .. } => "7",
             })
             .unwrap_or("0")
@@ -3950,7 +3945,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                     NodeData::Element { name, .. } => name.local.as_ref().to_ascii_uppercase(),
                     NodeData::Text { .. } => "#text".to_string(),
                     NodeData::Comment { .. } => "#comment".to_string(),
-                    NodeData::Doctype { name, .. } => name.clone(),
+                    NodeData::Doctype(dt) => dt.name.clone(),
                     NodeData::ProcessingInstruction { target, .. } => target.clone(),
                 })
                 .unwrap_or_default();
@@ -4552,11 +4547,11 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             // arg1 = name, arg2 = public_id. system_id stored only in the
             // JS wrapper since neither current WPT test reads it back from
             // the underlying tree.
-            dom.new_node(NodeData::Doctype {
-                name: arg1.clone(),
-                public_id: arg2.clone(),
-                system_id: String::new(),
-            })
+            dom.new_node(NodeData::doctype(
+                arg1.clone(),
+                arg2.clone(),
+                String::new(),
+            ))
             .index()
             .to_string()
         }
@@ -4575,7 +4570,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             let nid = arg1.parse::<u32>().unwrap_or(0);
             let val = dom
                 .with_node(NodeId::new(nid), |n| match &n.data {
-                    NodeData::Doctype { name, .. } => Some(name.clone()),
+                    NodeData::Doctype(dt) => Some(dt.name.clone()),
                     _ => None,
                 })
                 .flatten()
@@ -4586,7 +4581,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             let nid = arg1.parse::<u32>().unwrap_or(0);
             let val = dom
                 .with_node(NodeId::new(nid), |n| match &n.data {
-                    NodeData::Doctype { public_id, .. } => Some(public_id.clone()),
+                    NodeData::Doctype(dt) => Some(dt.public_id.clone()),
                     _ => None,
                 })
                 .flatten()

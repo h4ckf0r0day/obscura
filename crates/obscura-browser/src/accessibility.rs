@@ -235,7 +235,7 @@ fn map_role(data: &NodeData) -> &'static str {
             }
         }
         NodeData::Text { .. } => "StaticText",
-        NodeData::Doctype { .. } | NodeData::Comment { .. } | NodeData::ProcessingInstruction { .. } => {
+        NodeData::Doctype(_) | NodeData::Comment { .. } | NodeData::ProcessingInstruction { .. } => {
             ""
         }
     }

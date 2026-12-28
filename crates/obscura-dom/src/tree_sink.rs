@@ -270,11 +270,11 @@ impl TreeSink for DomTree {
         public_id: StrTendril,
         system_id: StrTendril,
     ) {
-        let doctype = self.new_node(NodeData::Doctype {
-            name: name.to_string(),
-            public_id: public_id.to_string(),
-            system_id: system_id.to_string(),
-        });
+        let doctype = self.new_node(NodeData::doctype(
+            name.to_string(),
+            public_id.to_string(),
+            system_id.to_string(),
+        ));
         let doc = self.document();
         self.append_child(doc, doctype);
     }
@@ -692,7 +692,7 @@ mod tests {
         let tree = parse_html("<!DOCTYPE html><html><body>Hello</body></html>");
         let first_child = tree.children(tree.document())[0];
         let node = tree.get_node(first_child).unwrap();
-        assert!(matches!(node.data, NodeData::Doctype { .. }));
+        assert!(matches!(node.data, NodeData::Doctype(_)));
     }
 
     #[test]
