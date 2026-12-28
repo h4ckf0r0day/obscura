@@ -7291,13 +7291,12 @@ class Document extends Node {
   get hidden() { return false; }
   get visibilityState() { return "visible"; }
   getElementById(id) {
+    if (!arguments.length) throw new TypeError('Expected an ID');
     const method = _documentRealmMember(this, 'getElementById');
     if (method) return Reflect.apply(method, this, [id]);
-    const needle = String(id);
+    const needle = `${id}`;
     if (needle === "") return null;
-    if (this._detached) {
-      return this.querySelector('[id="' + needle.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"]');
-    }
+    if (this._detached) return _wrapEl(+_dom("get_element_by_id_scoped", this._nid, needle));
     return _wrapEl(+_dom("get_element_by_id", needle));
   }
   querySelector(s) {
@@ -7867,9 +7866,11 @@ function _documentRealmMember(receiver, name) {
 }
 
 class DocumentFragment extends Node {
+  #fragmentId;
   constructor(nid) {
     const created = nid === undefined;
     super(created ? +_dom("create_document_fragment") : nid);
+    this.#fragmentId = this._nid;
     if (created) {
       _seedDetachedTreeState(this);
       // Register the wrapper like createDocumentFragment() does. The native
@@ -7903,16 +7904,15 @@ class DocumentFragment extends Node {
   get firstElementChild() { return _elementChildFromEdge(this, false); }
   get lastElementChild() { return _elementChildFromEdge(this, true); }
   getElementById(id) {
-    const needle = String(id);
-    const stack = Array.from(this.childNodes || []).reverse();
-    while (stack.length) {
-      const node = stack.pop();
-      if (!node) continue;
-      if (node.nodeType === 1 && node.id === needle) return node;
-      const children = node.childNodes || [];
-      for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+    if (!arguments.length) throw new TypeError('Expected an ID');
+    if (!(#fragmentId in this)) {
+      const method = _documentRealmMember(this, 'fragmentElementById');
+      if (method) return Reflect.apply(method, this, [id]);
+      throw new TypeError('Illegal invocation');
     }
-    return null;
+    if (_nodeCacheGet(this.#fragmentId) !== this) throw new TypeError('Illegal invocation');
+    const needle = `${id}`;
+    return needle ? _wrapEl(+_dom("get_element_by_id_scoped", this.#fragmentId, needle)) : null;
   }
   cloneNode(deep) {
     const nid = +_dom("clone_node", this._nid, deep ? "true" : "false");
