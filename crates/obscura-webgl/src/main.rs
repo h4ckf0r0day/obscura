@@ -244,6 +244,8 @@ fn serve_session(directory: &Path, radv: bool) -> Result<()> {
             let result: Result<()> = (|| {
                 match command {
                     Command::Clear(color) => context.clear(color)?,
+                    Command::Flush => context.flush()?,
+                    Command::Finish => context.finish()?,
                     Command::ReadPixels | Command::ReadDrawingBuffer => {
                         let pixels = if matches!(command, Command::ReadDrawingBuffer) {
                             context.read_drawing_buffer()?
@@ -292,6 +294,23 @@ fn serve_session(directory: &Path, radv: bool) -> Result<()> {
                         index,
                         name,
                     } => context.bind_attrib_location(program, index, &name)?,
+                    Command::FenceSync(id) => context.fence_sync(id)?,
+                    Command::DeleteSync(id) => context.delete_sync(id)?,
+                    Command::ClientWaitSync { id, flags } => {
+                        let status = context.client_wait_sync(id, flags)?;
+                        output.write_all(&4u32.to_le_bytes())?;
+                        output.write_all(&status.to_le_bytes())?;
+                    }
+                    Command::WaitSync(id) => context.wait_sync(id)?,
+                    Command::GetSyncParameter { id, pname } => {
+                        let value = context.sync_parameter(id, pname)?;
+                        output.write_all(&4u32.to_le_bytes())?;
+                        output.write_all(&value.to_le_bytes())?;
+                    }
+                    Command::CreateVertexArray(id) => context.create_vertex_array(id)?,
+                    Command::BindVertexArray(id) => context.bind_vertex_array(id)?,
+                    Command::BindElementBuffer(id) => context.bind_element_buffer(id)?,
+                    Command::DeleteVertexArray(id) => context.delete_vertex_array(id)?,
                     Command::CreateBuffer(id) => context.create_buffer(id)?,
                     Command::BufferData { id, data } => context.buffer_data(id, &data)?,
                     Command::IndexBufferData { id, data } => {
@@ -299,6 +318,19 @@ fn serve_session(directory: &Path, radv: bool) -> Result<()> {
                     }
                     Command::BufferSubData { id, target, offset, data } => {
                         context.buffer_sub_data(id, target, offset, &data)?;
+                    }
+                    Command::BufferDataTarget { id, target, data } => {
+                        context.buffer_data_target(id, target, &data)?;
+                    }
+                    Command::CopyBufferSubData {
+                        src, read_target, dst, write_target, read_offset, write_offset, length,
+                    } => context.copy_buffer_sub_data(
+                        (src, read_target, read_offset), (dst, write_target, write_offset), length,
+                    )?,
+                    Command::GetBufferSubData { id, target, offset, length } => {
+                        let bytes = context.get_buffer_sub_data(id, target, offset, length)?;
+                        output.write_all(&(bytes.len() as u32).to_le_bytes())?;
+                        output.write_all(&bytes)?;
                     }
                     Command::DeleteBuffer(id) => context.delete_buffer(id)?,
                     Command::VertexAttribPointer {
@@ -325,8 +357,17 @@ fn serve_session(directory: &Path, radv: bool) -> Result<()> {
                     Command::EnableVertexAttrib { index, enabled } => {
                         context.enable_vertex_attrib(index, enabled)?
                     }
+                    Command::VertexAttribDivisor { index, divisor } => {
+                        context.vertex_attrib_divisor(index, divisor)?;
+                    }
+                    Command::DrawArraysInstanced { mode, first, count, instances } => {
+                        context.draw_arrays_instanced(mode, first, count, instances)?;
+                    }
                     Command::DrawArrays { mode, first, count } => {
                         context.draw_arrays(mode, first, count)?
+                    }
+                    Command::DrawElementsInstanced { buffer, mode, count, kind, offset, instances } => {
+                        context.draw_indexed(buffer, mode, count, kind, offset, Some(instances))?
                     }
                     Command::DrawElements {
                         buffer,
@@ -336,6 +377,15 @@ fn serve_session(directory: &Path, radv: bool) -> Result<()> {
                         offset,
                     } => context.draw_elements(buffer, mode, count, kind, offset)?,
                     Command::CreateTexture(id) => context.create_texture(id)?,
+                    Command::BindCubeMap { unit, id } => context.bind_texture(unit, id, true)?,
+                    Command::CubeParameter { unit, pname, value } => {
+                        context.set_texture_parameter(unit, pname, value, true)?
+                    }
+                    Command::CubeAllocate { unit, face, size } => context.cube_image(unit, face, size, None)?,
+                    Command::CubeImage { unit, face, size, data } => context.cube_image(unit, face, size, Some(&data))?,
+                    Command::CubeSubImage { unit, face, x, y, width, height, data } => {
+                        context.texture_patch(unit, face, x, y, width, height, &data)?
+                    }
                     Command::BindTexture2D { unit, id } => context.bind_texture_2d(unit, id)?,
                     Command::TextureImage2D {
                         unit,
@@ -380,6 +430,9 @@ fn serve_session(directory: &Path, radv: bool) -> Result<()> {
                         transpose,
                         value,
                     } => context.uniform_matrix(program, &name, dimension, transpose, &value)?,
+                    Command::UniformMatrixWebGL2 {
+                        program, name, columns, rows, transpose, value,
+                    } => context.uniform_matrix_webgl2(program, &name, columns, rows, transpose, &value)?,
                     Command::Viewport {
                         x,
                         y,
@@ -411,6 +464,47 @@ fn serve_session(directory: &Path, radv: bool) -> Result<()> {
                     Command::DepthBufferStorage { id, width, height } => {
                         context.depth_buffer_storage(id, width, height)?
                     }
+                    Command::TransformFeedbackVaryings { program, mode, names } => {
+                        context.set_feedback_varyings(program, mode, names)?;
+                    }
+                    Command::CreateFeedback(id) => context.create_feedback(id)?,
+                    Command::BindFeedback(id) => context.bind_feedback(id)?,
+                    Command::DeleteFeedback(id) => context.delete_feedback(id)?,
+                    Command::FeedbackBuffer { index, id } => context.feedback_buffer(index, id)?,
+                    Command::BeginFeedback(mode) => context.begin_feedback(mode)?,
+                    Command::EndFeedback => context.end_feedback()?,
+                    Command::PauseFeedback => context.pause_feedback(true)?,
+                    Command::ResumeFeedback => context.pause_feedback(false)?,
+                    Command::IntegerPointer { index, buffer, size, kind, stride, offset } => {
+                        context.integer_pointer(index, buffer, size, kind, stride, offset)?;
+                    }
+                    Command::CopyTexture2D { unit, source, destination, size } => {
+                        context.copy_texture_2d(unit, source, destination, size)?;
+                    }
+                    Command::DrawBuffers(buffers) => context.draw_buffers(&buffers)?,
+                    Command::UniformIndex { program, ref name, block } => {
+                        let index = context.uniform_index(program, name, block)?;
+                        output.write_all(&4u32.to_le_bytes())?;
+                        output.write_all(&index.to_le_bytes())?;
+                    }
+                    Command::UniformProperty { program, index, pname, block } => {
+                        let data = context.uniform_property(program, index, pname, block)?;
+                        output.write_all(&(data.len() as u32).to_le_bytes())?;
+                        output.write_all(&data)?;
+                    }
+                    Command::UniformBlockBinding { program, index, binding } => {
+                        context.uniform_block_binding(program, index, binding)?;
+                    }
+                    Command::UniformBufferBase { index, id } => context.uniform_buffer(index, id, None)?,
+                    Command::UniformBufferRange { index, id, offset, size } => {
+                        context.uniform_buffer(index, id, Some((offset, size)))?;
+                    }
+                    Command::BindTransferBuffer { target, id } => context.bind_transfer_buffer(target, id)?,
+                    Command::FeedbackVarying { program, index } => {
+                        let reply = context.feedback_varying(program, index)?;
+                        output.write_all(&(reply.len() as u32).to_le_bytes())?;
+                        output.write_all(&reply)?;
+                    }
                     Command::Capability { capability, enabled } => context.capability(capability, enabled)?,
                     Command::ClearStencil(value) => context.clear_stencil(value)?,
                     Command::StencilFunc { face, function, reference, mask } => context.stencil_func(face, function, reference, mask)?,
@@ -423,6 +517,12 @@ fn serve_session(directory: &Path, radv: bool) -> Result<()> {
                     Command::FramebufferRenderbuffer { attachment, id } => context.framebuffer_renderbuffer(attachment, id)?,
                     Command::DeleteDepthBuffer(id) => context.delete_depth_buffer(id)?,
                     Command::DepthTest(enabled) => context.depth_test(enabled)?,
+                    Command::DepthRange(a, b) => context.depth_range(a, b)?,
+                    Command::Hint(target, mode) => context.hint(target, mode)?,
+                    Command::LineWidth(width) => context.line_width(width)?,
+                    Command::PolygonOffset(a, b) => context.polygon_offset(a, b)?,
+                    Command::SampleCoverage(value, invert) => context.sample_coverage(value, invert)?,
+                    Command::ValidateProgram(id) => context.validate_program(id)?,
                     Command::DepthFunc(value) => context.depth_func(value)?,
                     Command::DepthMask(enabled) => context.depth_mask(enabled)?,
                     Command::ClearDepth(value) => context.clear_depth(value)?,
@@ -452,6 +552,11 @@ fn serve_session(directory: &Path, radv: bool) -> Result<()> {
                     Command::FrontFace(value) => context.front_face(value)?,
                     Command::GetParameter(pname) => {
                         let reply = context.parameter(pname)?;
+                        output.write_all(&(reply.len() as u32).to_le_bytes())?;
+                        output.write_all(&reply)?;
+                    }
+                    Command::GetUniform { program, ref name } => {
+                        let reply = context.uniform_value(program, name)?;
                         output.write_all(&(reply.len() as u32).to_le_bytes())?;
                         output.write_all(&reply)?;
                     }
@@ -497,6 +602,9 @@ fn serve_session(directory: &Path, radv: bool) -> Result<()> {
                     } => {
                         context.uniform_int(program, &name, components, &value)?;
                     }
+                    Command::UniformUint {
+                        program, name, components, value,
+                    } => context.uniform_uint(program, &name, components, &value)?,
                     Command::UniformFloat {
                         program,
                         name,
