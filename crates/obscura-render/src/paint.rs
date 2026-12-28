@@ -6929,25 +6929,7 @@ impl<'a> ScrollPaintState<'a> {
     }
 }
 
-/// A closed rounded-rectangle path, corners approximated by quadratic curves
-/// (visually indistinguishable from true arcs at typical UI radii). The
-/// horizontal and vertical radii are scaled together when necessary, matching
-/// CSS's overlap rule while preserving percentage ellipses.
-fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32) -> Option<tiny_skia::Path> {
-    rounded_rect_path_radii(
-        x,
-        y,
-        w,
-        h,
-        crate::ResolvedBorderRadii {
-            top_left: (rx, ry),
-            top_right: (rx, ry),
-            bottom_right: (rx, ry),
-            bottom_left: (rx, ry),
-        },
-    )
-}
-
+/// The caller has resolved percentages and applied the CSS overlap rule.
 fn rounded_rect_path_radii(
     x: f32,
     y: f32,
@@ -6967,16 +6949,42 @@ fn rounded_rect_path_radii(
     let tr = radii.top_right;
     let br = radii.bottom_right;
     let bl = radii.bottom_left;
+    // A cubic quarter ellipse has tangent handles of length 4/3 tan(π/8)
+    // times each radius. Measure their complements from the box corners.
+    const INSET: f32 = 0.447_715_25;
+    let right = x + w;
+    let bottom = y + h;
     let mut pb = PathBuilder::new();
     pb.move_to(x + tl.0, y);
-    pb.line_to(x + w - tr.0, y);
-    pb.quad_to(x + w, y, x + w, y + tr.1);
-    pb.line_to(x + w, y + h - br.1);
-    pb.quad_to(x + w, y + h, x + w - br.0, y + h);
-    pb.line_to(x + bl.0, y + h);
-    pb.quad_to(x, y + h, x, y + h - bl.1);
+    pb.line_to(right - tr.0, y);
+    pb.cubic_to(
+        right - INSET * tr.0,
+        y,
+        right,
+        y + INSET * tr.1,
+        right,
+        y + tr.1,
+    );
+    pb.line_to(right, bottom - br.1);
+    pb.cubic_to(
+        right,
+        bottom - INSET * br.1,
+        right - INSET * br.0,
+        bottom,
+        right - br.0,
+        bottom,
+    );
+    pb.line_to(x + bl.0, bottom);
+    pb.cubic_to(
+        x + INSET * bl.0,
+        bottom,
+        x,
+        bottom - INSET * bl.1,
+        x,
+        bottom - bl.1,
+    );
     pb.line_to(x, y + tl.1);
-    pb.quad_to(x, y, x + tl.0, y);
+    pb.cubic_to(x, y + INSET * tl.1, x + INSET * tl.0, y, x + tl.0, y);
     pb.close();
     pb.finish()
 }
@@ -7223,6 +7231,61 @@ fn paint_css_outline(
     );
 }
 
+/// Fit complete marks at both ends of each straight edge. A single winding
+/// fill keeps translucent corners from being composited twice.
+fn rectangular_border_pattern(
+    rect: &crate::Rect,
+    width: f32,
+    style: crate::BorderStyle,
+) -> Option<tiny_skia::Path> {
+    let mark = match style {
+        crate::BorderStyle::Dashed if width >= 3.0 => 2.0 * width,
+        crate::BorderStyle::Dotted if width >= 4.0 => width,
+        _ => return None,
+    };
+    // Leave very short sides and oversized paths to the regular stroke.
+    if rect.width.min(rect.height) < 4.0 * width || (rect.width + rect.height) / width > 4096.0 {
+        return None;
+    }
+
+    let dotted = style == crate::BorderStyle::Dotted;
+    let mut path = PathBuilder::new();
+    for vertical in [false, true] {
+        let (length, depth) = if vertical {
+            (rect.height, rect.width)
+        } else {
+            (rect.width, rect.height)
+        };
+        let span = length - mark;
+        let period = mark + width;
+        let lower = (span / period).floor().max(1.0);
+        let count = if span / lower - period > period - span / (lower + 1.0) {
+            lower + 1.0
+        } else {
+            lower
+        };
+        let step = span / count;
+        // Horizontal runs already supply the four corner dots.
+        let skip = u32::from(dotted && vertical);
+        for i in skip..=count as u32 - skip {
+            let pos = i as f32 * step;
+            for offset in [0.0, depth - width] {
+                let (x, y, w, h) = if vertical {
+                    (rect.x + offset, rect.y + pos, width, mark)
+                } else {
+                    (rect.x + pos, rect.y + offset, mark, width)
+                };
+                if dotted {
+                    path.push_circle(x + width / 2.0, y + width / 2.0, width / 2.0);
+                } else {
+                    path.push_rect(Rect::from_xywh(x, y, w, h)?);
+                }
+            }
+        }
+    }
+    path.finish()
+}
+
 fn paint_uniform_border(
     pixmap: &mut Pixmap,
     rect: &crate::Rect,
@@ -7235,6 +7298,21 @@ fn paint_uniform_border(
 ) {
     if width <= 0.0 || !line_style.is_visible() {
         return;
+    }
+    if radii.is_zero() {
+        if let Some(path) = rectangular_border_pattern(rect, width, line_style) {
+            let mut paint = Paint::default();
+            paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
+            paint.anti_alias = true;
+            pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                raster_transform(raster_scale),
+                mask,
+            );
+            return;
+        }
     }
     if line_style == crate::BorderStyle::Double && width >= 3.0 {
         let stripe = width / 3.0;
@@ -16575,6 +16653,34 @@ mod tests {
             interior.red() > 245 && interior.green() > 245 && interior.blue() > 245,
             "the border must not consume the content box: {interior:?}"
         );
+    }
+
+    #[test]
+    fn rectangular_border_patterns_reset_at_each_corner() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { margin:0; background:white }
+                div { position:absolute; top:0; width:124px; height:74px }
+                #dash { left:0; border:4px dashed rgba(0,0,0,.5) }
+                #dot { left:140px; border:4px dotted black }
+            </style><div id="dash"></div><div id="dot"></div>"#,
+        );
+        let pixmap = paint_dom(&tree, (280.0, 90.0), None).expect("paint");
+        let red = |x, y| pixmap.pixel(x, y).unwrap().red();
+        for (x, y) in [(1, 1), (6, 1), (125, 1), (124, 80), (130, 75), (1, 75)] {
+            assert!(
+                (126..=129).contains(&red(x, y)),
+                "single dash coverage at {x},{y}"
+            );
+        }
+        for (x, y) in [(10, 1), (121, 80), (1, 10), (130, 71)] {
+            assert_eq!(red(x, y), 255, "gap at {x},{y}");
+        }
+        for x in [141, 269] {
+            assert!(red(x, 1) < 8 && red(x, 80) < 8);
+            assert_eq!(red(x, 6), 255);
+            assert_eq!(red(x, 75), 255);
+        }
     }
 
     #[test]
