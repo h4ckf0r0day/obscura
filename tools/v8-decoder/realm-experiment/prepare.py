@@ -22,7 +22,7 @@ def deno_crate(path):
     return path.resolve()
 
 
-def prepare(repo, crate, root, bindings=False):
+def prepare(repo, crate, root, bindings=False, document_commit=False):
     project = root / "project"
     deno = root / "deno" / "deno_core"
     project.mkdir()
@@ -44,6 +44,8 @@ def prepare(repo, crate, root, bindings=False):
     patches = [("obscura", project), ("deno", deno)]
     if bindings:
         patches.extend([("bindings-obscura", project), ("bindings-deno", deno)])
+    if document_commit:
+        patches.append(("document-commit", project))
     for name, target in patches:
         subprocess.run(
             ["patch", "--batch", "-F", "0", "-s", "-p1", "-i", KIT / f"{name}.patch"],
@@ -61,7 +63,11 @@ def main():
     parser.add_argument("--repo", type=Path, default=Path.cwd())
     parser.add_argument("--deno", type=Path, help="cached deno_core 0.412.0 crate")
     parser.add_argument("--bindings", action="store_true", help="prepare the opt-in static op snapshot experiment")
+    parser.add_argument("--document-commit", action="store_true",
+                        help="stage the optional early CDP document notification with --bindings")
     args = parser.parse_args()
+    if args.document_commit and not args.bindings:
+        parser.error("--document-commit requires --bindings")
     crate = deno_crate(args.deno)
     target = args.dest.absolute()
     if target.exists() or target.is_symlink():
@@ -69,7 +75,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=target.parent) as temporary:
         root = Path(temporary) / "source"
         root.mkdir()
-        prepare(args.repo, crate, root, args.bindings)
+        prepare(args.repo, crate, root, args.bindings, args.document_commit)
         root.rename(target)
     print(target / "project")
     print("Build with the matching rusty_v8 archive including native.patch.")
