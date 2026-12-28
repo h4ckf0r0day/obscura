@@ -18,6 +18,7 @@ use tracing::{error, info, warn};
 
 use crate::dispatch::{self, CdpContext};
 use obscura_net::StealthPlatform;
+use obscura_js::runtime::WaitingJsRuntime;
 
 // PR #36 comment 4341743194: the deferral queue in `process_with_interception`
 // must be bounded so a stalled navigation cannot OOM the process. When the cap
@@ -489,10 +490,28 @@ pub async fn start_with_serve_options_and_platform(
         info!("CDP bearer authentication enabled");
     }
 
-    // Warm the process-wide read-only heap while the independent HTTP
-    // transport and storage are initialized. This isolate never owns a page.
     cap_malloc_arenas();
-    obscura_js::runtime::retain_read_only_heap();
+    // Only an opted-in standalone loopback listener may overlap discovery
+    // with the first page's restore. Workers and ready files promise a
+    // completed startup check before any client can observe the server.
+    let warm_peer = if ip.is_loopback() && forwarded.is_none() && ready_file.is_none() {
+        owners::PeerThread::on_listen()
+    } else {
+        None
+    };
+    let mut first = warm_peer.map(FirstConnection::Paired);
+    let mut checked = None;
+    if first.is_none() && std::env::var("OBSCURA_FIRST_OWNER").as_deref() == Ok("1")
+        && std::env::var_os("OBSCURA_PARALLEL_RUNTIME").is_none()
+    {
+        if let Some((sender, ready)) = prepare_first_owner() {
+            first = Some(FirstConnection::Prepared(sender));
+            checked = Some(ready);
+        }
+    }
+    if first.is_none() {
+        obscura_js::runtime::retain_read_only_heap();
+    }
     let (ws_tx, mut ws_rx) = mpsc::channel::<std::net::TcpStream>(MAX_PENDING_WS_HANDOFFS);
 
     // This context is a configuration and persistence template. Every connection
@@ -514,9 +533,11 @@ pub async fn start_with_serve_options_and_platform(
     let persistence_ctx = Arc::new(persistence);
     let persistence_lock = Arc::new(std::sync::Mutex::new(()));
 
-    // Neither the ready file nor the accept thread may precede the
-    // complete V8 startup check, even on launches with no ready file.
-    obscura_js::runtime::ensure_v8_initialized().map_err(anyhow::Error::msg)?;
+    if let Some(ready) = checked {
+        ready.await.map_err(|_| anyhow::anyhow!("first CDP owner failed during V8 initialization"))?;
+    } else if first.is_none() {
+        obscura_js::runtime::ensure_v8_initialized().map_err(anyhow::Error::msg)?;
+    }
     if let Some(path) = ready_file {
         publish_ready_file(path, bound_addr)?;
     }
@@ -732,6 +753,7 @@ pub async fn start_with_serve_options_and_platform(
             persistence_lock.clone(),
             shutdown_notify.clone(),
             live_connections.clone(),
+            first.take(),
         );
     }
 
@@ -935,6 +957,38 @@ fn claim_connection_memory_trim(last_trim: &AtomicU64, now: u64, idle: bool) -> 
     }).is_ok()
 }
 
+// Only the connection closure crosses threads. Its argument is created
+// locally on the receiving thread and never leaves that executor.
+type StartupRuntime = (tokio::runtime::Runtime, Box<WaitingJsRuntime>);
+type ConnectionJob = Box<dyn FnOnce(Option<StartupRuntime>) + Send>;
+type PreparedSender = tokio::sync::oneshot::Sender<ConnectionJob>;
+
+enum FirstConnection {
+    Paired((owners::PeerThread, owners::Permit)),
+    Prepared(PreparedSender),
+}
+
+fn prepare_first_owner() -> Option<(PreparedSender, tokio::sync::oneshot::Receiver<()>)> {
+    let (sender, receiver) = tokio::sync::oneshot::channel::<ConnectionJob>();
+    let (ready, checked) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("obscura-cdp-conn".into())
+        .stack_size(CDP_CONN_STACK_BYTES)
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all().build().expect("first CDP runtime");
+            let pending = rt.block_on(async move {
+                let pristine = Box::new(WaitingJsRuntime::prepare());
+                ready.send(()).ok()?;
+                receiver.await.ok().map(|serve| (serve, pristine))
+            });
+            if let Some((serve, pristine)) = pending {
+                serve(Some((rt, pristine)));
+            }
+        }).ok()?;
+    Some((sender, checked))
+}
+
 /// Each renderer owns a current-thread Tokio runtime and LocalSet. A connection
 /// may alternate between two renderers across navigations, but each document,
 /// its interception handshake and its V8 handles stay on their original owner.
@@ -946,6 +1000,7 @@ fn run_connection(
     persistence_lock: Arc<std::sync::Mutex<()>>,
     shutdown_notify: Arc<Notify>,
     live_connections: Arc<AtomicUsize>,
+    first: Option<FirstConnection>,
 ) {
     // Releases the slot reserved by the accept loop when the thread unwinds,
     // however it exits — clean close, error return, or panic. A plain
@@ -966,10 +1021,12 @@ fn run_connection(
     }
 
     let slot = live_connections.clone();
-    let spawned = std::thread::Builder::new()
-        .name("obscura-cdp-conn".into())
-        .stack_size(CDP_CONN_STACK_BYTES)
-        .spawn(move || {
+    let (warm_peer, prepared) = match first {
+        Some(FirstConnection::Paired(pair)) => (Some(pair), None),
+        Some(FirstConnection::Prepared(tx)) => (None, Some(tx)),
+        None => (None, None),
+    };
+    let serve: ConnectionJob = Box::new(move |startup| {
             let mut slot_guard = SlotGuard(Some(slot));
             let default_context = Arc::new(
                 context_template.connection_copy("default".to_string()),
@@ -977,18 +1034,21 @@ fn run_connection(
             let initial_cookies = default_context.cookie_jar.get_all_cookies();
             let initial_local_storage = default_context.local_storage.isolated_snapshot();
             let persisted_context = default_context.clone();
-            let pair = owners::Permit::acquire();
+            let (warm_peer, pair) = match warm_peer {
+                Some((thread, permit)) => (Some(thread), Some(permit)),
+                None => (None, owners::Permit::acquire()),
+            };
             // deno_unsync::spawn schedules non-Send async ops via tokio::spawn.
             // LocalSet alone cannot keep those ops on the isolate's thread.
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    error!("connection runtime build failed: {}", e);
-                    return;
-                }
+            let (rt, standby) = match startup {
+                Some((rt, pristine)) => (rt, Some(pristine)),
+                None => match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(rt) => (rt, None),
+                    Err(e) => {
+                        error!("connection runtime build failed: {}", e);
+                        return;
+                    }
+                },
             };
             // Socket I/O must not share the renderer's LocalSet: a synchronous
             // V8/layout task otherwise delays even replies already queued by a
@@ -1062,9 +1122,9 @@ fn run_connection(
                 let processor = async move {
                     let session = new_session(msg_rx, default_context, interrupt_routes);
                     if pair.is_some() {
-                        owners::run_pair(session, shutdown_notify, route).await;
+                        owners::run_pair(session, shutdown_notify, route, warm_peer).await;
                     } else {
-                        drive_session(session, shutdown_notify, None).await;
+                        drive_session(session, shutdown_notify, None, standby).await;
                     }
                     drop(pair);
                 };
@@ -1106,6 +1166,22 @@ fn run_connection(
             let idle = slot_guard.release() == Some(0);
             release_connection_memory(idle);
         });
+
+    let serve = if let Some(tx) = prepared {
+        // The pristine isolate now belongs to the first client. Keep the
+        // shared read-only heap alive across its later navigations and exit.
+        obscura_js::runtime::retain_read_only_heap();
+        match tx.send(serve) {
+            Ok(()) => return,
+            Err(serve) => serve,
+        }
+    } else {
+        serve
+    };
+    let spawned = std::thread::Builder::new()
+        .name("obscura-cdp-conn".into())
+        .stack_size(CDP_CONN_STACK_BYTES)
+        .spawn(move || serve(None));
 
     // The closure never ran, so its `SlotGuard` never existed: release the
     // reserved slot here or the cap drifts down on every failed spawn.
@@ -1449,7 +1525,7 @@ async fn cdp_processor(
     shutdown_notify: Arc<Notify>,
     interrupt_routes: crate::dispatch::InterruptRoutes,
 ) {
-    drive_session(new_session(rx, default_context, interrupt_routes), shutdown_notify, None).await;
+    drive_session(new_session(rx, default_context, interrupt_routes), shutdown_notify, None, None).await;
 }
 
 fn new_session(
@@ -1473,6 +1549,7 @@ async fn drive_session(
     session: owners::Session,
     shutdown_notify: Arc<Notify>,
     mut owner: Option<&mut owners::Owner>,
+    mut standby: Option<Box<WaitingJsRuntime>>,
 ) -> Option<(owners::Session, CdpMessage)> {
     let owners::Session {
         mut ctx, mut rx, mut intercept_rx, mut intercepted_paused,
@@ -1664,6 +1741,7 @@ async fn drive_session(
                 // messages via the `process_with_interception` select loop;
                 // unrelated requests get deferred only briefly and are drained
                 // as soon as the nav settles.
+                let mut offered_startup = false;
                 let (is_navigation, is_fetch_resolution, capture_session, first_target) = {
                     let command = serde_json::from_str::<CdpRequest>(&cdp_msg.text).ok();
                     if let Some(command) = command.as_ref() {
@@ -1673,11 +1751,19 @@ async fn drive_session(
                             && ctx.pending_load_sessions.is_empty()
                             && ctx.pending_beforeunload_close.is_empty()
                             && command.session_id.as_ref().and_then(|sid| ctx.sessions.get(sid)) == Some(&ctx.pages[0].id)
-                            && owner.as_deref_mut().is_some_and(|lane| lane.should_switch(&ctx.pages[0], command))
                         {
-                            return Some((owners::Session {
-                                ctx, rx, intercept_rx, intercepted_paused, deferred, connection_reply_tx,
-                            }, cdp_msg));
+                            if owner.as_deref_mut().is_some_and(|lane| lane.should_switch(&ctx.pages[0], command)) {
+                                return Some((owners::Session {
+                                    ctx, rx, intercept_rx, intercepted_paused, deferred, connection_reply_tx,
+                                }, cdp_msg));
+                            }
+                            if standby.is_some() && owner.is_none()
+                                && command.params.get("url").and_then(|v| v.as_str())
+                                    .and_then(|url| url::Url::parse(url).ok())
+                                    .is_some_and(|url| matches!(url.scheme(), "http" | "https"))
+                            {
+                                offered_startup = ctx.pages[0].offer_startup_runtime(&mut standby);
+                            }
                         }
                         if !intercepted_paused.is_empty() {
                             for child in crate::domains::target::retiring_auto_sessions(&ctx.auto_attach, command) {
@@ -1703,6 +1789,11 @@ async fn drive_session(
                         &mut intercept_rx, &mut intercepted_paused,
                         &mut deferred, true,
                     ).await;
+                    if offered_startup {
+                        if let [page] = ctx.pages.as_mut_slice() {
+                            page.discard_startup_runtime();
+                        }
+                    }
                 } else {
                     let fetch_was_resolved = is_fetch_resolution
                         && handle_fetch_resolution(
@@ -4034,6 +4125,65 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn validated_first_owner_navigates_with_its_pristine_runtime() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/first", listener.local_addr().unwrap());
+        let expected = json!([url, "first"]);
+        let http = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|s| s == b"\r\n\r\n") {
+                assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+            }
+            assert!(request.starts_with(b"GET /first "));
+            let body = "<script>globalThis.stamp = location.pathname.slice(1)</script>";
+            stream.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ).as_bytes()).await.unwrap();
+        });
+
+        let (attach, checked) = super::prepare_first_owner().unwrap();
+        checked.await.unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let caller = std::thread::current().id();
+        let serve: super::ConnectionJob = Box::new(move |startup| {
+            assert_ne!(caller, std::thread::current().id());
+            let (rt, pristine) = startup.unwrap();
+            let value = tokio::task::LocalSet::new().block_on(&rt, async move {
+                let context = obscura_browser::BrowserContext::with_storage_and_network(
+                    "profile".into(), None, false, None, None, true,
+                );
+                let mut page = obscura_browser::Page::new("tab".into(), std::sync::Arc::new(context));
+                page.navigate_blank();
+                page.resume_js();
+                assert_eq!(
+                    page.evaluate_script("globalThis.stamp = 'old'; globalThis.previous = 1; [stamp, previous]").unwrap(),
+                    json!(["old", 1])
+                );
+                let mut spare = Some(pristine);
+                page.enable_intercept(true);
+                assert!(!page.offer_startup_runtime(&mut spare));
+                assert!(spare.is_some());
+                page.enable_intercept(false);
+                assert!(page.offer_startup_runtime(&mut spare));
+                assert!(spare.is_none());
+                page.navigate(&url).await.unwrap();
+                assert_eq!(page.evaluate("typeof previous"), json!("undefined"));
+                page.evaluate("[location.href, stamp]")
+            });
+            tx.send(value).unwrap();
+        });
+        assert!(attach.send(serve).is_ok());
+        let actual = tokio::time::timeout(std::time::Duration::from_secs(15), rx)
+            .await.unwrap().unwrap();
+        assert_eq!(actual, expected);
+        http.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn websocket_replies_are_not_blocked_by_renderer_tasks() {
         use futures_util::{SinkExt, StreamExt};
         use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
@@ -4049,7 +4199,7 @@ mod tests {
             stream.set_nodelay(true).unwrap();
             let context = crate::dispatch::CdpContext::new().default_context;
             super::run_connection(stream.into_std().unwrap(), context.clone(), context,
-                Arc::new(std::sync::Mutex::new(())), Arc::new(tokio::sync::Notify::new()), live_server);
+                Arc::new(std::sync::Mutex::new(())), Arc::new(tokio::sync::Notify::new()), live_server, None);
         });
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/devtools/browser")).await.unwrap();
         accept.await.unwrap();
@@ -4108,7 +4258,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let context = crate::dispatch::CdpContext::new().default_context;
             super::run_connection(stream.into_std().unwrap(), context.clone(), context,
-                Arc::new(std::sync::Mutex::new(())), Arc::new(Notify::new()), live_server);
+                Arc::new(std::sync::Mutex::new(())), Arc::new(Notify::new()), live_server, None);
         });
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/devtools/browser")).await.unwrap();
         accept.await.unwrap();
@@ -4183,7 +4333,7 @@ mod tests {
                 let (stream, _) = listener.accept().await.unwrap();
                 live_server.fetch_add(1, Ordering::AcqRel);
                 super::run_connection(stream.into_std().unwrap(), context.clone(), context.clone(),
-                    Arc::new(std::sync::Mutex::new(())), Arc::new(tokio::sync::Notify::new()), live_server.clone());
+                    Arc::new(std::sync::Mutex::new(())), Arc::new(tokio::sync::Notify::new()), live_server.clone(), None);
             }
         });
         for _ in 0..8 {
@@ -4270,7 +4420,7 @@ mod tests {
             stream.set_nodelay(true).unwrap();
             let context = crate::dispatch::CdpContext::new().default_context;
             super::run_connection(stream.into_std().unwrap(), context.clone(), context,
-                Arc::new(std::sync::Mutex::new(())), Arc::new(tokio::sync::Notify::new()), live_server);
+                Arc::new(std::sync::Mutex::new(())), Arc::new(tokio::sync::Notify::new()), live_server, None);
         });
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/devtools/browser")).await.unwrap();
         accept.await.unwrap();
