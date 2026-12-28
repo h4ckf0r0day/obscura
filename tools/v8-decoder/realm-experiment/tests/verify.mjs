@@ -7,11 +7,14 @@ assert(file&&flags.every(a=>['--control-only','--guarded'].includes(a)),
 const only=flags.includes('--control-only'), guarded=flags.includes('--guarded');
 const report=JSON.parse(readFileSync(file,'utf8'));
 assert.equal(report.ok,true,report.error);
+const limit=Number(process.env.OBSCURA_TEST_REALM_LIMIT ?? 8);
+assert([8,12,16].includes(limit),'Unsupported document limit');
+assert.equal(report.limit ?? 8,limit,'Report used a different document limit');
 assert(['probe','full'].includes(report.mode));
 const full=report.mode==='full';
 if(guarded)assert(full&&!only,'Guarded checks need a paired full report');
 assert.deepEqual(report.runs.map(r=>r.role),only?['control']:['control','candidate']);
-const paths=Array.from({length:10},(_,i)=>'/doc/'+i);
+const paths=Array.from({length:full?10:limit+2},(_,i)=>'/doc/'+i);
 const expected=full?[...paths.slice(0,6),'/held/old/5',paths[6],'/held/live/6',
   '/root.mjs','/dep.mjs',paths[7],'/root.mjs','/dep.mjs',paths[8],paths[9],'/signal/live/9']:paths;
 const cases=['clean','observer','observer+gc','watchdog','child','deferred','release+module','module','observer','observer+gc'];
@@ -43,10 +46,10 @@ for(const run of report.runs){
       if(!row.restored.length)generation=1;
       else{
         assert.equal(row.restored[0],++generation,'Nonconsecutive generation');
-        assert(generation<=8);
+        assert(generation<=limit);
       }
     }
-    if(!full)assert.deepEqual(run.generations,[2,3,4,5,6,7,8,2],'Rotation was not observed');
+    if(!full)assert.deepEqual(run.generations,Array.from({length:limit},(_,i)=>2+i%(limit-1)),'Rotation was not observed');
     if(guarded){
       assert.deepEqual(run.rows[1].restored,[2],'Clean same-origin visit did not recycle');
       for(const i of [4,5,6,7,8]){
