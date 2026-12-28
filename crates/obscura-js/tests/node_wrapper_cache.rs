@@ -129,8 +129,9 @@ fn children_create_the_right_interfaces_before_other_wrapper_lookups() {
             if (!(children[6].children[0] instanceof SVGCircleElement)) return 'svg';
             if (children[1] !== parent.querySelector('span')) return 'identity';
             children[1].textContent = 'after';
-            parent.insertBefore(children[1], children[0]);
-            if (parent.children[0] !== children[1] || parent.firstElementChild.textContent !== 'after')
+            const moved = children[1];
+            parent.insertBefore(moved, children[0]);
+            if (parent.children[0] !== moved || children[0] !== moved || parent.firstElementChild.textContent !== 'after')
                 return 'mutation';
         }
         return 'ok';
@@ -139,44 +140,30 @@ fn children_create_the_right_interfaces_before_other_wrapper_lookups() {
 }
 
 #[test]
-fn child_collection_snapshots_survive_nested_reads_mutation_and_exceptions() {
+fn child_collections_are_live_without_invoking_inherited_index_setters() {
     let mut runtime = runtime();
     let value = runtime.evaluate(r#"(() => {
         const parent = document.createElement('div');
         parent.innerHTML = '<b>one</b><!--gap--><span>two</span><i>three</i>';
-        const other = document.createElement('div');
-        other.innerHTML = '<a>4</a><a>5</a><a>6</a><a>7</a>';
-        const expected = Array.from(parent.querySelectorAll('*'));
+        const fragment = document.createDocumentFragment();
+        const nested = fragment.children;
         const proto = HTMLCollection.prototype;
-        const marker = {};
-        let nested, outer, caught = false, phase = 'nested';
-        Object.defineProperty(proto, '0', {configurable:true, set(node) {
-            Object.defineProperty(this, '0', {
-                value:node, configurable:true, enumerable:true, writable:true
-            });
-            if (phase === 'nested') {
-                phase = 'inside';
-                nested = other.children;
-                parent.removeChild(expected[2]);
-            } else if (phase === 'throw') {
-                throw marker;
-            }
-        }});
+        let outer, calls = 0;
+        Object.defineProperty(proto, '0', {configurable:true, set() { calls++; }});
         try {
             outer = parent.children;
-            phase = 'throw';
-            try { void other.children; } catch (e) { caught = e === marker; }
+            fragment.appendChild(outer[0]);
         } finally {
             delete proto[0];
         }
-        return [
-            outer.length, expected.every((node,i) => outer[i] === node),
-            nested.length, nested[2].textContent, caught,
-            parent.children.length, parent.children[1] === expected[1],
-            other.children[3] === nested[3], expected[2].parentNode === null
-        ];
+        const result = [calls, outer === parent.children, nested === fragment.children,
+            outer.length, outer[0].textContent, nested.length, nested[0].textContent];
+        parent.replaceChildren(fragment);
+        const roots = document.children;
+        return result.concat([outer.length, outer[0].textContent, nested.length,
+            roots === document.children, roots[0] === document.documentElement]);
     })()"#).unwrap();
-    assert_eq!(value, json!([3, true, 4, "6", true, 2, true, true, true]));
+    assert_eq!(value, json!([0,true,true,2,"two",1,"one",1,"one",0,true,true]));
 }
 
 #[test]
@@ -198,7 +185,7 @@ fn child_collection_keeps_index_descriptors_named_proxy_and_intrinsic_wrappers()
         return [
             p instanceof HTMLParagraphElement, span instanceof HTMLSpanElement,
             p === parent.firstElementChild, moved === span, names,
-            desc.value === span, desc.enumerable, desc.configurable, desc.writable,
+            desc.value === span, desc.enumerable, desc.configurable, !desc.writable,
             keys, parent.children.length, children.item(3)
         ];
     })()"#).unwrap();
@@ -237,6 +224,38 @@ fn parsed_wrappers_use_intrinsic_classes_even_with_replaced_globals() {
         return foreign instanceof HTMLSpanElement ? 'foreign' : 'ok';
     })()"#).unwrap();
     assert_eq!(value, json!("ok"));
+}
+
+#[test]
+fn bulk_element_reads_preserve_interface_identity_scope_and_iteration_order() {
+    let mut runtime = runtime();
+    let value = runtime.evaluate(r#"(() => {
+        document.body.innerHTML = '<section>' + '<!--c--> text <span>x</span><i>y</i>'.repeat(150)
+            + '<svg><circle/></svg><input id="last"></section><span>outside</span>';
+        const root = document.querySelector('section');
+        const saved = globalThis.Uint32Array;
+        let snapshot, children;
+        try {
+            globalThis.Uint32Array = () => { throw Error('replaced'); };
+            snapshot = document.querySelectorAll('section > *');
+            children = root.children;
+        } finally {
+            globalThis.Uint32Array = saved;
+        }
+        const scoped = root.querySelectorAll('*');
+        const last = children.last;
+        root.removeChild(last);
+        let conversions = 0;
+        const matches = document.querySelectorAll({toString(){ conversions++; return 'span'; }});
+        return [
+            snapshot.length, children.length, scoped.length, root.children.length,
+            Array.from(children).every((n, i) => snapshot[i] === n),
+            snapshot[256] instanceof HTMLSpanElement, snapshot[300] instanceof SVGSVGElement,
+            last instanceof HTMLInputElement, last === snapshot[301], last.parentNode === null,
+            conversions, matches.length, document.querySelectorAll('[').length
+        ];
+    })()"#).unwrap();
+    assert_eq!(value, json!([302,301,303,301,true,true,true,true,true,true,1,151,0]));
 }
 
 #[test]
@@ -281,4 +300,67 @@ fn repeated_markup_gets_fresh_controls_and_inert_scripts() {
             'unexpectedRun' in globalThis];
     })()"#).unwrap();
     assert_eq!(value, json!([true, true, false, "initial", "changed", true, true, 1, true, true, false]));
+}
+
+#[test]
+fn text_content_tracks_leaf_changes_and_mixed_descendants() {
+    let mut runtime = runtime();
+    let result = runtime.evaluate(r#"(() => {
+        const el = document.createElement('div');
+        const leaf = el.appendChild(document.createTextNode('a\0ß🌿'));
+        const first = el.textContent;
+        leaf.data = '新';
+        const changed = el.textContent;
+        const comment = el.appendChild(document.createComment('not text'));
+        el.appendChild(document.createElement('i')).textContent = 'é';
+        const nested = el.textContent;
+        el.replaceChildren();
+        return [first, changed, comment.textContent, nested, el.textContent];
+    })()"#).unwrap();
+    assert_eq!(result, json!(["a\0ß🌿", "新", "not text", "新é", ""]));
+}
+
+#[test]
+fn repeated_child_index_refreshes_after_mutation_and_expands_for_iteration() {
+    let mut rt = runtime();
+    let result = rt.evaluate(r#"(() => {
+        const p = document.createElement('section');
+        p.innerHTML = '<span>A</span><span>B</span>';
+        const list = p.children;
+        const first = list[1];
+        const stable = list[1] === first;
+        first.remove();
+        const missing = list[1] === undefined;
+        p.appendChild(document.createElement('i')).textContent = 'C';
+        return [stable, missing, list[1].textContent, list[0].textContent,
+            list.length, Array.from(list, e => e.textContent)];
+    })()"#).unwrap();
+    assert_eq!(result, json!([true, true, "C", "A", 2, ["A", "C"]]));
+}
+
+#[test]
+fn retained_children_follow_native_edits_and_borrowed_getters() {
+    let mut rt = runtime();
+    let result = rt.evaluate(r#"(() => {
+        document.body.innerHTML = '<section id=p><span id=x></span></section><div id=q></div>';
+        const p = document.getElementById('p');
+        const q = document.getElementById('q');
+        const previous = globalThis.retained = p.children;
+        const current = globalThis.destination = q.children;
+        const frame = document.createElement('iframe');
+        document.body.appendChild(frame);
+        const foreign = frame.contentDocument.createElement('p');
+        const getter = Object.getOwnPropertyDescriptor(Element.prototype, 'children').get;
+        const borrowed = getter.call(foreign);
+        foreign.innerHTML = '<i id=inside></i>';
+        return [borrowed === foreign.children, borrowed.inside === foreign.firstElementChild,
+            previous.length, previous.x === p.firstElementChild, current.length];
+    })()"#).unwrap();
+    assert_eq!(result, json!([true,true,1,true,0]));
+    rt.with_dom(|dom| {
+        dom.append_child(dom.get_element_by_id("q").unwrap(), dom.get_element_by_id("x").unwrap());
+    }).unwrap();
+    let result = rt.evaluate(r#"[retained.length, 'x' in retained, destination.length,
+        destination.x === document.getElementById('x'), destination.item(0) === destination.x]"#).unwrap();
+    assert_eq!(result, json!([0,false,1,true,true]));
 }

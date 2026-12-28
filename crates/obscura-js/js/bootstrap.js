@@ -980,7 +980,7 @@ const _consoleRemoteObject = (value) => {
     remote.subtype = "node";
     remote.description = value.tagName ? value.tagName.toLowerCase() : (value.nodeName || "node");
   } else if (type === "object" && value &&
-      (className === "NodeList" || className === "DOMTokenList")) {
+      (className === "NodeList" || className === "HTMLCollection" || className === "DOMTokenList")) {
     remote.subtype = "array";
     remote.description = className + "(" + value.length + ")";
   }
@@ -7145,10 +7145,7 @@ class Document extends Node {
       && (animation.playState !== 'finished' || animation.effect?._timing.fill === 'forwards' || animation.effect?._timing.fill === 'both'));
   }
   get documentElement() { return _documentPart(this, 'documentElement', 'document_element'); }
-  get children() {
-    const root = this.documentElement;
-    return HTMLCollection._from(root ? [root] : []);
-  }
+  get children() { return _elementChildren(this); }
   get childElementCount() { return this.documentElement ? 1 : 0; }
   get firstElementChild() { return this.documentElement; }
   get lastElementChild() { return this.documentElement; }
@@ -7308,7 +7305,12 @@ class Document extends Node {
   querySelectorAll(s) {
     const method = _documentRealmMember(this, 'querySelectorAll');
     if (method) return Reflect.apply(method, this, [s]);
-    const ids = (this._detached
+    const detached = this._detached;
+    if (!detached && typeof s === "string") {
+      const ids = new _ChildIdBuffer(__obscuraCore.ops.op_dom_element_snapshot(_realmFrameId, 0, false, s));
+      return _elementNodeList(ids, _snapshotLength(ids) / 2);
+    }
+    const ids = (detached
       ? _domParse("query_selector_all_scoped", this._nid, s)
       : _domParse("query_selector_all", s)) || [];
     return _elementNodeList(ids);
@@ -16747,29 +16749,64 @@ const _nativeCollectionProxy = Proxy;
 // Only numeric IDs are retained. A nested read while wrapping the outer
 // collection borrows a separate buffer so its snapshot cannot be overwritten.
 const _ChildIdBuffer = Uint32Array;
+function _typedViewGetter(key) {
+  const prototype = Object.getPrototypeOf(Uint32Array.prototype);
+  return Function.prototype.call.bind(Object.getOwnPropertyDescriptor(prototype, key).get);
+}
+const _snapshotLength = _typedViewGetter("length");
+const _viewKind = _typedViewGetter(Symbol.toStringTag);
+const _viewBuffer = _typedViewGetter("buffer");
+const _viewOffset = _typedViewGetter("byteOffset");
+const _bufferResizable = Function.prototype.call.bind(
+  Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "resizable").get
+);
 let _childIdScratch = null;
+const _childrenByParent = new WeakMap();
 function _elementChildren(parent) {
+  let collection = _childListGet(_childrenByParent, parent);
+  if (collection) return collection;
+  if (_nodeCacheGet(parent._nid) !== parent) {
+    const member = _documentRealmMember(parent, 'children');
+    if (member) return Reflect.apply(member, parent, []);
+  }
+  collection = _createLiveCollection(parent, _elementChildrenSnapshot);
+  _childListSet(_childrenByParent, parent, collection);
+  return collection;
+}
+function _elementChildrenSnapshot(parent, index) {
+  if (_documentRootState(_documentInstances, parent)) {
+    const root = _documentPart(parent, 'documentElement', 'document_element');
+    if (index !== undefined) return index === 0 && root ? root : undefined;
+    return root ? [root] : [];
+  }
   const nid = parent._nid;
   if (_isNodeIndex(nid) && _nodeCacheGet(nid) === parent) {
     const ids = _childIdScratch || new _ChildIdBuffer(16);
     _childIdScratch = null;
     try {
       const count = __obscuraCore.ops.op_dom_element_children(nid, _realmFrameId, ids);
-      if (count >= 0) return _collectionFromIds(ids, count, true);
+      if (count >= 0) return _collectionFromIds(ids, count, 8, index);
     } finally {
       _childIdScratch = ids;
     }
+    const wide = new _ChildIdBuffer(__obscuraCore.ops.op_dom_element_snapshot(_realmFrameId, nid, true, ""));
+    const count = _snapshotLength(wide) / 2;
+    return _collectionFromIds(wide, count, count, index);
   }
   const ids = _domParse("element_children", nid) || [];
-  return _collectionFromIds(ids, ids.length, false);
+  return _collectionFromIds(ids, ids.length, 0, index);
 }
-function _collectionFromIds(ids, count, withClasses) {
-  const collection = new _nativeHTMLCollection();
+function _collectionFromIds(ids, count, classOffset, index) {
+  if (index !== undefined) {
+    if (index >= count) return undefined;
+    return _wrapElementWithClass(ids[index], classOffset ? ids[index + classOffset] : undefined);
+  }
+  const collection = [];
   for (let i = 0; i < count; ++i) {
-    const child = _wrapElementWithClass(ids[i], withClasses ? ids[i + 8] : undefined);
+    const child = _wrapElementWithClass(ids[i], classOffset ? ids[i + classOffset] : undefined);
     if (child) collection[collection.length] = child;
   }
-  return new _nativeCollectionProxy(collection, _htmlCollectionProxy);
+  return collection;
 }
 // Shared (allocated once) Proxy traps for HTMLCollection named access. Indices,
 // length, and inherited methods resolve normally via Reflect; only an unknown
@@ -16798,87 +16835,111 @@ function _tableRowsGetter() {
   _tableRowCollections.set(this, collection);
   return collection;
 }
-function _createLiveCollection(owner, source) {
-  let epoch = -1;
-  let elements = [];
-  const refresh = typeof source === 'function' ? source : function () {
-    if (epoch !== _domMutationEpoch) {
-      const ids = _domParse(source, owner._nid);
-      if (ids === null) throw new TypeError('Illegal invocation');
-      elements = ids.map(_wrapEl);
-      epoch = _domMutationEpoch;
-    }
-    return elements;
-  };
-  const arrayIndex = key => {
-    if (typeof key !== 'string') return -1;
-    const index = key >>> 0;
-    return index !== 4294967295 && `${index}` === key ? index : -1;
-  };
-  const target = Object.create(HTMLCollection.prototype);
-  const collection = new Proxy(target, {
-    get(t, key, receiver) {
-      const rows = refresh();
-      if (key === 'length') return rows.length;
-      if (key === Symbol.toStringTag && !Reflect.has(t, key)) return 'HTMLCollection';
-      const index = arrayIndex(key);
-      if (index >= 0) return rows[index];
-      const value = Reflect.get(t, key, receiver);
-      if (value !== undefined || typeof key !== 'string') return value;
-      return HTMLCollection.prototype.namedItem.call(receiver, key) || undefined;
-    },
-    has(t, key) {
-      const index = arrayIndex(key);
-      if (index >= 0) return index < refresh().length;
-      return Reflect.has(t, key) || (typeof key === 'string'
-        && !!HTMLCollection.prototype.namedItem.call(collection, key));
-    },
-    ownKeys(t) {
-      const rows = refresh();
-      const keys = new Set();
-      for (let i = 0; i < rows.length; i++) keys.add(String(i));
-      rows.forEach(row => {
-        for (const name of [row.id, row.getAttribute('name')]) {
-          if (name && !Reflect.has(t, name)) keys.add(name);
-        }
-      });
-      for (const key of Reflect.ownKeys(t)) keys.add(key);
-      return [...keys];
-    },
-    getOwnPropertyDescriptor(t, key) {
-      const index = arrayIndex(key);
-      if (index >= 0) {
-        const row = refresh()[index];
-        return row ? {value: row, writable: false, enumerable: true, configurable: true} : undefined;
+// Keep one shared set of traps. The native generation includes edits made
+// outside this realm, including parser and host mutations.
+class _LiveCollectionTarget {
+  #owner;
+  #source;
+  #epoch;
+  #index;
+  #elements;
+  constructor(owner, source) {
+    this.#owner = owner;
+    this.#source = source;
+  }
+  static at(target, index) {
+    // Repeated access to one column only needs one wrapper per parent.
+    // Switch to a full snapshot when iteration reaches another index.
+    if (target.#source === _elementChildrenSnapshot &&
+        (target.#epoch === undefined || target.#index === index)) {
+      const epoch = __obscuraCore.ops.op_dom_mutation_generation(_realmFrameId);
+      if (epoch !== target.#epoch) {
+        target.#elements = _elementChildrenSnapshot(target.#owner, index);
+        target.#index = index;
+        target.#epoch = epoch;
       }
-      const descriptor = Reflect.getOwnPropertyDescriptor(t, key);
-      if (descriptor || typeof key !== 'string' || Reflect.has(t, key)) return descriptor;
-      const row = HTMLCollection.prototype.namedItem.call(collection, key);
-      return row ? {value: row, writable: false, enumerable: false, configurable: true} : undefined;
-    },
-    set(t, key, value, receiver) {
-      if (key === 'length' || arrayIndex(key) >= 0
-          || (typeof key === 'string' && !Reflect.has(t, key)
-            && HTMLCollection.prototype.namedItem.call(collection, key))) return false;
-      return Reflect.set(t, key, value, receiver);
-    },
-    defineProperty(t, key, descriptor) {
-      if (key === 'length' || arrayIndex(key) >= 0
-          || (typeof key === 'string' && !Reflect.has(t, key)
-            && HTMLCollection.prototype.namedItem.call(collection, key))) return false;
-      return Reflect.defineProperty(t, key, descriptor);
-    },
-    deleteProperty(t, key) {
-      const index = arrayIndex(key);
-      if (index >= 0) return index >= refresh().length;
-      if (typeof key === 'string' && !Reflect.has(t, key)
-          && HTMLCollection.prototype.namedItem.call(collection, key)) return false;
-      return Reflect.deleteProperty(t, key);
-    },
-    preventExtensions() { return false; },
-  });
-  refresh();
-  return collection;
+      return target.#elements;
+    }
+    const rows = _LiveCollectionTarget.read(target);
+    return index < rows.length ? rows[index] : undefined;
+  }
+  static read(target) {
+    const source = target.#source;
+    if (source !== _elementChildrenSnapshot && typeof source === 'function') return source();
+    const epoch = source === _elementChildrenSnapshot
+      ? __obscuraCore.ops.op_dom_mutation_generation(_realmFrameId)
+      : _domMutationEpoch;
+    if (target.#index !== undefined || epoch !== target.#epoch) {
+      if (source === _elementChildrenSnapshot) {
+        target.#elements = _elementChildrenSnapshot(target.#owner);
+        target.#index = undefined;
+      } else {
+        const ids = _domParse(source, target.#owner._nid);
+        if (ids === null) throw new TypeError('Illegal invocation');
+        target.#elements = ids.map(_wrapEl);
+      }
+      target.#epoch = epoch;
+    }
+    return target.#elements;
+  }
+}
+const _collectionNamedItem = Function.prototype.call.bind(_nativeHTMLCollection.prototype.namedItem);
+function _liveNamed(t, key) {
+  if (!key || typeof key !== 'string' || Reflect.has(t, key)) return undefined;
+  return _collectionNamedItem(_LiveCollectionTarget.read(t), key) || undefined;
+}
+const _liveCollectionHandler = {
+  get(t, key, receiver) {
+    if (key === 'length') return _LiveCollectionTarget.read(t).length;
+    if (_childListIndex(key)) return _LiveCollectionTarget.at(t, +key);
+    if (Reflect.has(t, key)) return Reflect.get(t, key, receiver);
+    return _liveNamed(t, key);
+  },
+  has(t, key) {
+    if (_childListIndex(key)) return +key < _LiveCollectionTarget.read(t).length;
+    return Reflect.has(t, key) || !!_liveNamed(t, key);
+  },
+  ownKeys(t) {
+    const rows = _LiveCollectionTarget.read(t);
+    const keys = new Set();
+    for (let i = 0; i < rows.length; i++) keys.add(String(i));
+    for (const row of rows) {
+      for (const name of [row.id, _isHTMLEl(row) && row.getAttribute('name')]) {
+        if (name && !Reflect.has(t, name)) keys.add(name);
+      }
+    }
+    for (const key of Reflect.ownKeys(t)) keys.add(key);
+    return [...keys];
+  },
+  getOwnPropertyDescriptor(t, key) {
+    if (_childListIndex(key)) {
+      const rows = _LiveCollectionTarget.read(t);
+      return +key < rows.length
+        ? {value: rows[key], writable: false, enumerable: true, configurable: true} : undefined;
+    }
+    const descriptor = Reflect.getOwnPropertyDescriptor(t, key);
+    if (descriptor) return descriptor;
+    const row = _liveNamed(t, key);
+    return row ? {value: row, writable: false, enumerable: false, configurable: true} : undefined;
+  },
+  set(t, key, value, receiver) {
+    if (key === 'length' || _childListIndex(key) || _liveNamed(t, key)) return false;
+    return Reflect.set(t, key, value, receiver);
+  },
+  defineProperty(t, key, descriptor) {
+    if (key === 'length' || _childListIndex(key) || _liveNamed(t, key)) return false;
+    return Reflect.defineProperty(t, key, descriptor);
+  },
+  deleteProperty(t, key) {
+    if (_childListIndex(key)) return +key >= _LiveCollectionTarget.read(t).length;
+    return !_liveNamed(t, key) && Reflect.deleteProperty(t, key);
+  },
+  preventExtensions() { return false; },
+};
+function _createLiveCollection(owner, source) {
+  const target = _constructChildList(_LiveCollectionTarget, [owner, source], _nativeHTMLCollection);
+  if (typeof source === "string") _LiveCollectionTarget.read(target);
+  return new _nativeCollectionProxy(target, _liveCollectionHandler);
 }
 const _selectedOptionsCollections = new WeakMap();
 function _selectedOptionsGetter() {
@@ -17120,11 +17181,12 @@ function _isHTMLEl(el) {
 }
 // Selector ops already return element IDs in document order. Build a
 // static result in one pass without the two temporary wrapper arrays.
-function _elementNodeList(ids) {
+function _elementNodeList(ids, classOffset) {
   const list = new NodeList();
   let count = 0;
-  for (let i = 0; i < ids.length; i++) {
-    const element = _wrapEl(ids[i]);
+  const length = classOffset === undefined ? ids.length : classOffset;
+  for (let i = 0; i < length; i++) {
+    const element = _wrapElementWithClass(ids[i], classOffset ? ids[i + classOffset] : undefined);
     if (element) list[count++] = element;
   }
   list.length = count;
@@ -22369,6 +22431,8 @@ const _documentMembers = Object.freeze(Object.fromEntries([
   ['elementAssignedSlot', Object.getOwnPropertyDescriptor(Element.prototype, 'assignedSlot').get],
   ['textAssignedSlot', Object.getOwnPropertyDescriptor(Text.prototype, 'assignedSlot').get],
   ['childNodes', Object.getOwnPropertyDescriptor(Node.prototype, 'childNodes').get],
+  ['children', Object.getOwnPropertyDescriptor(Element.prototype, 'children').get],
+  ['fragmentElementById', DocumentFragment.prototype.getElementById],
   ['elementStyle', function() { return _elementStyle(this); }],
   ['selectOptions', _selectOptionsMember],
   ['formOwner', _formOwnerMember],
@@ -23218,6 +23282,7 @@ if (typeof globalThis.__obscura_snapshot_compile === 'function') {
     _shadowRootForHost, _wrapEl, _domLink, _isNodeIndex, _elementNodeList, _htmlAttrName, _noteDomMutation,
     _preInsertNode, _requireNodeArgument, _isDomNode, _hasMutationObservers,
     _elementClassFor, _newParsedElement, _elementChildFromEdge, _elementChildren,
+    _elementChildrenSnapshot, _LiveCollectionTarget.at, _LiveCollectionTarget.read, _liveCollectionHandler.get,
     _collectionFromIds, _wrapElementWithClass, _htmlCollectionProxy.get, _nativeHTMLCollection, _domTextContent,
     Object.getOwnPropertyDescriptor(Element.prototype, "children").get,
     Object.getOwnPropertyDescriptor(Element.prototype, "firstElementChild").get,
