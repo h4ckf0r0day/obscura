@@ -1881,12 +1881,13 @@ function _cssPropertyNames() {
   "borderTopRightRadius","borderTopStyle","borderTopWidth","borderWidth","bottom","boxShadow",
   "boxSizing","breakAfter","breakBefore","breakInside","captionSide","caretColor","clear","clip",
   "clipPath","color","colorScheme","columnCount","columnFill","columnGap","columnRule","columnRuleColor",
-  "columnRuleStyle","columnRuleWidth","columnSpan","columnWidth","columns","contain","container",
+  "columnRuleStyle","columnRuleWidth","columnSpan","columnWidth","columns","contain","containIntrinsicSize",
+  "containIntrinsicWidth","containIntrinsicHeight","container",
   "containerName","containerType","content","counterIncrement","counterReset","counterSet","cssFloat",
   "cursor","direction","display","emptyCells","filter","flex","flexBasis","flexDirection","flexFlow",
   "flexGrow","flexShrink","flexWrap","float","font","fontFamily","fontFeatureSettings","fontKerning",
   "fontOpticalSizing","fontSize","fontSizeAdjust","fontStretch","fontStyle","fontVariant",
-  "fontVariantCaps","fontVariantLigatures","fontVariantNumeric","fontWeight","gap","grid","gridArea",
+  "fontVariantCaps","fontVariantLigatures","fontVariantNumeric","fontVariationSettings","fontWeight","gap","grid","gridArea",
   "gridAutoColumns","gridAutoFlow","gridAutoRows","gridColumn","gridColumnEnd","gridColumnGap",
   "gridColumnStart","gridGap","gridRow","gridRowEnd","gridRowGap","gridRowStart","gridTemplate",
   "gridTemplateAreas","gridTemplateColumns","gridTemplateRows","height","hyphens","imageRendering",
@@ -1930,13 +1931,548 @@ function _isCssProperty(name) {
   return typeof camel === 'string' && index[camel] === true;
 }
 
+const _styleEvery = Function.prototype.call.bind(Array.prototype.every);
+const _styleIncludes = Function.prototype.call.bind(String.prototype.includes);
+const _styleFinite = Number.isFinite;
+
+// CSSOM assignments discard invalid declarations without overwriting the
+// previous value. Check literal channels only. Substitutions, calculations
+// and complex origins stay on the ordinary declaration path.
+function _validLiteralColor(value) {
+  const fn = /^\s*(rgba?|hsla?|hwb|(?:ok)?l(?:ab|ch)|color)\((.*)\)\s*$/is.exec(value);
+  if (!fn || /[^\t\n\f\r -~]|\\|\/\*|["']/.test(value)) return true;
+  const name = fn[1].toLowerCase();
+  let body = fn[2].trim().toLowerCase();
+  const number = /^[+-]?(?:\d+|\d*\.\d+)(?:e[+-]?\d+)?%?$/;
+  if (!/^from\s/.test(body)) {
+    if (!/^rgba?$/.test(name) || /[()]/.test(body)) return true;
+    if (!_styleIncludes(body, ",")) {
+      // Modern RGB allows mixtures of percentages, numbers and none.
+      if (!body) return false;
+      const fields = body.split("/");
+      const coords = fields[0].trim().split(/\s+/);
+      const literal = s => s === "none" || number.test(s);
+      if (!_styleEvery(coords, literal)) return true;
+      return coords.length === 3 && (fields.length === 1 ||
+        (fields.length === 2 && literal(fields[1].trim())));
+    }
+    const parts = body.split(",").map(s => s.trim());
+    if (parts.length !== 3 && parts.length !== 4) return false;
+    // Legacy comma syntax requires three channels in the same units.
+    return _styleEvery(parts, (s, i) => number.test(s) &&
+      (i === 3 || s.endsWith("%") === parts[0].endsWith("%")));
+  }
+
+  // Commas and slashes inside an origin color belong to that function.
+  const source = /^from\s+(?:[a-z][a-z0-9-]*\([^()]*\)|[#a-z0-9-]+)(?=[\s,])/.exec(body);
+  if (!source || /\b(?:var|attr|env|if)\(/.test(body)) return true;
+  body = body.slice(source[0].length).trim();
+  if (/[()]/.test(body)) return true;
+  if (_styleIncludes(body, ",")) return false;
+  const parts = body.split("/");
+  const coords = parts[0].trim().split(/\s+/);
+  let names = name.replace(/^ok/, "").replace(/^(rgb|hsl)a$/, "$1");
+  if (name === "color") {
+    const space = coords.shift();
+    if (/^xyz(?:-d(?:50|65))?$/.test(space)) names = "xyz";
+    else if (/^(?:srgb|srgb-linear|display-p3|display-p3-linear|a98-rgb|rec2020|prophoto-rgb)$/.test(space)) names = "rgb";
+    else return true;
+  }
+  if (parts.length > 2) return false;
+  if (coords.length !== 3) {
+    // Adjacent numeric tokens can have no intervening whitespace.
+    return !_styleEvery(coords, s => number.test(s) || /^[a-z]+$/.test(s));
+  }
+  if (parts.length === 2) coords.push(parts[1].trim());
+  return _styleEvery(coords, (s, i) => {
+    if (s === "none" || s === "alpha") return true;
+    if (/^[a-z]+$/.test(s)) return s.length === 1 && _styleIncludes(names, s);
+    if (number.test(s)) return names[i] !== "h" || !s.endsWith("%");
+    if (/(?:deg|grad|rad|turn)$/.test(s)) return names[i] === "h";
+    return true;
+  });
+}
+
+// Only reject malformed literal declarations here. A renderer's inability
+// to resolve a color, length unit or calculation cannot invalidate CSSOM.
+function _validLiteralShadowOrInset(name, value) {
+  const shadow = name === "box-shadow" || name === "-webkit-box-shadow";
+  const raw = value.replace(/!\s*important\s*$/i, "").trim().toLowerCase();
+  if (/^(?:initial|inherit|unset|revert|revert-layer)$/.test(raw) || (shadow && raw === "none")) return true;
+  if (/\\|\/\*|[^\t\n\f\r -~]/.test(raw)) return true;
+
+  // A flat sum of lengths and percentages cannot yield a shadow length.
+  // Keep calculations opaque when nested inside a color or another function.
+  let invalid = false;
+  const text = raw.replace(/\bcalc\(([^()]*)\)/g, (_, body) => {
+    if ((shadow && body.includes("%") && !/[*/]/.test(body)) ||
+        /^[+-]?(?:\d+|\d*\.\d+)(?:deg|grad|rad|turn|ms|s)$/.test(body.trim())) invalid = true;
+    return "0px";
+  });
+  if (/[()]/.test(text)) return true;
+  if (invalid || (!shadow && text.includes(","))) return false;
+
+  const max = shadow || name === "inset" ? 4 : /-(?:start|end)$/.test(name) ? 1 : 2;
+  const layers = text.split(",");
+  for (let i = 0; i < layers.length; i++) {
+    const fields = layers[i].trim().split(/\s+/);
+    let count = 0, color = false, inset = false, ended = false;
+    for (let j = 0; j < fields.length; j++) {
+      const field = fields[j];
+      if (!shadow && field === "auto") { count++; continue; }
+      const length = /^([+-]?(?:\d+|\d*\.\d+)(?:e[+-]?\d+)?)(%|[a-z]+)?$/.exec(field);
+      if (length) {
+        const unit = length[2], number = Number(length[1]);
+        if (ended || (!unit && number !== 0) || (shadow && (unit === "%" || (count === 2 && number < 0)))) return false;
+        if (unit && !/^(?:%|px|pt|pc|cm|mm|q|in|r?(?:em|ex|cap|ch|ic|lh)|(?:[sld]?v|cq)(?:w|h|i|b|min|max))$/.test(unit)) return false;
+        count++;
+      } else {
+        if (!field) return false;
+        // Adjacent CSS tokens need a tokenizer, not a whitespace split.
+        if (!/^(?:[a-z-]+|#[a-f0-9]+)$/.test(field)) return true;
+        if (!shadow || /^(?:auto|none|initial|inherit|unset|revert|revert-layer)$/.test(field)) return false;
+        if (field === "inset") {
+          if (inset) return false;
+          inset = true;
+        } else {
+          if (color) return false;
+          color = true;
+        }
+        ended = count > 0;
+      }
+    }
+    if (count < (shadow ? 2 : 1) || count > max) return false;
+  }
+  return true;
+}
+
+function _validStyleAssignment(name, value) {
+  if (name === "box-shadow" || name === "-webkit-box-shadow" || name === "inset" ||
+      (name[0] === "i" && /^inset-(?:block|inline)(?:-start|-end)?$/.test(name))) {
+    return _validLiteralShadowOrInset(name, value);
+  }
+  if (name === "font-variation-settings" || name === "font-optical-sizing") {
+    const supports = __obscuraCore.ops.op_css_supports;
+    return typeof supports !== "function" || supports(name, value.replace(/!\s*important\s*$/i, ""), true);
+  }
+  if ((name === 'color' || name === 'background-color' || name === 'background' ||
+       name === '-webkit-text-fill-color') && /^\s*color-mix\(/i.test(value)) {
+    const text = value.replace(/!\s*important\s*$/i, '').trim();
+    // Context-dependent colors and compound backgrounds need later resolution.
+    if (name === 'background' && /\)\s+[^,\d%.)]/.test(text)) return true;
+    if (!/\b(?:currentcolor|from|var|env|calc|min|max|clamp)\b|[\\/][*]/i.test(text)) {
+      const supports = __obscuraCore.ops.op_css_supports;
+      return typeof supports !== 'function' || supports('color', text, true);
+    }
+  }
+  if (name === "contain-intrinsic-size" || name === "contain-intrinsic-width" ||
+      name === "contain-intrinsic-height") {
+    // cssText coalesces duplicate declarations before the native cascade.
+    // Leave functions, escaped tokens and comments for later parsing.
+    if (/[()\\/]|[^\t\n\f\r -~]/.test(value)) return true;
+    const text = value.replace(/!\s*important\s*$/i, "").trim().toLowerCase();
+    if (/^(?:inherit|initial|unset|revert|revert-layer)$/.test(text)) return true;
+    const fields = text.split(/\s+/);
+    let i = 0;
+    for (let axes = name === "contain-intrinsic-size" ? 2 : 1; axes > 0; --axes) {
+      if (fields[i] === "auto") i++;
+      const item = fields[i++];
+      if (item !== "none") {
+        const m = /^([+-]?(?:\d+|\d*\.\d+)(?:e[+-]?\d+)?)(px|pt|pc|in|mm|cm|q|r?(?:em|ex|cap|ch|ic|lh)|(?:[sld]?v|cq)(?:w|h|i|b|min|max))?$/.exec(item);
+        if (!m || Number(m[1]) < 0 || (!m[2] && Number(m[1]) !== 0)) return false;
+      }
+      if (i === fields.length) return true;
+    }
+    return false;
+  }
+  if ((name === "color" || name === "background-color") && _styleIncludes(value, "(")) {
+    return _validLiteralColor(value);
+  }
+  if (name !== 'background-image' || !/-gradient\(/i.test(value)) return true;
+  const supports = __obscuraCore.ops.op_css_supports;
+  return typeof supports !== 'function' || supports(name, value, true);
+}
+
+// Specified color() values retain the source space and out-of-gamut
+// channels. Only alpha is clamped. Keep expressions and custom profiles
+// intact for the cascade, including any pending variable substitutions.
+function _specifiedStyleValue(name, value) {
+  if (value.length < 16 || !/^[\t\n\f\r ]*color\(/i.test(value)) return value;
+  if (name !== "color" && name !== "fill" && name !== "stroke" &&
+      !(name.endsWith("-color") && !name.startsWith("--") && _isCssProperty(name))) return value;
+  const match = /^[\t\n\f\r ]*color\(([^()]*)\)[\t\n\f\r ]*$/i.exec(value);
+  if (!match || /[^\t\n\f\r -~]/.test(match[1])) return value;
+  const parts = match[1].toLowerCase().split("/");
+  if (parts.length > 2) return value;
+  const tokens = parts[0].trim().split(/\s+/);
+  if (tokens.length !== 4) return value;
+  let space = tokens[0];
+  if (!/^(?:srgb|srgb-linear|display-p3|display-p3-linear|a98-rgb|prophoto-rgb|rec2020|xyz|xyz-d50|xyz-d65)$/.test(space)) return value;
+  if (space === "xyz") space = "xyz-d65";
+  const channel = (token) => {
+    if (token === "none") return token;
+    const m = /^([+-]?(?:\d*\.\d+|\d+))(?:e([+-]?\d+))?(%)?$/.exec(token);
+    if (!m) return null;
+    // Shift the decimal exponent before conversion to avoid a second rounding.
+    const exponent = m[2] ? +m[2] : 0;
+    const n = +(m[1] + "e" + (exponent - (m[3] ? 2 : 0)));
+    return _styleFinite(n) ? n : null;
+  };
+  const x = channel(tokens[1]), y = channel(tokens[2]), z = channel(tokens[3]);
+  let alpha = parts.length === 1 ? 1 : channel(parts[1].trim());
+  if (x === null || y === null || z === null || alpha === null) return value;
+  if (alpha !== "none") {
+    if (alpha < 0) alpha = 0;
+    else if (alpha > 1) alpha = 1;
+  }
+  return "color(" + space + " " + x + " " + y + " " + z + (alpha === 1 ? "" : " / " + alpha) + ")";
+}
+
+// Grid and grid-template share three explicit-track declarations. Store
+// their constituents so later longhands and priorities cascade independently.
+let _gridDeclarations;
+function _gridDeclaration(name) {
+  if (name[0] !== "g") return;
+  switch (name) {
+    case "grid": case "grid-template":
+    case "grid-template-rows": case "grid-template-columns": case "grid-template-areas":
+    case "grid-auto-rows": case "grid-auto-columns": case "grid-auto-flow":
+      return _gridDeclarations ??= _createGridDeclarations();
+  }
+}
+
+function _createGridDeclarations() {
+  const names = ["grid-template-rows", "grid-template-columns", "grid-template-areas",
+    "grid-auto-rows", "grid-auto-columns", "grid-auto-flow"];
+  const wide = /^(?:inherit|initial|unset|revert|revert-layer)$/i;
+  const pending = /\b(?:var|env)\(/i;
+  const priority = /!\s*important\s*$/i;
+  const isLine = s => s && s.startsWith("[");
+  const isArea = s => s && /^['"]/.test(s);
+  const isShorthand = name => name === "grid" || name === "grid-template";
+
+  // Keep functions, line names and strings intact, including nested commas
+  // and division operators in math expressions.
+  function tokens(text) {
+    const out = [];
+    let start = 0, depth = 0, quote = "", bracket = false;
+    function take(end) {
+      if (end > start) out.push(text.slice(start, end));
+      start = end;
+    }
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (c === "\\") { if (++i === text.length) return null; continue; }
+      if (quote) {
+        if (c === quote) { quote = ""; if (!depth) take(i + 1); }
+      } else if (c === "'" || c === '"') {
+        if (!depth) take(i);
+        quote = c;
+      } else if (c === "(") depth++;
+      else if (c === ")") { if (!depth) return null; depth--; }
+      else if (!depth) {
+        if (c === "[") { if (bracket) return null; take(i); bracket = true; }
+        else if (c === "]") { if (!bracket) return null; bracket = false; take(i + 1); }
+        else if (!bracket && (c === "/" || c === "," || /\s/.test(c))) {
+          take(i);
+          if (c === "/" || c === ",") out.push(c);
+          start++;
+        }
+      }
+    }
+    if (quote || depth || bracket) return null;
+    take(text.length);
+    return out;
+  }
+
+  function breadth(s, flex = true, lengthOnly = false) {
+    if (!s) return null;
+    if (/^(?:calc|min|max|clamp|round)\(.+\)$/i.test(s)) return s;
+    s = s.toLowerCase();
+    if (!lengthOnly && /^(?:auto|min-content|max-content)$/.test(s)) return s;
+    const m = /^([+-]?(?:\d+|\d*\.\d+)(?:e[+-]?\d+)?)(%|fr|px|pt|pc|cm|mm|q|in|r?(?:em|ex|cap|ch|ic|lh)|(?:[sld]?v|cq)(?:w|h|i|b|min|max))?$/.exec(s);
+    if (!m || !_styleFinite(+m[1]) || +m[1] < 0 || (!m[2] && +m[1]) || (m[2] === "fr" && !flex)) return null;
+    return Number(m[1]) + (m[2] || "px");
+  }
+  function size(s) {
+    const fn = /^(minmax|fit-content)\((.*)\)$/is.exec(s);
+    if (!fn) return breadth(s);
+    const args = tokens(fn[2]);
+    if (!args) return null;
+    if (fn[1].toLowerCase() === "fit-content") {
+      const length = args.length === 1 && breadth(args[0], false, true);
+      return length && "fit-content(" + length + ")";
+    }
+    const min = breadth(args[0], false), max = breadth(args[2]);
+    return args.length === 3 && args[1] === "," && min && max && "minmax(" + min + ", " + max + ")";
+  }
+  function line(s) {
+    const inner = s.slice(1, -1).trim();
+    if (!inner) return "[]";
+    const parts = inner.split(/\s+/);
+    if (parts.some(p => wide.test(p) || /^(?:span|auto|default)$/i.test(p) || !/^(?:--|-?[a-z_\u0080-\uffff])[\w\u0080-\uffff-]*$/i.test(p))) return null;
+    return "[" + parts.join(" ") + "]";
+  }
+  function tracks(items, implicit = false, repeated = false, fixed = false) {
+    if (!items.length) return null;
+    if (!implicit && !repeated && items.length === 1 && /^none$/i.test(items[0])) return "none";
+    const subgrid = !implicit && !repeated && /^subgrid$/i.test(items[0]);
+    const out = subgrid ? ["subgrid"] : [];
+    const automatic = items.filter(x => /^repeat\(\s*auto-(?:fill|fit)\s*,/i.test(x)).length;
+    if (automatic > 1) return null;
+    fixed ||= !!automatic;
+    let count = 0;
+    for (let i = subgrid ? 1 : 0; i < items.length; i++) {
+      const s = items[i];
+      if (isLine(s)) {
+        if (implicit || (!subgrid && isLine(items[i-1]))) return null;
+        const n = line(s);
+        if (!n) return null;
+        out.push(n);
+        continue;
+      }
+      const repeat = /^repeat\((.*)\)$/is.exec(s);
+      if (repeat && !implicit && !repeated) {
+        const args = tokens(repeat[1]);
+        if (!args || args[1] !== "," || args.length < 3) return null;
+        const n = args[0].toLowerCase();
+        if (!/^(?:auto-fill|auto-fit)$/.test(n) && !(/^\+?\d+$/.test(n) && +n > 0)) return null;
+        let body;
+        if (subgrid) {
+          if (n === "auto-fit" || !args.slice(2).every(s => isLine(s) && line(s))) return null;
+          body = args.slice(2).map(line).join(" ");
+        } else {
+          body = tracks(args.slice(2), false, true, fixed);
+          if (!body) return null;
+        }
+        out.push("repeat(" + n + ", " + body + ")");
+      } else {
+        const track = size(s);
+        if (!track || subgrid) return null;
+        if (fixed && !breadth(s, false, true)) {
+          const pair = /^minmax\((.*)\)$/is.exec(s);
+          const a = pair && tokens(pair[1]);
+          if (!a || !(breadth(a[0], false, true) || breadth(a[2], false, true))) return null;
+        }
+        out.push(track);
+      }
+      count++;
+    }
+    return (count || subgrid) ? out.join(" ") : null;
+  }
+
+  function areas(strings) {
+    let width;
+    const boxes = new Map(), rows = [];
+    for (const s of strings) {
+      if (!isArea(s)) return null;
+      const text = s.slice(1, -1);
+      if (/[^\w\u0080-\uffff.\t \f-]/.test(text)) return null;
+      const cells = text.match(/[\w\u0080-\uffff-]+|\.+/g);
+      if (!cells || (width && width !== cells.length)) return null;
+      width = cells.length;
+      for (let x = 0; x < width; x++) {
+        const name = cells[x];
+        if (name[0] === ".") { cells[x] = "."; continue; }
+        const b = boxes.get(name);
+        if (!b) boxes.set(name, {left:x, right:x, top:rows.length, bottom:rows.length, count:1});
+        else {
+          b.left = Math.min(b.left, x); b.right = Math.max(b.right, x);
+          b.bottom = rows.length; b.count++;
+        }
+      }
+      rows.push('"' + cells.join(" ") + '"');
+    }
+    for (const b of boxes.values()) {
+      if (b.count !== (b.right-b.left+1) * (b.bottom-b.top+1)) return null;
+    }
+    return rows.join(" ");
+  }
+
+  function areaTemplate(left, right) {
+    if (right && right.some(s => /^(?:repeat\(|none$|subgrid$)/i.test(s))) return null;
+    const rows = [], strings = [];
+    for (let i = 0; i < left.length;) {
+      if (isLine(left[i])) {
+        let names = line(left[i++]);
+        if (!names) return null;
+        if (strings.length && isLine(left[i])) {
+          const second = line(left[i++]);
+          if (!second) return null;
+          names = line(names.slice(0, -1) + " " + second.slice(1));
+          if (i === left.length) return null;
+        }
+        rows.push(names);
+        if (i === left.length) break;
+      }
+      if (!isArea(left[i])) return null;
+      strings.push(left[i++]);
+      const track = i < left.length && !isLine(left[i]) && !isArea(left[i]) ? size(left[i++]) : "auto";
+      if (!track) return null;
+      rows.push(track);
+    }
+    return [rows.join(" "), right ? tracks(right) : "none", areas(strings)];
+  }
+
+  function expand(name, value) {
+    const count = name === "grid" ? 6 : name === "grid-template" ? 3 : 1;
+    if (wide.test(value)) return Array(count).fill(value.toLowerCase());
+    const list = tokens(value);
+    if (!list || !list.length) return null;
+    if (count === 1) {
+      if (name === "grid-template-areas") return [/^none$/i.test(value) ? "none" : areas(list)];
+      if (name === "grid-auto-flow") {
+        const flow = list.join(" ").toLowerCase();
+        if (!/^(?:(?:row|column)(?: dense)?|dense(?: row| column)?)$/.test(flow)) return null;
+        if (!flow.includes("dense")) return [flow];
+        return [flow.includes("column") ? "column dense" : "dense"];
+      }
+      return [tracks(list, name.startsWith("grid-auto"))];
+    }
+    const slash = list.indexOf("/");
+    const left = slash < 0 ? list : list.slice(0,slash);
+    const right = slash < 0 ? null : list.slice(slash+1);
+    if (!left.length || (right && !right.length)) return null;
+    if (right && name === "grid") {
+      const isFlow = s => /^auto-flow$/i.test(s);
+      const row = left.some(isFlow), column = right.some(isFlow);
+      if (row || column) {
+        if (row && column) return null;
+        const auto = row ? left : right;
+        const dense = /^dense$/i.test(auto[0]) || /^dense$/i.test(auto[1]);
+        if (!isFlow(auto[0]) && !(/^dense$/i.test(auto[0]) && isFlow(auto[1]))) return null;
+        const rest = auto.slice(dense ? 2 : 1);
+        const implicit = rest.length ? tracks(rest,true) : "auto";
+        return [row ? "none" : tracks(left), column ? "none" : tracks(right), "none",
+          row ? implicit : "auto", column ? implicit : "auto",
+          column ? (dense ? "column dense" : "column") : (dense ? "dense" : "row")];
+      }
+    }
+    const result = left.some(isArea) ? areaTemplate(left,right)
+      : right ? [tracks(left), tracks(right), "none"]
+      : /^none$/i.test(value) ? ["none", "none", "none"] : null;
+    if (result && count === 6) result.push("auto", "auto", "row");
+    return result;
+  }
+
+  function template(rows, cols, strings) {
+    if (strings === "none") return rows === "none" && cols === "none" ? "none" : rows + " / " + cols;
+    if (rows === "none" || /(?:^|\s)(?:repeat\(|subgrid\b)/i.test(rows + " " + cols)) return "";
+    const areas = tokens(strings), parts = tokens(rows);
+    if (!areas || !parts) return "";
+    let i = 0;
+    for (let n = 0; n < parts.length; n++) {
+      if (isLine(parts[n])) continue;
+      if (i >= areas.length) return "";
+      parts[n] = areas[i++] + (parts[n] === "auto" ? "" : " " + parts[n]);
+    }
+    if (i !== areas.length) return "";
+    return parts.join(" ") + (cols === "none" ? "" : " / " + cols);
+  }
+
+  function shorthand(values) {
+    if (values.some(s => wide.test(s))) return values.every(s => s === values[0]) ? values[0] : "";
+    if (values.some(s => pending.test(s))) return "";
+    const [rows, cols, strings, autoRows, autoCols, flow] = values;
+    if (values.length === 3 || (autoRows === "auto" && autoCols === "auto" && flow === "row"))
+      return template(rows, cols, strings);
+    if (strings !== "none") return "";
+    const prefix = flow.includes("dense") ? "auto-flow dense" : "auto-flow";
+    if (flow.startsWith("column")) {
+      if (cols !== "none" || autoRows !== "auto") return "";
+      return rows + " / " + prefix + (autoCols === "auto" ? "" : " " + autoCols);
+    }
+    if (rows !== "none" || autoCols !== "auto") return "";
+    return prefix + (autoRows === "auto" ? "" : " " + autoRows) + " / " + cols;
+  }
+
+  const keys = name => name === "grid" ? names : name === "grid-template" ? names.slice(0,3) : [name];
+  const important = value => priority.test(value);
+  const strip = value => value.replace(priority, "").trim();
+  function read(props, name, wantPriority = false) {
+    if (props[name]) {
+      if (isShorthand(name) && keys(name).some(k => props[k])) return "";
+      return wantPriority ? (important(props[name]) ? "important" : "") : strip(props[name]);
+    }
+    if (!isShorthand(name)) return "";
+    const fields = keys(name).map(k => props[k]);
+    if (fields.some(s => !s || important(s) !== important(fields[0]))) return "";
+    if (wantPriority) return important(fields[0]) ? "important" : "";
+    return shorthand(fields.map(strip));
+  }
+  function write(props, name, raw, rank = "", parsing = false) {
+    const remove = !parsing && (raw === "" || raw == null);
+    const text = remove ? "" : String(raw).trim();
+    let value = parsing ? strip(text) : text;
+    if (value.includes("/*") && !/["'\\]/.test(value))
+      value = value.replace(/\/\*[\s\S]*?\*\//g, " ").trim();
+    if (!remove && (!value || (!parsing && (important(text) || !/^(?:important)?$/i.test(rank))))) return false;
+    const strong = parsing ? important(text) : !!rank;
+    const suffix = strong ? " !important" : "";
+    const fields = keys(name);
+    const deferred = pending.test(value) || /\\|\/\*/.test(value);
+    if (deferred) {
+      if (!tokens(value) || /\bvar\(\s*(?!--|\s)/i.test(value)) return false;
+      const supports = __obscuraCore.ops.op_css_supports;
+      if (/\bvar\(/i.test(value) && typeof supports === "function" && !supports(name, value, true)) return false;
+    }
+    const values = remove || deferred ? null : expand(name, value);
+    if (!remove && !deferred && (!values || values.some(v => !v))) return false;
+    let changed = false;
+    function assign(key, next) {
+      if (parsing && !strong && (important(props[key]) || important(props.grid)
+          || (key.startsWith("grid-template-") && important(props["grid-template"])))) return;
+      if (props[key] === next) return;
+      changed = true;
+      if (next === undefined) delete props[key]; else props[key] = next;
+    }
+    if (isShorthand(name)) {
+      assign(name, deferred ? value + suffix : undefined);
+      if (name === "grid") assign("grid-template", undefined);
+    }
+    for (let i=0; i<fields.length; i++) {
+      if (deferred && !isShorthand(name)) assign(name, value + suffix);
+      else assign(fields[i], values ? values[i] + suffix : undefined);
+    }
+    return changed;
+  }
+
+  // Compress a complete, uniform-priority group only when the shorthand
+  // can express every constituent. Partial groups keep their source order.
+  function serialize(props, entries) {
+    if (props.all || props.grid || props["grid-template"]) return entries;
+    for (const name of ["grid", "grid-template"]) {
+      const value = read(props, name);
+      if (!value) continue;
+      const members = keys(name), out = [];
+      let written = false;
+      for (const entry of entries) {
+        if (!members.includes(entry[0])) out.push(entry);
+        else if (!written) {
+          out.push([name, value + (important(props[members[0]]) ? " !important" : "")]);
+          written = true;
+        }
+      }
+      return out;
+    }
+    return entries;
+  }
+  return { write, read, serialize };
+}
+
 // Parse a `style` attribute string (`"color: red; margin: 5px"`) into the given
 // dashed-key store, replacing its contents in place.
 function _parseCssInto(props, text) {
   for (const k in props) delete props[k];
   if (text) _splitCssDeclarations(text).forEach((p) => {
     const i = p.indexOf(":");
-    if (i > 0) { const k = p.slice(0, i).trim(); const v = p.slice(i + 1).trim(); if (k && v) props[_cssCamelToKebab(k)] = v; }
+    if (i > 0) {
+      const k = _cssCamelToKebab(p.slice(0, i).trim());
+      const v = p.slice(i + 1).trim();
+      const grid = _gridDeclaration(k);
+      if (grid) grid.write(props, k, v, "", true);
+      else if (k && v && _validStyleAssignment(k, v)) props[k] = _specifiedStyleValue(k, v);
+    }
   });
 }
 // Declaration values routinely contain semicolons in quoted `content`, data
@@ -1964,11 +2500,11 @@ function _splitCssDeclarations(value) {
     if (ch === "/" && next === "*") { comment = true; index++; continue; }
     if (ch === '"' || ch === "'") { quote = ch; continue; }
     if (ch === "(") { parens++; continue; }
-    if (ch === ")") { parens = Math.max(0, parens - 1); continue; }
+    if (ch === ")") { if (parens) parens--; continue; }
     if (ch === "[") { brackets++; continue; }
-    if (ch === "]") { brackets = Math.max(0, brackets - 1); continue; }
+    if (ch === "]") { if (brackets) brackets--; continue; }
     if (ch === "{") { braces++; continue; }
-    if (ch === "}") { braces = Math.max(0, braces - 1); continue; }
+    if (ch === "}") { if (braces) braces--; continue; }
     if (ch === ";" && !parens && !brackets && !braces) {
       push(index);
       start = index + 1;
@@ -1977,9 +2513,49 @@ function _splitCssDeclarations(value) {
   push(text.length);
   return declarations;
 }
-function _serializeCss(props) {
-  const e = Object.entries(props);
-  return e.length ? e.map(([k, v]) => `${k}: ${v}`).join("; ") + ";" : "";
+function _cssomValue(name, value) {
+  if ((name === "contain-intrinsic-size" || name === "contain-intrinsic-width" ||
+       name === "contain-intrinsic-height") && value && !/[()\\/!]/.test(value)) {
+    const fields = value.trim().split(/\s+/);
+    for (let i = 0; i < fields.length; i++) {
+      if (/^[+-]?(?:0+|0*\.0+)(?:e[+-]?\d+)?$/i.test(fields[i])) fields[i] = "0px";
+    }
+    if (name === "contain-intrinsic-size") {
+      const split = /^auto$/i.test(fields[0]) ? 2 : 1;
+      const first = fields.slice(0, split).join(" ");
+      if (first === fields.slice(split).join(" ")) return first;
+    }
+    return fields.join(" ");
+  }
+  // Only reorder flat sums with distinct units that need no conversion.
+  // Keep the original token stream for custom properties and renderer input.
+  if (value.length < 12 || !/^calc\(/i.test(value) || !value.endsWith(")") ||
+      name.startsWith("--") || !_isCssProperty(name) || /[^\t\n\f\r -~]/.test(value)) return value;
+  const fields = value.slice(5, -1).trim().split(/\s+/);
+  if (fields.length < 3 || fields.length % 2 === 0) return value;
+  const terms = new Map();
+  for (let i = 0; i < fields.length; i += 2) {
+    if (i && fields[i - 1] !== "+" && fields[i - 1] !== "-") return value;
+    const match = /^([+-]?)((?:\d+|\d*\.\d+)(?:e[+-]?\d+)?)(%|px|r?(?:em|ex|cap|ch|ic|lh)|(?:[sld]?v|cq)(?:w|h|i|b|min|max))$/i.exec(fields[i]);
+    if (!match) return value;
+    const unit = match[3].toLowerCase();
+    if (terms.has(unit)) return value;
+    const negative = (match[1] === "-") !== (i > 0 && fields[i - 1] === "-");
+    terms.set(unit, { negative, number: match[2] });
+  }
+  return "calc(" + [...terms.keys()].sort().map((unit, index) => {
+    const { negative, number } = terms.get(unit);
+    const sign = index ? (negative ? " - " : " + ") : (negative ? "-" : "");
+    return sign + number + unit;
+  }).join("") + ")";
+}
+function _serializeCss(props, cssom = false) {
+  let e = Object.entries(props);
+  // Keep explicit longhands for the renderer. Only compress the public
+  // CSSOM string, since layout consumes the resolved implicit track sizes.
+  if (cssom && props["grid-template-rows"] && _gridDeclarations)
+    e = _gridDeclarations.serialize(props, e);
+  return e.length ? e.map(([k, v]) => `${k}: ${cssom ? _cssomValue(k, v) : v}`).join("; ") + ";" : "";
 }
 
 const _styleDefineProperty = Object.defineProperty;
@@ -2031,16 +2607,21 @@ class CSSStyleDeclaration {
   // changed. Rewriting it on a no-op set queued a mutation record, so a
   // MutationObserver that re-applies the same style re-triggered itself
   // forever (a page pinning body `top: 0` spun at 100% CPU).
-  setProperty(name, value) {
+  setProperty(name, value, priority = "") {
     this._pull();
     const k = _cssCamelToKebab(String(name));
+    const grid = _gridDeclaration(k);
+    if (grid) {
+      if (grid.write(this._props, k, value, priority == null ? "" : String(priority))) this._push();
+      return;
+    }
     const old = this._props[k];
     if (value === "" || value == null) {
       if (old === undefined) return;
       delete this._props[k];
     } else {
-      value = String(value);
-      if (old === value) return;
+      value = _specifiedStyleValue(k, String(value));
+      if (old === value || !_validStyleAssignment(k, value)) return;
       this._props[k] = value;
     }
     this._push();
@@ -2048,15 +2629,32 @@ class CSSStyleDeclaration {
   removeProperty(name) {
     this._pull();
     const k = _cssCamelToKebab(String(name));
+    const grid = _gridDeclaration(k);
+    if (grid) {
+      const previous = grid.read(this._props, k);
+      if (grid.write(this._props, k, "")) this._push();
+      return previous;
+    }
     const old = this._props[k];
     if (old === undefined) return "";
     delete this._props[k];
     this._push();
-    return old;
+    return _cssomValue(k, old);
   }
-  getPropertyValue(name) { this._pull(); return this._props[_cssCamelToKebab(String(name))] || ""; }
-  getPropertyPriority() { return ""; }
-  get cssText() { this._pull(); return _serializeCss(this._props); }
+  getPropertyValue(name) {
+    this._pull();
+    const k = _cssCamelToKebab(String(name));
+    const grid = _gridDeclaration(k);
+    return grid ? grid.read(this._props, k) : _cssomValue(k, this._props[k] || "");
+  }
+  getPropertyPriority(name) {
+    const k = _cssCamelToKebab(String(name));
+    const grid = _gridDeclaration(k);
+    if (!grid) return "";
+    this._pull();
+    return grid.read(this._props, k, true);
+  }
+  get cssText() { this._pull(); return _serializeCss(this._props, true); }
   set cssText(v) {
     _parseCssInto(this._props, v);
     this._push();
@@ -11142,6 +11740,7 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
     'padding-top': '0px', 'padding-right': '0px', 'padding-bottom': '0px', 'padding-left': '0px',
     'font-size': '16px', 'line-height': 'normal', 'font-weight': '400',
     'letter-spacing': 'normal',
+    'contain-intrinsic-size': 'none', 'contain-intrinsic-width': 'none', 'contain-intrinsic-height': 'none',
     'font-family': 'Times',
     color: 'rgb(0, 0, 0)', 'background-color': 'rgba(0, 0, 0, 0)',
     'border-width': '0px', 'border-style': 'none', 'border-color': 'rgb(0, 0, 0)',
@@ -15690,7 +16289,7 @@ function _cssSupportsDeclaration(name, value) {
   name = name.trim().toLowerCase();
   value = value.trim();
   if (typeof __obscuraCore.ops.op_css_supports === "function") {
-    try { return !!__obscuraCore.ops.op_css_supports(name, value); }
+    try { return !!__obscuraCore.ops.op_css_supports(name, value, false); }
     catch (_) { return false; }
   }
   return (_cssParser ??= _createCssParser()).declaration(name, value);
