@@ -1132,7 +1132,12 @@ const __obscuraCreateWebGL = (() => {
       const t = resource(s, texture, 'Texture', true); if (t === undefined) return;
       if (invoke(s, command(37, [t?.id || 0]))?.ok) objectData(s.framebuffer).colorAttachment = texture;
     }
-    checkFramebufferStatus(target) { const s = context(this); if (target !== 0x8d40) { error(s, INVALID_ENUM); return 0; } return intReply(s, command(38)); }
+    checkFramebufferStatus(target) {
+      const s = context(this);
+      if (s.lost) return 0x8cdd;
+      if (target !== 0x8d40) { error(s, INVALID_ENUM); return 0; }
+      return intReply(s, command(38), 0x8cdd);
+    }
     getFramebufferAttachmentParameter(target, attachment, pname) {
       const s = context(this);
       if (arguments.length < 3) throw new TypeError('Missing framebuffer attachment query arguments');
@@ -1214,26 +1219,43 @@ const __obscuraCreateWebGL = (() => {
     readPixels(x, y, width, height, format, type, pixels) {
       const s = context(this);
       if (arguments.length < 7) throw new TypeError('Missing pixel readback arguments');
+      x |= 0; y |= 0; width |= 0; height |= 0; format >>>= 0; type >>>= 0;
       if (pixels != null && !isArrayBufferView(pixels)) throw new TypeError('Expected an ArrayBufferView');
       if (!alive(s)) return;
-      if (format !== 0x1908 || type !== 0x1401) { error(s, INVALID_ENUM); return; }
-      if (pixels == null || width < 0 || height < 0 || !Number.isInteger(width) || !Number.isInteger(height)) { error(s, INVALID_VALUE); return; }
+      if (format !== constants.RGBA || type !== constants.UNSIGNED_BYTE) {
+        const validFormat = format === constants.ALPHA || format === constants.RGB || format === constants.RGBA;
+        const validType = type === constants.UNSIGNED_BYTE || type === constants.UNSIGNED_SHORT_5_6_5 ||
+          type === constants.UNSIGNED_SHORT_4_4_4_4 || type === constants.UNSIGNED_SHORT_5_5_5_1;
+        error(s, validFormat && validType ? INVALID_OPERATION : INVALID_ENUM);
+        return;
+      }
+      if (pixels == null || width < 0 || height < 0) { error(s, INVALID_VALUE); return; }
       const kind = typedArrayKind(pixels);
       if (kind !== 'Uint8Array' && kind !== 'Uint8ClampedArray') { error(s, INVALID_OPERATION); return; }
       const row = width * 4, stride = Math.ceil(row / s.packAlignment) * s.packAlignment;
       const length = byteLength(pixels);
       if (length < (height ? stride * (height - 1) + row : 0)) { error(s, INVALID_OPERATION); return; }
       if (width > 4096 || height > 4096) { error(s, INVALID_VALUE); return; }
-      const source = query(s, command(74, [x | 0, y | 0, width, height]));
-      if (!source || byteLength(source) !== width * height * 4) return;
+      // Even a fully clipped read must validate the framebuffer. The helper
+      // returns tight rows, including placeholders for out-of-bounds pixels.
+      const response = invoke(s, command(74, [x, y, width, height]));
+      const source = response?.replies[0];
+      if (!response?.ok || !source || byteLength(source) !== width * height * 4) return;
+      const attachment = s.framebuffer && objectData(objectData(s.framebuffer).colorAttachment);
+      // The native operation validated these dimensions against the owning canvas.
+      const w = s.framebuffer ? attachment?.width ?? 0 : readUint32(response.header, 4, true);
+      const h = s.framebuffer ? attachment?.height ?? 0 : readUint32(response.header, 8, true);
+      const left = x < 0 ? -x : 0, right = x + width > w ? w - x : width;
+      const first = y < 0 ? -y : 0, end = y + height > h ? h - y : height;
+      if (right <= left || end <= first) return;
       const destination = new BufferBytes(byteBuffer(pixels), byteOffset(pixels), length);
-      for (let rowIndex = 0; rowIndex < height; rowIndex++) {
-        const slice = new BufferBytes(byteBuffer(source), byteOffset(source) + rowIndex * row, row);
-        setBytes(destination, slice, rowIndex * stride);
+      for (let i = first; i < end; i++) {
+        const slice = new BufferBytes(byteBuffer(source), byteOffset(source) + i * row + left * 4, (right - left) * 4);
+        setBytes(destination, slice, i * stride + left * 4);
       }
     }
-    flush() { const s = context(this); if (alive(s)) query(s, command(59)); }
-    finish() { const s = context(this); if (alive(s)) query(s, command(59)); }
+    flush() { invoke(context(this), command(100)); }
+    finish() { invoke(context(this), command(101)); }
     _resizeFromCanvas() {
       const s = context(this); if (s.lost) return;
       try { if (!ops.op_native_webgl_resize(s.node, s.frameId)) lose(s); } catch (_) { lose(s); }
