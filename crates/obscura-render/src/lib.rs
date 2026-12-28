@@ -107,7 +107,7 @@ pub use table_viewport::{
 pub use tiny_skia::Pixmap;
 #[cfg(feature = "paint")]
 pub use paint::{
-    FontFaceCandidate, selected_font_face_groups,
+    FontFaceCandidate, has_document_font_sources, selected_font_face_groups,
     image_intrinsic_dimensions, image_rgba8, paint_dom, paint_dom_scrolled,
     paint_dom_scrolled_at_animation_time,
     paint_dom_scrolled_at_animation_time_with_surface_color_and_resources,

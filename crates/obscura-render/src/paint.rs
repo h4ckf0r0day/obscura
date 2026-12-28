@@ -1464,6 +1464,34 @@ pub struct PreparedRender {
 }
 
 impl PreparedRender {
+    pub fn canvas_is_rtl(&self, node: obscura_dom::tree::NodeId) -> bool {
+        self.layout.styles.get(&node).and_then(|style| style.direction) == Some(taffy::Direction::Rtl)
+    }
+
+    pub fn canvas_font_units(&mut self, inherited: &str) -> Option<(f32, f32)> {
+        self.layout.text_engine.canvas_font_units(inherited)
+    }
+
+    /// Share the document's selected web fonts and shaping caches with Canvas 2D.
+    pub fn canvas_glyph_run(
+        &mut self,
+        font: &str,
+        text: &str,
+        draw: bool,
+    ) -> crate::inline::canvas_text::GlyphRun {
+        self.layout.text_engine.canvas_glyph_run(font, text, draw)
+    }
+
+    pub fn canvas_glyph_run_spaced(
+        &mut self,
+        font: &str,
+        text: &str,
+        draw: bool,
+        spacing: [(f32, u8); 2],
+    ) -> crate::inline::canvas_text::GlyphRun {
+        self.layout.text_engine.canvas_glyph_run_spaced(font, text, draw, spacing)
+    }
+
     pub fn viewport(&self) -> (f32, f32) {
         self.viewport
     }
@@ -2407,6 +2435,30 @@ impl PreparedRender {
             }
             .to_string(),
         );
+        out.insert(
+            "font-optical-sizing",
+            match style.font_optical_sizing.unwrap_or_default() {
+                crate::FontOpticalSizing::Auto => "auto",
+                crate::FontOpticalSizing::None => "none",
+            }
+            .to_owned(),
+        );
+        // Use the inherited, sorted and deduplicated settings that shaped
+        // the text. CSS tags can contain both quotes and backslashes.
+        let mut axes = String::new();
+        for axis in style.font_variation_settings.as_deref().unwrap_or_default() {
+            if !axes.is_empty() {
+                axes.push_str(", ");
+            }
+            let tag = std::str::from_utf8(&axis.tag).ok()?;
+            cssparser::serialize_string(tag, &mut axes).ok()?;
+            axes.push(' ');
+            cssparser::ToCss::to_css(&axis.value, &mut axes).ok()?;
+        }
+        if axes.is_empty() {
+            axes.push_str("normal");
+        }
+        out.insert("font-variation-settings", axes);
         out.insert("font-size", css_px(style.font_size.unwrap_or(16.0)));
         out.insert(
             "font-weight",
@@ -8400,6 +8452,18 @@ impl FontSources {
     fn over_font_limit(&self) -> bool {
         self.rules.len() + self.preloads.len() > MAX_WEB_FONTS
     }
+}
+
+/// A detached 2D canvas has no layout box. Without document fonts its
+/// glyphs can be shaped without laying out unrelated document content.
+pub fn has_document_font_sources(
+    tree: &DomTree,
+    viewport: (f32, f32),
+    media_type: crate::CssMediaType,
+    base_url: Option<&str>,
+) -> bool {
+    let sources = collect_font_sources(tree, viewport, media_type, base_url, &[]);
+    !sources.rules.is_empty() || !sources.preloads.is_empty()
 }
 
 fn collect_font_sources(
@@ -19509,6 +19573,26 @@ mod tests {
             (0x17, 0x6b, 0x75),
             "invalid fallback inherits fill"
         );
+    }
+
+    #[test]
+    fn computed_font_axes_follow_inheritance_and_shorthand_resets() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { font-optical-sizing:none;
+                    font-variation-settings:"wght" 300, "AB@D" calc(0.4 + 0.3), "wght" 500 }
+                #reset { font:16px serif }
+            </style><span id="child">A</span><span id="reset">B</span>"#,
+        );
+        let mut resources = RenderResourceCache::default();
+        let prepared = prepare_dom(&tree, (320.0, 200.0), None, &mut resources).unwrap();
+        let read = |id| prepared.computed_style(tree.get_element_by_id(id).unwrap()).unwrap();
+        let child = read("child");
+        assert_eq!(child["font-optical-sizing"], "none");
+        assert_eq!(child["font-variation-settings"], r#""AB@D" 0.7, "wght" 500"#);
+        let reset = read("reset");
+        assert_eq!(reset["font-optical-sizing"], "auto");
+        assert_eq!(reset["font-variation-settings"], "normal");
     }
 
     #[test]

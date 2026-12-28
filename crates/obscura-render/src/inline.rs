@@ -12,6 +12,9 @@
 //! Fonts are loaded from embedded bytes by default, never implicitly from the
 //! OS, so layout remains deterministic unless the operator supplies fonts.
 
+mod canvas_hints;
+pub mod canvas_text;
+
 use std::{
     collections::{hash_map::DefaultHasher, HashMap, VecDeque},
     hash::{Hash, Hasher},
@@ -989,6 +992,7 @@ struct MarkerPlacement {
 /// inline formatting context discovered while building the tree. Lives in
 /// [`crate::DomLayout`] so paint can rasterize the shaped glyphs.
 pub struct TextEngine {
+    canvas_hints: canvas_hints::Hints,
     font_system: FontSystem,
     loaded_families: HashMap<String, LoadedFamily>,
     swash: SwashCache,
@@ -1010,6 +1014,7 @@ pub struct TextEngine {
 
 /// Font caches and measured text reusable across layouts.
 pub(crate) struct RecycledText {
+    canvas_hints: canvas_hints::Hints,
     font_system: FontSystem,
     loaded_families: HashMap<String, LoadedFamily>,
     fonts: Vec<WebFont>,
@@ -1439,6 +1444,7 @@ impl TextEngine {
     /// their caches have no bound of their own.
     pub(crate) fn into_recycled(self) -> RecycledText {
         RecycledText {
+            canvas_hints: self.canvas_hints,
             font_system: self.font_system,
             loaded_families: self.loaded_families,
             fonts: self.fonts,
@@ -1473,6 +1479,8 @@ impl TextEngine {
         }
         Self {
             recycled,
+            // This bounded cache follows the same font database and its IDs.
+            canvas_hints: previous.canvas_hints,
             fonts: previous.fonts,
             ..Self::with_font_system(previous.font_system, previous.loaded_families, load_emoji)
         }
@@ -1543,6 +1551,7 @@ impl TextEngine {
         load_emoji: bool,
     ) -> Self {
         TextEngine {
+            canvas_hints: canvas_hints::Hints::default(),
             font_system,
             loaded_families,
             swash: SwashCache::new(),
@@ -1608,6 +1617,70 @@ impl TextEngine {
         used_line_height_for_font(style, &font)
     }
 
+    fn shape_direct_line(
+        &mut self,
+        shaped_text: &str,
+        color: [u8; 4],
+        font_size: f32,
+        style: Option<&LayoutStyle>,
+        white_space: crate::WhiteSpace,
+    ) -> (Buffer, Vec<Arc<FontVariations>>, ResolvedFont) {
+        let weight = style
+            .map(crate::style::used_font_weight)
+            .unwrap_or(400);
+        let italic = style.and_then(|s| s.font_style_italic).unwrap_or(false);
+        let family_stack = style.and_then(|s| s.font_family.as_deref());
+        let font = resolve_loaded_font(family_stack, weight, italic, &self.loaded_families);
+        let (ascent, descent) = fitted_font_box_metrics(font_size, font.metrics);
+        let box_height = (ascent + descent).max(1.0);
+        let variations = style.and_then(|s| resolved_font_variations(s, &font));
+        let span_attrs = SpanAttrs {
+            font_size,
+            line_height: box_height,
+            letter_spacing: style.and_then(|s| s.letter_spacing).unwrap_or(0.0),
+            word_spacing: style.and_then(|s| s.word_spacing).unwrap_or(0.0),
+            letter_spacing_non_normal: style
+                .and_then(|s| s.letter_spacing_non_normal)
+                .unwrap_or(false),
+            weight,
+            optical_sizing: style
+                .and_then(|s| s.font_optical_sizing)
+                .unwrap_or_default(),
+            font_id: font.font_id,
+            variations: variations.clone(),
+            italic,
+            synthetic_italic: font.synthetic_italic,
+            underline: false,
+            overline: false,
+            line_through: false,
+            color,
+            family: Arc::clone(&font.family),
+            clip_fill: None,
+            white_space,
+            overflow_wrap: crate::OverflowWrap::Normal,
+            word_break: crate::WordBreak::Normal,
+        };
+        let metrics = Metrics::new(font_size, box_height);
+        let mut buffer = Buffer::new_empty(metrics);
+        buffer.set_wrap(&mut self.font_system, Wrap::None);
+        let variation_sets: Vec<Arc<FontVariations>> = variations.into_iter().collect();
+        let variation_index = usize::from(!variation_sets.is_empty());
+        // A standalone run can use any positive CSS size. Override the
+        // minimum used for inline line layout, including on the span.
+        let attrs = span_attrs.to_attrs(variation_index).metrics(metrics);
+        let defaults = Attrs::new().family(Family::Name(FAMILY));
+        buffer.set_rich_text(
+            &mut self.font_system,
+            [(shaped_text, attrs)],
+            &defaults,
+            Shaping::Advanced,
+            None,
+        );
+        buffer.set_size(&mut self.font_system, None, None);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+        (buffer, variation_sets, font)
+    }
+
     /// Shape and paint a single standalone string (such as a form control value,
     /// placeholder, `<select>` label, or `<img alt>` fallback) through the
     /// configured font database so `--font-dir` and webfont fallback apply.
@@ -1644,57 +1717,8 @@ impl TextEngine {
         if shaped_text.is_empty() {
             return;
         }
-        let weight = style
-            .map(crate::style::used_font_weight)
-            .unwrap_or(400);
-        let italic = style.and_then(|s| s.font_style_italic).unwrap_or(false);
-        let family_stack = style.and_then(|s| s.font_family.as_deref());
-        let font = resolve_loaded_font(family_stack, weight, italic, &self.loaded_families);
-        let (ascent, descent) = fitted_font_box_metrics(font_size, font.metrics);
-        let box_height = (ascent + descent).max(1.0);
-        let variations = style.and_then(|s| resolved_font_variations(s, &font));
-        let span_attrs = SpanAttrs {
-            font_size,
-            line_height: box_height,
-            letter_spacing: style.and_then(|s| s.letter_spacing).unwrap_or(0.0),
-            word_spacing: style.and_then(|s| s.word_spacing).unwrap_or(0.0),
-            letter_spacing_non_normal: style
-                .and_then(|s| s.letter_spacing_non_normal)
-                .unwrap_or(false),
-            weight,
-            optical_sizing: style
-                .and_then(|s| s.font_optical_sizing)
-                .unwrap_or_default(),
-            font_id: font.font_id,
-            variations: variations.clone(),
-            italic,
-            synthetic_italic: font.synthetic_italic,
-            underline: false,
-            overline: false,
-            line_through: false,
-            color,
-            family: font.family,
-            clip_fill: None,
-            white_space: crate::WhiteSpace::Pre,
-            overflow_wrap: crate::OverflowWrap::Normal,
-            word_break: crate::WordBreak::Normal,
-        };
-        let metrics = Metrics::new(font_size.max(1.0), box_height);
-        let mut buffer = Buffer::new_empty(metrics);
-        buffer.set_wrap(&mut self.font_system, Wrap::None);
-        let variation_sets: Vec<Arc<FontVariations>> = variations.into_iter().collect();
-        let variation_index = usize::from(!variation_sets.is_empty());
-        let attrs = span_attrs.to_attrs(variation_index);
-        let defaults = Attrs::new().family(Family::Name(FAMILY));
-        buffer.set_rich_text(
-            &mut self.font_system,
-            [(shaped_text.as_ref(), attrs)],
-            &defaults,
-            Shaping::Advanced,
-            None,
-        );
-        buffer.set_size(&mut self.font_system, None, None);
-        buffer.shape_until_scroll(&mut self.font_system, false);
+        let (buffer, variation_sets, _) =
+            self.shape_direct_line(&shaped_text, color, font_size, style, crate::WhiteSpace::Pre);
 
         let clip_bounds = clip.map(|c| {
             (

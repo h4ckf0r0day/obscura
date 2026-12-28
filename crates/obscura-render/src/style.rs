@@ -7421,6 +7421,202 @@ pub(crate) fn line_height_expression_is_length(value: &str) -> bool {
         .any(|unit| lower.contains(unit))
 }
 
+/// Parse the shorthand at assignment, before replacing a canvas's saved font.
+/// Unlike element layout, an invalid longhand invalidates the whole assignment.
+#[cfg(feature = "paint")]
+pub fn canvas_font(
+    value: &str,
+    em: f32,
+    rem: f32,
+    viewport: (f32, f32),
+    relative_units: Option<(f32, f32)>,
+) -> Option<String> {
+    use cssparser::Token;
+    let (vw, vh) = (viewport.0 / 100.0, viewport.1 / 100.0);
+    let length = |token: &str| resolve_contextual_length(token, em, rem, vw, vh, em);
+    let mut source = cssparser::ParserInput::new(value);
+    let mut parser = cssparser::Parser::new(&mut source);
+    let (mut style, mut weight, mut caps, mut stretch) = (None, None, false, false);
+    let mut count = 0;
+    let size = loop {
+        parser.skip_whitespace();
+        let start = parser.position();
+        match parser.next().ok()?.clone() {
+            Token::Dimension { value, unit, .. } => {
+                break match unit.to_ascii_lowercase().as_str() {
+                    "ex" => value * em * relative_units?.0,
+                    "ch" => value * em * relative_units?.1,
+                    "pt" => value * 96.0 / 72.0,
+                    "pc" => value * 16.0,
+                    "in" => value * 96.0,
+                    "cm" => value * 96.0 / 2.54,
+                    "mm" => value * 96.0 / 25.4,
+                    "q" => value * 96.0 / 101.6,
+                    _ => length(parser.slice_from(start))?,
+                };
+            }
+            Token::Percentage { unit_value, .. } => break em * unit_value,
+            Token::Number { value: 0.0, .. } => break 0.0,
+            Token::Number { .. } if weight.is_none() => {
+                weight = Some(specified_font_weight(parser.slice_from(start))?);
+            }
+            Token::Ident(word) => {
+                let word = word.to_ascii_lowercase();
+                if let Some(px) = font_size_keyword(&word) {
+                    break px;
+                }
+                match word.as_str() {
+                    "larger" => break em * 1.2,
+                    "smaller" => break em / 1.2,
+                    "normal" => {}
+                    "italic" | "oblique" if style.is_none() => style = Some(word),
+                    "small-caps" if !caps => caps = true,
+                    "condensed" | "expanded" | "semi-condensed" | "semi-expanded"
+                    | "extra-condensed" | "extra-expanded" | "ultra-condensed"
+                    | "ultra-expanded"
+                        if !stretch =>
+                    {
+                        stretch = true
+                    }
+                    _ if weight.is_none() => weight = Some(specified_font_weight(&word)?),
+                    _ => return None,
+                }
+            }
+            Token::Function(name)
+                if matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "calc" | "min" | "max" | "clamp"
+                ) =>
+            {
+                parser
+                    .parse_nested_block::<_, _, ()>(|inner| {
+                        while inner.next_including_whitespace().is_ok() {}
+                        Ok(())
+                    })
+                    .ok()?;
+                break length(parser.slice_from(start))?;
+            }
+            _ => return None,
+        }
+        count += 1;
+        if count > 4 {
+            return None;
+        }
+    };
+    if !size.is_finite() || size < 0.0 {
+        return None;
+    }
+    if parser.try_parse(|p| p.expect_delim('/')).is_ok() {
+        parser.skip_whitespace();
+        let start = parser.position();
+        match parser.next().ok()?.clone() {
+            Token::Ident(s) if s.eq_ignore_ascii_case("normal") => {}
+            Token::Number { value, .. } if value >= 0.0 && value.is_finite() => {}
+            Token::Percentage { unit_value, .. } if unit_value >= 0.0 => {}
+            Token::Dimension { .. } if length(parser.slice_from(start))? >= 0.0 => {}
+            _ => return None,
+        }
+    }
+    let mut output = String::new();
+    if let Some(style) = style {
+        output.push_str(&style);
+        output.push(' ');
+    }
+    if caps {
+        output.push_str("small-caps ");
+    }
+    match weight.as_deref() {
+        None | Some("400") => {}
+        Some("700") => output.push_str("bold "),
+        Some(weight) => {
+            output.push_str(weight);
+            output.push(' ');
+        }
+    }
+    output.push_str(&format!("{size}px "));
+    loop {
+        match parser.next().ok()?.clone() {
+            Token::QuotedString(name) => {
+                // Keep a quoted family distinct from a generic family or a
+                // CSS-wide keyword. An ordinary name can lose its quotes if
+                // it serializes unchanged as one identifier.
+                let start = output.len();
+                if name.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && !matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
+                            | "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy"
+                            | "system-ui" | "ui-serif" | "ui-sans-serif" | "ui-monospace"
+                            | "ui-rounded" | "emoji" | "math" | "fangsong"
+                    )
+                {
+                    cssparser::serialize_identifier(&name, &mut output).ok()?;
+                }
+                if output.len() == start || output[start..] != *name {
+                    output.truncate(start);
+                    cssparser::serialize_string(&name, &mut output).ok()?;
+                }
+            }
+            Token::Ident(name) => {
+                if matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
+                ) {
+                    return None;
+                }
+                output.push_str(&name);
+                while let Ok(part) = parser.try_parse(|p| p.expect_ident_cloned()) {
+                    output.push(' ');
+                    output.push_str(&part);
+                }
+            }
+            _ => return None,
+        }
+        if parser.is_exhausted() {
+            break;
+        }
+        parser.expect_comma().ok()?;
+        output.push_str(", ");
+    }
+    Some(output)
+}
+
+#[cfg(all(test, feature = "paint"))]
+#[test]
+fn canvas_font_parses_one_complete_assignment() {
+    let parse = |font| canvas_font(font, 20.0, 18.0, (800.0, 600.0), Some((0.4, 0.5)));
+    for bad in [
+        "bold bold 12px Arial",
+        "1001 16px sans",
+        "20px",
+        "20px ,",
+        "20px Arial,",
+        "20px initial",
+        "-10px sans-serif",
+        "14px / -1 sans",
+        "14px/bad sans",
+    ] {
+        assert!(parse(bad).is_none(), "{bad}");
+    }
+    for (source, expected) in [
+        ("1ex Sans", "8px Sans"),
+        ("1ch Sans", "10px Sans"),
+        ("15pt Sans", "20px Sans"),
+        ("1pc Mono", "16px Mono"),
+        ("1vw Serif", "8px Serif"),
+        ("1rem Sans", "18px Sans"),
+        ("150% Sans", "30px Sans"),
+        ("calc(10px + 10px) Sans", "20px Sans"),
+        ("bold italic 14px / 2 Serif", "italic bold 14px Serif"),
+        (r#"20px "MyFace", 'Body_2', serif"#, "20px MyFace, Body_2, serif"),
+        (r#"20px "My Face", "A,B""#, r#"20px "My Face", "A,B""#),
+        (r#"20px "Serif", "inherit""#, r#"20px "Serif", "inherit""#),
+        (r#"20px "123", "ui-rounded""#, r#"20px "123", "ui-rounded""#),
+    ] {
+        assert_eq!(parse(source).as_deref(), Some(expected), "{source}");
+    }
+}
+
 /// Parse the layout-relevant portion of the CSS `font` shorthand:
 /// `[style || variant || weight || stretch]? size [/ line-height]? family`.
 ///
@@ -7429,7 +7625,7 @@ pub(crate) fn line_height_expression_is_length(value: &str) -> bool {
 /// We do not model variant/stretch, but still accept their keywords before
 /// the required size so modern design-system declarations reach the size,
 /// line-height, weight, style, and family fields that affect our layout.
-fn apply_font_shorthand(style: &mut LayoutStyle, value: &str) {
+pub(crate) fn apply_font_shorthand(style: &mut LayoutStyle, value: &str) {
     let value = value.trim();
     if value.eq_ignore_ascii_case("inherit") || value.eq_ignore_ascii_case("unset") {
         // All modeled font longhands are inherited. Clear earlier declarations,
