@@ -38,8 +38,10 @@ pub fn build_ax_nodes_with_styles(
     styles: &HashMap<NodeId, AccessibilityStyle>,
 ) -> Vec<Value> {
     let mut nodes: Vec<Value> = Vec::new();
-    let mut id_counter: u32 = 0;
-    // Map DOM NodeId → AX string id, populated only for nodes actually in the AX tree
+    // Map DOM NodeId → AX string id, populated only for nodes actually in the AX tree.
+    // An AX node is named after its DOM node, so its id stays the same when
+    // the tree is built again after the document has changed. A client that
+    // holds an id from one call can use it in the next.
     let mut dom_to_ax: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
 
     let document = dom.document();
@@ -56,8 +58,7 @@ pub fn build_ax_nodes_with_styles(
         if let Some(node) = dom.get_node(*dom_id) {
             let role = map_role(&node.data);
             if !role.is_empty() && !context.is_hidden(*dom_id) {
-                id_counter += 1;
-                dom_to_ax.insert(dom_id.raw(), id_counter.to_string());
+                dom_to_ax.insert(dom_id.raw(), (u64::from(dom_id.raw()) + 1).to_string());
                 eligible.push(*dom_id);
             }
         }
