@@ -6,6 +6,7 @@ fn main() {
     println!("cargo:rerun-if-changed=js/bootstrap.js");
     println!("cargo:rerun-if-changed=js/indexed_db.js");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=OBSCURA_CROSS_MKSNAPSHOT");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let snapshot_path = out_dir.join("OBSCURA_SNAPSHOT.bin");
@@ -40,9 +41,24 @@ fn main() {
         eprintln!("[obscura-js build.rs] Cross-compilation detected (host={host}, target={target})");
         eprintln!("[obscura-js build.rs] Using cross-mksnapshot for target-compatible snapshot");
 
-        // Locate the cross-mksnapshot binary.
-        // OUT_DIR is under target/<triple>/<profile>/build/obscura-js-*/out,
-        // so the GN output directory is 4 levels up.
+        // Locate cross-mksnapshot. Prefer an explicit path supplied by the build
+        // environment; this avoids relying on the GN output directory layout.
+        // If the environment explicitly supplies a tool, reject invalid paths
+        // instead of silently falling back to a different snapshot executable.
+        let configured = match std::env::var_os("OBSCURA_CROSS_MKSNAPSHOT") {
+            Some(value) => {
+                let path = PathBuf::from(value);
+                if !path.is_absolute() || !path.is_file() {
+                    panic!(
+                        "OBSCURA_CROSS_MKSNAPSHOT must be an existing absolute file path: {}",
+                        path.display()
+                    );
+                }
+                println!("cargo:rerun-if-changed={}", path.display());
+                Some(path)
+            }
+            None => None,
+        };
         let target_dir = out_dir
             .parent() // build/obscura-js-*/
             .and_then(|p| p.parent()) // build/
@@ -58,18 +74,19 @@ fn main() {
 
         // The cross-mksnapshot lives in gn_out/clang_x64_v8_arm64/ (or similar).
         // Try known paths.
-        let cross_mksnapshot = find_cross_mksnapshot(target_dir, &target, profile);
+        let cross_mksnapshot = configured.or_else(|| find_cross_mksnapshot(target_dir, &target, profile));
         let cross_mksnapshot = match cross_mksnapshot {
             Some(p) => {
                 eprintln!("[obscura-js build.rs] Found cross-mksnapshot: {}", p.display());
                 p
             }
             None => {
-                // Fallback: use host V8 (will produce wrong-arch snapshot).
-                eprintln!("[obscura-js build.rs] WARNING: cross-mksnapshot not found, falling back to host V8 snapshot");
-                eprintln!("[obscura-js build.rs] The snapshot may crash on the target device!");
-                generate_host_snapshot(bootstrap_js, &snapshot_path);
-                return;
+                // Never silently embed a host-architecture V8 snapshot into an
+                // Android cross-build. That artifact is not target-compatible and
+                // may crash while deserializing the snapshot on device.
+                panic!(
+                    "Cross-compiling {target} requires a target-compatible cross-mksnapshot.                      Set up V8 GN tooling and place the executable in a supported gn_out directory                      or configure the build to locate it. Refusing to generate a host snapshot."
+                );
             }
         };
 

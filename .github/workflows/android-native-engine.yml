@@ -1,0 +1,99 @@
+name: Android ARM64 native engine build
+on:
+  workflow_dispatch:
+  # Rebuild native engine after CI configuration changes on the Android port branch.
+  push:
+    branches:
+      - android-port-work
+    paths:
+      - .github/workflows/android-native-engine.yml
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout Android project
+        uses: actions/checkout@v4
+      - name: Checkout experimental Android engine build kit
+        uses: actions/checkout@v4
+        with:
+          repository: bd-loser/obscura-termux
+          ref: main
+          path: engine-kit
+      - name: Checkout pinned upstream Obscura
+        uses: actions/checkout@v4
+        with:
+          repository: h4ckf0r0day/obscura
+          ref: 8534b401898ed17b62f69bdc3d5eb186bffb0d60
+          path: engine-kit/upstream
+      - name: Configure Rust for Android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install Android NDK
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27c
+      - name: Download and verify pinned Android V8 snapshot
+        run: |
+          set -euo pipefail
+          mkdir -p engine-kit/snapshots
+          api_url="https://api.github.com/repos/bd-loser/obscura-termux/contents/snapshots/obscura-v0.2.6-v8-150.4.0-android-arm64.bin.gz?ref=main"
+          snapshot="engine-kit/snapshots/obscura-v0.2.6-v8-150.4.0-android-arm64.bin.gz"
+          curl --fail --silent --show-error --location --retry 3 "$api_url" -o "$RUNNER_TEMP/snapshot.json"
+          jq -er '.content' "$RUNNER_TEMP/snapshot.json" | tr -d '\n' | base64 --decode > "$snapshot"
+          expected_blob="96d9c3fc8ad9d9e6928d2d275e1cb73a7239027b"
+          actual_blob="$(git hash-object "$snapshot")"
+          test "$actual_blob" = "$expected_blob" || { echo "Snapshot integrity check failed"; exit 1; }
+          echo "Verified snapshot via GitHub API blob hash: $actual_blob"
+      - name: Cross-build pinned engine
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          ENGINE_KIT_ROOT: ${{ github.workspace }}/engine-kit
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          cd engine-kit
+          sed 's|kit="$GITHUB_WORKSPACE"|kit="${ENGINE_KIT_ROOT:-$GITHUB_WORKSPACE}"|' ci/cross-build.sh > ci/cross-build-local.sh
+          bash ci/cross-build-local.sh
+      - name: Package native engine into Android app
+        run: |
+          set -euo pipefail
+          tar -xzf engine-kit/dist/obscura-termux-aarch64-experimental.tar.gz -C "$RUNNER_TEMP"
+          test -x "$RUNNER_TEMP/obscura"
+          mkdir -p android/app/src/main/assets
+          cp "$RUNNER_TEMP/obscura" android/app/src/main/assets/obscura
+          chmod 755 android/app/src/main/assets/obscura
+      - name: Setup Java for APK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build Android debug APK with native engine
+        working-directory: android
+        run: gradle --no-daemon assembleDebug
+      - name: Upload native engine APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: obscura-native-engine-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+      - name: Upload native engine artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: obscura-native-engine-arm64
+          path: |
+            engine-kit/dist/*.tar.gz
+            engine-kit/dist/SHA256SUMS
+          if-no-files-found: error

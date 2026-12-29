@@ -1,0 +1,24 @@
+name: Android Port Script Checks
+
+on:
+  push:
+    branches:
+      - android-port-work
+    - main
+  pull_request:
+
+jobs:
+  script-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Android build helper syntax
+        run: bash -n scripts/android/build-engine.sh
+      - name: Confirm build helper exists
+        run: test -f scripts/android/build-engine.sh
+      - name: Verify required Android target and tool checks
+        run: |
+          grep -q 'TARGET="aarch64-linux-android"' scripts/android/build-engine.sh
+          grep -q 'ANDROID_NDK_HOME' scripts/android/build-engine.sh
+          grep -q 'CARGO_NDK' scripts/android/build-engine.sh
+          grep -q 'OBSCURA_CROSS_MKSNAPSHOT' scripts/android/build-engine.sh

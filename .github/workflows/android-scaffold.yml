@@ -1,0 +1,30 @@
+name: Android scaffold build
+on:
+  push:
+    branches: [android-port-work]
+    paths: ['android/**', '.github/workflows/android-scaffold.yml']
+  workflow_dispatch:
+jobs:
+  build-debug:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build debug scaffold (not final browser)
+        working-directory: android
+        run: gradle --no-daemon assembleDebug
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: obscura-android-scaffold-debug
+          path: android/app/build/outputs/apk/debug/*.apk

@@ -1,0 +1,59 @@
+name: Android native engine APK
+on:
+  workflow_run:
+    workflows: ["Android ARM64 native engine build"]
+    types: [completed]
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  build-apk:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'android-port-work')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: android-port-work
+      - name: Download native engine artifact from successful run
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@v4
+        with:
+          name: obscura-native-engine-arm64
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: native-artifact
+      - name: Extract and verify native executable
+        if: github.event_name == 'workflow_run'
+        run: |
+          set -euo pipefail
+          cd native-artifact
+          sha256sum -c SHA256SUMS
+          tar -xzf obscura-termux-aarch64-experimental.tar.gz
+          test -x obscura
+          mkdir -p ../android/app/src/main/assets
+          cp obscura ../android/app/src/main/assets/obscura
+          chmod 755 ../android/app/src/main/assets/obscura
+      - name: Ensure assets directory exists for manual build
+        run: mkdir -p android/app/src/main/assets
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build debug APK with native engine asset
+        working-directory: android
+        run: gradle --no-daemon assembleDebug
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: obscura-native-engine-apk
+          path: android/app/build/outputs/apk/debug/*.apk
