@@ -17167,6 +17167,28 @@ for (const name of ['length', 'item', 'namedItem', 'remove']) {
   }
 }
 _markNative(_optionIndexGetter);
+for (const [proto, validate] of [
+  [HTMLInputElement.prototype, function() { if (_tableElementTag(this) !== 'input') throw new TypeError('Illegal invocation'); }],
+  [HTMLSelectElement.prototype, _validateSelect],
+]) {
+  const descriptor = Object.getOwnPropertyDescriptor({
+    get multiple() {
+      _selectApply(validate, this, []);
+      return this.hasAttribute('multiple');
+    },
+    set multiple(value) {
+      _selectApply(validate, this, []);
+      if (value) this.setAttribute('multiple', '');
+      else this.removeAttribute('multiple');
+    },
+  }, 'multiple');
+  Object.defineProperty(proto, 'multiple', {
+    get: descriptor.get,
+    set: descriptor.set,
+    enumerable: true,
+    configurable: true,
+  });
+}
 
 // SVG className and href share their live attributes until animation is supported.
 const _svgStrings = new WeakMap();
