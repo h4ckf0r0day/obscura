@@ -2180,7 +2180,7 @@ fn tool_search(args: &Value, state: &mut BrowserState) -> Result<String, String>
 
 /// Case-(in)sensitive substring search returning `{offset, snippet}` per match,
 /// where `offset` is a byte offset into `body` and the snippet has `context`
-/// bytes of surrounding text snapped to word boundaries.
+/// Unicode scalar values on each side before expanding to word boundaries.
 fn search_body(
     body: &str,
     query: &str,
@@ -2192,8 +2192,11 @@ fn search_body(
     // from each haystack byte offset back to the corresponding byte offset in
     // `body`. to_lowercase() can change byte length (e.g. "İ" U+0130 -> "i̇"),
     // so a haystack byte offset is not a valid index into the original body.
+    let ascii = body.is_ascii();
     let (haystack, offset_map) = if case_sensitive {
         (body.to_string(), None)
+    } else if ascii {
+        (body.to_ascii_lowercase(), None)
     } else {
         let mut hs = String::with_capacity(body.len());
         let mut map: Vec<usize> = Vec::with_capacity(body.len() + 1);
@@ -2224,13 +2227,17 @@ fn search_body(
         let hs_abs = idx + pos;
         let match_start = to_body(hs_abs);
         let match_end = to_body(hs_abs + needle.len());
-        let mut start = match_start.saturating_sub(context);
-        let mut end = (match_end + context).min(body.len());
-        // start/end can land inside a multi-byte character; snap to char
-        // boundaries before slicing or body[..start] panics (#257).
-        while start > 0 && !body.is_char_boundary(start) { start -= 1; }
-        while end < body.len() && !body.is_char_boundary(end) { end += 1; }
-        // Trim inward to the nearest whitespace so snippets start/end on words.
+        // In ASCII, byte distances already count characters.
+        let (mut start, mut end) = if ascii {
+            (match_start.saturating_sub(context), match_end.saturating_add(context).min(body.len()))
+        } else {
+            let mut before = body[..match_start].chars();
+            before.by_ref().rev().take(context).for_each(drop);
+            let end = body[match_end..].char_indices().nth(context)
+                .map_or(body.len(), |(i, _)| match_end + i);
+            (before.as_str().len(), end)
+        };
+        // Expand to word boundaries.
         if let Some(i) = body[..start].rfind(|c: char| c.is_whitespace()) {
             start = i + body[i..].chars().next().map_or(1, char::len_utf8);
         }
@@ -3025,6 +3032,21 @@ mod tests {
         state.page_mut().navigate("data:text/html,<p>Evaluate</p>").await.unwrap();
         assert_eq!(tool_evaluate(&json!({"expression":"1 + 1"}), &mut state).await.unwrap().parse::<f64>().unwrap(), 2.0);
         assert_eq!(tool_evaluate(&json!({"expression":"Promise.resolve(3)"}), &mut state).await.unwrap().parse::<f64>().unwrap(), 3.0);
+    }
+
+    #[test]
+    fn search_body_counts_context_in_characters() {
+        for body in ["a b c X d e f", "甲 乙 丙 X 丁 戊 己"] {
+            let hits = search_body(body, "x", false, 6, 1);
+            assert_eq!(hits[0]["snippet"], body);
+            assert_eq!(hits[0]["offset"], body.find('X').unwrap());
+        }
+    }
+
+    #[test]
+    fn search_body_respects_partial_unicode_context() {
+        let hits = search_body("甲 乙 丙 X 丁 戊 己", "X", true, 2, 1);
+        assert_eq!(hits[0]["snippet"], "丙 X 丁");
     }
 
     // #1015: case-folding can change byte length (Turkish "İ" -> "i̇"), so a
