@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#111827">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./styles.css">
+  <title>Obscura Remote Browser</title>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <strong>Obscura Remote Browser</strong>
+        <span id="status">Disconnected</span>
+      </div>
+      <button id="install" hidden>Install</button>
+    </header>
+
+    <section id="connect-panel">
+      <label for="ws-url">Obscura CDP WebSocket URL</label>
+      <input id="ws-url" type="url" value="wss://your-obscura-server.example/devtools/browser" autocomplete="url">
+      <p>Use a WSS reverse proxy for a remote server. The server must allow this GitHub Pages origin.</p>
+      <button id="connect">Connect</button>
+    </section>
+
+    <section id="browser-panel" hidden>
+      <div class="toolbar">
+        <button id="back" aria-label="Back">←</button>
+        <button id="forward" aria-label="Forward">→</button>
+        <button id="reload" aria-label="Reload">↻</button>
+        <input id="address" type="url" inputmode="url" autocomplete="url">
+        <button id="go">Go</button>
+      </div>
+      <div id="viewport">
+        <img id="screen" alt="Remote Obscura browser screen">
+        <div id="waiting">Waiting for screencast...</div>
+      </div>
+      <div class="controls">
+        <button id="keyboard">Keyboard</button>
+        <textarea id="keyboard-input" aria-label="Keyboard input"></textarea>
+        <button id="disconnect">Disconnect</button>
+      </div>
+    </section>
+  </main>
+  <script src="./app.js" defer></script>
+</body>
+</html>

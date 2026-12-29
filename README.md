@@ -32,6 +32,14 @@ agent automation. It runs JavaScript through V8 and exposes a Chrome DevTools
 Protocol endpoint for Puppeteer and Playwright. Browser feature support varies
 by build. The WebGL preview has the limits documented below.
 
+### Android PWA
+
+An installable PWA control surface for an Obscura CDP server is available in
+[`pwa/`](pwa/). The PWA runs on Android or desktop; the native Obscura engine
+runs in `obscura serve` on a desktop or remote server. GitHub Pages deployment
+is configured by [`.github/workflows/pages.yml`](.github/workflows/pages.yml).
+See [`pwa/README.md`](pwa/README.md) for server and WSS setup.
+
 <table>
   <tr>
     <td width="90" align="center">
