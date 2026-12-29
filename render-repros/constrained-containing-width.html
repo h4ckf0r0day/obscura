@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Constrained containing-block width</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; }
+    .modal { width: 1128px; max-width: 360px; margin: 20px auto; }
+    .column { display: flex; flex-direction: column; width: 100%; }
+    .header { width: calc(100% - 48px); margin-inline: 24px; height: 40px; background: #087f5b; }
+    .minimum { box-sizing: content-box; width: 60px; min-width: 120px; max-width: 100px; padding: 8px; margin-top: 20px; }
+    .child { width: calc(100% - 20px); height: 30px; background: #1971c2; }
+  </style>
+</head>
+<body>
+  <section class="modal">
+    <div class="column"><div class="header"></div></div>
+    <div class="minimum"><div class="child"></div></div>
+  </section>
+</body>
+</html>
