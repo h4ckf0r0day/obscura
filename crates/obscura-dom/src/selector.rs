@@ -693,6 +693,38 @@ fn simple_id_selector(selector: &str) -> Option<&str> {
     }
 }
 
+enum ScopedWalkRoot {
+    Root(NodeId),
+    Empty,
+}
+
+/// Extract the rightmost required ancestor `#id` from a single selector when
+/// every combinator between the subject and that ancestor is `Descendant` or
+/// `Child`. Never crosses sibling, shadow, or pseudo-element combinators.
+fn compute_required_ancestor_id(list: &SelectorList<ObscuraSelector>) -> Option<CssString> {
+    use parser::{Combinator, Component};
+    let slice = list.slice();
+    if slice.len() != 1 {
+        return None;
+    }
+    let mut in_ancestor = false;
+    for comp in slice[0].iter_raw_match_order() {
+        match comp {
+            Component::Combinator(Combinator::Descendant | Combinator::Child) => {
+                in_ancestor = true;
+            }
+            Component::Combinator(_) => {
+                return None;
+            }
+            Component::ID(id) if in_ancestor => {
+                return Some(id.clone());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 impl DomTree {
     pub fn query_selector(&self, selector: &str) -> Result<Option<NodeId>, String> {
         self.query_selector_from(self.document(), selector)
@@ -751,7 +783,12 @@ impl DomTree {
             context.scope_element = Some(DomElement::new(self, root).opaque());
         }
 
-        for desc_id in self.descendants_iter(root) {
+        let walk_root = match self.resolve_scoped_walk_root(root, &selector_list) {
+            ScopedWalkRoot::Root(walk_root) => walk_root,
+            ScopedWalkRoot::Empty => return Ok(None),
+        };
+
+        for desc_id in self.descendants_iter(walk_root) {
             let is_element = self.with_node(desc_id, |n| n.is_element()).unwrap_or(false);
             if is_element {
                 let element = DomElement::new(self, desc_id);
@@ -765,6 +802,23 @@ impl DomTree {
             }
         }
         Ok(None)
+    }
+
+    /// Resolve a duplicate-ID-, mutation-, and quirks-mode-safe walk root for
+    /// a single complex selector that requires an ancestor `#id` reachable
+    /// strictly via `Descendant` or `Child` combinators.
+    fn resolve_scoped_walk_root(
+        &self,
+        root: NodeId,
+        list: &SelectorList<ObscuraSelector>,
+    ) -> ScopedWalkRoot {
+        let Some(id) = compute_required_ancestor_id(list) else {
+            return ScopedWalkRoot::Root(root);
+        };
+        match self.resolve_unique_id_walk_root(root, id.0.as_str()) {
+            Some(walk_root) => ScopedWalkRoot::Root(walk_root),
+            None => ScopedWalkRoot::Empty,
+        }
     }
 
     /// Match common compounds such as a[href] and .item.active using one
@@ -875,8 +929,12 @@ impl DomTree {
             context.scope_element = Some(DomElement::new(self, root).opaque());
         }
         let mut results = Vec::new();
+        let walk_root = match self.resolve_scoped_walk_root(root, &selector_list) {
+            ScopedWalkRoot::Root(walk_root) => walk_root,
+            ScopedWalkRoot::Empty => return Ok(results),
+        };
 
-        for desc_id in self.descendants_iter(root) {
+        for desc_id in self.descendants_iter(walk_root) {
             let is_element = self.with_node(desc_id, |n| n.is_element()).unwrap_or(false);
             if is_element {
                 let element = DomElement::new(self, desc_id);
