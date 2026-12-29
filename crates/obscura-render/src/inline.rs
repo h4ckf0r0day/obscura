@@ -1299,8 +1299,7 @@ impl ReplacedItem {
             _ => None,
         };
         let expression_has_percentage = |index: usize| {
-            style.size_expressions[index]
-                .as_deref()
+            style.size_expression(index)
                 .map_or(false, |expression| expression.contains('%'))
         };
         let explicit_ratio = style
@@ -1338,12 +1337,12 @@ impl ReplacedItem {
             ratio_only: intrinsic.width.is_none()
                 && intrinsic.height.is_none()
                 && explicit_ratio.is_some(),
-            ratio_only_available_width: style.ratio_only_available_width,
+            ratio_only_available_width: style.ratio_only_available_width(),
             inline_minimum: if style.row_flex_media {
                 // The flex algorithm caps this contribution by the resolved
                 // preferred and maximum widths. Ignore provisional height
                 // transferred from a width that may still shrink.
-                if (style.width != Dimension::Auto || style.size_expressions[0].is_some())
+                if (style.width != Dimension::Auto || style.size_expression(0).is_some())
                     && style.height == Dimension::Auto
                     && style.min_height == Dimension::Auto
                     && style.max_height == Dimension::Auto
@@ -4208,8 +4207,8 @@ fn is_pure_text_ifc(
                 && !matches!(pseudo.position, Some(taffy::Position::Absolute))
         })
     };
-    if has_in_flow_pseudo(style.before_pseudo.as_deref())
-        || has_in_flow_pseudo(style.after_pseudo.as_deref())
+    if has_in_flow_pseudo(style.before_pseudo())
+        || has_in_flow_pseudo(style.after_pseudo())
     {
         return false;
     }
@@ -4347,8 +4346,8 @@ pub(crate) fn inline_child_ok(
                 && !matches!(style.position, Some(taffy::Position::Absolute))
                 && style.float.is_none()
                 && !style.overflow_hidden
-                && style.before_pseudo.is_none()
-                && style.after_pseudo.is_none();
+                && style.before_pseudo().is_none()
+                && style.after_pseudo().is_none();
             if !foldable_inline {
                 return false;
             }
@@ -4390,7 +4389,7 @@ pub fn content_width(rect: &Rect, style: &LayoutStyle) -> f32 {
 /// element is not a transparent-text clip-to-text box, so ordinary transparent
 /// text still renders invisibly.
 fn clip_text_fill(style: &LayoutStyle) -> Option<(f32, Vec<([u8; 4], Option<f32>)>)> {
-    if !style.background_clip_text {
+    if !style.background_clip_text() {
         return None;
     }
     // Only when the text itself is transparent: an opaque color paints normally
@@ -4398,7 +4397,7 @@ fn clip_text_fill(style: &LayoutStyle) -> Option<(f32, Vec<([u8; 4], Option<f32>
     if style.color.map(|c| c[3] != 0).unwrap_or(true) {
         return None;
     }
-    if let Some(g) = &style.background_gradient {
+    if let Some(g) = style.background_layers().and_then(|b| b.background_gradient.as_ref()) {
         if g.1.len() >= 2 {
             return Some(g.clone());
         }
@@ -5591,7 +5590,7 @@ mod tests {
         for expression_index in [0, 4] {
             let mut engine = TextEngine::new();
             let mut style = LayoutStyle::default();
-            style.size_expressions[expression_index] = Some("calc(100% - 1px)".to_string());
+            style.set_size_expression(expression_index, Some("calc(100% - 1px)".to_string()));
             let item = engine.register_replaced(800.0, 400.0, &style);
             let unknown = taffy::Size {
                 width: None,
@@ -6705,9 +6704,10 @@ gamma</div>"#,
     fn clip_fill_only_for_transparent_clip_text() {
         let mut s = LayoutStyle::default();
         // Gradient + clip-to-text + transparent color: fills through the glyphs.
-        s.background_clip_text = true;
+        s.background_layers_mut().background_clip_text = true;
         s.color = Some([0, 0, 0, 0]);
-        s.background_gradient = Some((90.0, vec![(RED, None), (BLUE, None)]));
+        s.background_layers_mut().background_gradient =
+            Some((90.0, vec![(RED, None), (BLUE, None)]));
         assert!(clip_text_fill(&s).is_some());
 
         // Same, but opaque text: paints normally, no clip fill.
@@ -6716,12 +6716,12 @@ gamma</div>"#,
 
         // Clip-to-text off: ordinary transparent text stays invisible.
         s.color = Some([0, 0, 0, 0]);
-        s.background_clip_text = false;
+        s.background_layers_mut().background_clip_text = false;
         assert!(clip_text_fill(&s).is_none());
 
         // Solid background color becomes a flat two-stop gradient.
-        s.background_clip_text = true;
-        s.background_gradient = None;
+        s.background_layers_mut().background_clip_text = true;
+        s.background_layers_mut().background_gradient = None;
         s.background_color = Some([12, 34, 56, 255]);
         let fill = clip_text_fill(&s).expect("solid bg clip fill");
         assert_eq!(fill.1.len(), 2);

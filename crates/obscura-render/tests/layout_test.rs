@@ -136,8 +136,8 @@ fn word_spacing_handles_whitespace_nested_spans_and_generated_content() {
         </style><div id="normal"></div><div id="spaced"></div>"#);
     let layout = layout_dom(&tree, (1000.0, 300.0));
     let id = tree.get_element_by_id("spaced").unwrap();
-    assert_eq!(layout.styles[&id].before_pseudo.as_ref().unwrap().word_spacing, Some(30.0));
-    assert_eq!(layout.styles[&id].after_pseudo.as_ref().unwrap().word_spacing, Some(0.0));
+    assert_eq!(layout.styles[&id].before_pseudo().unwrap().word_spacing, Some(30.0));
+    assert_eq!(layout.styles[&id].after_pseudo().unwrap().word_spacing, Some(0.0));
     let normal = layout.rects[&tree.get_element_by_id("normal").unwrap()].width;
     assert!((layout.rects[&id].width - normal - 60.0).abs() <= 1.0);
 }
@@ -892,7 +892,7 @@ fn positioned_pseudo_percentage_padding_uses_final_host_width() {
     );
     let layout = layout_dom(&tree, (1000.0, 1000.0));
     let host = tree.get_element_by_id("host").unwrap();
-    let pseudo = layout.styles[&host].before_pseudo.as_ref().unwrap();
+    let pseudo = layout.styles[&host].before_pseudo().unwrap();
 
     assert!(
         (pseudo.padding.top - 40.0).abs() < 0.01
@@ -3356,7 +3356,7 @@ fn contextual_right_inset_uses_root_font_tokens() {
     let layout = layout_dom(&tree, (900.0, 1000.0));
     let search = tree.get_element_by_id("search").unwrap();
     assert_eq!(
-        layout.styles[&search].inset[1],
+        layout.styles[&search].inset()[1],
         Some(obscura_render::Dimension::Px(56.0))
     );
     let rect = layout.rects[&search];
@@ -3960,7 +3960,7 @@ fn light_dark_uses_the_final_inherited_color_scheme_across_the_cascade() {
     assert_eq!(dark_style.border_color, Some([0x33, 0x33, 0x33, 0xff]));
     assert_eq!(
         dark_style
-            .before_pseudo
+            .before_pseudo()
             .as_deref()
             .and_then(|pseudo| pseudo.background_color),
         Some([0x00, 0x00, 0xff, 0xff]),
@@ -3970,7 +3970,7 @@ fn light_dark_uses_the_final_inherited_color_scheme_across_the_cascade() {
     let child_style = &layout.styles[&child];
     assert!(child_style.color_scheme_dark);
     let (_, stops) = child_style
-        .background_gradient
+        .background_gradient()
         .as_ref()
         .expect("dark gradient");
     assert_eq!(stops[0].0, [0x10, 0x10, 0x10, 0xff]);
@@ -3978,8 +3978,8 @@ fn light_dark_uses_the_final_inherited_color_scheme_across_the_cascade() {
 
     let rect_style = &layout.styles[&rect];
     assert!(rect_style.color_scheme_dark);
-    assert_eq!(rect_style.svg_fill.as_deref(), Some("#51565dff"));
-    assert_eq!(rect_style.svg_stroke.as_deref(), Some("#000000ff"));
+    assert_eq!(rect_style.svg_fill(), Some("#51565dff"));
+    assert_eq!(rect_style.svg_stroke(), Some("#000000ff"));
 
     let mixed_style = &layout.styles[&mixed];
     assert!(
@@ -4760,9 +4760,9 @@ fn css_counters_resolve_generated_line_numbers_in_tree_order() {
         let style = &layout.styles[&tree.get_element_by_id(id).unwrap()];
         assert_eq!(
             style
-                .before_pseudo
+                .before_pseudo()
                 .as_ref()
-                .and_then(|pseudo| pseudo.before_content.as_deref()),
+                .and_then(|pseudo| pseudo.before_content()),
             Some(expected),
             "{id}"
         );
@@ -4789,7 +4789,7 @@ fn nested_counter_scopes_feed_counters_function_and_expire_at_parent() {
     let layout = layout_dom(&tree, (400.0, 200.0));
     let generated = |id| {
         layout.styles[&tree.get_element_by_id(id).unwrap()]
-            .before_content
+            .before_content()
             .clone()
     };
 

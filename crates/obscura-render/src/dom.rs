@@ -220,7 +220,7 @@ impl OverflowClip {
             height: (bottom - top).max(0.0),
         };
         let radii = style
-            .border_model
+            .border_model()
             .radii
             .resolve(rect.width, rect.height)
             .inset(crate::Sides {
@@ -360,7 +360,7 @@ pub struct DomLayout {
     /// without an override: an entire subtree can share one cascade map while
     /// CSSOM still exposes every inherited `--token` through
     /// `getComputedStyle()`.
-    pub custom_properties: HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
+    pub custom_properties: HashMap<NodeId, std::rc::Rc<crate::css::CustomPropertyMap>>,
     /// The per-axis clip inherited from ancestor non-visible overflow, keyed
     /// per node, in SCREEN space (the clip owner's box shifted by the owner's
     /// accumulated translate; see `resolve_clip_rects`). `None` means
@@ -628,7 +628,7 @@ impl From<TreeStyleMutation> for RetainedStyleMutation {
 /// payloads when a final layout or query-disabled seed is replaced.
 pub(crate) struct RetainedStyleMaps {
     pub styles: HashMap<NodeId, crate::LayoutStyle>,
-    pub custom_properties: HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
+    pub custom_properties: HashMap<NodeId, std::rc::Rc<crate::css::CustomPropertyMap>>,
 }
 
 /// Dense identifier for one scrolling area in a prepared render. Index zero
@@ -1098,11 +1098,13 @@ impl DomLayout {
             style.computed_visibility_hidden = visibility_hidden;
             let opacity_zero = parent_state.1 || style.opacity.is_some_and(|value| value <= 0.0);
             style.effectively_invisible = visibility_hidden || opacity_zero;
-            if let Some(pseudo) = style.before_pseudo.as_deref_mut() {
-                pseudo.effectively_invisible = style.effectively_invisible;
-            }
-            if let Some(pseudo) = style.after_pseudo.as_deref_mut() {
-                pseudo.effectively_invisible = style.effectively_invisible;
+            if let Some(extras) = style.extras.as_deref_mut() {
+                if let Some(pseudo) = extras.before_pseudo.as_deref_mut() {
+                    pseudo.effectively_invisible = style.effectively_invisible;
+                }
+                if let Some(pseudo) = extras.after_pseudo.as_deref_mut() {
+                    pseudo.effectively_invisible = style.effectively_invisible;
+                }
             }
             inherited.insert(id, (visibility_hidden, opacity_zero));
         }
@@ -1715,7 +1717,7 @@ impl DomLayout {
 
             let is_sticky = style.is_some_and(|style| {
                 style.position_sticky
-                    && style.inset.iter().any(Option::is_some)
+                    && style.inset().iter().any(Option::is_some)
                     && supported_scroll_owner
                     && supported_coordinate_space
             });
@@ -1825,8 +1827,8 @@ impl DomLayout {
                 containing: containing.unwrap_or(root_containing),
                 containing_is_scrollport: containing_node == scrollport_node,
                 margin: style.margin,
-                inset: style.inset,
-                inset_expressions: style.inset_expressions.clone(),
+                inset: style.inset(),
+                inset_expressions: style.size_exprs().map_or_else(Default::default, |e| e.inset_expressions.clone()),
                 font_size: style.font_size.unwrap_or(16.0),
                 root_font_size,
                 rtl_inline: style.direction == Some(taffy::Direction::Rtl),
@@ -1974,31 +1976,28 @@ fn sync_resolved_percentage_padding(
     styles: &mut HashMap<NodeId, crate::LayoutStyle>,
 ) {
     let has_percentage_padding = styles.values().any(|style| {
-        style.padding_percent.iter().any(Option::is_some)
-            || style
-                .before_pseudo
-                .as_deref()
-                .is_some_and(|pseudo| pseudo.padding_percent.iter().any(Option::is_some))
-            || style
-                .after_pseudo
-                .as_deref()
-                .is_some_and(|pseudo| pseudo.padding_percent.iter().any(Option::is_some))
+        style.padding_percent().iter().any(Option::is_some)
+            || style.before_pseudo()
+                .is_some_and(|pseudo| pseudo.padding_percent().iter().any(Option::is_some))
+            || style.after_pseudo()
+                .is_some_and(|pseudo| pseudo.padding_percent().iter().any(Option::is_some))
     });
     if !has_percentage_padding {
         return;
     }
 
     fn sync(style: &mut crate::LayoutStyle, containing_block_width: f32) {
-        if let Some(percent) = style.padding_percent[0] {
+        let padding_percent = style.padding_percent();
+        if let Some(percent) = padding_percent[0] {
             style.padding.top = percent * containing_block_width;
         }
-        if let Some(percent) = style.padding_percent[1] {
+        if let Some(percent) = padding_percent[1] {
             style.padding.right = percent * containing_block_width;
         }
-        if let Some(percent) = style.padding_percent[2] {
+        if let Some(percent) = padding_percent[2] {
             style.padding.bottom = percent * containing_block_width;
         }
-        if let Some(percent) = style.padding_percent[3] {
+        if let Some(percent) = padding_percent[3] {
             style.padding.left = percent * containing_block_width;
         }
     }
@@ -2020,10 +2019,10 @@ fn sync_resolved_percentage_padding(
             }
         } else if let Some((host, kind)) = generated.get(&node) {
             if let Some(host_style) = styles.get_mut(host) {
-                let pseudo = match kind {
-                    GeneratedBoxKind::Before => host_style.before_pseudo.as_deref_mut(),
-                    GeneratedBoxKind::After => host_style.after_pseudo.as_deref_mut(),
-                };
+                let pseudo = host_style.extras.as_deref_mut().and_then(|e| match kind {
+                    GeneratedBoxKind::Before => e.before_pseudo.as_deref_mut(),
+                    GeneratedBoxKind::After => e.after_pseudo.as_deref_mut(),
+                });
                 if let Some(pseudo) = pseudo {
                     sync(pseudo, containing_block_width);
                 }
@@ -2063,7 +2062,7 @@ fn inline_percentage_height_to_repair(style: &crate::LayoutStyle) -> Option<f32>
     let crate::Dimension::Percent(percent) = style.height else {
         return None;
     };
-    (style.size_expressions[1].is_none()
+    (style.size_expression(1).is_none()
         && !style.ignores_used_box_sizes()
         && !matches!(style.position, Some(taffy::Position::Absolute)))
     .then_some(percent)
@@ -2126,7 +2125,7 @@ fn resolve_inline_percentage_heights(
                         && style.column_count.is_none()
                         && taffy_tree.parent(node).is_some_and(|parent| !id_map.contains_key(&parent))))
                     && definite_height_nodes.contains(&parent_id)
-                    && style.size_expressions[1].is_none()
+                    && style.size_expression(1).is_none()
             });
             if is_direct_dom_child
                 && parent_is_definite
@@ -2186,14 +2185,14 @@ fn sync_positioned_pseudo_percentage_padding(
 ) {
     let has_positioned_percentage_padding = styles.values().any(|style| {
         [
-            style.before_pseudo.as_deref(),
-            style.after_pseudo.as_deref(),
+            style.before_pseudo(),
+            style.after_pseudo(),
         ]
         .into_iter()
         .flatten()
         .any(|pseudo| {
             pseudo.position == Some(taffy::Position::Absolute)
-                && pseudo.padding_percent.iter().any(Option::is_some)
+                && pseudo.padding_percent().iter().any(Option::is_some)
         })
     });
     if !has_positioned_percentage_padding {
@@ -2204,7 +2203,7 @@ fn sync_positioned_pseudo_percentage_padding(
         if pseudo.position != Some(taffy::Position::Absolute) {
             return;
         }
-        for (index, percent) in pseudo.padding_percent.into_iter().enumerate() {
+        for (index, percent) in pseudo.padding_percent().into_iter().enumerate() {
             let Some(percent) = percent else { continue };
             let value = percent * containing_block_width;
             match index {
@@ -2221,11 +2220,13 @@ fn sync_positioned_pseudo_percentage_padding(
             continue;
         };
         let containing_block_width = (rect.width - style.border.left - style.border.right).max(0.0);
-        if let Some(pseudo) = style.before_pseudo.as_deref_mut() {
-            sync(pseudo, containing_block_width);
-        }
-        if let Some(pseudo) = style.after_pseudo.as_deref_mut() {
-            sync(pseudo, containing_block_width);
+        if let Some(extras) = style.extras.as_deref_mut() {
+            if let Some(pseudo) = extras.before_pseudo.as_deref_mut() {
+                sync(pseudo, containing_block_width);
+            }
+            if let Some(pseudo) = extras.after_pseudo.as_deref_mut() {
+                sync(pseudo, containing_block_width);
+            }
         }
     }
 }
@@ -2464,15 +2465,15 @@ pub(crate) fn resolved_transform_matrix(
     viewport: (f32, f32),
 ) -> crate::Affine2 {
     let mut matrix = crate::Affine2::IDENTITY;
-    if let Some((x, y)) = style.individual_translate {
+    if let Some((x, y)) = style.individual_translate() {
         let lengths = [
             crate::TransformLength {
                 value: x,
-                expression: style.individual_translate_expressions[0].clone(),
+                expression: style.individual_translate_expression(0).map(str::to_owned),
             },
             crate::TransformLength {
                 value: y,
-                expression: style.individual_translate_expressions[1].clone(),
+                expression: style.individual_translate_expression(1).map(str::to_owned),
             },
         ];
         matrix = matrix.then(crate::Affine2::translate(
@@ -2480,10 +2481,10 @@ pub(crate) fn resolved_transform_matrix(
             resolve_transform_length(&lengths[1], 1, style, rect, root_font_size, viewport),
         ));
     }
-    if let Some(angle) = style.individual_rotate {
+    if let Some(angle) = style.individual_rotate() {
         matrix = matrix.then(crate::Affine2::rotate(angle));
     }
-    if let Some((x, y)) = style.individual_scale {
+    if let Some((x, y)) = style.individual_scale() {
         matrix = matrix.then(crate::Affine2::scale(x, y));
     }
     matrix = matrix.then(resolved_transform_property_matrix(
@@ -2495,7 +2496,7 @@ pub(crate) fn resolved_transform_matrix(
     if matrix.is_identity() {
         return matrix;
     }
-    let (origin_x, origin_y) = style.transform_origin.unwrap_or((
+    let (origin_x, origin_y) = style.transform_origin().unwrap_or((
         crate::Dimension::Percent(0.5),
         crate::Dimension::Percent(0.5),
     ));
@@ -2515,7 +2516,7 @@ pub(crate) fn resolved_transform_property_matrix(
     viewport: (f32, f32),
 ) -> crate::Affine2 {
     let mut matrix = crate::Affine2::IDENTITY;
-    for operation in &style.transform_ops {
+    for operation in style.transform_ops() {
         let operation = match operation {
             crate::TransformOp::Translate(x, y) => crate::Affine2::translate(
                 resolve_transform_length(x, 0, style, rect, root_font_size, viewport),
@@ -2610,8 +2611,11 @@ fn apply_presentational_hints(node: &obscura_dom::tree::Node, style: &mut crate:
         let width = dimension("width", 300);
         let height = dimension("height", 150);
         let bitmap = crate::ReplacedIntrinsic::from_dimensions(width, height);
-        style.replaced_intrinsic = Some(bitmap);
-        style.intrinsic_size = Some((width, height));
+        {
+            let extras = style.extras_mut();
+            extras.replaced_intrinsic = Some(bitmap);
+            extras.intrinsic_size = Some((width, height));
+        }
         style.aspect_ratio = bitmap.ratio;
         style.aspect_ratio_is_intrinsic = bitmap.ratio.is_some();
     } else if let Some(width) = node.get_attribute("width") {
@@ -2785,15 +2789,15 @@ struct LayoutPasses {
 
 impl LayoutPasses {
     fn observe(&mut self, tree: &DomTree, id: NodeId, style: &crate::LayoutStyle) {
-        self.generated_content |= style.before_pseudo.is_some()
-            || style.after_pseudo.is_some()
-            || style.before_content.is_some()
-            || style.after_content.is_some();
-        self.named_grid |= style.grid_template_columns_subgrid
-            || style.grid_template_rows_subgrid
-            || style.grid_areas.is_some()
-            || style.grid_col_line_names.is_some()
-            || style.grid_row_line_names.is_some();
+        self.generated_content |= style.before_pseudo().is_some()
+            || style.after_pseudo().is_some()
+            || style.before_content().is_some()
+            || style.after_content().is_some();
+        self.named_grid |= style.grid_template_columns_subgrid()
+            || style.grid_template_rows_subgrid()
+            || style.grid_areas().is_some()
+            || style.grid_col_line_names().is_some()
+            || style.grid_row_line_names().is_some();
         if let Some(node) = tree.borrow_node(id) {
             match node.as_element().map(|element| element.local.as_ref()) {
                 Some("button" | "input" | "textarea" | "select") => self.native_controls.push(id),
@@ -2821,8 +2825,8 @@ fn cascade_node_style(
     shadow_sheets: &HashMap<NodeId, std::sync::Arc<crate::css::Stylesheet>>,
     matcher: &mut obscura_dom::selector::Matcher,
     styles: &mut HashMap<NodeId, crate::LayoutStyle>,
-    custom_properties: &mut HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
-    parent_props: &std::rc::Rc<HashMap<String, String>>,
+    custom_properties: &mut HashMap<NodeId, std::rc::Rc<crate::css::CustomPropertyMap>>,
+    parent_props: &std::rc::Rc<crate::css::CustomPropertyMap>,
     container_evaluator: &mut Option<&mut crate::css::ContainerQueryEvaluator<'_>>,
     quirks_mode: bool,
     viewport: (f32, f32),
@@ -2833,7 +2837,7 @@ fn cascade_node_style(
     fresh_styles: Option<&HashSet<NodeId>>,
     ancestor_display_none: bool,
 ) -> Option<(
-    std::rc::Rc<HashMap<String, String>>,
+    std::rc::Rc<crate::css::CustomPropertyMap>,
     Option<f32>,
     bool,
     bool,
@@ -2922,8 +2926,8 @@ fn cascade_node_style(
             if has_list_or_definition_ancestor {
                 style.margin.top = 0.0;
                 style.margin.bottom = 0.0;
-                style.margin_relative[0] = None;
-                style.margin_relative[2] = None;
+                style.set_margin_relative(0, None);
+                style.set_margin_relative(2, None);
             }
             if matches!(elem.local.as_ref(), "dir" | "menu" | "ul") {
                 style.list_style = match list_ancestor_count {
@@ -2950,7 +2954,7 @@ fn cascade_node_style(
             // Legacy HTML/quirks rendering keeps one em after forms. Standards
             // mode does not; Hacker News and many old document templates omit
             // a doctype and rely on this spacing.
-            style.margin_relative[2] = Some(crate::Dimension::Em(1.0));
+            style.set_margin_relative(2, Some(crate::Dimension::Em(1.0)));
         }
         if elem.local.as_ref() == "input" {
             let input_type = node
@@ -3003,7 +3007,7 @@ fn cascade_node_style(
                 "color" => {
                     style.width = crate::Dimension::Px(50.0);
                     style.height = crate::Dimension::Px(27.0);
-                    style.border_model.specified_widths = crate::Sides::all(1.0);
+                    style.border_model_mut().specified_widths = crate::Sides::all(1.0);
                     style.border = crate::Edges {
                         top: 1.0,
                         right: 1.0,
@@ -3084,11 +3088,11 @@ fn cascade_node_style(
             ancestor_display_none,
         );
         if let Some(m) = effective_props {
-            this_props = std::rc::Rc::new(m);
+            this_props = m;
         }
         custom_properties.insert(id, this_props.clone());
-        style.is_replaced_box |= style.content_image.is_some();
-        style.has_replaced_sizing |= style.content_image.is_some();
+        style.is_replaced_box |= style.content_image().is_some();
+        style.has_replaced_sizing |= style.content_image().is_some();
         if let Some(evaluator) = container_evaluator.as_deref_mut() {
             evaluator.push_style_container(id, &style, &this_props);
         }
@@ -3104,20 +3108,31 @@ fn cascade_node_style(
             .into_iter()
             .flatten()
         {
-            pseudo.is_replaced_box = pseudo.content_image.is_some();
-            pseudo.has_replaced_sizing = pseudo.content_image.is_some();
+            let has_content_img = pseudo.content_image().is_some();
+            pseudo.is_replaced_box = has_content_img;
+            pseudo.has_replaced_sizing = has_content_img;
         }
-        style.before_content = before_pseudo
+        let before_content = before_pseudo
             .as_ref()
             .filter(|pseudo| pseudo.position != Some(taffy::Position::Absolute))
-            .and_then(|pseudo| pseudo.before_content.clone());
-        style.after_content = after_pseudo
+            .and_then(|pseudo| pseudo.before_content().map(str::to_owned));
+        let after_content = after_pseudo
             .as_ref()
             .filter(|pseudo| pseudo.position != Some(taffy::Position::Absolute))
-            .and_then(|pseudo| pseudo.before_content.clone());
-        style.before_pseudo = before_pseudo.map(Box::new);
-        style.after_pseudo = after_pseudo.map(Box::new);
-        style.placeholder_pseudo = placeholder_pseudo.map(Box::new);
+            .and_then(|pseudo| pseudo.before_content().map(str::to_owned));
+        if before_content.is_some()
+            || after_content.is_some()
+            || before_pseudo.is_some()
+            || after_pseudo.is_some()
+            || placeholder_pseudo.is_some()
+        {
+            let extras = style.extras_mut();
+            extras.before_content = before_content;
+            extras.after_content = after_content;
+            extras.before_pseudo = before_pseudo.map(Box::new);
+            extras.after_pseudo = after_pseudo.map(Box::new);
+            extras.placeholder_pseudo = placeholder_pseudo.map(Box::new);
+        }
         descendant_color_scheme_dark = style.color_scheme_dark;
         styles.insert(id, style);
     }
@@ -3148,8 +3163,8 @@ fn cascade_walk(
     shadow_sheets: &HashMap<NodeId, std::sync::Arc<crate::css::Stylesheet>>,
     matcher: &mut obscura_dom::selector::Matcher,
     styles: &mut HashMap<NodeId, crate::LayoutStyle>,
-    custom_properties: &mut HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
-    parent_props: &std::rc::Rc<HashMap<String, String>>,
+    custom_properties: &mut HashMap<NodeId, std::rc::Rc<crate::css::CustomPropertyMap>>,
+    parent_props: &std::rc::Rc<crate::css::CustomPropertyMap>,
     container_evaluator: &mut Option<&mut crate::css::ContainerQueryEvaluator<'_>>,
     quirks_mode: bool,
     viewport: (f32, f32),
@@ -3177,7 +3192,7 @@ fn cascade_walk(
     struct Visit<'a> {
         id: NodeId,
         sheet: &'a crate::css::Stylesheet,
-        props: std::rc::Rc<HashMap<String, String>>,
+        props: std::rc::Rc<crate::css::CustomPropertyMap>,
         cell_padding: Option<f32>,
         color_scheme_dark: bool,
         display_none: bool,
@@ -3465,23 +3480,26 @@ fn resolve_css_counters(tree: &DomTree, styles: &mut HashMap<NodeId, crate::Layo
 
         let created = styles.get(&id).map_or_else(Vec::new, |style| {
             counters.apply(
-                &style.counter_reset,
-                &style.counter_increment,
-                &style.counter_set,
+                style.counter_reset(),
+                style.counter_increment(),
+                style.counter_set(),
             )
         });
 
         if let Some(style) = styles.get_mut(&id) {
-            if let Some(pseudo) = style.before_pseudo.as_mut() {
-                if let Some(items) = pseudo.generated_content.as_deref() {
-                    pseudo.before_content = Some(counters.render(items));
+            if let Some(extras) = style.extras.as_deref_mut() {
+                if let Some(pseudo) = extras.before_pseudo.as_deref_mut() {
+                    if let Some(items) = pseudo.generated_content() {
+                        let rendered = counters.render(items);
+                        pseudo.extras_mut().before_content = Some(rendered);
+                    }
                 }
+                extras.before_content = extras
+                    .before_pseudo
+                    .as_deref()
+                    .filter(|pseudo| pseudo.position != Some(taffy::Position::Absolute))
+                    .and_then(|pseudo| pseudo.before_content().map(str::to_owned));
             }
-            style.before_content = style
-                .before_pseudo
-                .as_ref()
-                .filter(|pseudo| pseudo.position != Some(taffy::Position::Absolute))
-                .and_then(|pseudo| pseudo.before_content.clone());
         }
 
         let mut child_scopes = Vec::new();
@@ -3491,16 +3509,19 @@ fn resolve_css_counters(tree: &DomTree, styles: &mut HashMap<NodeId, crate::Layo
         counters.pop_created(&child_scopes);
 
         if let Some(style) = styles.get_mut(&id) {
-            if let Some(pseudo) = style.after_pseudo.as_mut() {
-                if let Some(items) = pseudo.generated_content.as_deref() {
-                    pseudo.before_content = Some(counters.render(items));
+            if let Some(extras) = style.extras.as_deref_mut() {
+                if let Some(pseudo) = extras.after_pseudo.as_deref_mut() {
+                    if let Some(items) = pseudo.generated_content() {
+                        let rendered = counters.render(items);
+                        pseudo.extras_mut().before_content = Some(rendered);
+                    }
                 }
+                extras.after_content = extras
+                    .after_pseudo
+                    .as_deref()
+                    .filter(|pseudo| pseudo.position != Some(taffy::Position::Absolute))
+                    .and_then(|pseudo| pseudo.before_content().map(str::to_owned));
             }
-            style.after_content = style
-                .after_pseudo
-                .as_ref()
-                .filter(|pseudo| pseudo.position != Some(taffy::Position::Absolute))
-                .and_then(|pseudo| pseudo.before_content.clone());
         }
 
         // Non-element nodes cannot create counter scopes, but walking through
@@ -4866,7 +4887,7 @@ pub struct NonGeometricStyleCache {
     quirks: bool,
     has_container_queries: bool,
     styles: HashMap<NodeId, crate::LayoutStyle>,
-    custom_properties: HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
+    custom_properties: HashMap<NodeId, std::rc::Rc<crate::css::CustomPropertyMap>>,
     ancestors: HashMap<NodeId, (Option<f32>, bool, bool, bool)>,
     path: Vec<NodeId>,
 }
@@ -4963,7 +4984,7 @@ impl NonGeometricStyleCache {
         }
         self.path.extend_from_slice(&path[common..]);
         let mut matcher = tree.matcher();
-        let mut props = std::rc::Rc::new(HashMap::new());
+        let mut props = std::rc::Rc::new(crate::css::CustomPropertyMap::default());
         let mut cell_padding = None;
         let mut dark = false;
         let mut color = None;
@@ -5015,12 +5036,12 @@ impl NonGeometricStyleCache {
             // Display inheritance and live effects retain the complete normalization
             // path. A query cannot become active without a query container on this
             // ancestor path, including named normal/style containers.
-            if style.display_inherit || style.animation_name.as_deref().is_some_and(|name| {
+            if style.display_inherit || style.animation_name().is_some_and(|name| {
                 self.sheet.animation_affects_non_geometric_style(name)
             })
                 || (self.has_container_queries
                     && (style.container_type != crate::ContainerType::Normal
-                        || !style.container_names.is_empty()))
+                        || !style.container_names().is_empty()))
             {
                 return None;
             }
@@ -5077,7 +5098,7 @@ pub fn accessibility_visibility_without_layout(
     ));
     let mut cascade = NonGeometricStyleCache::from_sheet(tree, viewport, sheet);
     let hidden = cascade.resolve_style(tree, id, "visibility")?.computed_visibility_hidden;
-    if cascade.styles.values().any(|style| style.animation_name.is_some()) {
+    if cascade.styles.values().any(|style| style.animation_name().is_some()) {
         return None;
     }
     let display_none = cascade.ancestors.get(&id)?.2;
@@ -5104,7 +5125,7 @@ pub fn accessibility_styles_without_layout(
     for id in tree.descendants(tree.document()) {
         if !tree.with_node(id, |node| node.is_element()).unwrap_or(false) { continue; }
         let style = cascade.resolve_style(tree, id, "visibility")?;
-        if style.animation_name.is_some() { return None; }
+        if style.animation_name().is_some() { return None; }
         result.insert(id, (style.display == crate::Display::None, style.visibility_hidden));
         let path = &cascade.path;
         cascade.styles.retain(|id, _| path.contains(id));
@@ -5804,7 +5825,7 @@ fn layout_dom_once(
             None,
         ),
     };
-    let root_props = std::rc::Rc::new(HashMap::new());
+    let root_props = std::rc::Rc::new(crate::css::CustomPropertyMap::default());
     let empty_snapshot = crate::css::ContainerSnapshot::default();
     let style_queries = sheet.has_style_container_queries();
     let mut evaluator = (snapshot.is_some() || style_queries).then(|| {
@@ -5856,20 +5877,62 @@ fn layout_dom_once(
     }
 
     let needs_emoji_font = text_needs_emoji || passes.generated_content && styles.values().any(|style| {
-        style
-            .before_content
-            .as_deref()
+        style.before_content()
             .is_some_and(crate::inline::text_may_need_emoji_font)
-            || style
-                .after_content
-                .as_deref()
+            || style.after_content()
                 .is_some_and(crate::inline::text_may_need_emoji_font)
     });
 
+    // Reuse a bounded thread-local TaffyTree across layout passes so repeated
+    // script-driven geometry reads do not allocate/grow/free multi-megabyte
+    // SlotMap buffers on every frame.
+    const MAX_RETAINED_TAFFY_NODES: usize = 16_384;
+    thread_local! {
+        static SCRATCH_TAFFY: std::cell::RefCell<Option<TaffyTree<usize>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    struct ScratchTaffyGuard(Option<TaffyTree<usize>>);
+    impl ScratchTaffyGuard {
+        fn acquire(estimated_nodes: usize) -> Self {
+            let tree = SCRATCH_TAFFY
+                .with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+                .unwrap_or_else(|| crate::new_taffy_tree_with_capacity(estimated_nodes.min(MAX_RETAINED_TAFFY_NODES)));
+            Self(Some(tree))
+        }
+    }
+    impl std::ops::Deref for ScratchTaffyGuard {
+        type Target = TaffyTree<usize>;
+        fn deref(&self) -> &Self::Target {
+            self.0.as_ref().expect("scratch taffy tree present")
+        }
+    }
+    impl std::ops::DerefMut for ScratchTaffyGuard {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            self.0.as_mut().expect("scratch taffy tree present")
+        }
+    }
+    impl Drop for ScratchTaffyGuard {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                return;
+            }
+            if let Some(mut tree) = self.0.take() {
+                if tree.total_node_count() <= MAX_RETAINED_TAFFY_NODES {
+                    tree.clear();
+                    let _ = SCRATCH_TAFFY.try_with(|cell| {
+                        if let Ok(mut slot) = cell.try_borrow_mut() {
+                            *slot = Some(tree);
+                        }
+                    });
+                }
+            }
+        }
+    }
+
     // The leaf context is the index of a cosmic-text inline formatting
     // context in `engine`; leaves without text carry no context.
-    let mut taffy_tree: TaffyTree<usize> = crate::new_taffy_tree();
-    let mut id_map: HashMap<taffy::NodeId, NodeId> = HashMap::new();
+    let mut taffy_tree = ScratchTaffyGuard::acquire(styles.len());
+    let mut id_map: HashMap<taffy::NodeId, NodeId> = HashMap::with_capacity(styles.len());
     let mut words: HashMap<taffy::NodeId, (NodeId, String)> = HashMap::new();
     let mut engine = make_text_engine(&styles, needs_emoji_font);
     let mut ifc_items = IfcRegistry::default();
@@ -6026,7 +6089,7 @@ fn layout_dom_once(
             match (
                 s.and_then(|s| s.font_size),
                 s.and_then(|s| s.font_size_raw),
-                s.and_then(|s| s.font_size_expression.as_deref()),
+                s.and_then(|s| s.font_size_expression()),
             ) {
                 (Some(px), _, _) => px,
                 (None, _, Some(expression)) => {
@@ -6159,8 +6222,9 @@ fn layout_dom_once(
                     }
                     inh.container_type = style.container_type;
                     inh.containment = style.containment;
-                    inh.contain_intrinsic = style.contain_intrinsic.as_deref().copied();
-                    inh.container_names.clone_from(&style.container_names);
+                    inh.contain_intrinsic = style.contain_intrinsic().copied();
+                    inh.container_names.clear();
+                    inh.container_names.extend_from_slice(style.container_names());
                     if let Some(align) = style.text_align {
                         inh.text_align = Some(align);
                         inh.legacy_center = style.legacy_center;
@@ -6300,49 +6364,51 @@ fn layout_dom_once(
                 Some((
                     collapsible && node.prev_sibling.is_none()
                         && parent.padding.top == 0.0 && parent.border.top == 0.0
-                        && parent.padding_percent[0].is_none(),
+                        && parent.padding_percent()[0].is_none(),
                     collapsible && node.next_sibling.is_none()
                         && parent.padding.bottom == 0.0 && parent.border.bottom == 0.0
-                        && parent.padding_percent[2].is_none(),
+                        && parent.padding_percent()[2].is_none(),
                 ))
             });
             let inherited_grid_auto_tracks = current_style.and_then(|style| {
-                (style.grid_auto_columns_inherit || style.grid_auto_rows_inherit).then(|| {
+                (style.grid_auto_columns_inherit() || style.grid_auto_rows_inherit()).then(|| {
                     rendered_parent(tree, id)
                         .and_then(|parent| styles.get(&parent))
                         .map(|parent| {
                             (
-                                parent.grid_auto_columns.clone(),
-                                parent.grid_auto_rows.clone(),
-                                parent.grid_calc_expressions[2].clone(),
-                                parent.grid_calc_expressions[3].clone(),
+                                parent.grid_auto_columns().to_vec(),
+                                parent.grid_auto_rows().to_vec(),
+                                parent.grid().map_or_else(Vec::new, |g| g.grid_calc_expressions[2].clone()),
+                                parent.grid().map_or_else(Vec::new, |g| g.grid_calc_expressions[3].clone()),
                             )
                         })
                         .unwrap_or_default()
                 })
             });
             if let Some(style) = styles.get_mut(&id) {
-                if style.grid_auto_columns_inherit {
-                    style.grid_auto_columns = inherited_grid_auto_tracks
+                if style.grid_auto_columns_inherit() {
+                    let g = style.grid_mut();
+                    g.grid_auto_columns = inherited_grid_auto_tracks
                         .as_ref()
                         .map(|tracks| tracks.0.clone())
                         .unwrap_or_default();
-                    style.grid_calc_expressions[2] = inherited_grid_auto_tracks
+                    g.grid_calc_expressions[2] = inherited_grid_auto_tracks
                         .as_ref()
                         .map(|tracks| tracks.2.clone())
                         .unwrap_or_default();
-                    style.grid_auto_columns_inherit = false;
+                    g.grid_auto_columns_inherit = false;
                 }
-                if style.grid_auto_rows_inherit {
-                    style.grid_auto_rows = inherited_grid_auto_tracks
+                if style.grid_auto_rows_inherit() {
+                    let g = style.grid_mut();
+                    g.grid_auto_rows = inherited_grid_auto_tracks
                         .as_ref()
                         .map(|tracks| tracks.1.clone())
                         .unwrap_or_default();
-                    style.grid_calc_expressions[3] = inherited_grid_auto_tracks
+                    g.grid_calc_expressions[3] = inherited_grid_auto_tracks
                         .as_ref()
                         .map(|tracks| tracks.3.clone())
                         .unwrap_or_default();
-                    style.grid_auto_rows_inherit = false;
+                    g.grid_auto_rows_inherit = false;
                 }
                 if style.display_inherit {
                     style.display = inh.display;
@@ -6382,7 +6448,7 @@ fn layout_dom_once(
                 // Resolve a relative font-size against the PARENT (em/%) or
                 // ROOT (rem) font-size before inheriting it downward.
                 let parent_fs = inh.font_size.unwrap_or(16.0);
-                if let Some(expression) = style.font_size_expression.as_deref() {
+                if let Some(expression) = style.font_size_expression() {
                     style.font_size = crate::style::resolve_contextual_length(
                         expression, parent_fs, root_fs, vw, vh, parent_fs,
                     );
@@ -6407,7 +6473,7 @@ fn layout_dom_once(
                 crate::style::set_grid_calc_context(style, em_px, root_fs, vw, vh);
                 #[cfg(feature = "paint")]
                 crate::style::position::resolve(style, em_px, root_fs, vw, vh);
-                if let Some(expression) = style.letter_spacing_expression.as_deref() {
+                if let Some(expression) = style.letter_spacing_expression() {
                     style.letter_spacing = crate::style::resolve_contextual_length(
                         expression, em_px, root_fs, vw, vh, em_px,
                     );
@@ -6438,7 +6504,11 @@ fn layout_dom_once(
                 if style.container_type_inherit {
                     style.container_type = inh.container_type;
                 }
-                if let Some(sizes) = style.contain_intrinsic.as_deref_mut() {
+                if let Some(sizes) = style
+                    .extras
+                    .as_deref_mut()
+                    .and_then(|e| e.contain_intrinsic.as_deref_mut())
+                {
                     use crate::ContainedSize;
                     for (index, axis) in sizes.iter_mut().enumerate() {
                         *axis = match *axis {
@@ -6451,7 +6521,7 @@ fn layout_dom_once(
                         };
                     }
                 }
-                inh.contain_intrinsic = style.contain_intrinsic.as_deref().copied();
+                inh.contain_intrinsic = style.contain_intrinsic().copied();
                 if style.containment == crate::CONTAIN_INHERIT {
                     style.containment = inh.containment;
                     style.containing_block_triggers &= !crate::CB_TRIGGER_CONTAIN;
@@ -6461,10 +6531,17 @@ fn layout_dom_once(
                 }
                 inh.containment = style.containment;
                 if style.container_names_inherit {
-                    style.container_names.clone_from(&inh.container_names);
+                    if !inh.container_names.is_empty() {
+                        let cnames = &mut style.extras_mut().container_names;
+                        cnames.clear();
+                        cnames.extend_from_slice(&inh.container_names);
+                    } else if let Some(e) = style.extras.as_deref_mut() {
+                        e.container_names.clear();
+                    }
                 }
                 inh.container_type = style.container_type;
-                inh.container_names.clone_from(&style.container_names);
+                inh.container_names.clear();
+                inh.container_names.extend_from_slice(style.container_names());
                 if style.overflow_inherit_x {
                     style.overflow_specified_x = inh.overflow_x;
                     style.overflow_inherit_x = false;
@@ -6475,7 +6552,7 @@ fn layout_dom_once(
                 }
                 crate::style::recompute_overflow(style);
                 (inh.overflow_x, inh.overflow_y) = crate::style::computed_overflow_axes(style);
-                if let Some(expression) = style.row_gap_expression.as_deref() {
+                if let Some(expression) = style.row_gap_expression() {
                     style.row_gap = crate::style::resolve_contextual_length(
                         expression,
                         em_px,
@@ -6485,7 +6562,7 @@ fn layout_dom_once(
                         inh.cb_width,
                     );
                 }
-                if let Some(expression) = style.column_gap_expression.as_deref() {
+                if let Some(expression) = style.column_gap_expression() {
                     style.column_gap = crate::style::resolve_contextual_length(
                         expression,
                         em_px,
@@ -6495,7 +6572,7 @@ fn layout_dom_once(
                         inh.cb_width,
                     );
                 }
-                if let Some(expression) = style.line_height_expression.as_deref() {
+                if let Some(expression) = style.line_height_expression() {
                     if let Some(resolved) = crate::style::resolve_contextual_length(
                         expression, em_px, root_fs, vw, vh, em_px,
                     ) {
@@ -6519,7 +6596,7 @@ fn layout_dom_once(
                 }
                 let cb_w = inh.cb_width;
                 for index in 0..6 {
-                    let Some(expression) = style.size_expressions[index].as_deref() else {
+                    let Some(expression) = style.size_expression(index) else {
                         continue;
                     };
                     if index == 1 && inh.cb_height_deferred {
@@ -6600,7 +6677,7 @@ fn layout_dom_once(
                     definite_height_nodes.insert(id);
                 }
                 for index in 0..4 {
-                    let Some(expression) = style.inset_expressions[index].as_deref() else {
+                    let Some(expression) = style.inset_expression(index) else {
                         continue;
                     };
                     let percent_base = if matches!(index, 1 | 3) {
@@ -6608,7 +6685,7 @@ fn layout_dom_once(
                     } else {
                         viewport.1
                     };
-                    style.inset[index] = crate::style::resolve_contextual_length(
+                    let resolved = crate::style::resolve_contextual_length(
                         expression,
                         em_px,
                         root_fs,
@@ -6617,10 +6694,13 @@ fn layout_dom_once(
                         percent_base,
                     )
                     .map(crate::Dimension::Px);
+                    style.set_inset(index, resolved);
                 }
-                for i in style.inset.iter_mut() {
-                    if let Some(d) = i {
-                        *i = Some(d.resolve(em_px, root_fs, vw, vh));
+                if let Some(rel) = style.relative_spacing.as_deref_mut() {
+                    for i in rel.inset.iter_mut() {
+                        if let Some(d) = i {
+                            *i = Some(d.resolve(em_px, root_fs, vw, vh));
+                        }
                     }
                 }
                 // A fixed box is positioned against the initial containing
@@ -6631,11 +6711,12 @@ fn layout_dom_once(
                 // explicit for the ubiquitous `position:fixed; inset:0` case
                 // so overlays/canvases remain exactly viewport-sized.
                 if style.position_fixed {
+                    let inset = style.inset();
                     if style.width == crate::Dimension::Auto {
                         if let (
                             Some(crate::Dimension::Px(right)),
                             Some(crate::Dimension::Px(left)),
-                        ) = (style.inset[1], style.inset[3])
+                        ) = (inset[1], inset[3])
                         {
                             style.width =
                                 crate::Dimension::Px((initial_cb_width - left - right).max(0.0));
@@ -6645,7 +6726,7 @@ fn layout_dom_once(
                         if let (
                             Some(crate::Dimension::Px(top)),
                             Some(crate::Dimension::Px(bottom)),
-                        ) = (style.inset[0], style.inset[2])
+                        ) = (inset[0], inset[2])
                         {
                             style.height =
                                 crate::Dimension::Px((viewport.1 - top - bottom).max(0.0));
@@ -6784,7 +6865,7 @@ fn layout_dom_once(
                 // containing-block inline size; its used pixels are synced
                 // back into `LayoutStyle` after the final layout.
                 for i in 0..4 {
-                    if let Some(expression) = style.padding_expressions[i].as_deref() {
+                    if let Some(expression) = style.padding_expression(i) {
                         if let Some(px) = crate::style::resolve_contextual_length(
                             expression, em_px, root_fs, vw, vh, cb_w,
                         ) {
@@ -6796,7 +6877,7 @@ fn layout_dom_once(
                             }
                         }
                     }
-                    if let Some(expression) = style.margin_expressions[i].as_deref() {
+                    if let Some(expression) = style.margin_expression(i) {
                         if let Some(px) = crate::style::resolve_contextual_length(
                             expression, em_px, root_fs, vw, vh, cb_w,
                         ) {
@@ -6808,7 +6889,7 @@ fn layout_dom_once(
                             }
                         }
                     }
-                    if let Some(relative) = style.padding_relative[i] {
+                    if let Some(relative) = style.padding_relative()[i] {
                         if let crate::Dimension::Px(px) = relative.resolve(em_px, root_fs, vw, vh) {
                             match i {
                                 0 => style.padding.top = px.max(0.0),
@@ -6818,7 +6899,7 @@ fn layout_dom_once(
                             }
                         }
                     }
-                    if let Some(relative) = style.margin_relative[i] {
+                    if let Some(relative) = style.margin_relative()[i] {
                         if let crate::Dimension::Px(px) = relative.resolve(em_px, root_fs, vw, vh) {
                             match i {
                                 0 => style.margin.top = px,
@@ -6828,7 +6909,7 @@ fn layout_dom_once(
                             }
                         }
                     }
-                    if let Some(frac) = style.margin_percent[i] {
+                    if let Some(frac) = style.margin_percent()[i] {
                         let px = frac * cb_w;
                         match i {
                             0 => style.margin.top = px,
@@ -6850,8 +6931,8 @@ fn layout_dom_once(
                     // The margin box fills the containing block regardless of
                     // box-sizing. Taffy adds these edges back for content-box.
                     let edges = style.border.top + style.border.bottom
-                        + style.padding_percent[0].map_or(style.padding.top, |p| p * cb_w)
-                        + style.padding_percent[2].map_or(style.padding.bottom, |p| p * cb_w);
+                        + style.padding_percent()[0].map_or(style.padding.top, |p| p * cb_w)
+                        + style.padding_percent()[2].map_or(style.padding.bottom, |p| p * cb_w);
                     let used = crate::Dimension::Px(if style.box_sizing == crate::BoxSizing::ContentBox {
                         (height - edges).max(0.0)
                     } else {
@@ -6887,9 +6968,7 @@ fn layout_dom_once(
                 let host_letter_spacing_non_normal =
                     style.letter_spacing_non_normal.unwrap_or(false);
                 let host_weight = crate::style::used_font_weight(style);
-                let host_family = &style.font_family;
                 let host_optical_sizing = style.font_optical_sizing;
-                let host_variation_settings = &style.font_variation_settings;
                 let host_line_height = style.line_height;
                 let host_white_space = style.white_space;
                 let host_overflow_wrap = style.overflow_wrap;
@@ -6908,26 +6987,36 @@ fn layout_dom_once(
                 let host_is_table_box = style.is_table_box;
                 let host_is_table_cell_box = style.is_table_cell_box;
                 let host_table_row_display = style.table_row_display;
-                let host_grid_auto_columns = &style.grid_auto_columns;
-                let host_grid_auto_rows = &style.grid_auto_rows;
-                let host_grid_auto_column_calcs = &style.grid_calc_expressions[2];
-                let host_grid_auto_row_calcs = &style.grid_calc_expressions[3];
+                let host_grid_auto_columns = style.grid_auto_columns().to_vec();
+                let host_grid_auto_rows = style.grid_auto_rows().to_vec();
+                let host_grid_auto_column_calcs = style
+                    .grid()
+                    .map(|g| g.grid_calc_expressions[2].clone())
+                    .unwrap_or_default();
+                let host_grid_auto_row_calcs = style
+                    .grid()
+                    .map(|g| g.grid_calc_expressions[3].clone())
+                    .unwrap_or_default();
                 let (host_overflow_x, host_overflow_y) =
                     crate::style::computed_overflow_axes(style);
+                let host_family = style.font_family.clone();
+                let host_variation_settings = style.font_variation_settings.clone();
                 let settle_pseudo = |pseudo: &mut crate::LayoutStyle| {
                     if pseudo.direction.is_none() {
                         pseudo.direction = Some(host_direction);
                     }
                     crate::style::resolve_logical_borders(pseudo);
-                    if pseudo.grid_auto_columns_inherit {
-                        pseudo.grid_auto_columns = host_grid_auto_columns.clone();
-                        pseudo.grid_calc_expressions[2] = host_grid_auto_column_calcs.clone();
-                        pseudo.grid_auto_columns_inherit = false;
+                    if pseudo.grid_auto_columns_inherit() {
+                        let g = pseudo.grid_mut();
+                        g.grid_auto_columns = host_grid_auto_columns.clone();
+                        g.grid_calc_expressions[2] = host_grid_auto_column_calcs.clone();
+                        g.grid_auto_columns_inherit = false;
                     }
-                    if pseudo.grid_auto_rows_inherit {
-                        pseudo.grid_auto_rows = host_grid_auto_rows.clone();
-                        pseudo.grid_calc_expressions[3] = host_grid_auto_row_calcs.clone();
-                        pseudo.grid_auto_rows_inherit = false;
+                    if pseudo.grid_auto_rows_inherit() {
+                        let g = pseudo.grid_mut();
+                        g.grid_auto_rows = host_grid_auto_rows.clone();
+                        g.grid_calc_expressions[3] = host_grid_auto_row_calcs.clone();
+                        g.grid_auto_rows_inherit = false;
                     }
                     if pseudo.display_inherit {
                         pseudo.display = host_display;
@@ -6953,7 +7042,7 @@ fn layout_dom_once(
                         pseudo.overflow_inherit_y = false;
                     }
                     crate::style::recompute_overflow(pseudo);
-                    if let Some(expression) = pseudo.font_size_expression.as_deref() {
+                    if let Some(expression) = pseudo.font_size_expression() {
                         pseudo.font_size = crate::style::resolve_contextual_length(
                             expression,
                             host_font_size,
@@ -6976,7 +7065,7 @@ fn layout_dom_once(
                     }
                     let pseudo_em = pseudo.font_size.unwrap_or(host_font_size);
                     crate::style::set_grid_calc_context(pseudo, pseudo_em, root_fs, vw, vh);
-                    if let Some(expression) = pseudo.letter_spacing_expression.as_deref() {
+                    if let Some(expression) = pseudo.letter_spacing_expression() {
                         pseudo.letter_spacing = crate::style::resolve_contextual_length(
                             expression, pseudo_em, root_fs, vw, vh, pseudo_em,
                         );
@@ -7000,7 +7089,7 @@ fn layout_dom_once(
                         pseudo.letter_spacing_non_normal = Some(host_letter_spacing_non_normal);
                     }
                     for index in 0..6 {
-                        if let Some(expression) = pseudo.size_expressions[index].as_deref() {
+                        if let Some(expression) = pseudo.size_expression(index) {
                             let percent_base = if matches!(index, 1 | 3 | 5) {
                                 viewport.1
                             } else {
@@ -7033,7 +7122,7 @@ fn layout_dom_once(
                     pseudo.max_width = pseudo.max_width.resolve(pseudo_em, root_fs, vw, vh);
                     pseudo.max_height = pseudo.max_height.resolve(pseudo_em, root_fs, vw, vh);
                     for index in 0..4 {
-                        if let Some(relative) = pseudo.padding_relative[index] {
+                        if let Some(relative) = pseudo.padding_relative()[index] {
                             if let crate::Dimension::Px(px) =
                                 relative.resolve(pseudo_em, root_fs, vw, vh)
                             {
@@ -7045,7 +7134,7 @@ fn layout_dom_once(
                                 }
                             }
                         }
-                        if let Some(relative) = pseudo.margin_relative[index] {
+                        if let Some(relative) = pseudo.margin_relative()[index] {
                             if let crate::Dimension::Px(px) =
                                 relative.resolve(pseudo_em, root_fs, vw, vh)
                             {
@@ -7057,7 +7146,7 @@ fn layout_dom_once(
                                 }
                             }
                         }
-                        if let Some(percent) = pseudo.margin_percent[index] {
+                        if let Some(percent) = pseudo.margin_percent()[index] {
                             let px = percent * cb_w;
                             match index {
                                 0 => pseudo.margin.top = px,
@@ -7066,8 +7155,8 @@ fn layout_dom_once(
                                 _ => pseudo.margin.left = px,
                             }
                         }
-                        if let Some(inset) = pseudo.inset[index] {
-                            pseudo.inset[index] = Some(inset.resolve(pseudo_em, root_fs, vw, vh));
+                        if let Some(inset) = pseudo.inset()[index] {
+                            pseudo.set_inset(index, Some(inset.resolve(pseudo_em, root_fs, vw, vh)));
                         }
                     }
                     let weight = crate::style::computed_font_weight(
@@ -7084,7 +7173,7 @@ fn layout_dom_once(
                     if pseudo.font_variation_settings.is_none() {
                         pseudo.font_variation_settings = host_variation_settings.clone();
                     }
-                    if let Some(expression) = pseudo.line_height_expression.as_deref() {
+                    if let Some(expression) = pseudo.line_height_expression() {
                         if let Some(resolved) = crate::style::resolve_contextual_length(
                             expression, pseudo_em, root_fs, vw, vh, pseudo_em,
                         ) {
@@ -7139,11 +7228,13 @@ fn layout_dom_once(
                     }
                     pseudo.effectively_invisible = host_invisible;
                 };
-                if let Some(pseudo) = style.before_pseudo.as_deref_mut() {
-                    settle_pseudo(pseudo);
-                }
-                if let Some(pseudo) = style.after_pseudo.as_deref_mut() {
-                    settle_pseudo(pseudo);
+                if let Some(extras) = style.extras.as_deref_mut() {
+                    if let Some(pseudo) = extras.before_pseudo.as_deref_mut() {
+                        settle_pseudo(pseudo);
+                    }
+                    if let Some(pseudo) = extras.after_pseudo.as_deref_mut() {
+                        settle_pseudo(pseudo);
+                    }
                 }
 
                 // Containing-block width handed to this element's children is
@@ -7296,7 +7387,7 @@ fn layout_dom_once(
                             (value * font_size).max(0.0)
                         }
                         crate::Dimension::Percent(percent) => (percent * font_size).max(0.0),
-                        _ if pseudo.mask_image.is_some() || pseudo.background_image.is_some() => {
+                        _ if pseudo.mask_image().is_some() || pseudo.background_image().is_some() => {
                             font_size
                         }
                         _ => 0.0,
@@ -7312,8 +7403,8 @@ fn layout_dom_once(
                     };
                     border_box + pseudo.margin.left.max(0.0) + pseudo.margin.right.max(0.0)
                 };
-                let before = pseudo_width(style.before_pseudo.as_deref());
-                let after = pseudo_width(style.after_pseudo.as_deref());
+                let before = pseudo_width(style.before_pseudo());
+                let after = pseudo_width(style.after_pseudo());
                 let extra_parts = usize::from(before > 0.0) + usize::from(after > 0.0);
                 content_width += before + after;
                 if extra_parts > 0 && !label.is_empty() {
@@ -7691,9 +7782,12 @@ fn layout_dom_once(
                 continue;
             }
             if let Some(s) = styles.get_mut(&nid) {
-                s.intrinsic_size = metadata.natural_size();
-                s.replaced_intrinsic = Some(metadata);
-                s.ratio_only_available_width = ratio_only_available_widths.get(&nid).copied();
+                {
+                    let extras = s.extras_mut();
+                    extras.intrinsic_size = metadata.natural_size();
+                    extras.replaced_intrinsic = Some(metadata);
+                    extras.ratio_only_available_width = ratio_only_available_widths.get(&nid).copied();
+                }
                 if (s.aspect_ratio.is_none() || s.aspect_ratio_is_mapped)
                     && metadata.ratio.is_some()
                 {
@@ -8957,14 +9051,14 @@ fn folded_inline_relative_offset(
             // with no corresponding used Dimension. Do not reinterpret it as
             // `auto` merely because this sidecar runs after style resolution.
             for index in 0..4 {
-                if style.inset_expressions[index].is_some() && style.inset[index].is_none() {
+                if style.inset_expression(index).is_some() && style.inset()[index].is_none() {
                     return None;
                 }
             }
-            let left = resolve(style.inset[3], true).ok()?;
-            let right = resolve(style.inset[1], true).ok()?;
-            let top = resolve(style.inset[0], false).ok()?;
-            let bottom = resolve(style.inset[2], false).ok()?;
+            let left = resolve(style.inset()[3], true).ok()?;
+            let right = resolve(style.inset()[1], true).ok()?;
+            let top = resolve(style.inset()[0], false).ok()?;
+            let bottom = resolve(style.inset()[2], false).ok()?;
             if let Some(left) = left {
                 offset.0 += left;
             } else if let Some(right) = right {
@@ -9001,7 +9095,7 @@ fn container_snapshot(tree: &DomTree, layout: &DomLayout) -> crate::css::Contain
             effective_container_type(style)
         };
         if (style.container_type == crate::ContainerType::Normal
-            && style.container_names.is_empty())
+            && style.container_names().is_empty())
             || style.display == crate::Display::None
         {
             continue;
@@ -9025,7 +9119,7 @@ fn container_snapshot(tree: &DomTree, layout: &DomLayout) -> crate::css::Contain
             crate::css::ContainerBox {
                 container_type: style.container_type,
                 available_type,
-                names: style.container_names.clone(),
+                names: style.container_names().to_vec(),
                 content_width: rect
                     .map(|rect| (rect.width - horizontal_edges).max(0.0))
                     .unwrap_or(0.0),
@@ -9107,8 +9201,8 @@ fn propagate_border_spacing(tree: &DomTree, styles: &mut HashMap<NodeId, crate::
                 if let Some(s) = styles.get_mut(&cid) {
                     s.column_gap = Some(h);
                     s.row_gap = Some(v);
-                    s.column_gap_expression = None;
-                    s.row_gap_expression = None;
+                    s.set_column_gap_expression(None);
+                    s.set_row_gap_expression(None);
                 }
             }
             apply_to_rows(tree, cid, h, v, styles);
@@ -9125,7 +9219,7 @@ fn propagate_border_spacing(tree: &DomTree, styles: &mut HashMap<NodeId, crate::
         let (h, v) = table_spacing(table_style);
         if let Some(s) = styles.get_mut(&id) {
             s.row_gap = Some(v);
-            s.row_gap_expression = None;
+            s.set_row_gap_expression(None);
         }
         apply_to_rows(tree, id, h, v, styles);
     }
@@ -9156,7 +9250,7 @@ fn collect_effective_grid_children(
         }
         if styles
             .get(&child)
-            .and_then(|style| style.before_pseudo.as_ref())
+            .and_then(|style| style.before_pseudo())
             .is_some()
         {
             out.push(EffectiveGridChild::Generated {
@@ -9167,7 +9261,7 @@ fn collect_effective_grid_children(
         collect_effective_grid_children(tree, &rendered_children(tree, child), styles, out);
         if styles
             .get(&child)
-            .and_then(|style| style.after_pseudo.as_ref())
+            .and_then(|style| style.after_pseudo())
             .is_some()
         {
             out.push(EffectiveGridChild::Generated {
@@ -9187,8 +9281,8 @@ fn effective_grid_child_style<'a>(
         EffectiveGridChild::Generated { host, kind } => {
             let host = styles.get(&host)?;
             match kind {
-                GeneratedBoxKind::Before => host.before_pseudo.as_deref(),
-                GeneratedBoxKind::After => host.after_pseudo.as_deref(),
+                GeneratedBoxKind::Before => host.before_pseudo(),
+                GeneratedBoxKind::After => host.after_pseudo(),
             }
         }
     }
@@ -9202,10 +9296,10 @@ fn effective_grid_child_style_mut<'a>(
         EffectiveGridChild::Dom(node) => styles.get_mut(&node),
         EffectiveGridChild::Generated { host, kind } => {
             let host = styles.get_mut(&host)?;
-            match kind {
-                GeneratedBoxKind::Before => host.before_pseudo.as_deref_mut(),
-                GeneratedBoxKind::After => host.after_pseudo.as_deref_mut(),
-            }
+            host.extras.as_deref_mut().and_then(|e| match kind {
+                GeneratedBoxKind::Before => e.before_pseudo.as_deref_mut(),
+                GeneratedBoxKind::After => e.after_pseudo.as_deref_mut(),
+            })
         }
     }
 }
@@ -9231,26 +9325,26 @@ fn inherit_fixed_grid_tracks(
     let fixed_edges = |a: usize, b: usize| {
         [a, b].into_iter().all(|side| {
             !child.margin_auto[side]
-                && child.margin_percent[side].is_none()
-                && child.padding_percent[side].is_none()
+                && child.margin_percent()[side].is_none()
+                && child.padding_percent()[side].is_none()
         })
     };
-    let columns = (child.grid_template_columns_subgrid
+    let columns = (child.grid_template_columns_subgrid()
         && child.direction != Some(taffy::Direction::Rtl)
         && fixed_edges(1, 3)).then(|| {
         fixed_subgrid_axis(
-            &parent.grid_template_columns,
-            child.grid_column.as_ref()?,
+            parent.grid_template_columns(),
+            child.grid_column()?,
             parent.column_gap.unwrap_or_default(),
             child.column_gap,
             child.margin.left + child.padding.left + child.border.left,
             child.margin.right + child.padding.right + child.border.right,
         )
     }).flatten();
-    let rows = (child.grid_template_rows_subgrid && fixed_edges(0, 2)).then(|| {
+    let rows = (child.grid_template_rows_subgrid() && fixed_edges(0, 2)).then(|| {
         fixed_subgrid_axis(
-            &parent.grid_template_rows,
-            child.grid_row.as_ref()?,
+            parent.grid_template_rows(),
+            child.grid_row()?,
             parent.row_gap.unwrap_or_default(),
             child.row_gap,
             child.margin.top + child.padding.top + child.border.top,
@@ -9259,11 +9353,11 @@ fn inherit_fixed_grid_tracks(
     }).flatten();
     let Some(child) = styles.get_mut(&id) else { return };
     if let Some((tracks, gap)) = columns {
-        child.grid_template_columns = fixed_grid_tracks(&tracks);
+        child.grid_mut().grid_template_columns = fixed_grid_tracks(&tracks);
         child.column_gap = Some(gap);
     }
     if let Some((tracks, gap)) = rows {
-        child.grid_template_rows = fixed_grid_tracks(&tracks);
+        child.grid_mut().grid_template_rows = fixed_grid_tracks(&tracks);
         child.row_gap = Some(gap);
     }
 }
@@ -9340,15 +9434,15 @@ fn resolve_grid_areas(
         }
         if styles.get(&id).is_some_and(|s| {
             s.display == crate::Display::Grid
-                && (s.grid_template_columns_subgrid || s.grid_template_rows_subgrid)
+                && (s.grid_template_columns_subgrid() || s.grid_template_rows_subgrid())
         }) {
             inherit_fixed_grid_tracks(tree, id, styles);
         }
         let (areas, col_lines, row_lines) = match styles.get(&id) {
             Some(s) if s.display == crate::Display::Grid => (
-                s.grid_areas.clone().filter(|a| !a.is_empty()),
-                s.grid_col_line_names.clone(),
-                s.grid_row_line_names.clone(),
+                s.grid_areas().filter(|a| !a.is_empty()).map(|a| a.to_vec()),
+                s.grid_col_line_names().cloned(),
+                s.grid_row_line_names().cloned(),
             ),
             _ => continue,
         };
@@ -9387,16 +9481,17 @@ fn resolve_grid_areas(
                 let Some(cstyle) = effective_grid_child_style_mut(child, styles) else {
                     continue;
                 };
-                let Some(name) = cstyle.grid_area_name.clone() else {
+                let Some(name) = cstyle.grid_area_name().map(str::to_owned) else {
                     continue;
                 };
                 if let Some(&(r0, r1, c0, c1)) = spans.get(&name) {
                     use taffy::style_helpers::line;
-                    cstyle.grid_row = Some(taffy::Line {
+                    let g = cstyle.grid_mut();
+                    g.grid_row = Some(taffy::Line {
                         start: line((r0 + 1) as i16),
                         end: line((r1 + 2) as i16),
                     });
-                    cstyle.grid_column = Some(taffy::Line {
+                    g.grid_column = Some(taffy::Line {
                         start: line((c0 + 1) as i16),
                         end: line((c1 + 2) as i16),
                     });
@@ -9411,14 +9506,18 @@ fn resolve_grid_areas(
                 let Some(cstyle) = effective_grid_child_style_mut(child, styles) else {
                     continue;
                 };
-                if let (Some(raw), Some(map)) = (cstyle.grid_column_raw.clone(), &col_lines) {
+                if let (Some(raw), Some(map)) =
+                    (cstyle.grid_column_raw().map(str::to_owned), &col_lines)
+                {
                     if let Some(l) = resolve_named_placement(&raw, map) {
-                        cstyle.grid_column = Some(l);
+                        cstyle.grid_mut().grid_column = Some(l);
                     }
                 }
-                if let (Some(raw), Some(map)) = (cstyle.grid_row_raw.clone(), &row_lines) {
+                if let (Some(raw), Some(map)) =
+                    (cstyle.grid_row_raw().map(str::to_owned), &row_lines)
+                {
                     if let Some(l) = resolve_named_placement(&raw, map) {
-                        cstyle.grid_row = Some(l);
+                        cstyle.grid_mut().grid_row = Some(l);
                     }
                 }
             }
@@ -9454,7 +9553,7 @@ struct ColumnSubgridPlan {
 
 fn is_full_span_column_subgrid(style: &crate::LayoutStyle) -> bool {
     if style.display != crate::Display::Grid
-        || !style.grid_template_columns_subgrid
+        || !style.grid_template_columns_subgrid()
         || style.overflow_hidden
         || style.position == Some(taffy::Position::Absolute)
         || style.width != crate::Dimension::Auto
@@ -9466,7 +9565,7 @@ fn is_full_span_column_subgrid(style: &crate::LayoutStyle) -> bool {
     {
         return false;
     }
-    let Some(line) = &style.grid_column else {
+    let Some(line) = style.grid_column() else {
         return false;
     };
     matches!(
@@ -9484,7 +9583,7 @@ fn is_full_span_column_subgrid(style: &crate::LayoutStyle) -> bool {
 /// Raw named placements are never auto: an unresolved name must not enter the
 /// bounded subgrid reduction merely because it has no numeric `Line` yet.
 fn has_only_auto_grid_placement(style: &crate::LayoutStyle) -> bool {
-    if style.grid_column_raw.is_some() || style.grid_row_raw.is_some() {
+    if style.grid_column_raw().is_some() || style.grid_row_raw().is_some() {
         return false;
     }
     let axis_is_auto = |line: Option<&taffy::Line<taffy::GridPlacement>>| {
@@ -9493,7 +9592,7 @@ fn has_only_auto_grid_placement(style: &crate::LayoutStyle) -> bool {
                 && matches!(line.end, taffy::GridPlacement::Auto)
         })
     };
-    axis_is_auto(style.grid_column.as_ref()) && axis_is_auto(style.grid_row.as_ref())
+    axis_is_auto(style.grid_column()) && axis_is_auto(style.grid_row())
 }
 
 /// Collect the deliberately bounded Grid Level 2 subset used by broad
@@ -9570,7 +9669,7 @@ fn collect_column_subgrid_descendants(
         });
     }
 
-    let flow = style.grid_auto_flow.unwrap_or(taffy::GridAutoFlow::Row);
+    let flow = style.grid_auto_flow().unwrap_or(taffy::GridAutoFlow::Row);
     if !matches!(
         flow,
         taffy::GridAutoFlow::Row | taffy::GridAutoFlow::RowDense
@@ -9652,7 +9751,7 @@ where
     for (&dom, style) in styles {
         if style.display != crate::Display::Grid
             || style.direction == Some(taffy::Direction::Rtl)
-            || style.grid_template_columns_subgrid
+            || style.grid_template_columns_subgrid()
             || !matches!(
                 style.width,
                 crate::Dimension::Px(_) | crate::Dimension::Percent(_)
@@ -9663,18 +9762,18 @@ where
         {
             continue;
         }
-        let all_auto = !style.grid_template_columns.is_empty()
-            && style.grid_template_columns.iter().all(|track| {
+        let all_auto = !style.grid_template_columns().is_empty()
+            && style.grid_template_columns().iter().all(|track| {
                 matches!(
                     track,
                     taffy::GridTemplateComponent::Single(size)
                         if size.min.is_auto() && size.max.is_auto()
                 )
             });
-        if !all_auto || style.grid_template_columns.len() > 32 {
+        if !all_auto || style.grid_template_columns().len() > 32 {
             continue;
         }
-        let track_count = style.grid_template_columns.len();
+        let track_count = style.grid_template_columns().len();
         let direct: Vec<NodeId> = tree
             .children(dom)
             .into_iter()
@@ -10022,8 +10121,8 @@ fn reparent_inset_positioned_nodes(
         if !matches!(style.position, Some(taffy::Position::Absolute)) {
             continue;
         }
-        let has_block_inset = style.inset[0].is_some() || style.inset[2].is_some();
-        let has_inline_inset = style.inset[1].is_some() || style.inset[3].is_some();
+        let has_block_inset = style.inset()[0].is_some() || style.inset()[2].is_some();
+        let has_inline_inset = style.inset()[1].is_some() || style.inset()[3].is_some();
         let Some(&child) = reverse.get(&dom_id) else {
             continue;
         };
@@ -11221,8 +11320,8 @@ fn blockify_layout_children(
             .get(&child)
             .is_some_and(|style| style.display_contents && style.display != crate::Display::None);
         if transparent {
-            if let Some(style) = styles.get_mut(&child) {
-                for pseudo in [style.before_pseudo.as_mut(), style.after_pseudo.as_mut()]
+            if let Some(extras) = styles.get_mut(&child).and_then(|s| s.extras.as_deref_mut()) {
+                for pseudo in [extras.before_pseudo.as_deref_mut(), extras.after_pseudo.as_deref_mut()]
                     .into_iter()
                     .flatten()
                 {
@@ -11249,15 +11348,17 @@ fn blockify_generated_pseudos(styles: &mut HashMap<NodeId, crate::LayoutStyle>) 
         let host_is_item_container =
             matches!(host.display, crate::Display::Flex | crate::Display::Grid)
                 && !host.internal_flex_container;
-        for pseudo in [host.before_pseudo.as_mut(), host.after_pseudo.as_mut()]
-            .into_iter()
-            .flatten()
-        {
-            if host_is_item_container
-                || matches!(pseudo.position, Some(taffy::Position::Absolute))
-                || pseudo.float.is_some()
+        if let Some(extras) = host.extras.as_deref_mut() {
+            for pseudo in [extras.before_pseudo.as_deref_mut(), extras.after_pseudo.as_deref_mut()]
+                .into_iter()
+                .flatten()
             {
-                crate::blockify_outer_display(pseudo);
+                if host_is_item_container
+                    || matches!(pseudo.position, Some(taffy::Position::Absolute))
+                    || pseudo.float.is_some()
+                {
+                    crate::blockify_outer_display(pseudo);
+                }
             }
         }
     }
@@ -11355,7 +11456,7 @@ fn build_any(
         style.is_inline_block
             && matches!(style.display, crate::Display::Flex | crate::Display::Grid)
             && matches!(style.width, crate::Dimension::Auto)
-            && style.size_expressions[0].is_none()
+            && style.size_expression(0).is_none()
     });
     if !needs_outer {
         if let Some(align_self) = inline_align {
@@ -11376,8 +11477,8 @@ fn build_any(
     let transfers_inline_constraint = styles.get(&id).is_some_and(|style| {
         style.min_width != crate::Dimension::Auto
             || style.max_width != crate::Dimension::Auto
-            || style.size_expressions[2].is_some()
-            || style.size_expressions[4].is_some()
+            || style.size_expression(2).is_some()
+            || style.size_expression(4).is_some()
     });
     let (outer_min_width, outer_max_width) = if transfers_inline_constraint {
         taffy_tree
@@ -11544,12 +11645,12 @@ fn is_flattenable_inline(
     style.display == crate::Display::Inline
         && !style.is_inline_block
         && !style.is_replaced_box
-        && style.before_pseudo.is_none()
-        && style.after_pseudo.is_none()
+        && style.before_pseudo().is_none()
+        && style.after_pseudo().is_none()
         && style.background_color.is_none()
-        && style.background_image.is_none()
-        && style.mask_image.is_none()
-        && style.gradient_mask.is_none()
+        && style.background_image().is_none()
+        && style.mask_image().is_none()
+        && style.gradient_mask().is_none()
         && style.border == crate::Edges::default()
         && style.position.is_none()
         && !style.overflow_hidden
@@ -11811,29 +11912,29 @@ fn build_pseudo_content(
 
 fn pseudo_requires_generated_box(style: &crate::LayoutStyle, content: Option<&str>) -> bool {
     content == Some("")
-        || style.content_image.is_some()
+        || style.content_image().is_some()
         || style.display != crate::Display::Inline
         || style.is_inline_block
         || style.position.is_some()
         || style.margin != crate::Edges::default()
         || style.margin_auto.iter().any(|value| *value)
         || style.padding != crate::Edges::default()
-        || style.padding_percent.iter().any(|value| value.is_some())
+        || style.padding_percent().iter().any(|value| value.is_some())
         || style.border != crate::Edges::default()
         || style.background_color.is_some()
-        || style.background_gradient.is_some()
-        || style.background_radial_gradient.is_some()
-        || style.background_conic_gradient.is_some()
-        || style.background_image.is_some()
-        || style.mask_image.is_some()
-        || style.gradient_mask.is_some()
-        || style.box_shadow.is_some()
-        || !style.border_model.radii.is_zero()
+        || style.background_gradient().is_some()
+        || style.background_radial_gradient().is_some()
+        || style.background_conic_gradient().is_some()
+        || style.background_image().is_some()
+        || style.mask_image().is_some()
+        || style.gradient_mask().is_some()
+        || style.box_shadow().is_some()
+        || !style.border_model().radii.is_zero()
         || style.overflow_hidden
-        || !style.transform_ops.is_empty()
-        || style.individual_translate.is_some()
-        || style.individual_rotate.is_some()
-        || style.individual_scale.is_some()
+        || !style.transform_ops().is_empty()
+        || style.individual_translate().is_some()
+        || style.individual_rotate().is_some()
+        || style.individual_scale().is_some()
 }
 
 fn has_in_flow_generated_pseudo(pseudo: Option<&crate::LayoutStyle>) -> bool {
@@ -11863,7 +11964,7 @@ fn build_in_flow_pseudo(
     {
         return None;
     }
-    let content = pseudo.before_content.as_deref();
+    let content = pseudo.before_content();
     if !pseudo_requires_generated_box(pseudo, content) {
         let leaves =
             build_pseudo_content(host, content?, pseudo, taffy_tree, words, engine, ifc_items);
@@ -12082,7 +12183,7 @@ fn reliable_normal_flow_content_width(
         || style.is_inline_block
         || style.width_fit_content
         || style.width_intrinsic.is_some()
-        || style.size_expressions[0].is_some()
+        || style.size_expression(0).is_some()
     {
         return None;
     }
@@ -12167,9 +12268,9 @@ fn reliable_declared_content_width(
     let style = styles.get(&id)?;
     if style.width_fit_content
         || style.width_intrinsic.is_some()
-        || style.size_expressions[0].is_some()
-        || style.size_expressions[2].is_some()
-        || style.size_expressions[4].is_some()
+        || style.size_expression(0).is_some()
+        || style.size_expression(2).is_some()
+        || style.size_expression(4).is_some()
     {
         return None;
     }
@@ -12570,7 +12671,7 @@ fn table_spacing(style: &crate::LayoutStyle) -> (f32, f32) {
     if style.border_collapse.unwrap_or(false) {
         (0.0, 0.0)
     } else {
-        style.border_spacing.unwrap_or((0.0, 0.0))
+        style.border_spacing().unwrap_or((0.0, 0.0))
     }
 }
 
@@ -13679,12 +13780,12 @@ fn absolute_control_stretch(style: &crate::LayoutStyle) -> (bool, bool) {
         })
     };
     (
-        style.inset[1].is_some()
-            && style.inset[3].is_some()
+        style.inset()[1].is_some()
+            && style.inset()[3].is_some()
             && !style.width_fit_content
             && style.width_intrinsic.is_none()
             && stretches(style.justify_self),
-        style.inset[0].is_some() && style.inset[2].is_some() && stretches(style.align_self),
+        style.inset()[0].is_some() && style.inset()[2].is_some() && stretches(style.align_self),
     )
 }
 
@@ -13707,12 +13808,12 @@ fn assign_native_control_size(
     if stretch_inline || stretch_block
         || (percentage_uses_intrinsic
             && (matches!(style.width, crate::Dimension::Percent(_))
-                || style.size_expressions[0].as_deref().is_some_and(|value| value.contains('%'))))
+                || style.size_expression(0).is_some_and(|value| value.contains('%'))))
     {
         // Stretch controls the final size, not the intrinsic track contribution.
         // A cyclic authored width also needs the control's auto contribution.
         // Measure content axes independently; native controls have no natural ratio.
-        style.intrinsic_size = Some((
+        style.extras_mut().intrinsic_size = Some((
             (intrinsic_width - horizontal_edges).max(0.0),
             (intrinsic_height - vertical_edges).max(0.0),
         ));
@@ -13755,7 +13856,7 @@ fn container_auto_inline_size(
     if matches!(style.position, Some(taffy::Position::Absolute)) {
         // An absolutely positioned auto width is fill-available only when
         // both inline insets are definite.
-        return if style.inset[1].is_none() || style.inset[3].is_none() {
+        return if style.inset()[1].is_none() || style.inset()[3].is_none() {
             ContainerAutoInlineSize::Intrinsic
         } else {
             ContainerAutoInlineSize::FillAvailable
@@ -13870,7 +13971,7 @@ fn apply_container_size_containment(
 
     let fallback = |axis: usize| {
         let Some(crate::ContainedSize::Fallback { length: crate::Dimension::Px(px), .. }) =
-            style.contain_intrinsic.as_ref().map(|sizes| sizes[axis])
+            style.contain_intrinsic().map(|sizes| sizes[axis])
         else {
             return taffy::Dimension::length(0.0);
         };
@@ -13981,12 +14082,12 @@ fn definite_row_flex_intrinsic_width(
             || child_style.float.is_some()
             || child_style.margin_auto[1]
             || child_style.margin_auto[3]
-            || child_style.margin_percent[1].is_some()
-            || child_style.margin_percent[3].is_some()
-            || child_style.margin_relative[1].is_some()
-            || child_style.margin_relative[3].is_some()
-            || child_style.margin_expressions[1].is_some()
-            || child_style.margin_expressions[3].is_some()
+            || child_style.margin_percent()[1].is_some()
+            || child_style.margin_percent()[3].is_some()
+            || child_style.margin_relative()[1].is_some()
+            || child_style.margin_relative()[3].is_some()
+            || child_style.margin_expression(1).is_some()
+            || child_style.margin_expression(3).is_some()
         {
             return None;
         }
@@ -14040,11 +14141,10 @@ fn defer_cyclic_flex_inline_sizes(
         .filter(|(_, style)| !style.ignores_used_box_sizes())
         .flat_map(|(&id, style)| {
             [0usize, 2, 4].into_iter().filter_map(move |slot| {
-                let functional = style.size_expressions[slot]
-                    .as_ref()
+                let functional = style.size_expression(slot)
                     .filter(|expression| expression.contains('%'))
                     .filter(|_| slot != 4 || !style.has_replaced_sizing)
-                    .cloned()
+                    .map(str::to_owned)
                     .map(DeferredCyclicInlineSource::Expression);
                 let dimension = match slot {
                     0 => style.width,
@@ -14092,8 +14192,7 @@ fn defer_cyclic_flex_inline_sizes(
                     );
                 let item_is_indefinite = styles.get(&item).map_or(false, |style| {
                     (!matches!(style.width, crate::Dimension::Px(_))
-                        || style.size_expressions[0]
-                            .as_deref()
+                        || style.size_expression(0)
                             .is_some_and(|expression| expression.contains('%')))
                         && style.float.is_none()
                         && !matches!(style.position, Some(taffy::Position::Absolute))
@@ -14149,7 +14248,7 @@ fn defer_cyclic_flex_inline_sizes(
                 0 if auto_flex_container
                     && style.aspect_ratio_is_intrinsic
                     && !style.aspect_ratio_is_mapped
-                    && style.replaced_intrinsic.is_none()
+                    && style.replaced_intrinsic().is_none()
                     && style.height == crate::Dimension::Auto
                     && style.position != Some(taffy::Position::Absolute)
                     && rendered_parent(tree, id) == Some(flex_item)
@@ -14164,8 +14263,8 @@ fn defer_cyclic_flex_inline_sizes(
                 }
                 0 => style.width = if definite_row_width.is_some()
                     || (style.is_table_box && style.table_layout_fixed)
-                    || style.replaced_intrinsic.is_some() || style.has_replaced_sizing
-                    || (style.is_replaced_box && !(style.intrinsic_size.is_some()
+                    || style.replaced_intrinsic().is_some() || style.has_replaced_sizing
+                    || (style.is_replaced_box && !(style.intrinsic_size().is_some()
                         && tree.with_node(id, native_control_percentage_uses_intrinsic).unwrap_or(false)))
                 {
                     intrinsic
@@ -14256,7 +14355,7 @@ where
                 .iter()
                 .filter(|entry| entry.flex_item == flex_item && entry.slot == 0)
                 .filter_map(|entry| styles.get(&entry.node))
-                .filter_map(|style| style.replaced_intrinsic)
+                .filter_map(|style| style.replaced_intrinsic())
                 .filter_map(|metadata| metadata.natural_size())
                 .map(|(width, _)| width)
                 .filter(|width| width.is_finite() && *width > 0.0)
@@ -14617,7 +14716,7 @@ fn build(
     }
 
     if matches!(_name.local.as_ref(), "input" | "select" | "textarea") {
-        if let Some((width, height)) = style.intrinsic_size {
+        if let Some((width, height)) = style.intrinsic_size() {
             let context = engine.register_independent_axes(width, height, style);
             let leaf = taffy_tree.new_leaf_with_context(taffy_style, context).ok()?;
             id_map.insert(leaf, id);
@@ -14682,7 +14781,7 @@ fn build(
     // A loaded poster supplies `<video>`'s replaced-content dimensions before
     // decoded video metadata exists. Only use HTML's 300x150 fallback when no
     // poster intrinsic is available.
-    if !(matches!(_name.local.as_ref(), "video" | "canvas") && style.replaced_intrinsic.is_some()) {
+    if !(matches!(_name.local.as_ref(), "video" | "canvas") && style.replaced_intrinsic().is_some()) {
         if let Some((width, height)) = crate::inline::default_replaced_intrinsic_size(
             _name.local.as_ref(),
             has_controls,
@@ -14722,10 +14821,8 @@ fn build(
     // max-content measurement; once the percentage axis becomes definite, the
     // measure callback derives the other axis through the intrinsic ratio.
     if matches!(_name.local.as_ref(), "img" | "video" | "canvas") {
-        if let Some(intrinsic) = style.replaced_intrinsic.or_else(|| {
-            style
-                .intrinsic_size
-                .map(|(width, height)| crate::ReplacedIntrinsic::from_dimensions(width, height))
+        if let Some(intrinsic) = style.replaced_intrinsic().or_else(|| {
+            style.intrinsic_size().map(|(width, height)| crate::ReplacedIntrinsic::from_dimensions(width, height))
         }) {
             let intrinsic = if _name.local.as_ref() == "canvas" {
                 let width = intrinsic.width.unwrap_or(300.0);
@@ -14815,10 +14912,7 @@ fn build(
             ]
             .into_iter()
             .any(|dimension| matches!(dimension, crate::Dimension::Percent(_)))
-                || style.size_expressions[2..=5]
-                    .iter()
-                    .flatten()
-                    .any(|expression| expression.contains('%'));
+                || (2..=5).any(|i| style.size_expression(i).is_some_and(|expression| expression.contains('%')));
             let ratio_only = intrinsic.width.is_none()
                 && intrinsic.height.is_none()
                 && intrinsic.ratio.is_some();
@@ -14917,8 +15011,8 @@ fn build(
         || (style.display == crate::Display::Flex
             && style.flex_direction == Some(taffy::FlexDirection::Column));
     let has_inline_ish_content = has_inline_content(tree, id, styles)
-        || has_in_flow_generated_pseudo(style.before_pseudo.as_deref())
-        || has_in_flow_generated_pseudo(style.after_pseudo.as_deref());
+        || has_in_flow_generated_pseudo(style.before_pseudo())
+        || has_in_flow_generated_pseudo(style.after_pseudo());
 
     let mut dom_children = rendered_children(tree, id);
     // A boxless inline wrapper is transparent to our approximated box tree.
@@ -15032,8 +15126,8 @@ fn build(
     // each line. Let the text measure callback see the float context.
     let trailing_run = if has_float_child
         && !(style.float.is_some() && style.width == crate::Dimension::Auto)
-        && style.before_pseudo.is_none()
-        && style.after_pseudo.is_none()
+        && style.before_pseudo().is_none()
+        && style.after_pseudo().is_none()
         && style.white_space.unwrap_or_default() == crate::WhiteSpace::Normal
     {
         dom_children.iter().position(|cid| {
@@ -15203,7 +15297,7 @@ fn build(
         if let Some((mut before, _)) = build_in_flow_pseudo(
             id,
             GeneratedBoxKind::Before,
-            style.before_pseudo.as_deref(),
+            style.before_pseudo(),
             taffy_tree,
             words,
             engine,
@@ -15215,7 +15309,7 @@ fn build(
         if let Some((mut after, _)) = build_in_flow_pseudo(
             id,
             GeneratedBoxKind::After,
-            style.after_pseudo.as_deref(),
+            style.after_pseudo(),
             taffy_tree,
             words,
             engine,
@@ -15271,7 +15365,7 @@ fn build(
         && style.height == crate::Dimension::Auto
         && style.column_count.is_none()
         && style.vertical_writing != Some(true)
-        && style.padding_percent[0].is_none()
+        && style.padding_percent()[0].is_none()
     {
         let legend = child_ids.first().and_then(|child| id_map.get(child)).copied();
         if let Some(legend) = legend.filter(|&legend| {
@@ -15391,7 +15485,7 @@ fn build(
         let trim_trailing_margins = style.height == crate::Dimension::Auto
             && style.min_height == crate::Dimension::Auto
             && style.max_height == crate::Dimension::Auto
-            && style.size_expressions[1].is_none()
+            && style.size_expression(1).is_none()
             && style.vertical_writing != Some(true)
             && child_ids.len() > column_count
             && child_ids.iter().all(|node| {
@@ -15404,11 +15498,11 @@ fn build(
                     && child.margin.top == 0.0
                     && child.margin.bottom >= 0.0
                     && !has_deferred_or_auto_margin(child)
-                    && child.margin_percent.iter().all(Option::is_none)
+                    && child.margin_percent().iter().all(Option::is_none)
                     && (matches!(child.height, crate::Dimension::Px(_))
                         || (child.height == crate::Dimension::Auto
                             && ifc_items.whole.contains_key(&dom_id)))
-                    && child.size_expressions[1].is_none()
+                    && child.size_expression(1).is_none()
             })
             && has_gap;
         ifc_items.multicol.push(MulticolBuild {
@@ -15446,12 +15540,12 @@ fn short_column_text(
     if parent.display != crate::Display::Block
         || parent.min_width != crate::Dimension::Auto
         || parent.max_width != crate::Dimension::Auto
-        || parent.size_expressions[0].is_some()
-        || parent.column_gap_expression.is_some()
+        || parent.size_expression(0).is_some()
+        || parent.column_gap_expression().is_some()
         || parent.padding != crate::Edges::default()
         || parent.border != crate::Edges::default()
-        || parent.padding_percent.iter().any(Option::is_some)
-        || parent.padding_expressions.iter().any(Option::is_some)
+        || parent.padding_percent().iter().any(Option::is_some)
+        || parent.size_exprs().is_some_and(|e| e.padding_expressions.iter().any(Option::is_some))
         || (parent.height != crate::Dimension::Auto
             && !(parent.column_fill_auto && matches!(parent.height, crate::Dimension::Px(_))))
         || child.display != crate::Display::Block
@@ -15459,16 +15553,16 @@ fn short_column_text(
         || child.height != crate::Dimension::Auto
         || child.min_width != crate::Dimension::Auto
         || child.max_width != crate::Dimension::Auto
-        || child.size_expressions.iter().any(Option::is_some)
+        || child.size_exprs().is_some_and(|e| e.size_expressions.iter().any(Option::is_some))
         || child.width_fit_content
         || child.width_intrinsic.is_some()
         || child.padding != crate::Edges::default()
-        || child.padding_percent.iter().any(Option::is_some)
-        || child.padding_expressions.iter().any(Option::is_some)
+        || child.padding_percent().iter().any(Option::is_some)
+        || child.size_exprs().is_some_and(|e| e.padding_expressions.iter().any(Option::is_some))
         || child.border != crate::Edges::default()
         || child.margin.left != 0.0
         || child.margin.right != 0.0
-        || child.margin_percent.iter().any(Option::is_some)
+        || child.margin_percent().iter().any(Option::is_some)
         || has_deferred_or_auto_margin(child)
     {
         return false;
@@ -15498,13 +15592,11 @@ fn inline_wrapper_float(
     if wrapper_style.display != crate::Display::Inline
         || wrapper_style.margin != crate::Edges::default()
         || wrapper_style.padding != crate::Edges::default()
-        || wrapper_style
-            .padding_percent
-            .iter()
+        || wrapper_style.padding_percent().iter()
             .any(|value| value.is_some())
         || wrapper_style.border != crate::Edges::default()
-        || wrapper_style.before_pseudo.is_some()
-        || wrapper_style.after_pseudo.is_some()
+        || wrapper_style.before_pseudo().is_some()
+        || wrapper_style.after_pseudo().is_some()
     {
         return None;
     }
@@ -15604,8 +15696,8 @@ fn build_mixed_block(
             }
             if matches!(s.position, Some(taffy::Position::Absolute)) {
                 if s.static_position_inline &&
-                    ((s.inset[0].is_none() && s.inset[2].is_none()) ||
-                     (s.inset[1].is_none() && s.inset[3].is_none()))
+                    ((s.inset()[0].is_none() && s.inset()[2].is_none()) ||
+                     (s.inset()[1].is_none() && s.inset()[3].is_none()))
                 {
                     out_of_flow.push(cid);
                     true
@@ -15643,7 +15735,7 @@ fn build_mixed_block(
     let before = build_in_flow_pseudo(
         id,
         GeneratedBoxKind::Before,
-        style.before_pseudo.as_deref(),
+        style.before_pseudo(),
         taffy_tree,
         words,
         engine,
@@ -15652,7 +15744,7 @@ fn build_mixed_block(
     let after = build_in_flow_pseudo(
         id,
         GeneratedBoxKind::After,
-        style.after_pseudo.as_deref(),
+        style.after_pseudo(),
         taffy_tree,
         words,
         engine,
@@ -15945,25 +16037,25 @@ fn needs_column_flex_text_fit_content_cap(
                 crate::Dimension::Auto
             )
         )
-        || style.size_expressions[0].is_some()
-        || style.size_expressions[2].is_some()
-        || style.size_expressions[4].is_some()
+        || style.size_expression(0).is_some()
+        || style.size_expression(2).is_some()
+        || style.size_expression(4).is_some()
         || style.padding.left != 0.0
         || style.padding.right != 0.0
-        || style.padding_percent[1].is_some()
-        || style.padding_percent[3].is_some()
+        || style.padding_percent()[1].is_some()
+        || style.padding_percent()[3].is_some()
         || style.border.left != 0.0
         || style.border.right != 0.0
         || style.margin.left != 0.0
         || style.margin.right != 0.0
         || style.margin_auto[1]
         || style.margin_auto[3]
-        || style.margin_percent[1].is_some()
-        || style.margin_percent[3].is_some()
-        || style.margin_relative[1].is_some()
-        || style.margin_relative[3].is_some()
-        || style.margin_expressions[1].is_some()
-        || style.margin_expressions[3].is_some()
+        || style.margin_percent()[1].is_some()
+        || style.margin_percent()[3].is_some()
+        || style.margin_relative()[1].is_some()
+        || style.margin_relative()[3].is_some()
+        || style.margin_expression(1).is_some()
+        || style.margin_expression(3).is_some()
     {
         return false;
     }
@@ -16050,13 +16142,13 @@ fn inline_wraps_only_in_flow_blocks(
     if style.display != crate::Display::Inline
         || style.is_inline_block
         || style.is_replaced_box
-        || style.before_pseudo.is_some()
-        || style.after_pseudo.is_some()
+        || style.before_pseudo().is_some()
+        || style.after_pseudo().is_some()
         || style.float.is_some()
         || matches!(style.position, Some(taffy::Position::Absolute))
         || (style.position.is_some()
-            && (style.inset.iter().any(Option::is_some)
-                || style.inset_expressions.iter().any(Option::is_some)))
+            && (style.inset().iter().any(Option::is_some)
+                || style.size_exprs().is_some_and(|e| e.inset_expressions.iter().any(Option::is_some))))
     {
         return false;
     }
@@ -16177,7 +16269,7 @@ fn align_inline_controls(
     if block.vertical_writing == Some(true)
         || block.max_width != crate::Dimension::Auto
         || block.column_count.is_some()
-        || block.size_expressions.iter().any(Option::is_some)
+        || block.size_exprs().is_some_and(|e| e.size_expressions.iter().any(Option::is_some))
         || ifc_items.float_aware_blocks.contains(&parent)
         || rendered_parent(tree, parent)
             .and_then(|id| styles.get(&id))
@@ -16189,8 +16281,8 @@ fn align_inline_controls(
         return None;
     }
     if block.box_sizing == crate::BoxSizing::BorderBox {
-        if block.padding_percent.iter().any(Option::is_some)
-            || block.padding_expressions.iter().any(Option::is_some)
+        if block.padding_percent().iter().any(Option::is_some)
+            || block.size_exprs().is_some_and(|e| e.padding_expressions.iter().any(Option::is_some))
         {
             return None;
         }
@@ -16215,7 +16307,7 @@ fn align_inline_controls(
         let style = styles.get(&id)?;
         if style.vertical_align.is_some()
             || style.display != crate::Display::Inline
-            || style.size_expressions.iter().any(Option::is_some)
+            || style.size_exprs().is_some_and(|e| e.size_expressions.iter().any(Option::is_some))
             || style.vertical_writing == Some(true)
             || style.aspect_ratio.is_some()
             || style.margin.left < 0.0
@@ -16226,7 +16318,7 @@ fn align_inline_controls(
             || current.margin.top != taffy::LengthPercentageAuto::length(0.0)
             || current.margin.bottom != taffy::LengthPercentageAuto::length(0.0)
             || [0, 2].iter().any(|&i| {
-                style.padding_percent[i].is_some() || style.padding_expressions[i].is_some()
+                style.padding_percent()[i].is_some() || style.padding_expression(i).is_some()
             })
         {
             return None;
@@ -16392,8 +16484,8 @@ fn align_checkable_with_text(
         || current.margin.bottom != length(style.margin.bottom)
         || style.margin.top < 0.0
         || style.margin.bottom < 0.0
-        || style.padding_percent[0].is_some()
-        || style.padding_percent[2].is_some()
+        || style.padding_percent()[0].is_some()
+        || style.padding_percent()[2].is_some()
         || height
             < style.padding.top + style.border.top + style.padding.bottom + style.border.bottom
     {
@@ -16418,12 +16510,12 @@ fn atomic_line_width(style: &crate::LayoutStyle) -> Option<f32> {
         || style.position == Some(taffy::Position::Absolute)
         || style.min_width != crate::Dimension::Auto
         || style.max_width != crate::Dimension::Auto
-        || style.size_expressions[0].is_some()
+        || style.size_expression(0).is_some()
         || has_deferred_or_auto_margin(style)
         || [1, 3].iter().any(|&i| {
-            style.margin_percent[i].is_some()
-                || style.padding_percent[i].is_some()
-                || style.padding_expressions[i].is_some()
+            style.margin_percent()[i].is_some()
+                || style.padding_percent()[i].is_some()
+                || style.padding_expression(i).is_some()
         })
     {
         return None;
@@ -16731,7 +16823,7 @@ fn clear_matches_float_sides(clear: crate::Clear, has_left: bool, has_right: boo
 
 fn has_deferred_or_auto_margin(style: &crate::LayoutStyle) -> bool {
     style.margin_auto.iter().any(|value| *value)
-        || style.margin_expressions.iter().any(Option::is_some)
+        || style.size_exprs().is_some_and(|e| e.margin_expressions.iter().any(Option::is_some))
 }
 
 fn is_structural_native_clear_box(tree: &DomTree, id: NodeId, style: &crate::LayoutStyle) -> bool {
@@ -16746,8 +16838,8 @@ fn is_structural_native_clear_box(tree: &DomTree, id: NodeId, style: &crate::Lay
         && style.clear.is_some()
         && !matches!(style.position, Some(taffy::Position::Absolute))
         && tree.text_content(id).trim().is_empty()
-        && style.before_pseudo.is_none()
-        && style.after_pseudo.is_none()
+        && style.before_pseudo().is_none()
+        && style.after_pseudo().is_none()
 }
 
 fn is_structural_native_float_pseudo(style: &crate::LayoutStyle) -> bool {
@@ -16760,9 +16852,7 @@ fn is_structural_native_float_pseudo(style: &crate::LayoutStyle) -> bool {
         && effective_container_type(style) == crate::ContainerType::Normal
         && style.float.is_none()
         && !matches!(style.position, Some(taffy::Position::Absolute))
-        && style
-            .before_content
-            .as_deref()
+        && style.before_content()
             .map_or(true, |content| content.trim().is_empty())
 }
 
@@ -16786,7 +16876,7 @@ fn can_use_native_float_band(
             parent_style.width,
             crate::Dimension::Auto | crate::Dimension::Px(_) | crate::Dimension::Percent(_)
         )
-        || parent_style.size_expressions[0].is_some()
+        || parent_style.size_expression(0).is_some()
     {
         return false;
     }
@@ -16798,7 +16888,7 @@ fn can_use_native_float_band(
     let mut saw_flow_after_floats = false;
     let mut has_resolved_float_margin = false;
 
-    if let Some(before) = parent_style.before_pseudo.as_deref() {
+    if let Some(before) = parent_style.before_pseudo() {
         if !is_structural_native_float_pseudo(before) {
             return false;
         }
@@ -16841,13 +16931,13 @@ fn can_use_native_float_band(
                     style.width,
                     crate::Dimension::Auto | crate::Dimension::Px(_) | crate::Dimension::Percent(_)
                 )
-                || style.size_expressions[0].is_some()
+                || style.size_expression(0).is_some()
                 || has_deferred_or_auto_margin(style)
             {
                 return false;
             }
             // Font and viewport margins already have used pixel values here.
-            has_resolved_float_margin |= style.margin_relative.iter().any(Option::is_some);
+            has_resolved_float_margin |= style.margin_relative().iter().any(Option::is_some);
             saw_float = true;
             has_left |= side == crate::Float::Left;
             has_right |= side == crate::Float::Right;
@@ -16901,7 +16991,7 @@ fn can_use_native_float_band(
         }
     }
 
-    if let Some(after) = parent_style.after_pseudo.as_deref() {
+    if let Some(after) = parent_style.after_pseudo() {
         if !is_structural_native_float_pseudo(after) {
             return false;
         }
@@ -16967,11 +17057,11 @@ fn build_children_with_native_float_band(
     for (kind, pseudo) in [
         (
             GeneratedBoxKind::Before,
-            parent_style.before_pseudo.as_deref(),
+            parent_style.before_pseudo(),
         ),
         (
             GeneratedBoxKind::After,
-            parent_style.after_pseudo.as_deref(),
+            parent_style.after_pseudo(),
         ),
     ] {
         if kind == GeneratedBoxKind::After {
@@ -17046,10 +17136,10 @@ fn build_children_with_float_zone(
         matches!(
             parent.height,
             crate::Dimension::Px(_) | crate::Dimension::Percent(_)
-        ) && parent.size_expressions[1].is_none()
+        ) && parent.size_expression(1).is_none()
     });
     let parent_has_clearfix = styles.get(&parent_id).is_some_and(|parent| {
-        parent.after_pseudo.as_deref().is_some_and(|after| {
+        parent.after_pseudo().is_some_and(|after| {
             matches!(after.clear, Some(crate::Clear::Left | crate::Clear::Both))
                 && has_in_flow_generated_pseudo(Some(after))
         })
@@ -17091,10 +17181,10 @@ fn build_children_with_float_zone(
             });
             let float_fills_height = float_style.is_some_and(|style| {
                 matches!(style.height, crate::Dimension::Percent(value) if fills_axis(value))
-                    && style.size_expressions[1].is_none()
+                    && style.size_expression(1).is_none()
             });
             let float_pixel_height = float_style.and_then(|style| match style.height {
-                crate::Dimension::Px(value) if style.size_expressions[1].is_none() => Some(value),
+                crate::Dimension::Px(value) if style.size_expression(1).is_none() => Some(value),
                 _ => None,
             });
             let float_has_definite_height = float_pixel_height.is_some() || float_fills_height;
@@ -17122,7 +17212,7 @@ fn build_children_with_float_zone(
                     let flow_fills_height = matches!(
                         flow_style.height,
                         crate::Dimension::Percent(value) if fills_axis(value)
-                    ) && flow_style.size_expressions[1].is_none();
+                    ) && flow_style.size_expression(1).is_none();
                     let widths_fill_one_band = float_percent_width.is_some_and(|float_width| {
                         float_width > 0.0
                             && flow_percent_width > 0.0
@@ -17351,10 +17441,10 @@ fn build_children_with_float_zone(
                     && matches!(style.max_height, crate::Dimension::Auto)
                     && style.margin == crate::Edges::default()
                     && style.padding == crate::Edges::default()
-                    && style.padding_percent.iter().all(|value| value.is_none())
+                    && style.padding_percent().iter().all(|value| value.is_none())
                     && style.border == crate::Edges::default()
-                    && style.before_pseudo.is_none()
-                    && style.after_pseudo.is_none()
+                    && style.before_pseudo().is_none()
+                    && style.after_pseudo().is_none()
             })
             .unwrap_or(true);
         no_size && tree.text_content(cid).trim().is_empty()
@@ -17645,8 +17735,7 @@ fn build_children_with_float_zone(
                 // wrapper out of the DOM id map so it cannot overwrite the
                 // real parent's rectangle.
                 let mut flow_style = styles.get(&parent_id).cloned().unwrap_or_default();
-                flow_style.before_content = None;
-                flow_style.after_content = None;
+                if let Some(e) = flow_style.extras.as_deref_mut() { e.before_content = None; e.after_content = None; }
                 let column = build_mixed_block(
                     tree,
                     parent_id,
@@ -18710,9 +18799,7 @@ mod tests {
             "the assigned element's own declaration must resolve a custom property inherited from the slot"
         );
         assert_eq!(
-            laid.custom_properties[&assigned]
-                .get("--slot-width")
-                .map(String::as_str),
+            laid.custom_properties[&assigned].get("--slot-width"),
             Some("47px")
         );
 
@@ -18794,9 +18881,7 @@ mod tests {
         assert_eq!(target_style.width, crate::Dimension::Px(47.0));
         assert_eq!(target_style.height, crate::Dimension::Px(23.0));
         assert_eq!(
-            laid.custom_properties[&target]
-                .get("--inner-width")
-                .map(String::as_str),
+            laid.custom_properties[&target].get("--inner-width"),
             Some("47px"),
             "the inner slot's custom property must cross both flattened edges"
         );
@@ -19243,8 +19328,8 @@ mod tests {
         assert_eq!(laid.styles[&target].width, crate::Dimension::Px(33.0));
         assert_eq!(laid.styles[&target].height, crate::Dimension::Px(1.0));
         let host = tree.get_element_by_id("host").unwrap();
-        assert_eq!(laid.styles[&host].before_content.as_deref(), Some("active"));
-        assert_eq!(laid.styles[&host].after_content.as_deref(), Some("wide"));
+        assert_eq!(laid.styles[&host].before_content(), Some("active"));
+        assert_eq!(laid.styles[&host].after_content(), Some("wide"));
     }
 
     #[test]
@@ -19389,9 +19474,9 @@ mod tests {
         let container = tree.get_element_by_id("container").unwrap();
         assert_eq!(
             laid.styles[&container]
-                .before_pseudo
+                .before_pseudo()
                 .as_ref()
-                .and_then(|pseudo| pseudo.before_content.as_deref()),
+                .and_then(|pseudo| pseudo.before_content()),
             Some("active")
         );
     }
@@ -20974,9 +21059,9 @@ mod tests {
             let full = layout_dom(&tree, (400.0, 300.0));
             let style = &active.styles[&target];
             let conditional = match pseudo {
-                "::before" => style.before_pseudo.as_deref().unwrap(),
-                "::after" => style.after_pseudo.as_deref().unwrap(),
-                "::placeholder" => style.placeholder_pseudo.as_deref().unwrap(),
+                "::before" => style.before_pseudo().unwrap(),
+                "::after" => style.after_pseudo().unwrap(),
+                "::placeholder" => style.placeholder_pseudo().unwrap(),
                 _ => style,
             };
             assert_eq!(conditional.width, crate::Dimension::Px(99.0), "{pseudo}");
@@ -21165,8 +21250,8 @@ mod tests {
                 "{id} color"
             );
             assert_eq!(
-                incremental.styles[&incremental_id].before_content,
-                full.styles[&full_id].before_content,
+                incremental.styles[&incremental_id].before_content(),
+                full.styles[&full_id].before_content(),
                 "{id} generated content"
             );
             assert_eq!(
@@ -24077,8 +24162,8 @@ mod tests {
         );
         let laid = layout_dom(&tree, (1280.0, 720.0));
         let hero = tree.query_selector(".hero").unwrap().unwrap();
-        let pseudo = laid.styles[&hero].before_pseudo.as_ref().unwrap();
-        let (_, stops) = pseudo.background_radial_gradient.as_ref().unwrap();
+        let pseudo = laid.styles[&hero].before_pseudo().unwrap();
+        let (_, stops) = pseudo.background_radial_gradient().unwrap();
         assert_eq!(stops[0].0, [0xeb, 0xf3, 0xf9, 255]);
         assert_eq!(stops[1].0, [0xd6, 0xde, 0xe4, 255]);
     }
@@ -24816,12 +24901,12 @@ mod tests {
         // ID specificity wins regardless of source order: the physical alias
         // and logical property compete for the same final RTL side.
         assert_eq!(
-            style("logical-last").border_model.colors.right,
+            style("logical-last").border_model().colors.right,
             Some([128, 0, 128, 255])
         );
         assert_eq!(style("physical-last").border.right, 4.0);
         assert_eq!(
-            style("physical-last").border_model.colors.right,
+            style("physical-last").border_model().colors.right,
             Some([0, 128, 128, 255])
         );
     }
@@ -25027,7 +25112,7 @@ mod tests {
         );
         assert_eq!(
             laid.styles[&inherited]
-                .before_pseudo
+                .before_pseudo()
                 .as_ref()
                 .unwrap()
                 .white_space,
@@ -25073,7 +25158,7 @@ mod tests {
             "A<br>B plus an inline pseudo must form two 60px lines: host={:?}, br={:?}, pseudo={}, run_ifc={}",
             laid.rects[&heading],
             laid.rects.get(&heading_break),
-            laid.styles[&heading].after_pseudo.is_some(),
+            laid.styles[&heading].after_pseudo().is_some(),
             laid.run_ifc_items
                 .get(&heading)
                 .map_or(0, |items| items.len())
@@ -25228,18 +25313,18 @@ mod tests {
                 .rect
         };
         assert_eq!(
-            laid.styles[&flex].before_pseudo.as_ref().unwrap().display,
+            laid.styles[&flex].before_pseudo().unwrap().display,
             crate::Display::Block,
             "a generated flex item must be blockified"
         );
         assert_eq!(
-            laid.styles[&float].before_pseudo.as_ref().unwrap().display,
+            laid.styles[&float].before_pseudo().unwrap().display,
             crate::Display::Block,
             "a floated generated box must be blockified"
         );
         assert_eq!(
             laid.styles[&relative]
-                .before_pseudo
+                .before_pseudo()
                 .as_ref()
                 .unwrap()
                 .display,
@@ -25650,7 +25735,7 @@ mod tests {
         let laid = layout_dom(&tree, (1280.0, 720.0));
         let cta = tree.get_element_by_id("cta").unwrap();
         let host = &laid.styles[&cta];
-        let pseudo = host.after_pseudo.as_ref().unwrap();
+        let pseudo = host.after_pseudo().unwrap();
 
         assert_eq!(host.font_size, Some(14.0));
         assert_eq!(pseudo.font_size, host.font_size);
@@ -25674,8 +25759,8 @@ mod tests {
         );
         let laid = layout_dom(&tree, (1000.0, 400.0));
         let host = tree.get_element_by_id("host").unwrap();
-        let pseudo = laid.styles[&host].before_pseudo.as_ref().unwrap();
-        let calc = &pseudo.grid_calc_expressions[0][0];
+        let pseudo = laid.styles[&host].before_pseudo().unwrap();
+        let calc = &pseudo.grid().unwrap().grid_calc_expressions[0][0];
         let handle = std::sync::Arc::as_ptr(calc).cast();
 
         assert!((crate::style::resolve_grid_calc(handle, 1000.0) - 136.0).abs() < 0.01);
@@ -25753,7 +25838,7 @@ mod tests {
             inherited.font_variation_settings,
             parent.font_variation_settings
         );
-        let before = parent.before_pseudo.as_ref().unwrap();
+        let before = parent.before_pseudo().unwrap();
         assert_eq!(before.font_optical_sizing, parent.font_optical_sizing);
         assert_eq!(
             before.font_variation_settings,
@@ -25772,7 +25857,7 @@ mod tests {
             reset_child.font_variation_settings,
             reset.font_variation_settings
         );
-        let after = reset.after_pseudo.as_ref().unwrap();
+        let after = reset.after_pseudo().unwrap();
         assert_eq!(after.font_optical_sizing, reset.font_optical_sizing);
         assert_eq!(
             after.font_variation_settings.as_deref(),
@@ -26199,10 +26284,10 @@ mod tests {
 
         assert_eq!(laid.rects[&implicit].x, 100.0);
         assert_eq!(laid.rects[&implicit].width, 60.0);
-        assert_eq!(laid.styles[&grid].grid_auto_columns.len(), 1);
-        assert_eq!(laid.styles[&grid].grid_auto_rows.len(), 1);
-        assert!(!laid.styles[&grid].grid_auto_columns_inherit);
-        assert!(!laid.styles[&grid].grid_auto_rows_inherit);
+        assert_eq!(laid.styles[&grid].grid_auto_columns().len(), 1);
+        assert_eq!(laid.styles[&grid].grid_auto_rows().len(), 1);
+        assert!(!laid.styles[&grid].grid_auto_columns_inherit());
+        assert!(!laid.styles[&grid].grid_auto_rows_inherit());
     }
 
     #[cfg(feature = "paint")]
@@ -26317,7 +26402,7 @@ mod tests {
         assert_eq!(height("inherited"), 40.0);
         assert_eq!(
             style("inherited")
-                .before_pseudo
+                .before_pseudo()
                 .as_ref()
                 .unwrap()
                 .overflow_wrap,
@@ -26325,7 +26410,7 @@ mod tests {
         );
         assert_eq!(
             style("inherited")
-                .before_pseudo
+                .before_pseudo()
                 .as_ref()
                 .unwrap()
                 .word_break,
