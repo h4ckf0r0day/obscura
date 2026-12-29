@@ -1,48 +1,55 @@
 /// The OS family the stealth identity claims. The default is Windows, the
 /// identity `--stealth` has always used, so upgrading changes nothing.
 /// `host` (see [`StealthPlatform::host`]) matches the OS family of the
-/// kernel the traffic exits from instead. The identity is always x86_64,
-/// whatever the host architecture.
+/// kernel the traffic exits from instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StealthPlatform {
     #[default]
     Windows,
     MacOS,
     Linux,
+    Android,
 }
 
 impl StealthPlatform {
-    /// The OS family this binary was built for (architecture is not
-    /// considered; every identity claims x86_64).
+    /// The OS family this binary was built for.
     pub const fn host() -> Self {
         if cfg!(target_os = "macos") {
             Self::MacOS
         } else if cfg!(target_os = "windows") {
             Self::Windows
+        } else if cfg!(target_os = "android") {
+            Self::Android
         } else {
             Self::Linux
         }
     }
 
-    /// The platform a User-Agent string claims, by the same rule
-    /// `sec-ch-ua-platform` is derived from a `--user-agent` override:
-    /// `Windows NT` is Windows, `Macintosh` is macOS, anything else Linux.
+    /// The platform for a User-Agent override, falling back to Linux.
     pub fn from_user_agent(ua: &str) -> Self {
         if ua.contains("Windows NT") {
             Self::Windows
         } else if ua.contains("Macintosh") {
             Self::MacOS
+        } else if ua.contains("Android") {
+            Self::Android
         } else {
             Self::Linux
         }
     }
 
-    /// CLI/env name ("windows" | "macos" | "linux").
+    /// Android tablet User-Agents omit the Mobile token.
+    pub fn is_phone(self, ua: &str) -> bool {
+        self == Self::Android && ua.split_ascii_whitespace().any(|s| s == "Mobile")
+    }
+
+    /// CLI/env name.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Windows => "windows",
             Self::MacOS => "macos",
             Self::Linux => "linux",
+            Self::Android => "android",
         }
     }
 
@@ -63,6 +70,10 @@ impl StealthPlatform {
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
                  Chrome/145.0.0.0 Safari/537.36"
             }
+            Self::Android => {
+                "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) \
+                 Chrome/145.0.0.0 Mobile Safari/537.36"
+            }
         }
     }
 
@@ -72,6 +83,8 @@ impl StealthPlatform {
             Self::Windows => "Win32",
             Self::MacOS => "MacIntel",
             Self::Linux => "Linux x86_64",
+            // Chromium's reduced platform ends in the digit 1.
+            Self::Android => "Linux armv81",
         }
     }
 
@@ -82,6 +95,7 @@ impl StealthPlatform {
             Self::Windows => "Windows",
             Self::MacOS => "macOS",
             Self::Linux => "Linux",
+            Self::Android => "Android",
         }
     }
 
@@ -95,6 +109,7 @@ impl StealthPlatform {
             Self::Windows => "15.0.0",
             Self::MacOS => "14.5.0",
             Self::Linux => "6.8.0",
+            Self::Android => "15.0.0",
         }
     }
 
@@ -105,6 +120,7 @@ impl StealthPlatform {
             Self::Windows => wreq_util::Platform::Windows,
             Self::MacOS => wreq_util::Platform::MacOS,
             Self::Linux => wreq_util::Platform::Linux,
+            Self::Android => wreq_util::Platform::Android,
         }
     }
 }
@@ -117,9 +133,10 @@ impl std::str::FromStr for StealthPlatform {
             "windows" => Ok(Self::Windows),
             "macos" => Ok(Self::MacOS),
             "linux" => Ok(Self::Linux),
+            "android" => Ok(Self::Android),
             "host" => Ok(Self::host()),
             other => Err(format!(
-                "unknown platform {other:?}; expected windows, macos, linux, or host"
+                "unknown platform {other:?}; expected windows, macos, linux, android, or host"
             )),
         }
     }
@@ -145,7 +162,7 @@ mod tests {
         let host = StealthPlatform::host();
         assert!(matches!(
             host,
-            StealthPlatform::Windows | StealthPlatform::MacOS | StealthPlatform::Linux
+            StealthPlatform::Windows | StealthPlatform::MacOS | StealthPlatform::Linux | StealthPlatform::Android
         ));
     }
 
@@ -155,6 +172,7 @@ mod tests {
             StealthPlatform::Windows,
             StealthPlatform::MacOS,
             StealthPlatform::Linux,
+            StealthPlatform::Android,
         ] {
             let parsed = platform.name().parse::<StealthPlatform>().unwrap();
             assert_eq!(parsed, platform);
@@ -174,6 +192,7 @@ mod tests {
             StealthPlatform::Windows,
             StealthPlatform::MacOS,
             StealthPlatform::Linux,
+            StealthPlatform::Android,
         ] {
             assert_eq!(StealthPlatform::from_user_agent(platform.user_agent()), platform);
         }
@@ -184,6 +203,7 @@ mod tests {
         assert_eq!(StealthPlatform::Windows.ua_platform_version(), "15.0.0");
         assert_eq!(StealthPlatform::MacOS.ua_platform_version(), "14.5.0");
         assert_eq!(StealthPlatform::Linux.ua_platform_version(), "6.8.0");
+        assert_eq!(StealthPlatform::Android.ua_platform_version(), "15.0.0");
     }
 
     #[test]

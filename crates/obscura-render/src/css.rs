@@ -39,10 +39,25 @@ pub enum CssMediaType {
     PrintDark,
     ScreenDarkReducedMotion,
     PrintDarkReducedMotion,
+    DeviceScreen { reduce: bool, dark: bool, touch: bool, scale_bits: u32 },
 }
 
 impl CssMediaType {
+    pub fn with_device(self, touch: bool, scale: f32) -> Self {
+        if (touch || scale != 1.0) && !self.is_print() {
+            Self::DeviceScreen { reduce: self.reduced_motion(), dark: self.dark_color_scheme(),
+                touch, scale_bits: scale.to_bits() }
+        } else if let Self::DeviceScreen { reduce, dark, .. } = self {
+            Self::Screen.with_reduced_motion(reduce).with_dark_color_scheme(dark)
+        } else {
+            self
+        }
+    }
+
     pub fn with_reduced_motion(self, reduce: bool) -> Self {
+        if let Self::DeviceScreen { dark, touch, scale_bits, .. } = self {
+            return Self::DeviceScreen { reduce, dark, touch, scale_bits };
+        }
         match (self.is_print(), reduce, self.dark_color_scheme()) {
             (false, false, false) => Self::Screen,
             (false, true, false) => Self::ScreenReducedMotion,
@@ -56,6 +71,9 @@ impl CssMediaType {
     }
 
     pub fn with_dark_color_scheme(self, dark: bool) -> Self {
+        if let Self::DeviceScreen { reduce, touch, scale_bits, .. } = self {
+            return Self::DeviceScreen { reduce, dark, touch, scale_bits };
+        }
         let medium = if self.is_print() { Self::Print } else { Self::Screen };
         let medium = if dark {
             if medium.is_print() { Self::PrintDark } else { Self::ScreenDark }
@@ -64,12 +82,12 @@ impl CssMediaType {
     }
 
     pub fn reduced_motion(self) -> bool {
-        matches!(self, Self::ScreenReducedMotion | Self::PrintReducedMotion
+        matches!(self, Self::DeviceScreen { reduce: true, .. } | Self::ScreenReducedMotion | Self::PrintReducedMotion
             | Self::ScreenDarkReducedMotion | Self::PrintDarkReducedMotion)
     }
 
     pub fn dark_color_scheme(self) -> bool {
-        matches!(self, Self::ScreenDark | Self::PrintDark
+        matches!(self, Self::DeviceScreen { dark: true, .. } | Self::ScreenDark | Self::PrintDark
             | Self::ScreenDarkReducedMotion | Self::PrintDarkReducedMotion)
     }
 
@@ -7209,9 +7227,35 @@ fn single_media_query_applies_for_viewport(
         return false;
     }
 
-    for feature in compact.split('(') {
+    let (touch, scale) = match media_type {
+        CssMediaType::DeviceScreen { touch, scale_bits, .. } => (touch, f32::from_bits(scale_bits)),
+        _ => (false, 1.0),
+    };
+    for feature in compact.split('(').skip(1) {
+        let feature = feature.split(')').next().unwrap_or(feature);
+        let input = feature.strip_prefix("any-").unwrap_or(feature);
+        if let Some(value) = input.strip_prefix("pointer:") {
+            if value != if touch { "coarse" } else { "fine" } { return false; }
+        } else if let Some(value) = input.strip_prefix("hover:") {
+            if value != if touch { "none" } else { "hover" } { return false; }
+        } else if input == "hover" && touch {
+            return false;
+        }
+        if !media_type.is_print() && feature.contains("resolution:") {
+            let Some((key, value)) = feature.split_once(':') else { return false; };
+            let Some(dppx) = value.strip_suffix("dppx").or_else(|| value.strip_suffix('x'))
+                .and_then(|v| v.parse::<f32>().ok())
+                .or_else(|| value.strip_suffix("dpi")?.parse::<f32>().ok().map(|v| v / 96.0))
+                .or_else(|| value.strip_suffix("dpcm")?.parse::<f32>().ok().map(|v| v * 2.54 / 96.0))
+            else { return false; };
+            if !match key {
+                "min-resolution" => scale >= dppx,
+                "max-resolution" => scale <= dppx,
+                "resolution" => scale == dppx,
+                _ => false,
+            } { return false; }
+        }
         if let Some(value) = feature.strip_prefix("prefers-color-scheme:") {
-            let value = value.split(')').next().unwrap_or(value);
             let expected = if media_type.dark_color_scheme() { "dark" } else { "light" };
             if value != expected {
                 return false;

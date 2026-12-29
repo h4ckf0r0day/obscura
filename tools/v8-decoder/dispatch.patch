@@ -1,0 +1,61 @@
+--- a/v8/src/snapshot/deserializer.cc
++++ b/v8/src/snapshot/deserializer.cc
+@@ -721,6 +721,12 @@
+ template <typename IsolateT>
+ typename Deserializer<IsolateT>::ReferenceDescriptor
+ Deserializer<IsolateT>::GetAndResetNextReferenceDescriptor() {
++  // Avoid rewriting three clear flags on every ordinary strong reference.
++  if (V8_LIKELY(!next_reference_is_weak_ &&
++                !next_reference_is_indirect_pointer_ &&
++                !next_reference_is_protected_pointer)) {
++    return {HeapObjectReferenceType::STRONG, false, false};
++  }
+   DCHECK(!(next_reference_is_weak_ && next_reference_is_indirect_pointer_));
+   ReferenceDescriptor desc;
+   desc.type = next_reference_is_weak_ ? HeapObjectReferenceType::WEAK
+@@ -864,9 +870,12 @@
+
+   // Make sure BytecodeArrays have a valid age, so that the marker doesn't
+   // break when making them older.
+-  if (IsSharedFunctionInfo(raw_obj)) {
++  const InstanceType initial_type = raw_obj->map()->instance_type();
++  DCHECK_EQ(initial_type == EPHEMERON_HASH_TABLE_TYPE,
++            IsEphemeronHashTable(raw_obj));
++  if (InstanceTypeChecker::IsSharedFunctionInfo(initial_type)) {
+     Cast<SharedFunctionInfo>(raw_obj)->set_age(0);
+-  } else if (IsEphemeronHashTable(raw_obj)) {
++  } else if (initial_type == EPHEMERON_HASH_TABLE_TYPE) {
+     // Make sure EphemeronHashTables have valid HeapObject keys, so that the
+     // marker does not break when marking EphemeronHashTable, see
+     // MarkingVisitorBase::VisitEphemeronHashTable.
+@@ -1557,7 +1566,29 @@
+     PrintF("%*sAllocateJSDispatchEntry [%u]\n", depth_, "", parameter_count);
+   }
+
+-  DirectHandle<Code> code = TrustedCast<Code>(ReadObject());
++  auto read_code = [this]() -> DirectHandle<HeapObject> {
++    if constexpr (std::is_same_v<IsolateT, Isolate>) {
++      // Only after startup deserialization. A populated startup cache is
++      // terminated by undefined and visited as roots on every major GC.
++      // Context restoration attaches the global proxy and its map.
++      if (!v8_flags.trace_deserialization && !deserializing_user_code() &&
++          attached_objects_.size() == 2 &&
++          isolate()->heap()->deserialization_complete() &&
++          !next_reference_is_weak_ && !next_reference_is_indirect_pointer_ &&
++          !next_reference_is_protected_pointer &&
++          source_.Peek() == kStartupObjectCache) {
++        source_.Get();
++        const uint32_t index = source_.GetUint30();
++        auto* cache = isolate()->startup_object_cache();
++        FullObjectSlot slot(&cache->at(index));
++        // Use the existing GC-updated slot, including on the dispatch
++        // allocation retry path. No cache or slot pointer escapes this call.
++        return DirectHandle<HeapObject>::FromSlot(slot.location());
++      }
++    }
++    return ReadObject();
++  };
++  DirectHandle<Code> code = TrustedCast<Code>(read_code());
+
+   JSDispatchTable::Space* space =
+       isolate()->GetJSDispatchTableSpaceFor(host->address());

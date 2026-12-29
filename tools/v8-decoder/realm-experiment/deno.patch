@@ -1,0 +1,917 @@
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -27,6 +27,7 @@
+ resolver = "2"
+
+ [features]
++obscura_retire_native = []
+ default = [
+     "v8",
+     "v8_use_custom_libcxx",
+diff -ruN a/lib.rs b/lib.rs
+--- a/lib.rs
++++ b/lib.rs
+@@ -185,6 +185,8 @@
+ pub use crate::runtime::CrossIsolateStore;
+ pub use crate::runtime::ExternalModuleImportMetaCb;
+ pub use crate::runtime::JsRuntime;
++pub use crate::runtime::run_microtasks;
++pub use crate::runtime::runtime_microtask_queue;
+ pub use crate::runtime::JsRuntimeForSnapshot;
+ pub use crate::runtime::MODULE_MAP_SLOT_INDEX;
+ pub use crate::runtime::PollEventLoopOptions;
+diff -ruN a/modules/map/dynamic.rs b/modules/map/dynamic.rs
+--- a/modules/map/dynamic.rs
++++ b/modules/map/dynamic.rs
+@@ -345,7 +345,7 @@
+         resolver.resolve(scope, module_namespace).unwrap();
+       }
+       if !JsRealm::state_from_scope(scope).has_tick_scheduled() {
+-        scope.perform_microtask_checkpoint();
++        crate::run_microtasks(scope);
+       }
+     }
+   }
+@@ -365,7 +365,7 @@
+         resolver.reject(scope, exception).unwrap();
+       }
+       if !JsRealm::state_from_scope(scope).has_tick_scheduled() {
+-        scope.perform_microtask_checkpoint();
++        crate::run_microtasks(scope);
+       }
+     }
+   }
+@@ -387,7 +387,7 @@
+     let exception = v8::Local::new(scope, exception);
+     resolver.reject(scope, exception).unwrap();
+     if !JsRealm::state_from_scope(scope).has_tick_scheduled() {
+-      scope.perform_microtask_checkpoint();
++      crate::run_microtasks(scope);
+     }
+   }
+
+@@ -422,7 +422,7 @@
+     resolver.resolve(scope, module_namespace).unwrap();
+     self.dyn_module_evaluate_idle_counter.set(0);
+     if !JsRealm::state_from_scope(scope).has_tick_scheduled() {
+-      scope.perform_microtask_checkpoint();
++      crate::run_microtasks(scope);
+     }
+   }
+
+@@ -629,7 +629,7 @@
+                     .resolver;
+                   let resolver = resolver_handle.open(tc_scope);
+                   resolver.resolve(tc_scope, module_namespace).unwrap();
+-                  tc_scope.perform_microtask_checkpoint();
++                  crate::run_microtasks(tc_scope);
+                 }
+                 v8::PromiseState::Rejected => {
+                   let err = promise.result(tc_scope);
+diff -ruN a/modules/map/evaluation.rs b/modules/map/evaluation.rs
+--- a/modules/map/evaluation.rs
++++ b/modules/map/evaluation.rs
+@@ -222,7 +222,7 @@
+       // evaluation promise may never resolve because V8's internal async
+       // module evaluation state machine relies on these microtasks being
+       // processed.
+-      tc_scope.perform_microtask_checkpoint();
++      crate::run_microtasks(tc_scope);
+     }
+
+     Either::Right(receiver)
+@@ -284,7 +284,7 @@
+     // Pending forever. The module evaluated here has a synchronous graph
+     // (checked above), so its promise settles without a checkpoint.
+     if !self.evaluating_top_level.get() {
+-      tc_scope.perform_microtask_checkpoint();
++      crate::run_microtasks(tc_scope);
+     }
+
+     if let Some(exception) = tc_scope.exception() {
+diff -ruN a/modules/map/ext_script.rs b/modules/map/ext_script.rs
+--- a/modules/map/ext_script.rs
++++ b/modules/map/ext_script.rs
+@@ -124,7 +124,7 @@
+     // resolved async ops), which prevents the module evaluation promise
+     // from settling correctly later.
+     if !self.evaluating_top_level.get() {
+-      scope.perform_microtask_checkpoint();
++      crate::run_microtasks(scope);
+     }
+     let promise = v8::Local::<v8::Promise>::try_from(value).unwrap();
+     let result = promise.result(scope);
+@@ -252,7 +252,7 @@
+       if handle_local.get_status() == v8::ModuleStatus::Instantiated {
+         let value = handle_local.evaluate(scope).unwrap();
+         if !self.evaluating_top_level.get() {
+-          scope.perform_microtask_checkpoint();
++          crate::run_microtasks(scope);
+         }
+         let promise = v8::Local::<v8::Promise>::try_from(value).unwrap();
+         let result = promise.result(scope);
+@@ -271,7 +271,7 @@
+     let handle_local = v8::Local::new(scope, handle);
+     let value = handle_local.evaluate(scope).unwrap();
+     if !self.evaluating_top_level.get() {
+-      scope.perform_microtask_checkpoint();
++      crate::run_microtasks(scope);
+     }
+     let promise = v8::Local::<v8::Promise>::try_from(value).unwrap();
+     let result = promise.result(scope);
+@@ -343,7 +343,7 @@
+       if handle_local.get_status() == v8::ModuleStatus::Instantiated {
+         let value = handle_local.evaluate(scope).unwrap();
+         if !self.evaluating_top_level.get() {
+-          scope.perform_microtask_checkpoint();
++          crate::run_microtasks(scope);
+         }
+         let promise = v8::Local::<v8::Promise>::try_from(value).unwrap();
+         let result = promise.result(scope);
+diff -ruN a/modules/map.rs b/modules/map.rs
+--- a/modules/map.rs
++++ b/modules/map.rs
+@@ -1825,3 +1825,4 @@
+     host_defined_options,
+   )
+ }
++include!("../obscura-retire/modules.rs");
+diff -ruN a/ops.rs b/ops.rs
+--- a/ops.rs
++++ b/ops.rs
+@@ -82,6 +82,11 @@
+ /// Stored once per realm (boxed, inside [`OpCtxs`]) and shared by pointer from
+ /// every [`OpCtx`], instead of being cloned ~700 times.
+ pub struct OpCommonCtx {
++  // External references in a snapshot can point at this first table even
++  // after a fresh Deno.core.ops has been installed. Only baked slow builtins
++  // need redirection, never newly bound extension ops or fast overloads.
++  baked_count: Cell<usize>,
++  generations: RefCell<Vec<(*mut v8::MicrotaskQueue, *const OpCommonCtx)>>,
+   /// A stashed Isolate that ops can make use of. This is a raw isolate pointer,
+   /// and as such, is extremely dangerous to use. It is filled in once the
+   /// isolate has been created (the op contexts are built before it).
+@@ -162,7 +167,11 @@
+   #[inline(always)]
+   pub fn common(&self) -> &OpCommonCtx {
+     // SAFETY: the common context owned by our `OpCtxs` outlives this `OpCtx`.
+-    unsafe { &*self.common }
++    let own = unsafe { &*self.common };
++    if usize::from(self.id) < own.baked_count.get() {
++      return own.callback_generation();
++    }
++    own
+   }
+
+   /// The op state shared by every op in this realm.
+@@ -177,7 +186,8 @@
+   #[doc(hidden)]
+   #[inline(always)]
+   pub fn isolate(&self) -> v8::UnsafeRawIsolatePtr {
+-    self.common().isolate.get()
++    // Isolate identity is fixed across all of these contexts.
++    unsafe { (*self.common).isolate.get() }
+   }
+
+   #[doc(hidden)]
+@@ -323,6 +333,8 @@
+     mut op_info: impl FnMut(usize, &OpDecl) -> (OpId, Option<OpMetricsFn>),
+   ) -> Self {
+     let common = Box::new(OpCommonCtx {
++      baked_count: Cell::new(0),
++      generations: RefCell::new(Vec::new()),
+       isolate: Cell::new(v8::UnsafeRawIsolatePtr::null()),
+       state,
+       op_driver,
+@@ -351,6 +363,49 @@
+   pub(crate) fn set_isolate(&self, isolate: v8::UnsafeRawIsolatePtr) {
+     self.common.isolate.set(isolate);
+   }
++
++  // SAFETY: next and queue are pinned until the isolate is disposed.
++  pub(crate) unsafe fn add_snapshot_generation(
++    &self,
++    baked_count: usize,
++    queue: *mut v8::MicrotaskQueue,
++    next: &Self,
++  ) {
++    self.common.baked_count.set(baked_count);
++    self.common.generations.borrow_mut().push((queue, &*next.common));
++  }
++}
++
++impl OpCommonCtx {
++  #[cold]
++  fn callback_generation(&self) -> &Self {
++    // Same two C entry points used by rusty_v8's HandleScope and Context.
++    // Baked slow callbacks run in an existing V8 handle scope. Do not enter
++    // a realm or create another mutable Isolate wrapper to query its identity.
++    unsafe extern "C" {
++      fn v8__Isolate__GetCurrentContext(
++        isolate: v8::UnsafeRawIsolatePtr,
++      ) -> *const v8::Context;
++      fn v8__Context__GetMicrotaskQueue(
++        context: *const v8::Context,
++      ) -> *mut v8::MicrotaskQueue;
++    }
++    // SAFETY: only active during synchronous calls to the first table.
++    // Every associated queue, state and op table stays pinned until teardown.
++    unsafe {
++      let ctx = v8__Isolate__GetCurrentContext(self.isolate.get());
++      if !ctx.is_null() {
++        let queue = v8__Context__GetMicrotaskQueue(ctx);
++        for &(owner, common) in self.generations.borrow().iter() {
++          if owner == queue {
++            return &*common;
++          }
++        }
++      }
++    }
++    // The original realm (including a retired callback) keeps its own state.
++    self
++  }
+ }
+
+ impl Deref for OpCtxs {
+diff -ruN a/ops_builtin_v8.rs b/ops_builtin_v8.rs
+--- a/ops_builtin_v8.rs
++++ b/ops_builtin_v8.rs
+@@ -231,7 +231,7 @@
+ // allowed to touch JS heap.
+ #[op2(nofast, reentrant)]
+ pub fn op_run_microtasks(isolate: &mut v8::Isolate) {
+-  isolate.perform_microtask_checkpoint()
++  crate::run_microtasks(isolate)
+ }
+
+ /// Drain all pending promise rejections from the Rust-side queue and return
+diff -ruN a/runtime/jsruntime.rs b/runtime/jsruntime.rs
+--- a/runtime/jsruntime.rs
++++ b/runtime/jsruntime.rs
+@@ -152,6 +152,8 @@
+
+ const STATE_DATA_OFFSET: u32 = 0;
+
++include!("realm_reuse.rs");
++
+ pub type ExtensionTranspiler =
+   dyn Fn(
+     ModuleName,
+@@ -212,6 +214,7 @@
+ /// This inner struct allows us to let the outer JsRuntime drop normally without a Drop impl, while we
+ /// control dropping more closely here using ManuallyDrop.
+ pub(crate) struct InnerIsolateState {
++  documents: Option<DocumentSet>,
+   will_snapshot: bool,
+   extensions: Vec<&'static str>,
+   op_count: usize,
+@@ -249,6 +252,9 @@
+     // Unregister isolate waker before dropping the isolate
+     let isolate_ptr = unsafe { self.v8_isolate.as_raw_isolate_ptr() };
+     setup::unregister_isolate(setup::isolate_ptr_to_key(isolate_ptr));
++    if let Some(documents) = self.documents.as_mut() {
++      documents.prepare_disposal();
++    }
+
+     let state_ptr = self.v8_isolate.get_data(STATE_DATA_OFFSET);
+     // SAFETY: We are sure that it's a valid pointer for whole lifetime of
+@@ -275,7 +281,9 @@
+       );
+     }
+
+-    debug_assert_eq!(Rc::strong_count(&self.state), 1);
++    if self.documents.is_none() {
++      debug_assert_eq!(Rc::strong_count(&self.state), 1);
++    }
+   }
+
+   pub fn prepare_for_snapshot(mut self) -> v8::OwnedIsolate {
+@@ -796,9 +804,20 @@
+   }
+
+   fn new_inner(
+-    mut options: RuntimeOptions,
++    options: RuntimeOptions,
+     will_snapshot: bool,
+   ) -> Result<JsRuntime, CoreError> {
++    Ok(Self::new_document(options, will_snapshot, false, None)?
++      .expect("fresh construction cannot be refused by a replacement gate"))
++  }
++
++  fn new_document(
++    mut options: RuntimeOptions,
++    will_snapshot: bool,
++    recyclable: bool,
++    mut prior: Option<Self>,
++  ) -> Result<Option<JsRuntime>, CoreError> {
++    let initial_snapshot = options.startup_snapshot;
+     let _phase_total = startup_phase_begin();
+     let init_mode = InitMode::from_options(&options);
+     let mut extensions = std::mem::take(&mut options.extensions);
+@@ -933,7 +952,7 @@
+     // snapshot (where those scripts are externalized so consumed ones bake into
+     // the snapshot as clean external sources). At runtime `lazy_loaded_js` is
+     // not externalized here.
+-    let extensions = extensions.iter().map(|e| e.name).collect();
++    let extensions: Vec<_> = extensions.iter().map(|e| e.name).collect();
+     let op_count = op_ctxs.len();
+     let source_count = sources.js.len()
+       + sources.esm.len()
+@@ -968,37 +987,71 @@
+       externalize_lazy_js,
+     );
+
+-    let external_references = bindings::create_external_references(
+-      &op_ctxs,
+-      &additional_references,
+-      &isolate_allocations.externalized_sources,
+-      ops_in_snapshot,
+-      sources_in_snapshot,
+-    );
+-
+     let has_snapshot = maybe_startup_snapshot.is_some();
+     let _phase = startup_phase_begin();
+-    let mut isolate = setup::create_isolate(
+-      will_snapshot,
+-      options.create_params.take(),
+-      maybe_startup_snapshot,
+-      external_references.into(),
+-    );
++    // On initialization failure the isolate must die before its queue.
++    let mut initial_set = None;
++    let mut fresh_isolate = None;
++    let (isolate, documents): (&mut v8::OwnedIsolate, Option<&mut DocumentSet>) =
++      if let Some(old) = prior.as_mut() {
++        let inner = &mut old.inner;
++        let active = &inner.main_realm.0.context_state;
++        if source_count != 0 || addl_refs_count != 0
++          || inner.op_count != op_count || extensions != inner.extensions
++          || methods_ctx_offset != active.methods_ctx_offset
++          || !op_ctxs.iter().zip(active.op_ctxs.iter()).all(|(a, b)| {
++            a.id == b.id && a.decl().name == b.decl().name
++              && a.decl().slow_fn as usize == b.decl().slow_fn as usize
++          })
++          || !global_object_middlewares.is_empty()
++          || !global_template_middleware.is_empty()
++        {
++          reuse_trace("extension layout changed");
++          return Ok(None);
++        }
++        let key = setup::isolate_ptr_to_key(unsafe {
++          inner.v8_isolate.as_raw_isolate_ptr()
++        });
++        if !setup::replace_idle_isolate(
++          key, &inner.state.foreground_tasks, waker.clone(),
++          state_rc.foreground_tasks.clone(),
++        ) {
++          reuse_trace("foreground work raced retirement");
++          return Ok(None);
++        }
++        active.pending_ops.shutdown();
++        retire_native_context(&mut inner.v8_isolate, &inner.main_realm);
++        (&mut inner.v8_isolate, inner.documents.as_mut())
++      } else {
++        let external_references = bindings::create_external_references(
++          &op_ctxs,
++          &additional_references,
++          &isolate_allocations.externalized_sources,
++          ops_in_snapshot,
++          sources_in_snapshot,
++        );
++        let fresh = fresh_isolate.insert(setup::create_isolate(
++          will_snapshot,
++          options.create_params.take(),
++          maybe_startup_snapshot,
++          external_references.into(),
++        ));
++        setup::register_isolate(
++          setup::isolate_ptr_to_key(unsafe { fresh.as_raw_isolate_ptr() }),
++          waker.clone(),
++          tokio::runtime::Handle::try_current().ok(),
++          state_rc.foreground_tasks.clone(),
++        );
++        if recyclable {
++          install_retirement_guards(fresh);
++          initial_set = Some(DocumentSet::new(initial_snapshot.unwrap()));
++        }
++        (fresh, initial_set.as_mut())
++      };
+     startup_phase_end(_phase, "create_isolate (v8 snapshot deser)");
+
+     let isolate_ptr = unsafe { isolate.as_raw_isolate_ptr() };
+
+-    // Register this isolate in the global platform registry so V8 background
+-    // threads can queue foreground tasks. The task queue Arc is already shared
+-    // with JsRuntimeState (created above) so the event loop can drain it
+-    // without touching the global map.
+-    setup::register_isolate(
+-      setup::isolate_ptr_to_key(isolate_ptr),
+-      waker.clone(),
+-      tokio::runtime::Handle::try_current().ok(),
+-      state_rc.foreground_tasks.clone(),
+-    );
+-
+     // ...isolate is fully set up, we can forward its pointer to the ops to finish
+     // their' setup...
+     op_ctxs.set_isolate(isolate_ptr);
+@@ -1016,6 +1069,23 @@
+       unrefed_ops,
+     ));
+
++    let has_document_set = documents.is_some();
++    if let Some(docs) = documents {
++      let queue = docs.install_queue(isolate);
++      // The snapshot's baked slow builtin references always point into
++      // the initial table. Newly registered extension ops have fresh data.
++      docs.pins.push((context_state.clone(), state_rc.clone()));
++      if docs.pins.len() > 1 {
++        // SAFETY: neither the queues nor any pinned table are freed until
++        // the isolate has been disposed, including on unwind.
++        unsafe {
++          docs.pins[0].0.op_ctxs.add_snapshot_generation(
++            ops_in_snapshot, queue, &context_state.op_ctxs,
++          );
++        }
++      }
++    }
++
+     // TODO(bartlomieju): factor out
+     // Add the task spawners to the OpState
+     let spawner = context_state
+@@ -1033,7 +1103,7 @@
+     let _phase = startup_phase_begin();
+     let mut snapshotted_data = None;
+     let main_context = {
+-      v8::scope!(let scope, &mut isolate);
++      v8::scope!(let scope, &mut *isolate);
+
+       let cppgc_template = crate::cppgc::make_cppgc_template(scope);
+       state_rc
+@@ -1064,7 +1134,7 @@
+     startup_phase_end(_phase, "create_context+load_data");
+
+     let main_realm = {
+-      v8::scope_with_context!(context_scope, &mut isolate, &main_context);
++      v8::scope_with_context!(context_scope, &mut *isolate, &main_context);
+       let scope = context_scope;
+       let context = v8::Local::new(scope, &main_context);
+
+@@ -1084,10 +1154,27 @@
+       // If we're creating a new runtime or there are new ops to register
+       // set up JavaScript bindings for them.
+       if init_mode.needs_ops_bindings() {
++        // The trusted Obscura snapshot already registered the core ops.
++        // Keep their baked slow callbacks, which use the same generation
++        // routing as the captured references in snapshot modules. Only
++        // the newly appended DOM extension needs fresh JS functions.
++        let start = if has_document_set
++          && methods_ctx_offset == 0
++          && context_state.op_method_decls.is_empty()
++          && ops_in_snapshot <= context_state.op_ctxs.len()
++          && std::env::var_os("OBSCURA_REBIND_BUILTINS").is_none()
++        {
++          if std::env::var_os("OBSCURA_REALM_TRACE").is_some() {
++            reuse_trace(&format!("baked core bindings {ops_in_snapshot}/{}", context_state.op_ctxs.len()));
++          }
++          ops_in_snapshot
++        } else {
++          0
++        };
+         bindings::initialize_deno_core_ops_bindings(
+           scope,
+           context,
+-          &context_state.op_ctxs,
++          &context_state.op_ctxs[start..],
+           &context_state.op_method_decls,
+           methods_ctx_offset,
+           &mut state_rc.function_templates.borrow_mut(),
+@@ -1221,16 +1308,37 @@
+         main_realm
+       };
+       let main_realm = JsRealm::new(main_realm);
+-      scope.set_data(
+-        STATE_DATA_OFFSET,
+-        Rc::into_raw(state_rc.clone()) as *mut c_void,
+-      );
+       main_realm
+     };
+
+     // ...which allows us to create the `JsRuntime` instance...
+-    let mut js_runtime = JsRuntime {
++    let mut js_runtime = if let Some(mut old) = prior {
++      let inner = &mut old.inner;
++      let docs = inner.documents.as_mut().expect("recyclable owner");
++      let old_slot = inner.v8_isolate.get_data(STATE_DATA_OFFSET);
++      // Replace both manually dropped values atomically with respect to
++      // unwind. The old realm remains a complete, detached owner until
++      // final disposal. No JS value or op-state cell is transferred.
++      let previous = std::mem::replace(&mut *inner.main_realm, main_realm);
++      let old_state = std::mem::replace(&mut *inner.state.0, state_rc.clone());
++      docs.retired.push((previous, old_state));
++      inner.v8_isolate.set_data(
++        STATE_DATA_OFFSET, Rc::into_raw(state_rc) as *mut c_void,
++      );
++      // SAFETY: balance the old slot's Rc::into_raw once, after replacing it.
++      drop(unsafe { Rc::from_raw(old_slot as *const JsRuntimeState) });
++      // Keep the original external source allocations and heap-limit
++      // callback. The replacement has no additional source references.
++      old
++    } else {
++      let mut isolate = fresh_isolate.expect("fresh isolate");
++      isolate.set_data(
++        STATE_DATA_OFFSET,
++        Rc::into_raw(state_rc.clone()) as *mut c_void,
++      );
++      JsRuntime {
+       inner: InnerIsolateState {
++        documents: initial_set,
+         will_snapshot,
+         op_count,
+         extensions,
+@@ -1243,6 +1351,7 @@
+       allocations: isolate_allocations,
+       files_loaded_from_fs_during_snapshot: vec![],
+       is_main_runtime: options.is_main,
++      }
+     };
+
+     // ...we're almost done with the setup, all that's left is to execute
+@@ -1331,7 +1440,7 @@
+     }
+
+     // ...and we've made it; `JsRuntime` is ready to execute user code.
+-    Ok(js_runtime)
++    Ok(Some(js_runtime))
+   }
+
+   /// If extensions were initialized with `lazy_init`, they need to be
+@@ -2440,7 +2549,7 @@
+       v8::tc_scope!(let tc_scope, scope);
+       let context_state = JsRealm::state_from_scope(tc_scope);
+       if !context_state.has_tick_scheduled() {
+-        tc_scope.perform_microtask_checkpoint();
++        crate::run_microtasks(tc_scope);
+       }
+       if let Some(exception) = tc_scope.exception() {
+         return Poll::Ready(Err(
+@@ -2488,7 +2597,7 @@
+     // Microtask checkpoint after timer/op processing, but only when
+     // no ticks are scheduled (matching original guard after timers).
+     if !context_state.has_tick_scheduled() {
+-      scope.perform_microtask_checkpoint();
++      crate::run_microtasks(scope);
+     }
+
+     // 2c. Dispatch "rejectionhandled" events before tick processing.
+@@ -2510,7 +2619,7 @@
+     // 2e. Handle promise rejections (after nextTick/macrotask, since
+     // unhandledrejection handlers are run in macrotask callbacks).
+     Self::dispatch_rejections(scope, context_state, exception_state)?;
+-    scope.perform_microtask_checkpoint();
++    crate::run_microtasks(scope);
+
+     // ===== Phase 3: Idle / Prepare =====
+     // In libuv: idle runs after pending callbacks, prepare runs right
+@@ -2522,7 +2631,7 @@
+         (*uv_inner_ptr).run_prepare();
+       };
+       // Idle/prepare callbacks may call into JS; flush microtasks.
+-      scope.perform_microtask_checkpoint();
++      crate::run_microtasks(scope);
+     }
+
+     // ===== Phase 4: I/O =====
+@@ -2544,10 +2653,10 @@
+         // Flush microtasks from I/O callbacks, then drain ticks.
+         // processTicksAndRejections runs op_run_microtasks internally,
+         // so the trailing checkpoint is only needed when no ticks ran.
+-        scope.perform_microtask_checkpoint();
++        crate::run_microtasks(scope);
+         Self::drain_next_tick_and_macrotasks(scope, context_state)?;
+         if !context_state.has_tick_scheduled() {
+-          scope.perform_microtask_checkpoint();
++          crate::run_microtasks(scope);
+         }
+       }
+     }
+@@ -2581,7 +2690,7 @@
+         }
+       }
+     }
+-    scope.perform_microtask_checkpoint();
++    crate::run_microtasks(scope);
+
+     // Drain nextTick queue before close phase, matching Node.js/libuv
+     // where process.nextTick fires between each event loop phase.
+@@ -2621,7 +2730,7 @@
+         .v8_close_callbacks
+         .is_empty()
+     {
+-      scope.perform_microtask_checkpoint();
++      crate::run_microtasks(scope);
+     }
+
+     // Evaluate pending state
+@@ -2724,7 +2833,7 @@
+         // checkpoint to fully resolve the evaluation promise (e.g. when
+         // TLA resumes trigger lazy module loads whose nested checkpoints
+         // are no-ops due to V8's reentrancy guard).
+-        scope.perform_microtask_checkpoint();
++        crate::run_microtasks(scope);
+         let modules = &realm.0.module_map();
+         if !modules.has_pending_module_evaluation() {
+           // The checkpoint resolved the evaluation -- keep going
+@@ -2841,8 +2950,10 @@
+ ) -> v8::Local<'s, v8::Context> {
+   let context = if has_snapshot {
+     // Try to load the 1st index first, embedder may have used 0th for something else (like node:vm).
+-    v8::Context::from_snapshot(scope, 1, Default::default()).unwrap_or_else(
+-      || v8::Context::from_snapshot(scope, 0, Default::default()).unwrap(),
++    let microtask_queue = runtime_microtask_queue(scope);
++    let options = || v8::ContextOptions { microtask_queue, ..Default::default() };
++    v8::Context::from_snapshot(scope, 1, options()).unwrap_or_else(
++      || v8::Context::from_snapshot(scope, 0, options()).unwrap(),
+     )
+   } else {
+     // Set up the global object template and create context from it.
+@@ -3513,7 +3624,7 @@
+         task(scope);
+       }
+       if !context_state.has_tick_scheduled() {
+-        scope.perform_microtask_checkpoint();
++        crate::run_microtasks(scope);
+       }
+
+       retries -= 1;
+@@ -3696,7 +3807,7 @@
+     if !context_state.has_tick_scheduled()
+       && !context_state.has_rejection_to_warn()
+     {
+-      scope.perform_microtask_checkpoint();
++      crate::run_microtasks(scope);
+       if !context_state.has_tick_scheduled()
+         && !context_state.has_rejection_to_warn()
+       {
+diff -ruN a/runtime/mod.rs b/runtime/mod.rs
+--- a/runtime/mod.rs
++++ b/runtime/mod.rs
+@@ -33,6 +33,8 @@
+ pub use jsruntime::ExternalModuleImportMetaCb;
+ pub(crate) use jsruntime::InitMode;
+ pub use jsruntime::JsRuntime;
++pub use jsruntime::run_microtasks;
++pub use jsruntime::runtime_microtask_queue;
+ pub use jsruntime::JsRuntimeForSnapshot;
+ pub use jsruntime::JsRuntimeState;
+ #[cfg(test)]
+diff -ruN a/runtime/realm_reuse.rs b/runtime/realm_reuse.rs
+--- a/runtime/realm_reuse.rs
++++ b/runtime/realm_reuse.rs
+@@ -0,0 +1,204 @@
++// This file is included at module scope from jsruntime.rs.
++include!("../obscura-retire/eligibility.rs");
++
++const MAX_DOCUMENTS: usize = 8;
++
++struct ActiveQueue(*mut v8::MicrotaskQueue);
++
++/// The owner queue for any synchronously accessible frame. Supply it to
++/// ContextOptions when creating the frame, before any JS or context entry.
++pub fn runtime_microtask_queue(
++  isolate: &v8::Isolate,
++) -> Option<*mut v8::MicrotaskQueue> {
++  isolate.get_slot::<ActiveQueue>().map(|slot| slot.0)
++}
++
++/// Drain only this document's explicit queue. Ordinary isolates stay on the
++/// standard V8 path. The caller must not run arbitrary JS in a retired realm.
++pub fn run_microtasks(isolate: &mut v8::Isolate) {
++  if let Some(queue) = runtime_microtask_queue(isolate) {
++    // SAFETY: DocumentSet pins all queues, including retired ones, until
++    // after the owner isolate is gone. Replacements require no live scopes.
++    unsafe { (&*queue).perform_checkpoint(isolate) };
++  } else {
++    isolate.perform_microtask_checkpoint();
++  }
++}
++
++struct DocumentSet {
++  snapshot: &'static [u8],
++  retired: Vec<(JsRealm, Rc<JsRuntimeState>)>,
++  // Destruction of a realm invalidates its embedder slots but does not
++  // necessarily destroy V8's last reference to a fast-call template.
++  // Keep the backing allocations until after V8 disposal.
++  pins: Vec<(Rc<ContextState>, Rc<JsRuntimeState>)>,
++  queues: Vec<v8::UniqueRef<v8::MicrotaskQueue>>,
++}
++
++impl DocumentSet {
++  fn new(snapshot: &'static [u8]) -> Self {
++    Self {
++      snapshot,
++      retired: Vec::with_capacity(MAX_DOCUMENTS - 1),
++      pins: Vec::with_capacity(MAX_DOCUMENTS),
++      queues: Vec::with_capacity(MAX_DOCUMENTS),
++    }
++  }
++
++  fn install_queue(&mut self, isolate: &mut v8::Isolate) -> *mut v8::MicrotaskQueue {
++    let mut queue = v8::MicrotaskQueue::new(isolate, v8::MicrotasksPolicy::Explicit);
++    let pointer = std::ptr::from_mut(&mut *queue);
++    self.queues.push(queue);
++    isolate.set_slot(ActiveQueue(pointer));
++    pointer
++  }
++
++  fn prepare_disposal(&mut self) {
++    for (realm, runtime) in self.retired.drain(..).rev() {
++      // Each realm's UV loop must outlive its own destroy().
++      realm.0.destroy();
++      runtime.op_state.borrow_mut().clear();
++    }
++  }
++}
++
++#[allow(clippy::print_stderr, reason = "explicit diagnostic")]
++fn reuse_trace(reason: &str) {
++  if std::env::var("OBSCURA_REALM_TRACE").as_deref() == Ok("1") {
++    eprintln!("obscura realm: {reason}");
++  }
++}
++
++fn supported_reuse_options(options: &RuntimeOptions) -> bool {
++  options.startup_snapshot.is_some()
++    && options.extensions.iter().map(|e| e.name)
++      .eq(["obscura_bootstrap", "obscura_dom"])
++    && !options.skip_op_registration
++    && !options.inspector
++    && !options.is_main
++    && options.worker_id.is_none()
++    && options.create_params.is_none()
++    && options.v8_platform.is_none()
++    && options.extension_code_cache.is_none()
++    && options.extension_transpiler.is_none()
++    && options.op_metrics_factory_fn.is_none()
++    && options.shared_array_buffer_store.is_none()
++    && options.compiled_wasm_module_store.is_none()
++    && options.wait_for_inspector_disconnect_callback.is_none()
++    && options.validate_import_attributes_cb.is_none()
++    && options.custom_module_evaluation_cb.is_none()
++    && options.eval_context_code_cache_cbs.is_none()
++    && options.maybe_op_stack_trace_callback.is_none()
++    && options.residual_lazy_js_sources.is_empty()
++    && options.residual_lazy_esm_sources.is_empty()
++    && !options.unsafe_expose_natives_and_gc()
++}
++
++#[cfg(feature = "obscura_retire_native")]
++fn retire_native_context(isolate: &mut v8::OwnedIsolate, old: &JsRealm) {
++  unsafe extern "C" {
++    fn obscura_v8_retire_context(context: *const v8::Context);
++  }
++  // All retirement gates and the foreground registry swap have
++  // succeeded. No synchronous author JS is running. Release WeakRef
++  // keep-alives for the completed job without running any author code.
++  isolate.clear_kept_objects();
++  v8::scope!(let scope, isolate);
++  let ctx = v8::Local::new(scope, old.context());
++  // SAFETY: local in this isolate, held through the call. The matching
++  // native archive also suppresses cleanup on detached finalization registries.
++  unsafe { obscura_v8_retire_context(&*ctx) };
++}
++
++#[cfg(not(feature = "obscura_retire_native"))]
++fn retire_native_context(_: &mut v8::OwnedIsolate, _: &JsRealm) {
++  unreachable!("recycling requires the matching native retirement hook");
++}
++
++impl JsRuntime {
++  /// Experimental opt-in snapshot host. Only the Obscura extension profile
++  /// is supported. Ordinary new() runtimes can never enter this path.
++  pub fn new_recyclable(mut options: RuntimeOptions) -> Self {
++    if !cfg!(feature = "obscura_retire_native") || !supported_reuse_options(&options) {
++      reuse_trace("unsupported constructor, using fresh runtime");
++      return Self::new(options);
++    }
++    setup::init_v8(
++      options.v8_platform.take(),
++      cfg!(test),
++      options.unsafe_expose_natives_and_gc(),
++    );
++    Self::new_document(options, false, true, None)
++      .expect("initial recyclable runtime")
++      .expect("initial document cannot be a rejected replacement")
++  }
++
++  /// Consume the entered, idle runtime. On rejection the old isolate is
++  /// disposed and the caller must construct a fresh one.
++  ///
++  /// # Safety
++  /// Owner thread, committed replacement, identical trusted extension data
++  /// and snapshot, no active scopes, external handles, frames, inspector,
++  /// host callbacks, background work, modules or pending author jobs able
++  /// to run in the old realm. Do not expose a retired context or its values
++  /// to a new document. All checkpoints must use run_microtasks and all
++  /// synchronously accessible contexts must use runtime_microtask_queue.
++  pub unsafe fn try_replace_main_realm(
++    mut self,
++    options: RuntimeOptions,
++  ) -> Option<Self> {
++    let Some(docs) = &self.inner.documents else {
++      reuse_trace("not a recyclable isolate");
++      return None;
++    };
++    if !cfg!(feature = "obscura_retire_native")
++      || !supported_reuse_options(&options)
++      || docs.queues.len() >= MAX_DOCUMENTS
++      || !options.startup_snapshot.is_some_and(|s| std::ptr::eq(s, docs.snapshot))
++      || !self.inner.extensions.iter().copied().eq(options.extensions.iter().map(|e| e.name))
++      || self.inner.source_count != 0
++      || self.inner.addl_refs_count != 0
++      || docs.queues.last().is_none_or(|queue| {
++        queue.is_running_microtasks() || queue.get_microtasks_scope_depth() != 0
++      })
++    {
++      reuse_trace("incompatible snapshot, options, bound or active queue");
++      return None;
++    }
++    if !self.can_retire_main_realm() {
++      reuse_trace("retirement gate rejected");
++      return None;
++    }
++    // Both temporary module slots are isolate-wide. A failed wrapper
++    // instantiation can leave its Global behind even if Deno's module work
++    // queues are empty. Never consume, clear or reuse an unexpected slot.
++    {
++      let inner = &mut self.inner;
++      let isolate: &mut v8::OwnedIsolate = &mut inner.v8_isolate;
++      if isolate.get_slot::<*const ModuleMap>().is_some()
++        || isolate.get_slot::<v8::Global<v8::Module>>().is_some()
++      {
++        reuse_trace("unreleased isolate module slot");
++        return None;
++      }
++      // The rusty_v8 getter lives on a context scope but reads
++      // Isolate::GetContinuationPreservedEmbedderData. Check with the
++      // retiring realm still attached. Never pump its pending microtasks.
++      v8::scope_with_context!(scope, isolate, inner.main_realm.context());
++      if !scope.get_continuation_preserved_embedder_data().is_undefined() {
++        reuse_trace("active continuation-preserved embedder data");
++        return None;
++      }
++    }
++    match Self::new_document(options, false, true, Some(self)) {
++      Ok(Some(rt)) => {
++        reuse_trace("replaced");
++        Some(rt)
++      }
++      _ => {
++        reuse_trace("new document rejected");
++        None
++      }
++    }
++  }
++}
+diff -ruN a/runtime/setup.rs b/runtime/setup.rs
+--- a/runtime/setup.rs
++++ b/runtime/setup.rs
+@@ -76,6 +76,30 @@
+   map.remove(&isolate_ptr);
+ }
+
++/// Change the owner atomically with respect to post_task/spawn_delayed_task.
++/// A delayed task holds its own queue Arc until it has pushed its work.
++pub(super) fn replace_idle_isolate(
++  key: usize,
++  prior: &ForegroundTaskQueue,
++  waker: std::sync::Arc<AtomicWaker>,
++  tasks: ForegroundTaskQueue,
++) -> bool {
++  let Ok(mut map) = ISOLATE_ENTRIES.try_lock() else { return false };
++  let Some(entry) = map.get_mut(&key) else { return false };
++  if !std::sync::Arc::ptr_eq(prior, &entry.tasks)
++    || std::sync::Arc::strong_count(prior) != 2
++    || !prior.try_lock().is_ok_and(|tasks| tasks.is_empty())
++  {
++    return false;
++  }
++  *entry = IsolateEntry {
++    waker,
++    tasks,
++    handle: tokio::runtime::Handle::try_current().ok(),
++  };
++  true
++}
++
+ /// Queue an immediate foreground task and wake the event loop.
+ fn queue_task(key: usize, task: v8::Task) {
+   let map = ISOLATE_ENTRIES.lock().unwrap();
+diff -ruN a/uv_compat.rs b/uv_compat.rs
+--- a/uv_compat.rs
++++ b/uv_compat.rs
+@@ -1583,3 +1583,4 @@
+     self.0
+   }
+ }
++include!("obscura-retire/uv.rs");

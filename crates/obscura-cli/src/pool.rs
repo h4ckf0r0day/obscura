@@ -61,6 +61,7 @@ pub struct Worker {
     pub born: Instant,
     ready: AtomicBool,
     active: AtomicUsize,
+    active_sessions: AtomicUsize,
     served: AtomicUsize,
     max_connections: Option<usize>,
     wake: Arc<Notify>,
@@ -73,6 +74,7 @@ impl Worker {
             born: Instant::now(),
             ready: AtomicBool::new(true),
             active: AtomicUsize::new(0),
+            active_sessions: AtomicUsize::new(0),
             served: AtomicUsize::new(0),
             max_connections,
             wake,
@@ -91,33 +93,42 @@ impl Worker {
         self.served.load(Ordering::Relaxed)
     }
 
-    /// Live proxied connection; released on drop.
-    pub fn connection(self: &Arc<Self>) -> Connection {
+    /// Reserve load before forwarding so concurrent handshakes are visible.
+    fn connection(self: &Arc<Self>, session: bool) -> Connection {
         self.active.fetch_add(1, Ordering::Relaxed);
-        Connection(self.clone())
+        if session {
+            self.active_sessions.fetch_add(1, Ordering::Relaxed);
+        }
+        Connection { worker: self.clone(), session }
     }
 }
 
-pub struct Connection(Arc<Worker>);
+pub struct Connection {
+    worker: Arc<Worker>,
+    session: bool,
+}
 
 impl Connection {
     pub fn port(&self) -> u16 {
-        self.0.port
+        self.worker.port
     }
 
-    /// Count this as a CDP session (not a /json discovery request) and wake
-    /// the supervisor when the connection limit is reached.
     pub fn count_session(&self) {
-        let served = self.0.served.fetch_add(1, Ordering::Relaxed) + 1;
-        if self.0.max_connections.is_some_and(|max| served >= max) {
-            self.0.wake.notify_one();
+        if self.session {
+            let served = self.worker.served.fetch_add(1, Ordering::Relaxed) + 1;
+            if self.worker.max_connections.is_some_and(|max| served >= max) {
+                self.worker.wake.notify_one();
+            }
         }
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Ordering::Relaxed);
+        if self.session {
+            self.worker.active_sessions.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.worker.active.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -143,13 +154,36 @@ impl Slot {
     }
 }
 
-/// Round-robin over ready workers, skipping crashed ones.
-pub fn pick(slots: &[Arc<Slot>], next: &mut usize) -> Option<Connection> {
-    (0..slots.len()).find_map(|_| {
-        let worker = slots[*next % slots.len()].current();
-        *next = next.wrapping_add(1);
-        worker.ready.load(Ordering::Relaxed).then(|| worker.connection())
-    })
+/// Route sessions to the least loaded ready worker, using round robin for
+/// ties and discovery. Workers still enforce their own CDP connection limits.
+pub fn pick(slots: &[Arc<Slot>], next: &mut usize, session: bool) -> Option<Connection> {
+    loop {
+        let mut best = None;
+        let mut best_load = usize::MAX;
+        for offset in 0..slots.len() {
+            let index = (*next + offset) % slots.len();
+            let worker = slots[index].current.lock().unwrap();
+            if !worker.ready.load(Ordering::Relaxed) {
+                continue;
+            }
+            let load = if session { worker.active_sessions.load(Ordering::Relaxed) } else { 0 };
+            if best.is_none() || load < best_load {
+                best = Some((index, Arc::clone(&worker)));
+                best_load = load;
+                if load == 0 {
+                    break;
+                }
+            }
+        }
+        let (index, worker) = best?;
+        // Reserve under the slot lock so a replacement cannot start draining
+        // this generation between checking it and incrementing its load.
+        let current = slots[index].current.lock().unwrap();
+        if Arc::ptr_eq(&current, &worker) && worker.ready.load(Ordering::Relaxed) {
+            *next = (index + 1) % slots.len();
+            return Some(worker.connection(session));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -193,23 +227,40 @@ mod tests {
     fn pick_round_robins_and_skips_unready() {
         let slots = pool(3, None);
         let mut next = 0;
-        let ports: Vec<u16> = (0..3).map(|_| pick(&slots, &mut next).unwrap().port()).collect();
+        let ports: Vec<u16> = (0..3).map(|_| pick(&slots, &mut next, true).unwrap().port()).collect();
         assert_eq!(ports, [9000, 9001, 9002]);
         slots[1].current().set_ready(false);
         for _ in 0..6 {
-            assert_ne!(pick(&slots, &mut next).unwrap().port(), 9001);
+            assert_ne!(pick(&slots, &mut next, true).unwrap().port(), 9001);
         }
         for slot in &slots {
             slot.current().set_ready(false);
         }
-        assert!(pick(&slots, &mut next).is_none());
+        assert!(pick(&slots, &mut next, true).is_none());
+    }
+
+    #[test]
+    fn pick_prefers_available_session_capacity() {
+        let slots = pool(2, None);
+        let mut next = 0;
+        let first = pick(&slots, &mut next, true).unwrap();
+        let discovery = pick(&slots, &mut next, false).unwrap();
+        assert_eq!(first.port(), 9000);
+        assert_eq!(discovery.port(), 9001);
+
+        // The cursor is back at 9000 and both workers have one proxied
+        // connection, but only 9000 has a CDP session.
+        let second = pick(&slots, &mut next, true).unwrap();
+        assert_eq!(second.port(), 9001);
+        drop(second);
+        assert_eq!(pick(&slots, &mut next, true).unwrap().port(), 9001);
     }
 
     #[test]
     fn replaced_worker_drains_and_gets_no_new_connections() {
         let slots = pool(2, Some(2));
         let mut next = 0;
-        let held = pick(&slots, &mut next).unwrap();
+        let held = pick(&slots, &mut next, true).unwrap();
         let old = slots[0].current();
         assert_eq!(old.active(), 1);
 
@@ -218,7 +269,7 @@ mod tests {
         let draining = slots[0].replace(fresh);
         assert!(Arc::ptr_eq(&draining, &old));
         for _ in 0..8 {
-            assert_ne!(pick(&slots, &mut next).unwrap().port(), 9000);
+            assert_ne!(pick(&slots, &mut next, true).unwrap().port(), 9000);
         }
         // The live connection keeps the old worker busy until it finishes.
         assert_eq!(draining.active(), 1);
@@ -233,17 +284,18 @@ mod tests {
     fn session_count_wakes_supervisor_at_limit_only() {
         let slots = pool(1, Some(2));
         let mut next = 0;
-        let first = pick(&slots, &mut next).unwrap();
+        let first = pick(&slots, &mut next, true).unwrap();
         first.count_session();
         let wake = slots[0].wake.clone();
         // Not woken yet: a stored permit would complete the notified future.
         assert!(notified_now(&wake).is_none());
-        let second = pick(&slots, &mut next).unwrap();
+        let second = pick(&slots, &mut next, true).unwrap();
         second.count_session();
         assert!(notified_now(&wake).is_some());
         assert_eq!(slots[0].current().served(), 2);
         // Discovery connections are active but never counted.
-        let discovery = pick(&slots, &mut next).unwrap();
+        let discovery = pick(&slots, &mut next, false).unwrap();
+        discovery.count_session();
         assert_eq!(slots[0].current().active(), 3);
         drop(discovery);
         assert_eq!(slots[0].current().served(), 2);

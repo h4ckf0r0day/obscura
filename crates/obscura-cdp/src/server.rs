@@ -256,6 +256,8 @@ fn refuse_control_connection(mut stream: std::net::TcpStream, refusal: ControlRe
 }
 use crate::types::CdpRequest;
 
+mod owners;
+
 struct CdpMessage {
     text: String,
     reply_tx: mpsc::UnboundedSender<String>,
@@ -487,10 +489,10 @@ pub async fn start_with_serve_options_and_platform(
         info!("CDP bearer authentication enabled");
     }
 
-    // Initialize V8 before announcing readiness. The accept thread starts
-    // afterwards, so a publication error can still terminate startup cleanly.
-    drop(obscura_js::runtime::ObscuraJsRuntime::new());
+    // Warm the process-wide read-only heap while the independent HTTP
+    // transport and storage are initialized. This isolate never owns a page.
     cap_malloc_arenas();
+    obscura_js::runtime::retain_read_only_heap();
     let (ws_tx, mut ws_rx) = mpsc::channel::<std::net::TcpStream>(MAX_PENDING_WS_HANDOFFS);
 
     // This context is a configuration and persistence template. Every connection
@@ -502,6 +504,19 @@ pub async fn start_with_serve_options_and_platform(
     bctx.stealth_platform = platform;
     let shared_ctx = Arc::new(bctx);
     let accept_user_agent = crate::domains::browser::user_agent(&shared_ctx).to_string();
+
+    // Persistence is deliberately separate from the connection template.
+    // Cookie and localStorage deltas are merged here, but new connections clone the
+    // immutable startup snapshot and can never inherit another live client's
+    // session state.
+    let mut persistence = shared_ctx.connection_copy("persistence".to_string());
+    persistence.storage_dir = shared_ctx.storage_dir.clone();
+    let persistence_ctx = Arc::new(persistence);
+    let persistence_lock = Arc::new(std::sync::Mutex::new(()));
+
+    // Neither the ready file nor the accept thread may precede the
+    // complete V8 startup check, even on launches with no ready file.
+    obscura_js::runtime::ensure_v8_initialized().map_err(anyhow::Error::msg)?;
     if let Some(path) = ready_file {
         publish_ready_file(path, bound_addr)?;
     }
@@ -537,7 +552,8 @@ pub async fn start_with_serve_options_and_platform(
     std::thread::Builder::new()
         .name("obscura-cdp-accept".into())
         .spawn(move || {
-            let mut pending: Vec<(std::net::TcpStream, std::time::Instant)> = Vec::new();
+            let mut pending = Vec::new();
+            let mut sweep = Vec::new();
             while !accept_flag.load(Ordering::Relaxed) {
                 if pending.is_empty() {
                     // Fast path: nothing parked, block until a connection
@@ -546,7 +562,7 @@ pub async fn start_with_serve_options_and_platform(
                     match std_listener.accept() {
                         Ok((stream, _)) => {
                             let _ = stream.set_nonblocking(true);
-                            pending.push((stream, std::time::Instant::now()));
+                            pending.push(PendingHead::new(stream));
                         }
                         Err(e) => {
                             error!("Accept error: {}", e);
@@ -563,7 +579,7 @@ pub async fn start_with_serve_options_and_platform(
                             Ok((stream, _)) => {
                                 let _ = stream.set_nonblocking(true);
                                 if pending.len() < MAX_SILENT_PENDING {
-                                    pending.push((stream, std::time::Instant::now()));
+                                    pending.push(PendingHead::new(stream));
                                 } else {
                                     warn!(
                                         "dropping connection: {} connections parked without a request head",
@@ -574,6 +590,8 @@ pub async fn start_with_serve_options_and_platform(
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                             Err(e) => {
                                 error!("Accept error: {}", e);
+                                // EMFILE leaves the listener readable.
+                                std::thread::sleep(ACCEPT_POLL_INTERVAL);
                                 break;
                             }
                         }
@@ -582,12 +600,13 @@ pub async fn start_with_serve_options_and_platform(
                 // Give every parked connection a chance to speak; keep the
                 // ones still silent and inside the TTL, dispatch the ones
                 // with a request head. Dropping a stream closes its socket.
-                for (stream, since) in std::mem::take(&mut pending) {
+                std::mem::swap(&mut pending, &mut sweep);
+                for PendingHead { stream, since, .. } in sweep.drain(..) {
                     if since.elapsed() >= SILENT_CONNECTION_TTL {
                         continue;
                     }
                     match peek_request_head(&stream) {
-                        PeekStatus::NotReady => pending.push((stream, since)),
+                        PeekStatus::NotReady { partial } => pending.push(PendingHead { stream, since, partial }),
                         PeekStatus::Closed => {}
                         PeekStatus::Oversized => {
                             refuse_control_connection(stream, ControlRefusal::OversizedHead);
@@ -612,19 +631,10 @@ pub async fn start_with_serve_options_and_platform(
                     }
                 }
                 if !pending.is_empty() {
-                    std::thread::sleep(ACCEPT_POLL_INTERVAL);
+                    wait_for_request_heads(&std_listener, &pending);
                 }
             }
         })?;
-
-    // Persistence is deliberately separate from the connection template.
-    // Cookie and localStorage deltas are merged here, but new connections clone the
-    // immutable startup snapshot and can never inherit another live client's
-    // session state.
-    let mut persistence = shared_ctx.connection_copy("persistence".to_string());
-    persistence.storage_dir = shared_ctx.storage_dir.clone();
-    let persistence_ctx = Arc::new(persistence);
-    let persistence_lock = Arc::new(std::sync::Mutex::new(()));
 
     // One graceful-shutdown watcher for the whole server. It flips the accept
     // flag (stopping the accept thread) and wakes every connection processor via
@@ -841,7 +851,7 @@ fn cap_malloc_arenas() {
     }
 }
 
-/// Return free glibc heap pages after the last CDP connection tears down.
+/// Return free glibc heap pages after teardown or a large temporary allocation.
 ///
 /// A connection owns its pages, DOMs, render buffers, and V8 isolates. Dropping
 /// those objects releases the allocations, but glibc normally keeps the freed
@@ -852,12 +862,51 @@ fn cap_malloc_arenas() {
 fn release_idle_connection_memory() {
     #[cfg(target_env = "gnu")]
     {
-        // SAFETY: malloc_trim is process-wide and thread-safe. The caller has
-        // already dropped this connection's LocalSet and Tokio runtime.
+        // SAFETY: malloc_trim is process-wide and thread-safe, including
+        // while another thread still has live allocations.
         unsafe {
             libc::malloc_trim(0);
         }
     }
+}
+
+/// A by-value read can leave both a large graph of temporary JS objects and
+/// a native JSON tree resident for an otherwise idle, long-lived connection.
+/// Memory-sensitive servers can trade a bounded frequency of GC pauses for
+/// returning that storage immediately. Never resume a suspended page here.
+fn send_runtime_response(
+    ctx: &mut CdpContext,
+    response: crate::types::CdpResponse,
+    reply_tx: &mpsc::UnboundedSender<String>,
+) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LAST_COMPACT_MS: AtomicU64 = AtomicU64::new(0);
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let Ok(json) = serde_json::to_string(&response) else { return };
+    let compact = large_value_reply(&response, json.len()) && *ENABLED.get_or_init(|| {
+        std::env::var_os("OBSCURA_COMPACT_CDP").as_deref() == Some(std::ffi::OsStr::new("1"))
+    });
+    if compact {
+        let session = response.session_id;
+        drop(response.result);
+        if let Some(js) = ctx.get_session_page_mut_without_js(&session)
+            .and_then(|page| page.js.as_mut())
+        {
+            let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+            if claim_connection_memory_trim(&LAST_COMPACT_MS, now, false) {
+                js.collect_garbage();
+                release_connection_memory(false);
+            }
+        }
+    }
+    let _ = reply_tx.send(json);
+}
+
+fn large_value_reply(response: &crate::types::CdpResponse, bytes: usize) -> bool {
+    bytes >= 256 * 1024 && response.result.as_ref().is_some_and(|result| {
+        result.get("exceptionDetails").is_none()
+            && result.get("result").and_then(|object| object.get("value")).is_some()
+    })
 }
 
 /// Trim after a connection closes: always when it was the last one, otherwise
@@ -886,12 +935,10 @@ fn claim_connection_memory_trim(last_trim: &AtomicU64, now: u64, idle: bool) -> 
     }).is_ok()
 }
 
-/// Run each connection's `cdp_processor` (with its own `CdpContext` and pages)
-/// on a dedicated `current_thread` Tokio runtime and `LocalSet`. A second thread
-/// handles WebSocket I/O independently. Confining a connection's pages
-/// to one thread is what removes the #430 abort; the interception handshake and
-/// the nav `spawn_local` all stay on this one thread, so no cross-thread V8
-/// plumbing is needed.
+/// Each renderer owns a current-thread Tokio runtime and LocalSet. A connection
+/// may alternate between two renderers across navigations, but each document,
+/// its interception handshake and its V8 handles stay on their original owner.
+/// WebSocket I/O runs independently of both.
 fn run_connection(
     std_stream: std::net::TcpStream,
     context_template: Arc<obscura_browser::BrowserContext>,
@@ -923,9 +970,6 @@ fn run_connection(
         .name("obscura-cdp-conn".into())
         .stack_size(CDP_CONN_STACK_BYTES)
         .spawn(move || {
-            // A connection is about to create page runtimes: from here on
-            // V8's shared read-only heap is worth keeping between them.
-            obscura_js::runtime::retain_read_only_heap();
             let mut slot_guard = SlotGuard(Some(slot));
             let default_context = Arc::new(
                 context_template.connection_copy("default".to_string()),
@@ -933,6 +977,9 @@ fn run_connection(
             let initial_cookies = default_context.cookie_jar.get_all_cookies();
             let initial_local_storage = default_context.local_storage.isolated_snapshot();
             let persisted_context = default_context.clone();
+            let pair = owners::Permit::acquire();
+            // deno_unsync::spawn schedules non-Send async ops via tokio::spawn.
+            // LocalSet alone cannot keep those ops on the isolate's thread.
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -945,15 +992,17 @@ fn run_connection(
             };
             // Socket I/O must not share the renderer's LocalSet: a synchronous
             // V8/layout task otherwise delays even replies already queued by a
-            // completed navigation. Keep all page/isolate work on this thread,
-            // and move only Send protocol strings and the socket to an I/O thread.
+            // completed navigation. Only Send protocol strings and the socket
+            // go to the I/O thread.
             let (msg_tx, msg_rx) = mpsc::unbounded_channel::<ServerMessage>();
             let (io_stop_tx, io_stop_rx) = tokio::sync::oneshot::channel::<()>();
             let (io_done_tx, io_done_rx) = tokio::sync::oneshot::channel::<()>();
             let interrupt_routes = crate::dispatch::InterruptRoutes::default();
             let socket_routes = interrupt_routes.clone();
-            let connection_thread = std::thread::current().id();
+            let route = Arc::new(std::sync::Mutex::new(std::thread::current().id()));
+            let connection_thread = route.clone();
             let io_context = default_context.clone();
+            let drive_http = pair.is_some();
             let io_thread = match std::thread::Builder::new()
                 .name("obscura-cdp-io".into())
                 .spawn(move || {
@@ -969,6 +1018,10 @@ fn run_connection(
                         }
                     };
                     let io_local = tokio::task::LocalSet::new();
+                    if drive_http {
+                        io_context.http_client.set_transport_driver(io_rt.handle().clone());
+                    }
+                    let mut io_stop_rx = io_stop_rx;
                     io_local.block_on(&io_rt, async move {
                         let stream = match TcpStream::from_std(std_stream) {
                             Ok(stream) => stream,
@@ -983,8 +1036,14 @@ fn run_connection(
                                 if let Err(error) = result {
                                     error!("WebSocket connection error: {error}");
                                 }
+                                // Notify the processor before shutting down pooled sockets.
+                                // It drops both owners and cancels any pending load first.
+                                drop(_io_done);
+                                if drive_http {
+                                    let _ = io_stop_rx.await;
+                                }
                             }
-                            _ = io_stop_rx => {}
+                            _ = &mut io_stop_rx => {}
                         }
                     });
                 })
@@ -1000,9 +1059,15 @@ fn run_connection(
                 // Run the processor in the connection future. A self-waking
                 // LocalSet task can run 61 times before Tokio services I/O,
                 // starving fetch under a continuously ready page scheduler.
-                let processor = cdp_processor(
-                    msg_rx, default_context, shutdown_notify, interrupt_routes,
-                );
+                let processor = async move {
+                    let session = new_session(msg_rx, default_context, interrupt_routes);
+                    if pair.is_some() {
+                        owners::run_pair(session, shutdown_notify, route).await;
+                    } else {
+                        drive_session(session, shutdown_notify, None).await;
+                    }
+                    drop(pair);
+                };
                 tokio::pin!(processor);
                 tokio::select! {
                     _ = &mut processor => {}
@@ -1011,14 +1076,13 @@ fn run_connection(
                     _ = io_done_rx => {}
                 }
             });
-            let _ = io_stop_tx.send(());
-            let _ = io_thread.join();
-
             // `LocalSet` owns any detached local navigation tasks, and the
             // runtime owns their scheduler allocations. Drop both before the
             // idle trim so every page allocation is eligible to be returned.
             drop(local);
             drop(rt);
+            let _ = io_stop_tx.send(());
+            let _ = io_thread.join();
 
             // Apply only this connection's cookie changes to the persistence
             // template. Unchanged cookies cannot overwrite another connection's
@@ -1154,10 +1218,54 @@ const ACCEPT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_mill
 /// thread's polling work and the server's fd usage under probe floods.
 const MAX_SILENT_PENDING: usize = 256;
 
+struct PendingHead {
+    stream: std::net::TcpStream,
+    since: std::time::Instant,
+    #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
+    partial: bool,
+}
+
+impl PendingHead {
+    fn new(stream: std::net::TcpStream) -> Self {
+        Self { stream, since: std::time::Instant::now(), partial: false }
+    }
+}
+
+// A short fixed sleep can cost a full tick at each discovery and WebSocket
+// upgrade. Wake immediately for new connections or first bytes. Exclude
+// incomplete heads: peek leaves those bytes readable, so polling them would
+// spin. The original deadline still bounds their retry and the silent TTL.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn wait_for_request_heads(listener: &std::net::TcpListener, pending: &[PendingHead]) {
+    use std::os::fd::AsRawFd;
+    let mut fds = [libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 }; MAX_SILENT_PENDING + 1];
+    fds[0].fd = listener.as_raw_fd();
+    let mut count = 1;
+    for head in pending {
+        if !head.partial {
+            fds[count].fd = head.stream.as_raw_fd();
+            count += 1;
+        }
+    }
+    // SAFETY: pending is capped at MAX_SILENT_PENDING. The initialized
+    // array and borrowed sockets stay live for this synchronous poll.
+    let result = unsafe {
+        libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, ACCEPT_POLL_INTERVAL.as_millis() as i32)
+    };
+    if result < 0 {
+        std::thread::sleep(ACCEPT_POLL_INTERVAL);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn wait_for_request_heads(_: &std::net::TcpListener, _: &[PendingHead]) {
+    std::thread::sleep(ACCEPT_POLL_INTERVAL);
+}
+
 /// Result of polling a freshly accepted connection for its request head.
 enum PeekStatus {
     /// No classifiable request head yet; poll again next accept round.
-    NotReady,
+    NotReady { partial: bool },
     /// Peer went away without sending a full head.
     Closed,
     /// The header terminator did not fit in the bounded peek buffer. Refuse it;
@@ -1178,7 +1286,7 @@ fn peek_request_head(stream: &std::net::TcpStream) -> PeekStatus {
     let n = match stream.peek(&mut buf) {
         Ok(0) => return PeekStatus::Closed,
         Ok(n) => n,
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return PeekStatus::NotReady,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return PeekStatus::NotReady { partial: false },
         Err(_) => return PeekStatus::Closed,
     };
     let head = &buf[..n];
@@ -1190,10 +1298,24 @@ fn peek_request_head(stream: &std::net::TcpStream) -> PeekStatus {
         return if n == HTTP_PEEK_BUF {
             PeekStatus::Oversized
         } else {
-            PeekStatus::NotReady
+            PeekStatus::NotReady { partial: true }
         };
     }
     PeekStatus::Head(String::from_utf8_lossy(head).into_owned())
+}
+
+/// Classify CDP discovery using the request line, ignoring headers.
+pub fn discovery_endpoint(head: &str) -> Option<&'static str> {
+    let target = head.lines().next().and_then(|line| line.split_whitespace().nth(1));
+    let absolute = target.filter(|target| !target.starts_with('/'))
+        .and_then(|target| url::Url::parse(target).ok());
+    let path = absolute.as_ref().map(url::Url::path).or(target);
+    match path.map(|path| path.split('?').next().unwrap_or(path)) {
+        Some("/json/version" | "/json/version/") => Some("version"),
+        Some("/json" | "/json/" | "/json/list" | "/json/list/") => Some("list"),
+        Some("/json/protocol" | "/json/protocol/") => Some("protocol"),
+        _ => None,
+    }
 }
 
 /// Dispatch a freshly-accepted TCP connection on the dedicated accept thread.
@@ -1218,18 +1340,7 @@ fn accept_dispatch(
         refuse_control_connection(stream, refusal);
         return Ok(());
     }
-    let target = head.lines().next().and_then(|line| line.split_whitespace().nth(1));
-    let absolute = target.filter(|target| !target.starts_with('/'))
-        .and_then(|target| url::Url::parse(target).ok());
-    let path = absolute.as_ref().map(url::Url::path).or(target);
-    let endpoint = match path.map(|path| path.split('?').next().unwrap_or(path)) {
-        Some("/json/version" | "/json/version/") => Some("version"),
-        Some("/json" | "/json/" | "/json/list" | "/json/list/") => Some("list"),
-        Some("/json/protocol" | "/json/protocol/") => Some("protocol"),
-        _ => None,
-    };
-
-    if let Some(ep) = endpoint {
+    if let Some(ep) = discovery_endpoint(head) {
         // The request head is already sitting in the kernel receive buffer;
         // switch back to blocking mode for the synchronous /json serve.
         let _ = stream.set_nonblocking(false);
@@ -1331,28 +1442,42 @@ fn websocket_authority(request_head: &str, port: u16) -> String {
 /// per-thread, so two connections' isolates can never collide. All processors
 /// own isolated `BrowserContext` (cookie jar and HTTP client). Cookie deltas are
 /// merged into the persistence template when the connection thread exits.
+#[cfg(test)]
 async fn cdp_processor(
-    mut rx: mpsc::UnboundedReceiver<ServerMessage>,
+    rx: mpsc::UnboundedReceiver<ServerMessage>,
     default_context: Arc<obscura_browser::BrowserContext>,
     shutdown_notify: Arc<Notify>,
     interrupt_routes: crate::dispatch::InterruptRoutes,
 ) {
+    drive_session(new_session(rx, default_context, interrupt_routes), shutdown_notify, None).await;
+}
+
+fn new_session(
+    rx: mpsc::UnboundedReceiver<ServerMessage>,
+    default_context: Arc<obscura_browser::BrowserContext>,
+    interrupt_routes: crate::dispatch::InterruptRoutes,
+) -> owners::Session {
     let mut ctx = CdpContext::new_with_shared_context(default_context);
     ctx.interrupt_routes = interrupt_routes;
-    let (itx, irx) = mpsc::unbounded_channel::<obscura_js::ops::InterceptedRequest>();
+    let (itx, irx) = mpsc::unbounded_channel();
     ctx.intercept_tx = Some(itx);
-    let mut intercept_rx: Option<mpsc::UnboundedReceiver<obscura_js::ops::InterceptedRequest>> = Some(irx);
-    let mut intercepted_paused: HashMap<String, PausedIntercept> = HashMap::new();
+    owners::Session {
+        ctx, rx, intercept_rx: Some(irx), intercepted_paused: HashMap::new(),
+        deferred: Default::default(), connection_reply_tx: None,
+    }
+}
 
-    // Issue #19 follow-up: messages deferred from inside
-    // `process_with_interception` because routing them through
-    // `process_cdp_message → dispatch` while a nav was in flight would have
-    // tripped V8's TryGetCurrent invariant. Drained at the top of each
-    // outer iteration so they get processed sequentially with no other nav
-    // in flight.
-    let mut deferred: std::collections::VecDeque<ServerMessage> =
-        std::collections::VecDeque::new();
-
+// The session is moved out only at a command boundary. Pending evaluations
+// own V8 handles and must finish on this LocalSet before any transfer.
+async fn drive_session(
+    session: owners::Session,
+    shutdown_notify: Arc<Notify>,
+    mut owner: Option<&mut owners::Owner>,
+) -> Option<(owners::Session, CdpMessage)> {
+    let owners::Session {
+        mut ctx, mut rx, mut intercept_rx, mut intercepted_paused,
+        mut deferred, mut connection_reply_tx,
+    } = session;
     // Graceful shutdown: one signal watcher on the accept side flips the flag
     // and calls `notify_waiters()`. Polled once here (via the select! below) it
     // registers and stays registered across iterations, so a later
@@ -1363,14 +1488,13 @@ async fn cdp_processor(
     // a bounded 30 Hz opportunity on this connection's owning LocalSet.
     let mut screencast_tick = tokio::time::interval(tokio::time::Duration::from_millis(33));
     screencast_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut connection_reply_tx: Option<mpsc::UnboundedSender<String>> = None;
     // A real browser renderer continues servicing timers, networking, posted
     // tasks, and animation callbacks while its DevTools client is silent. Keep
     // one wake-driven deno_core turn armed after work may have been scheduled;
     // the future parks on the runtime's own waker and is cancelled whenever a
     // higher-priority protocol command arrives. Full idle disarms it until the
     // next command/navigation, so static pages consume no polling budget.
-    let mut runtime_pump_armed = false;
+    let mut runtime_pump_armed = ctx.pages.iter().any(|page| page.has_js());
     let mut runtime_pump_error_streak = 0_u8;
     let mut idle_pages = HashSet::new();
     let mut pending_runtime = Vec::<PendingRuntimeReply>::new();
@@ -1392,7 +1516,7 @@ async fn cdp_processor(
                 Ok(value) => crate::types::CdpResponse::success(pending.id, value, pending.session_id),
                 Err(error) => crate::types::CdpResponse::error(pending.id, -32000, error, pending.session_id),
             };
-            if let Ok(json) = serde_json::to_string(&response) { let _ = pending.reply_tx.send(json); }
+            send_runtime_response(&mut ctx, response, &pending.reply_tx);
         }
         // Drain any deferred messages from the previous interception window
         // before pulling new ones off the wire. Each is processed with no
@@ -1519,6 +1643,13 @@ async fn cdp_processor(
         match msg {
             ServerMessage::NewConnection { reply_tx } => {
                 connection_reply_tx = Some(reply_tx.clone());
+                // Upgrade succeeded. Overlap optional standby restoration
+                // with browser discovery and target creation, without waiting.
+                if ctx.pages.is_empty() {
+                    if let Some(lane) = owner.as_deref_mut() {
+                        lane.prepare_connection();
+                    }
+                }
                 let _ = reply_tx.send(
                     json!({"__init": true})
                         .to_string(),
@@ -1533,19 +1664,37 @@ async fn cdp_processor(
                 // messages via the `process_with_interception` select loop;
                 // unrelated requests get deferred only briefly and are drained
                 // as soon as the nav settles.
-                let (is_navigation, is_fetch_resolution, capture_session) = {
+                let (is_navigation, is_fetch_resolution, capture_session, first_target) = {
                     let command = serde_json::from_str::<CdpRequest>(&cdp_msg.text).ok();
                     if let Some(command) = command.as_ref() {
+                        if command.method == "Page.navigate" && ctx.pages.len() == 1
+                            && pending_runtime.is_empty() && intercepted_paused.is_empty()
+                            && !ctx.fetch_intercept.enabled && !has_active_screencast(&ctx)
+                            && ctx.pending_load_sessions.is_empty()
+                            && ctx.pending_beforeunload_close.is_empty()
+                            && command.session_id.as_ref().and_then(|sid| ctx.sessions.get(sid)) == Some(&ctx.pages[0].id)
+                            && owner.as_deref_mut().is_some_and(|lane| lane.should_switch(&ctx.pages[0], command))
+                        {
+                            return Some((owners::Session {
+                                ctx, rx, intercept_rx, intercepted_paused, deferred, connection_reply_tx,
+                            }, cdp_msg));
+                        }
+                        if !intercepted_paused.is_empty() {
+                            for child in crate::domains::target::retiring_auto_sessions(&ctx.auto_attach, command) {
+                                release_fetch_session(true, &Some(child), &cdp_msg.reply_tx, &mut intercepted_paused);
+                            }
+                        }
                         let removed = match command.method.as_str() {
                             "Fetch.disable" => Some(command.session_id.clone()),
                             "Target.detachFromTarget" => command.params.get("sessionId").and_then(|id| id.as_str()).map(|id| Some(id.to_string())),
                             _ => None,
                         };
-                        if let Some(session) = removed { release_fetch_session(&session, &cdp_msg.reply_tx, &mut intercepted_paused); }
+                        if let Some(session) = removed { release_fetch_session(command.method == "Target.detachFromTarget", &session, &cdp_msg.reply_tx, &mut intercepted_paused); }
                         (is_navigate_method(command),
                             matches!(command.method.as_str(), "Fetch.continueRequest" | "Fetch.fulfillRequest" | "Fetch.failRequest"),
-                            capture_needs_interception_pump(command, &ctx).then(|| command.session_id.clone()))
-                    } else { (false, false, None) }
+                            capture_needs_interception_pump(command, &ctx).then(|| command.session_id.clone()),
+                            owner.is_some() && ctx.pages.is_empty() && command.method == "Target.createTarget")
+                    } else { (false, false, None, false) }
                 };
 
                 if is_navigation {
@@ -1567,6 +1716,11 @@ async fn cdp_processor(
                                 &mut intercept_rx, &mut intercepted_paused, &mut deferred, &mut pending_runtime).await;
                         } else {
                             process_cdp_message_with_pending(&cdp_msg.text, &mut ctx, &cdp_msg.reply_tx, Some(&mut pending_runtime)).await;
+                            if first_target {
+                                if let (Some(lane), [page]) = (owner.as_deref_mut(), ctx.pages.as_slice()) {
+                                    lane.prepare_blank_target(page);
+                                }
+                            }
                         }
                     }
                 }
@@ -1602,7 +1756,7 @@ async fn cdp_processor(
 
     // The connection thread merges this context's cookie delta into the
     // persistence template after the processor stops.
-    let _ = &ctx;
+    None
 }
 
 struct PausedIntercept {
@@ -1620,6 +1774,7 @@ struct FetchRoute {
     session_id: Option<String>,
     remaining: std::collections::VecDeque<Option<String>>,
     network_session: Option<String>,
+    network_recipient_retired: bool,
     observers: Vec<String>,
     url: Option<String>,
     method: Option<String>,
@@ -1652,6 +1807,7 @@ fn advance_fetch_intercept(
 }
 
 fn release_fetch_session(
+    detached: bool,
     session_id: &Option<String>,
     reply_tx: &mpsc::UnboundedSender<String>,
     intercepted_paused: &mut HashMap<String, PausedIntercept>,
@@ -1659,6 +1815,15 @@ fn release_fetch_session(
     let mut advance = Vec::new();
     for (id, paused) in intercepted_paused.iter_mut() {
         if let Some(route) = &mut paused.route {
+            // Fetch.disable keeps the Network subscription. A detached session
+            // cannot receive a later failure signalled by another responder.
+            if let (true, Some(id)) = (detached, session_id) {
+                route.observers.retain(|observer| observer != id);
+                if &route.network_session == session_id {
+                    route.network_session = route.observers.pop();
+                    route.network_recipient_retired = route.network_session.is_none();
+                }
+            }
             route.remaining.retain(|session| session != session_id);
             if &route.session_id == session_id { advance.push(id.clone()); }
         }
@@ -1763,6 +1928,7 @@ fn emit_routed_intercepted_request(
                 page_id: intercepted.page_id, network_id: intercepted.request_id,
                 frame_id: frame_id.to_string(), resource_type: intercepted.resource_type, request,
                 session_id: None, remaining: subscribers.into(), network_session: session_id,
+                network_recipient_retired: false,
                 observers: observers.to_vec(), url: None, method: None, headers: None, body: None,
             }),
         };
@@ -2066,6 +2232,7 @@ fn handle_fetch_resolution(
                     let main_document = resolver.main_document;
                     let mut network_id = request_id.to_string();
                     let mut network_session = req.session_id.clone();
+                    let mut network_recipient_retired = false;
                     let mut observers = Vec::new();
                     let mut resource_type = "Fetch".to_string();
                     let mut native_completion = request_id.starts_with("parser-");
@@ -2075,6 +2242,7 @@ fn handle_fetch_resolution(
                         // Native parser scripts record their own terminal event.
                         native_completion = route.network_id.starts_with("parser-");
                         network_session = route.network_session.clone();
+                        network_recipient_retired = route.network_recipient_retired;
                         observers = route.observers.clone();
                         if let obscura_js::ops::InterceptResolution::Continue { url, method, headers, body } = resolution {
                             if let Some(url) = url { route.request["url"] = json!(url); route.url = Some(url); }
@@ -2093,7 +2261,7 @@ fn handle_fetch_resolution(
                             return true;
                         }
                     }
-                    if resolver.resolver.send(resolution).is_ok() && method == "Fetch.failRequest" && !main_document && !native_completion {
+                    if resolver.resolver.send(resolution).is_ok() && method == "Fetch.failRequest" && !main_document && !native_completion && !network_recipient_retired {
                         let reason = req.params.get("errorReason").and_then(|v| v.as_str()).unwrap_or("Failed");
                         let mut error_text = String::from("net::ERR_");
                         for (index, ch) in reason.chars().enumerate() {
@@ -2142,11 +2310,27 @@ async fn process_with_interception(
     deferred: &mut std::collections::VecDeque<ServerMessage>,
     send_command_response: bool,
 ) {
+    process_navigation(text, ctx, reply_tx, rx, intercept_rx, intercepted_paused, deferred,
+        send_command_response, None).await;
+}
+
+/// Returns true when a pre-commit stop must also be applied to a parked document.
+async fn process_navigation(
+    text: &str,
+    ctx: &mut CdpContext,
+    reply_tx: &mpsc::UnboundedSender<String>,
+    rx: &mut mpsc::UnboundedReceiver<ServerMessage>,
+    intercept_rx: &mut Option<mpsc::UnboundedReceiver<obscura_js::ops::InterceptedRequest>>,
+    intercepted_paused: &mut HashMap<String, PausedIntercept>,
+    deferred: &mut std::collections::VecDeque<ServerMessage>,
+    send_command_response: bool,
+    retire: Option<mpsc::UnboundedSender<owners::Transfer>>,
+) -> bool {
     let req: CdpRequest = match serde_json::from_str(text) {
         Ok(r) => r,
         Err(e) => {
             warn!("Invalid CDP: {}", e);
-            return;
+            return false;
         }
     };
 
@@ -2162,7 +2346,7 @@ async fn process_with_interception(
         Some(id) => id,
         None => {
             process_cdp_message(text, ctx, reply_tx).await;
-            return;
+            return false;
         }
     };
 
@@ -2171,7 +2355,7 @@ async fn process_with_interception(
         Some(idx) => ctx.pages.remove(idx),
         None => {
             process_cdp_message(text, ctx, reply_tx).await;
-            return;
+            return false;
         }
     };
 
@@ -2193,13 +2377,13 @@ async fn process_with_interception(
     };
     if !send_command_response && page.reject_page_initiated_file_navigation(&url_owned) {
         ctx.pages.push(page);
-        return;
+        return false;
     }
     // Preserve the regular handler's file-access gate on this async path.
     if crate::util::url_is_file_scheme(&url_owned) && !page.context.allow_file_access {
         ctx.pages.push(page);
         process_cdp_message(text, ctx, reply_tx).await;
-        return;
+        return false;
     }
     let wait_until = crate::domains::page::parse_wait_until(&req.params);
     let nav_method = req.params.get("__method").and_then(|v| v.as_str()).unwrap_or("GET").to_string();
@@ -2213,7 +2397,7 @@ async fn process_with_interception(
                 Err(error) => {
                     tracing::warn!("invalid pending navigation body: {error}");
                     ctx.pages.push(page);
-                    return;
+                    return false;
                 }
             },
             None => nav_body.as_bytes().to_vec(),
@@ -2239,10 +2423,39 @@ async fn process_with_interception(
     let navigation_method = nav_method.clone();
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
     let mut cancel_tx = Some(cancel_tx);
-    let (nav_done_tx, mut nav_done_rx) = mpsc::channel::<(obscura_browser::Page, Result<(), String>, bool)>(1);
     let nav_v8_lock = ctx.v8_lock.clone();
+    // Issue #1515: answer Page.navigate at commit, as Chrome does, instead of
+    // after the whole load. The observer runs from navigate_single once the new
+    // document is installed and before its scripts; the loader id is shared
+    // because an intercepted document request can still change it.
+    let commit_loader_id = std::sync::Arc::new(std::sync::Mutex::new(initial_loader_id.clone()));
+    let commit_reply_sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let commit_loader_id_for_events = commit_loader_id.clone();
+    if send_command_response {
+        let reply_tx = reply_tx.clone();
+        let session_id = req.session_id.clone();
+        let request_id = req.id;
+        let frame_id = frame_id.clone();
+        let loader_id = commit_loader_id.clone();
+        let reply_sent = commit_reply_sent.clone();
+        let retire = retire.clone();
+        page.set_navigation_commit_notifier(move || {
+            if let Some(tx) = retire { let _ = tx.send(owners::Transfer::Commit); }
+            let loader_id = loader_id.lock().map(|value| value.clone()).unwrap_or_default();
+            let result = if is_reload {
+                json!({})
+            } else {
+                json!({"frameId": frame_id, "loaderId": loader_id})
+            };
+            let response = crate::types::CdpResponse::success(request_id, result, session_id);
+            if let Ok(text) = serde_json::to_string(&response) {
+                let _ = reply_tx.send(text);
+            }
+            reply_sent.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
 
-    tokio::task::spawn_local(async move {
+    let mut navigation = tokio::task::spawn_local(async move {
         // Issue #19: serialize this connection's V8 work across its pages. This
         // nav task runs while the connection's processor keeps pumping other CDP
         // messages via `dispatch` (which takes the same per-connection lock), so
@@ -2267,7 +2480,7 @@ async fn process_with_interception(
             _ = cancel_rx => (Err("net::ERR_ABORTED".into()), true),
         };
         drop(_v8_guard);
-        let _ = nav_done_tx.send((page, result, cancelled)).await;
+        (page, result, cancelled)
     });
 
     let navigate_result: Result<(), String>;
@@ -2299,7 +2512,14 @@ async fn process_with_interception(
         let has_irx = intercept_rx.is_some();
 
         tokio::select! {
-            Some((returned_page, result, was_cancelled)) = nav_done_rx.recv() => {
+            outcome = &mut navigation => {
+                // The task owns the removed Page. A panic leaves no page to
+                // restore, so unwind this owner instead of deferring forever.
+                let (returned_page, result, was_cancelled) = match outcome {
+                    Ok(completed) => completed,
+                    Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                    Err(error) => panic!("navigation task cancelled without returning its page: {error}"),
+                };
                 page_back = Some(returned_page);
                 navigate_result = result;
                 cancelled = was_cancelled;
@@ -2314,6 +2534,9 @@ async fn process_with_interception(
             }, if has_irx => {
                 if is_main_document_intercept(&intercepted, &page_id) {
                     loader_id = intercepted.request_id.clone();
+                    if let Ok(mut shared) = commit_loader_id_for_events.lock() {
+                        *shared = loader_id.clone();
+                    }
                     document_request_started = true;
                 }
                 emit_intercepted_request(
@@ -2343,17 +2566,25 @@ async fn process_with_interception(
                                     fetch_changed_pages.insert(page.clone());
                                 }
                                 ctx.fetch_intercept.remove_session(&command.session_id);
-                                release_fetch_session(&command.session_id, &msg.reply_tx, intercepted_paused);
+                                release_fetch_session(false, &command.session_id, &msg.reply_tx, intercepted_paused);
                                 let response = crate::types::CdpResponse::success(command.id, json!({}), command.session_id);
                                 if let Ok(json) = serde_json::to_string(&response) { let _ = msg.reply_tx.send(json); }
                                 continue;
                             }
-                            if command.method == "Target.detachFromTarget" {
+                            if deferred.len() < MAX_DEFERRED_MESSAGES {
+                                for child in crate::domains::target::retiring_auto_sessions(&ctx.auto_attach, &command) {
+                                    if let Some(page) = ctx.sessions.get(&child) { fetch_changed_pages.insert(page.clone()); }
+                                    let session = Some(child);
+                                    ctx.fetch_intercept.remove_session(&session);
+                                    release_fetch_session(true, &session, &msg.reply_tx, intercepted_paused);
+                                }
+                            }
+                            if command.method == "Target.detachFromTarget" && deferred.len() < MAX_DEFERRED_MESSAGES {
                                 if let Some(session) = command.params.get("sessionId").and_then(|id| id.as_str()) {
                                     if let Some(page) = ctx.sessions.get(session) { fetch_changed_pages.insert(page.clone()); }
                                     let session = Some(session.to_string());
                                     ctx.fetch_intercept.remove_session(&session);
-                                    release_fetch_session(&session, &msg.reply_tx, intercepted_paused);
+                                    release_fetch_session(true, &session, &msg.reply_tx, intercepted_paused);
                                 }
                             }
                             let same_page = command.session_id.as_ref()
@@ -2415,6 +2646,7 @@ async fn process_with_interception(
     // (it drains `deferred` before pulling the next message off `rx`).
 
     let mut page = page_back.expect("navigation task should return the page");
+    page.clear_navigation_commit_notifier();
     if fetch_changed_pages.remove(&page.id) { ctx.fetch_intercept.sync_page(&mut page); }
     for page_id in fetch_changed_pages {
         if let Some(idle_page) = ctx.pages.iter_mut().find(|page| page.id == page_id) {
@@ -2423,6 +2655,11 @@ async fn process_with_interception(
     }
     let committed = page.with_dom(|dom| previous_document.as_ref().is_none_or(|previous|
         !Arc::ptr_eq(previous, &dom.form_cache_generation_handle()))).unwrap_or(false);
+    // A body timeout can install a partial document without running the
+    // normal commit hook. Its replacement DOM still retires the old owner.
+    if committed && !commit_reply_sent.load(Ordering::SeqCst) {
+        if let Some(tx) = retire { let _ = tx.send(owners::Transfer::Commit); }
+    }
     if cancelled {
         page.stop_loading();
         if committed {
@@ -2470,7 +2707,7 @@ async fn process_with_interception(
         Err(e) => crate::types::CdpResponse::error(req.id, -32000, e, req.session_id.clone()),
     }};
 
-    if send_command_response {
+    if send_command_response && !commit_reply_sent.load(std::sync::atomic::Ordering::SeqCst) {
         if let Ok(json) = serde_json::to_string(&response) {
             let _ = reply_tx.send(json);
         }
@@ -2513,6 +2750,7 @@ async fn process_with_interception(
             let _ = reply_tx.send(json);
         }
     }
+    cancelled && !committed
 }
 
 fn capture_needs_interception_pump(request: &CdpRequest, ctx: &CdpContext) -> bool {
@@ -2548,6 +2786,7 @@ async fn process_capture_with_interception(
         (page.id.clone(), (page.frame_id.clone(), session, observers))
     }).collect();
     let sessions = ctx.sessions.clone();
+    let auto_attach = ctx.auto_attach.clone();
     let mut subscriptions = ctx.fetch_intercept.subscription_snapshot();
     let mut disabled = HashSet::new();
     let mut changed_pages = HashSet::new();
@@ -2574,14 +2813,23 @@ async fn process_capture_with_interception(
                     if let ServerMessage::Cdp(message) = &message {
                         if handle_fetch_resolution(&message.text, &message.reply_tx, intercepted_paused) { continue; }
                         if let Ok(request) = serde_json::from_str::<CdpRequest>(&message.text) {
+                            if deferred.len() < MAX_DEFERRED_MESSAGES {
+                                for child in crate::domains::target::retiring_auto_sessions(&auto_attach, &request) {
+                                    if let Some(page) = sessions.get(&child) { changed_pages.insert(page.clone()); }
+                                    let session = Some(child);
+                                    subscriptions.remove_session(&session);
+                                    release_fetch_session(true, &session, &message.reply_tx, intercepted_paused);
+                                    disabled.insert(session);
+                                }
+                            }
                             let removed = match request.method.as_str() {
                                 "Fetch.disable" => Some(request.session_id.clone()),
-                                "Target.detachFromTarget" => request.params.get("sessionId").and_then(|id| id.as_str()).map(|id| Some(id.to_string())),
+                                "Target.detachFromTarget" if deferred.len() < MAX_DEFERRED_MESSAGES => request.params.get("sessionId").and_then(|id| id.as_str()).map(|id| Some(id.to_string())),
                                 _ => None,
                             };
                             if let Some(session) = removed {
                                 subscriptions.remove_session(&session);
-                                release_fetch_session(&session, &message.reply_tx, intercepted_paused);
+                                release_fetch_session(request.method == "Target.detachFromTarget", &session, &message.reply_tx, intercepted_paused);
                                 if let Some(page) = session.as_ref().and_then(|session| sessions.get(session)) { changed_pages.insert(page.clone()); }
                                 disabled.insert(session);
                                 if request.method == "Fetch.disable" {
@@ -2663,6 +2911,8 @@ async fn process_cdp_message_with_pending(
         pending.push(PendingRuntimeReply {
             id: req.id, session_id: req.session_id, reply_tx: reply_tx.clone(), evaluation,
         });
+    } else if matches!(req.method.as_str(), "Runtime.evaluate" | "Runtime.callFunctionOn") {
+        send_runtime_response(ctx, response, reply_tx);
     } else {
         if let Ok(json) = serde_json::to_string(&response) { let _ = reply_tx.send(json); }
     }
@@ -2733,11 +2983,9 @@ fn fast_path_response(
         "Page.setInterceptFileChooserDialog" |
         "Runtime.runIfWaitingForDebugger" | "Runtime.discardConsoleEntries" |
         "Performance.enable" | "Log.enable" | "Security.enable" |
-        "Emulation.setTouchEmulationEnabled" |
         "CSS.enable" | "Accessibility.enable" | "ServiceWorker.enable" |
         "Inspector.enable" | "Debugger.enable" | "Profiler.enable" |
-        "HeapProfiler.enable" | "Overlay.enable" | "Storage.enable" |
-        "Target.setAutoAttach" => {
+        "HeapProfiler.enable" | "Overlay.enable" | "Storage.enable" => {
             Some(json!({}))
         }
         "Browser.getVersion" => {
@@ -2757,25 +3005,63 @@ fn fast_path_response(
     }
 }
 
+const REPLY_BURST_BYTES: usize = 32 * 1024;
+const REPLY_BURST_FRAMES: usize = 32;
+
+// Batch only frames already queued. Each remains a separate WebSocket message.
+// The final reply is flushed even if the client sends nothing else.
+async fn write_cdp_replies<S>(
+    mut sink: S,
+    mut rx: mpsc::UnboundedReceiver<String>,
+) -> Result<(), S::Error>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    while let Some(mut msg) = rx.recv().await {
+        let mut bytes = 0;
+        for index in 0..REPLY_BURST_FRAMES {
+            if msg.is_empty() {
+                sink.flush().await?;
+                return sink.close().await;
+            }
+            if !msg.contains("\"__init\"") {
+                // Isolate large payloads so earlier small frames cannot push
+                // an otherwise valid screenshot over the write-buffer limit.
+                if bytes > 0 && msg.len() >= REPLY_BURST_BYTES {
+                    sink.flush().await?;
+                }
+                bytes += msg.len();
+                sink.feed(Message::Text(msg.into())).await?;
+            }
+            if index + 1 == REPLY_BURST_FRAMES || bytes >= REPLY_BURST_BYTES {
+                break;
+            }
+            match rx.try_recv() {
+                Ok(next) => msg = next,
+                Err(_) => break,
+            }
+        }
+        sink.flush().await?;
+    }
+    Ok(())
+}
+
 async fn handle_connection_ws(
     stream: TcpStream,
     msg_tx: mpsc::UnboundedSender<ServerMessage>,
     interrupt_routes: crate::dispatch::InterruptRoutes,
-    connection_thread: std::thread::ThreadId,
+    connection_thread: owners::Route,
     user_agent: &str,
 ) -> anyhow::Result<()> {
-    // tokio_tungstenite wraps the stream in a 128 KiB write BufWriter by
-    // default. CDP traffic is many small (~100-byte) frames, and that buffer
-    // adds extra latency per frame. write_buffer_size=0 makes every WS write
-    // hit the socket directly. Combined with set_nodelay(true) above, gets
-    // per-frame latency on localhost down toward ideal.
+    // Allow adjacent CDP events to share a socket write. The writer
+    // explicitly flushes each burst, including every single-frame reply.
     use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
     let mut cfg = WebSocketConfig::default();
-    cfg.write_buffer_size = 0;
+    cfg.write_buffer_size = REPLY_BURST_BYTES;
     cfg.max_write_buffer_size = 64 << 20;
     let ws_stream = tokio_tungstenite::accept_async_with_config(stream, Some(cfg)).await?;
     info!("WebSocket connected");
-    let (mut ws_sender, mut ws_receiver) = ws_stream.split();
+    let (ws_sender, mut ws_receiver) = ws_stream.split();
 
     let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<String>();
 
@@ -2787,19 +3073,7 @@ async fn handle_connection_ws(
     }
 
     let send_task = tokio::task::spawn_local(async move {
-        while let Some(msg) = reply_rx.recv().await {
-            // An empty internal message closes the writer after queued replies flush.
-            if msg.is_empty() {
-                let _ = ws_sender.close().await;
-                break;
-            }
-            if msg.contains("\"__init\"") {
-                continue;
-            }
-            if ws_sender.send(Message::Text(msg.into())).await.is_err() {
-                break;
-            }
-        }
+        let _ = write_cdp_replies(ws_sender, reply_rx).await;
     });
 
     while let Some(msg) = ws_receiver.next().await {
@@ -2813,7 +3087,7 @@ async fn handle_connection_ws(
 
         match msg {
             Message::Text(text) => {
-                if let Some((resp, close)) = fast_path_response(&text, &interrupt_routes, connection_thread, user_agent) {
+                if let Some((resp, close)) = fast_path_response(&text, &interrupt_routes, *connection_thread.lock().unwrap(), user_agent) {
                     let _ = reply_tx.send(resp);
                     if close {
                         let _ = reply_tx.send(String::new());
@@ -2841,6 +3115,94 @@ async fn handle_connection_ws(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn discovery_wait_distinguishes_silent_and_partial_headers_without_consuming() {
+        use super::{peek_request_head, wait_for_request_heads, PeekStatus, PendingHead};
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        assert!(matches!(peek_request_head(&stream), PeekStatus::NotReady { partial: false }));
+        client.write_all(b"GET /json/version HTTP/1.1\r\n").unwrap();
+        let mut pending = PendingHead::new(stream);
+        let start = Instant::now();
+        loop {
+            wait_for_request_heads(&listener, std::slice::from_ref(&pending));
+            assert!(start.elapsed() < Duration::from_secs(2));
+            if matches!(peek_request_head(&pending.stream), PeekStatus::NotReady { partial: true }) {
+                pending.partial = true;
+                break;
+            }
+        }
+        client.write_all(b"Host: localhost\r\n\r\n").unwrap();
+        let expected = "GET /json/version HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        loop {
+            wait_for_request_heads(&listener, std::slice::from_ref(&pending));
+            assert!(start.elapsed() < Duration::from_secs(2));
+            if let PeekStatus::Head(head) = peek_request_head(&pending.stream) {
+                assert_eq!(head, expected);
+                break;
+            }
+        }
+        let mut bytes = vec![0; expected.len()];
+        pending.stream.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, expected.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn cdp_reply_bursts_preserve_frames_and_flush_before_close() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use super::Message;
+
+        #[derive(Default)]
+        struct Recorder { frames: Vec<String>, flushes: Vec<usize>, closed: bool }
+        impl futures_util::Sink<Message> for Recorder {
+            type Error = ();
+            fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn start_send(mut self: Pin<&mut Self>, frame: Message) -> Result<(), ()> {
+                self.frames.push(frame.into_text().unwrap().to_string());
+                Ok(())
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                let count = self.frames.len();
+                self.flushes.push(count);
+                Poll::Ready(Ok(()))
+            }
+            fn poll_close(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                assert_eq!(self.flushes.last(), Some(&self.frames.len()));
+                self.closed = true;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut sink = Recorder::default();
+        for i in 0..35 { tx.send(i.to_string()).unwrap(); }
+        tx.send(String::new()).unwrap();
+        tx.send("after close".into()).unwrap();
+        super::write_cdp_replies(&mut sink, rx).await.unwrap();
+        assert_eq!(sink.frames, (0..35).map(|i| i.to_string()).collect::<Vec<_>>());
+        assert_eq!(sink.flushes, [32, 35]);
+        assert!(sink.closed);
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut sink = Recorder::default();
+        tx.send("first".into()).unwrap();
+        tx.send("x".repeat(super::REPLY_BURST_BYTES)).unwrap();
+        tx.send("last".into()).unwrap();
+        drop(tx);
+        super::write_cdp_replies(&mut sink, rx).await.unwrap();
+        assert_eq!(sink.flushes, [1, 2, 3]);
+        assert!(!sink.closed);
+    }
+
     #[test]
     fn local_storage_delta_does_not_discard_existing_values_when_profile_is_full() {
         use obscura_js::ops::OriginStorage;
@@ -2889,6 +3251,19 @@ mod tests {
 
     fn is_navigate_method(text: &str) -> bool {
         serde_json::from_str::<super::CdpRequest>(text).as_ref().is_ok_and(super::is_navigate_method)
+    }
+
+    #[test]
+    fn large_value_reply_excludes_handles_and_thrown_objects() {
+        let qualifies = |result, len| super::large_value_reply(
+            &crate::types::CdpResponse::success(1, result, Some("session".into())), len,
+        );
+        let threshold = 256 * 1024;
+        let value = json!({"result":{"type":"object","value":[1,2]}});
+        assert!(!qualifies(value.clone(), threshold - 1));
+        assert!(qualifies(value, threshold));
+        assert!(!qualifies(json!({"result":{"objectId":"1"}}), threshold));
+        assert!(!qualifies(json!({"result":{"value":1},"exceptionDetails":{}}), threshold));
     }
 
     #[test]
@@ -3134,6 +3509,15 @@ mod tests {
     }
 
     async fn assert_fetch_subscriber_removed_during_navigation(detach: bool, other_page: bool) {
+        assert_navigation_pause_cleanup(detach, other_page, false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn auto_attach_parent_detach_advances_paused_navigation_to_manual_guard() {
+        assert_navigation_pause_cleanup(true, false, true).await;
+    }
+
+    async fn assert_navigation_pause_cleanup(detach: bool, other_page: bool, auto_child: bool) {
         tokio::task::LocalSet::new().run_until(async {
             let mut ctx = crate::dispatch::CdpContext::new();
             let page = ctx.create_page();
@@ -3150,6 +3534,13 @@ mod tests {
                 Some(other)
             } else { None };
             let removed_session = if other_page { "other-guard" } else { "guard" };
+            if auto_child {
+                ctx.attach_session("parent".into(), "browser".into());
+                ctx.auto_attach.insert(Some("parent".into()), crate::dispatch::AutoAttachSubscription {
+                    filter: None,
+                    attached_pages: HashMap::from([(page.clone(), "guard".into())]),
+                });
+            }
             let (server_tx, mut server_rx) = tokio::sync::mpsc::unbounded_channel();
             let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
             let navigation_reply = reply_tx.clone();
@@ -3172,7 +3563,10 @@ mod tests {
                 if event["method"] == "Fetch.requestPaused" { break event; }
             };
             assert_eq!(first["sessionId"], "guard");
-            let removal = if detach { json!({"id": 2, "method": "Target.detachFromTarget", "params": {"sessionId": removed_session}}) }
+            let removal = if detach {
+                let detached = if auto_child { "parent" } else { removed_session };
+                json!({"id": 2, "method": "Target.detachFromTarget", "params": {"sessionId": detached}})
+            }
                 else { json!({"id": 2, "method": "Fetch.disable", "sessionId": removed_session, "params": {}}) };
             server_tx.send(super::ServerMessage::Cdp(super::CdpMessage {
                 text: removal.to_string(), reply_tx: reply_tx.clone(),
@@ -3264,8 +3658,24 @@ mod tests {
             let target = capture_test_reply(&mut reply_rx, 1).await["result"]["targetId"].as_str().unwrap().to_string();
             send(json!({"id": 2, "method": "Target.attachToTarget", "params": {"targetId": target, "flatten": true}}));
             let driver = capture_test_reply(&mut reply_rx, 2).await["result"]["sessionId"].as_str().unwrap().to_string();
-            send(json!({"id": 3, "method": "Target.attachToTarget", "params": {"targetId": target, "flatten": true}}));
-            let guard = capture_test_reply(&mut reply_rx, 3).await["result"]["sessionId"].as_str().unwrap().to_string();
+            let guard = if removal == Some("Target.setAutoAttach") {
+                send(json!({"id": 3, "method": "Target.setAutoAttach",
+                    "params": {"autoAttach": true, "flatten": true, "waitForDebuggerOnStart": false}}));
+                let guard = loop {
+                    let text = tokio::time::timeout(std::time::Duration::from_secs(5), reply_rx.recv())
+                        .await.expect("auto attachment").unwrap();
+                    let event: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    assert_ne!(event["id"], 3, "missing attachment before response");
+                    if event["method"] == "Target.attachedToTarget" && event["params"]["targetInfo"]["targetId"] == target {
+                        break event["params"]["sessionId"].as_str().unwrap().to_owned();
+                    }
+                };
+                capture_test_reply(&mut reply_rx, 3).await;
+                guard
+            } else {
+                send(json!({"id": 3, "method": "Target.attachToTarget", "params": {"targetId": target, "flatten": true}}));
+                capture_test_reply(&mut reply_rx, 3).await["result"]["sessionId"].as_str().unwrap().to_string()
+            };
             send(json!({"id": 4, "method": "Target.createTarget", "params": {"url": "about:blank"}}));
             let other = capture_test_reply(&mut reply_rx, 4).await["result"]["targetId"].as_str().unwrap().to_string();
             send(json!({"id": 5, "method": "Target.attachToTarget", "params": {"targetId": other, "flatten": true}}));
@@ -3298,7 +3708,9 @@ mod tests {
                             if let Some(removal) = removal {
                                 send(json!({"id": 400, "method": removal,
                                     "sessionId": if removal == "Fetch.disable" { Some(&guard) } else { None },
-                                    "params": {"sessionId": guard}}));
+                                    "params": if removal == "Target.setAutoAttach" {
+                                        json!({"autoAttach": false, "waitForDebuggerOnStart": false})
+                                    } else { json!({"sessionId": guard}) }}));
                                 continue;
                             }
                         }
@@ -3363,6 +3775,12 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn capture_disable_advances_to_the_remaining_guard() {
         assert_capture_services_intercepted_resources("captureScreenshot", Some("Fetch.disable")).await;
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn capture_auto_attach_disable_advances_to_the_manual_guard() {
+        assert_capture_services_intercepted_resources("captureScreenshot", Some("Target.setAutoAttach")).await;
     }
 
     #[cfg(feature = "render")]
@@ -3635,6 +4053,7 @@ mod tests {
         });
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/devtools/browser")).await.unwrap();
         accept.await.unwrap();
+        ws.send(Message::Text(json!({"id":100,"method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}}).to_string().into())).await.unwrap();
         ws.send(Message::Text(json!({"id":1,"method":"Target.createTarget","params":{"url":"about:blank"}}).to_string().into())).await.unwrap();
         let mut session = None;
         loop {
@@ -3704,7 +4123,17 @@ mod tests {
                 }
             }
         };
-        let session = format!("{target_id}-session");
+        ws.send(Message::Text(json!({"id":100,"method":"Target.attachToTarget",
+            "params":{"targetId":target_id,"flatten":true}}).to_string().into())).await.unwrap();
+        let session = loop {
+            let message = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+            if let Message::Text(text) = message {
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                if value["id"] == 100 {
+                    break value["result"]["sessionId"].as_str().unwrap().to_string();
+                }
+            }
+        };
         let scripted = "(function(){document.body.textContent='';let parent=document.body;for(let i=0;i<1500;i++){const child=document.createElement('div');parent.appendChild(child);parent=child}parent.textContent='content';const r=document.body.getBoundingClientRect();return {height:r.height,nodes:document.querySelectorAll('div').length}})()";
         for (index, (count, with_mutations)) in [(400, false), (10000, false), (1500, true)].into_iter().enumerate() {
             let expression = if with_mutations {
@@ -3770,8 +4199,19 @@ mod tests {
                     }
                 }
             };
+            ws.send(Message::Text(json!({"id":100,"method":"Target.attachToTarget",
+                "params":{"targetId":target_id,"flatten":true}}).to_string().into())).await.unwrap();
+            let session = loop {
+                let message = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+                if let Message::Text(text) = message {
+                    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if value["id"] == 100 {
+                        break value["result"]["sessionId"].as_str().unwrap().to_string();
+                    }
+                }
+            };
             ws.send(Message::Text(json!({"id":2,"method":"Runtime.evaluate",
-                "sessionId":format!("{target_id}-session"),
+                "sessionId":session,
                 "params":{"expression":"requestAnimationFrame(function busy(){requestAnimationFrame(busy)});const channel=new MessageChannel();channel.port1.onmessage=()=>channel.port2.postMessage(null);channel.port2.postMessage(null);'armed'","returnByValue":true}})
                 .to_string().into())).await.unwrap();
             loop {
@@ -3834,6 +4274,7 @@ mod tests {
         });
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/devtools/browser")).await.unwrap();
         accept.await.unwrap();
+        ws.send(Message::Text(json!({"id":100,"method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}}).to_string().into())).await.unwrap();
         ws.send(Message::Text(json!({"id":1,"method":"Target.createTarget","params":{"url":"about:blank"}}).to_string().into())).await.unwrap();
         let mut session = None;
         loop {
@@ -3957,6 +4398,11 @@ mod tests {
                         }))
                         .unwrap();
                 };
+                send(json!({
+                    "id": 100,
+                    "method": "Target.setAutoAttach",
+                    "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true},
+                }));
                 send(json!({
                     "id": 1,
                     "method": "Target.createTarget",
@@ -4094,6 +4540,11 @@ mod tests {
                         }))
                         .unwrap();
                 };
+                send(json!({
+                    "id": 100,
+                    "method": "Target.setAutoAttach",
+                    "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true},
+                }));
                 send(json!({
                     "id": 1,
                     "method": "Target.createTarget",
@@ -4308,6 +4759,7 @@ mod tests {
                     text: value.to_string(), reply_tx: reply_tx.clone(),
                 })).unwrap();
             };
+            send(json!({"id": 100, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}}));
             send(json!({"id": 1, "method": "Target.createTarget", "params": {"url": "about:blank"}}));
             let mut session = None;
             loop {
@@ -4403,6 +4855,7 @@ mod tests {
                     text: value.to_string(), reply_tx: reply_tx.clone(),
                 })).unwrap();
             };
+            send(json!({"id": 100, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}}));
             send(json!({"id": 1, "method": "Target.createTarget", "params": {"url": "about:blank"}}));
             let mut session = None;
             loop {
@@ -4495,13 +4948,16 @@ mod tests {
                     text: value.to_string(), reply_tx: reply_tx.clone(),
                 })).unwrap();
             };
+            send(json!({"id": 100, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}}));
             send(json!({"id": 1, "method": "Target.createTarget", "params": {"url": "about:blank"}}));
             let mut session = None;
-            loop {
+            let target_id = loop {
                 let value: Value = serde_json::from_str(&reply_rx.recv().await.unwrap()).unwrap();
                 if let Some(id) = value["params"]["sessionId"].as_str() { session = Some(id.to_string()); }
-                if value["id"] == 1 { break; }
-            }
+                if value["id"] == 1 {
+                    break value["result"]["targetId"].as_str().expect("target id").to_string();
+                }
+            };
             let session = session.expect("attached session");
             send(json!({"id": 2, "method": "Fetch.enable", "sessionId": session,
                 "params": {"patterns": [{"urlPattern": "http://127.0.0.1:9/*"}]}}));
@@ -4509,7 +4965,6 @@ mod tests {
                 let value: Value = serde_json::from_str(&reply_rx.recv().await.unwrap()).unwrap();
                 if value["id"] == 2 { break; }
             }
-            let target_id = session.strip_suffix("-session").unwrap();
             send(json!({"id": 50, "method": "Target.attachToTarget",
                 "params": {"targetId": target_id, "flatten": true}}));
             let observer = loop {
@@ -4587,6 +5042,7 @@ mod tests {
                     text: value.to_string(), reply_tx: reply_tx.clone(),
                 })).unwrap();
             };
+            send(json!({"id": 100, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}}));
             let mut sessions = Vec::new();
             for index in 0..2 {
                 send(json!({"id": 1, "method": "Target.createTarget", "params": {"url": "about:blank"}}));
@@ -5639,5 +6095,127 @@ mod tests {
             initial_data,
             "RAF-driven paint must capture the updated visible state"
         );
+    }
+}
+
+#[cfg(test)]
+mod navigate_commit_reply_tests {
+    use super::*;
+    use crate::dispatch::CdpContext;
+    use serde_json::json;
+    use std::collections::{HashMap, VecDeque};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Issue #1515: Page.navigate answers once the new document commits, like
+    // Chrome, instead of waiting for its blocking scripts. The fixture holds
+    // /slow.js until the test releases it; by the time that request reaches the
+    // server the reply must already be queued on the client channel.
+    #[tokio::test(flavor = "current_thread")]
+    async fn page_navigate_replies_at_commit_before_blocking_scripts() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let (script_requested_tx, script_requested_rx) = tokio::sync::oneshot::channel();
+                let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+                let fixture = tokio::task::spawn_local(async move {
+                    let mut script_requested_tx = Some(script_requested_tx);
+                    let mut release_rx = Some(release_rx);
+                    loop {
+                        let Ok((mut stream, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let mut buffer = [0u8; 2048];
+                        let count = stream.read(&mut buffer).await.unwrap_or(0);
+                        let request = String::from_utf8_lossy(&buffer[..count]).to_string();
+                        let path = request.split_whitespace().nth(1).unwrap_or("/");
+                        let (head, body) = if path == "/slow.js" {
+                            if let Some(tx) = script_requested_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = release_rx.take() {
+                                let _ = rx.await;
+                            }
+                            (
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: 24\r\nConnection: close\r\n\r\n".to_string(),
+                                "window.__slowLoaded = 1;".to_string(),
+                            )
+                        } else {
+                            let body = "<!doctype html><title>commit</title><p>x</p><script src=\"/slow.js\"></script>".to_string();
+                            (
+                                format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()),
+                                body,
+                            )
+                        };
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(body.as_bytes()).await;
+                    }
+                });
+
+                let context = obscura_browser::context::BrowserContext::with_storage_and_network(
+                    "commit-reply-test".into(), None, false, None, None, true,
+                );
+                let mut ctx =
+                    CdpContext::new_with_shared_context(std::sync::Arc::new(context));
+                let page_id = ctx.create_page();
+                let session_id = format!("{page_id}-session");
+                ctx.sessions.insert(session_id.clone(), page_id);
+                let (_server_tx, mut server_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<ServerMessage>();
+                let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                let command = json!({
+                    "id": 1,
+                    "method": "Page.navigate",
+                    "sessionId": session_id,
+                    "params": {"url": format!("http://{address}/")},
+                })
+                .to_string();
+                let reply_for_nav = reply_tx.clone();
+                let navigation = tokio::task::spawn_local(async move {
+                    let mut intercept_rx = None;
+                    let mut paused = HashMap::new();
+                    let mut deferred = VecDeque::new();
+                    process_with_interception(
+                        &command,
+                        &mut ctx,
+                        &reply_for_nav,
+                        &mut server_rx,
+                        &mut intercept_rx,
+                        &mut paused,
+                        &mut deferred,
+                        true,
+                    )
+                    .await;
+                    ctx
+                });
+
+                tokio::time::timeout(std::time::Duration::from_secs(5), script_requested_rx)
+                    .await
+                    .expect("navigation must request the blocking script")
+                    .unwrap();
+
+                let mut navigate_reply = None;
+                while let Ok(message) = reply_rx.try_recv() {
+                    let value: serde_json::Value = serde_json::from_str(&message).unwrap();
+                    if value["id"] == 1 {
+                        navigate_reply = Some(value);
+                    }
+                }
+                assert!(
+                    navigate_reply.is_some(),
+                    "Page.navigate must reply at commit, before a blocking script finishes"
+                );
+
+                let _ = release_tx.send(());
+                let mut ctx = navigation.await.unwrap();
+                fixture.abort();
+                let page = ctx.get_session_page_mut(&Some(session_id)).unwrap();
+                assert_eq!(
+                    page.evaluate("window.__slowLoaded"),
+                    json!(1.0),
+                    "the document must still finish loading after the early reply"
+                );
+            })
+            .await;
     }
 }

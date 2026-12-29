@@ -30,6 +30,24 @@ OBSCURA_ALLOW_PRIVATE_NETWORK=1 obscura fetch http://localhost:8080
 
 Per-process equivalent: `--allow-private-network` on any subcommand.
 
+### `OBSCURA_PARALLEL_RUNTIME`
+
+Set an integer from 1 to 16 to let up to that many concurrent CDP connections prepare a fresh JavaScript runtime on a second thread. The default is off. A value of zero disables preparation. Larger integers are capped at 16.
+
+```bash
+OBSCURA_PARALLEL_RUNTIME=1 obscura serve
+```
+
+A connection holds its slot until it closes. The first eligible HTTP or HTTPS `Page.navigate` starts preparation. Subsequent cross-document navigations can use a prepared runtime while the previous document stays on its original thread until commit. The new runtime gets the final URL and the target's network client after redirects. A failed provisional request can return to the old document.
+
+The optimization targets repeated navigation of one tab. Multiple targets, intercepted requests, active screencasts, outstanding page requests, documents that have used IndexedDB and pending protocol evaluations use the ordinary path. Busy servers may see higher memory use and lower throughput from extra concurrent initialization. Measure with your expected number of clients.
+
+### `OBSCURA_EARLY_PREPARE`
+
+Set to `1` alongside `OBSCURA_PARALLEL_RUNTIME` to start building the spare while the next request is in flight. Off by default. Speculation skips a busy startup pool and leaves at least one slot for foreground work. With one startup slot, preparation falls back to on-demand construction.
+
+The previous document remains available for rollback. This mode can temporarily hold three runtimes per paired connection, and cancellation can wait for an in-progress restore to finish.
+
 ### `OBSCURA_NAV_TIMEOUT_MS`
 
 Hard ceiling on a single navigation. Default 30000 (30 seconds). Applies to `Page.navigate` and the CLI `fetch` command.
@@ -67,6 +85,16 @@ OBSCURA_MODULE_BUDGET_MS=10000 obscura serve
 ```
 
 This shorter budget applies when the document body already contains more than 50 descendant nodes, where modules are normally progressive enhancement and should not delay navigation indefinitely. For an unmounted SPA shell, Obscura instead gives each module the full `OBSCURA_SCRIPT_DEADLINE_MS` budget so the app has time to mount. Module network requests remain independently bounded by `OBSCURA_FETCH_TIMEOUT_MS`.
+
+### `OBSCURA_ISOLATE_STARTUP_CONCURRENCY`
+
+How many pages may start their JavaScript engine at the same time. Every navigation restores a fresh V8 isolate from the startup snapshot; this bounds how many of those restorations run at once across all CDP connections in the process.
+
+The default is half the logical CPUs, at least `2` and at most `4`. A higher value shortens the queue when many pages navigate together, at the cost of more CPU contention and a higher peak memory. A lower value does the opposite. Values that are not a positive integer are ignored.
+
+```bash
+OBSCURA_ISOLATE_STARTUP_CONCURRENCY=6 obscura serve
+```
 
 ### `OBSCURA_CDP_COMMAND_TIMEOUT_MS`
 

@@ -1,0 +1,1897 @@
+--- a/crates/obscura-cdp/src/dispatch.rs
++++ b/crates/obscura-cdp/src/dispatch.rs
+@@ -1341,6 +1341,13 @@
+ // after every dispatch, reports a frame whenever it actually appears instead
+ // of only at navigation, and is the same drain point binding calls use.
+ pub(crate) fn drain_frame_events(ctx: &mut CdpContext) {
++    // child_frame_values walks page.frames. Once an empty tree has been
++    // published for every page there is no attach or detach work to route.
++    if ctx.pages.iter().all(|page| page.frames.is_empty()
++        && ctx.announced_frames.get(&page.id).is_some_and(Vec::is_empty))
++    {
++        return;
++    }
+     // Every session on the page, not just one: a client that reaches a page the
+     // ordinary way holds two of them, because Target.createTarget opens a
+     // session and the Target.attachToTarget that follows opens another. A
+--- a/crates/obscura-cdp/src/server/owners.rs
++++ b/crates/obscura-cdp/src/server/owners.rs
+@@ -40,7 +40,7 @@
+     pub(super) intercept_rx: Option<mpsc::UnboundedReceiver<obscura_js::ops::InterceptedRequest>>,
+     pub(super) intercepted_paused: HashMap<String, PausedIntercept>,
+     pub(super) deferred: VecDeque<ServerMessage>,
+-    pub(super) connection_reply_tx: Option<mpsc::UnboundedSender<String>>,
++    pub(super) connection_reply_tx: Option<ReplyTx>,
+ }
+ impl<P> Session<P> {
+     fn map<Q>(self, f: impl FnMut(P) -> Q) -> Session<Q> {
+@@ -427,7 +427,7 @@
+                 "parallel-test".into(), None, false, None, None, true,
+             );
+             let (tx, rx) = mpsc::unbounded_channel();
+-            let (reply_tx, mut replies) = mpsc::unbounded_channel();
++            let (reply_tx, mut replies) = reply_channel();
+             let mut session = new_session(rx, Arc::new(context), Default::default());
+             let target = session.ctx.create_page();
+             session.ctx.attach_session("driver".into(), target);
+@@ -440,7 +440,7 @@
+             replies.recv().await.unwrap();
+             let send = |id, method: &str, params: Value| {
+                 let text = json!({"sessionId":"driver","id":id,"method":method,"params":params}).to_string();
+-                tx.send(ServerMessage::Cdp(CdpMessage {text, reply_tx:reply_tx.clone()})).unwrap();
++                tx.send(ServerMessage::Cdp(CdpMessage {text, parsed: None, reply_tx:reply_tx.clone()})).unwrap();
+             };
+             for (i, path) in ["one", "two", "fail", "three"].into_iter().enumerate() {
+                 let id = 10 + 2 * i;
+--- /dev/null
++++ b/crates/obscura-cdp/src/server/replies.rs
+@@ -0,0 +1,263 @@
++//! A queue item may contain several already-produced event frames. No producer
++//! waits for further events, and the writer still sees one frame at a time.
++use super::{REPLY_BURST_BYTES, REPLY_BURST_FRAMES};
++use crate::types::CdpEvent;
++use tokio::sync::mpsc;
++
++#[derive(Debug)]
++enum Packet {
++    Frame(String),
++    Group(Vec<String>),
++}
++
++#[derive(Clone)]
++pub(super) struct ReplyTx(mpsc::UnboundedSender<Packet>);
++
++pub(super) struct ReplyRx {
++    queue: mpsc::UnboundedReceiver<Packet>,
++    remaining: std::vec::IntoIter<String>,
++}
++
++pub(super) fn reply_channel() -> (ReplyTx, ReplyRx) {
++    let (tx, queue) = mpsc::unbounded_channel();
++    (
++        ReplyTx(tx),
++        ReplyRx {
++            queue,
++            remaining: Vec::new().into_iter(),
++        },
++    )
++}
++
++impl ReplyTx {
++    pub(super) fn send(&self, text: String) -> Result<(), ()> {
++        self.0.send(Packet::Frame(text)).map_err(|_| ())
++    }
++
++    // Only combine complete lifecycle/document bursts in the current drain.
++    // For mixed batches (including trace and interception), keep every event
++    // immediate. Command replies and control frames never pass through here.
++    pub(super) fn send_events(&self, events: &mut Vec<CdpEvent>, intercepting: bool) {
++        // Bound even the eligibility scan before sending the first event.
++        let batch = !intercepting
++            && (3..=2 * REPLY_BURST_FRAMES).contains(&events.len())
++            && events.iter().all(|event| {
++                matches!(
++                    event.method.as_str(),
++                    "Network.requestWillBeSent"
++                        | "Network.responseReceived"
++                        | "Network.loadingFinished"
++                        | "Page.lifecycleEvent"
++                        | "Runtime.executionContextsCleared"
++                        | "Page.frameNavigated"
++                        | "Runtime.executionContextCreated"
++                        | "DOM.documentUpdated"
++                        | "Page.domContentEventFired"
++                        | "Page.loadEventFired"
++                        | "Page.frameStoppedLoading"
++                        | "Target.targetInfoChanged"
++                        | "DOM.setChildNodes"
++                )
++            });
++        let count = events.len();
++        let mut frames = Vec::new();
++        let mut bytes = 0;
++        for (index, event) in events.drain(..).enumerate() {
++            let Ok(text) = serde_json::to_string(&event) else {
++                continue;
++            };
++            // Publish the first frame immediately. Never bundle an oversized
++            // frame, or retain any part of this drain across a command.
++            if !batch || index == 0 {
++                let _ = self.send(text);
++                continue;
++            }
++            if text.len() > REPLY_BURST_BYTES - bytes {
++                self.flush_group(&mut frames);
++                bytes = 0;
++            }
++            if text.len() >= REPLY_BURST_BYTES {
++                let _ = self.send(text);
++                continue;
++            }
++            if frames.is_empty() {
++                frames.reserve_exact((count - index).min(REPLY_BURST_FRAMES));
++            }
++            bytes += text.len();
++            frames.push(text);
++            if frames.len() == REPLY_BURST_FRAMES
++                || bytes == REPLY_BURST_BYTES
++                || event.method == "DOM.documentUpdated"
++            {
++                self.flush_group(&mut frames);
++                bytes = 0;
++            }
++        }
++        self.flush_group(&mut frames);
++    }
++
++    fn flush_group(&self, frames: &mut Vec<String>) {
++        match frames.len() {
++            0 => (),
++            1 => {
++                let _ = self.send(frames.pop().unwrap());
++            }
++            _ => {
++                let _ = self.0.send(Packet::Group(std::mem::take(frames)));
++            }
++        }
++    }
++}
++
++impl ReplyRx {
++    // Drain the entire current packet before reading any later packet, even
++    // when the writer flushes in the middle of a group or the sender exits.
++    fn unpack(&mut self, packet: Packet) -> String {
++        match packet {
++            Packet::Frame(text) => text,
++            Packet::Group(frames) => {
++                self.remaining = frames.into_iter();
++                self.remaining
++                    .next()
++                    .expect("groups contain at least two frames")
++            }
++        }
++    }
++
++    pub(super) async fn recv(&mut self) -> Option<String> {
++        if let Some(text) = self.remaining.next() {
++            return Some(text);
++        }
++        let packet = self.queue.recv().await?;
++        Some(self.unpack(packet))
++    }
++
++    pub(super) fn try_recv(&mut self) -> Result<String, mpsc::error::TryRecvError> {
++        if let Some(text) = self.remaining.next() {
++            return Ok(text);
++        }
++        let packet = self.queue.try_recv()?;
++        Ok(self.unpack(packet))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    fn events(n: usize) -> Vec<CdpEvent> {
++        (0..n)
++            .map(|i| {
++                CdpEvent::with_session(
++                    "DOM.setChildNodes",
++                    json!({"parentId":i, "nodes":[]}),
++                    "s".to_owned(),
++                )
++            })
++            .collect()
++    }
++
++    fn encoded(events: &[CdpEvent]) -> Vec<String> {
++        events
++            .iter()
++            .map(|e| serde_json::to_string(e).unwrap())
++            .collect()
++    }
++
++    #[tokio::test]
++    async fn cdp_groups_keep_frame_boundaries_across_bursts_and_disconnect() {
++        let (tx, mut rx) = reply_channel();
++        let mut pending = events(REPLY_BURST_FRAMES + 3);
++        let expected = encoded(&pending);
++        tx.send_events(&mut pending, false);
++        assert!(pending.is_empty());
++        // First frame, full group, tail. The writer must be able to resume
++        // the group on the next recv even if no other packet is available.
++        assert_eq!(rx.queue.len(), 3);
++        drop(tx);
++        for (i, text) in expected.iter().enumerate() {
++            let actual = if i % REPLY_BURST_FRAMES == 0 {
++                rx.recv().await.unwrap()
++            } else {
++                rx.try_recv().unwrap()
++            };
++            assert_eq!(&actual, text);
++        }
++        assert!(rx.recv().await.is_none());
++    }
++
++    #[test]
++    fn cdp_groups_limit_bytes_and_isolate_oversize_messages() {
++        let (tx, mut rx) = reply_channel();
++        let mut pending = events(8);
++        for i in [1, 2] {
++            pending[i].params = json!({"text":"é".repeat(REPLY_BURST_BYTES/4)});
++        }
++        pending[5].params = json!({"text":"x".repeat(REPLY_BURST_BYTES)});
++        let expected = encoded(&pending);
++        tx.send_events(&mut pending, false);
++        let mut actual = Vec::new();
++        let mut sizes = Vec::new();
++        while let Ok(packet) = rx.queue.try_recv() {
++            match packet {
++                Packet::Frame(frame) => {
++                    sizes.push(1);
++                    actual.push(frame);
++                }
++                Packet::Group(frames) => {
++                    assert!(frames.iter().map(String::len).sum::<usize>() <= REPLY_BURST_BYTES);
++                    sizes.push(frames.len());
++                    actual.extend(frames);
++                }
++            }
++        }
++        assert_eq!(sizes, [1, 1, 3, 1, 2]);
++        assert_eq!(actual, expected);
++    }
++
++    #[test]
++    fn cdp_groups_leave_singletons_trace_interception_and_controls_immediate() {
++        for (n, method, active) in [
++            (0, "", false),
++            (1, "DOM.setChildNodes", false),
++            (5, "Tracing.dataCollected", false),
++            (5, "Fetch.requestPaused", false),
++            (5, "Page.lifecycleEvent", true),
++            (65, "Page.lifecycleEvent", false),
++        ] {
++            let (tx, mut rx) = reply_channel();
++            let mut pending = events(n);
++            if let Some(last) = pending.last_mut() {
++                last.method = method.into();
++            }
++            let expected = encoded(&pending);
++            tx.send_events(&mut pending, active);
++            assert_eq!(rx.queue.len(), n);
++            for text in expected {
++                assert_eq!(rx.try_recv().unwrap(), text);
++            }
++            assert!(rx.try_recv().is_err());
++        }
++    }
++
++    #[test]
++    fn cdp_groups_flush_document_update_before_tail_and_reply() {
++        let (tx, mut rx) = reply_channel();
++        let mut pending = events(6);
++        pending[2].method = "DOM.documentUpdated".into();
++        let expected = encoded(&pending);
++        tx.send("commit".into()).unwrap();
++        tx.send_events(&mut pending, false);
++        tx.send("response".into()).unwrap();
++        tx.send(String::new()).unwrap();
++        assert_eq!(rx.queue.len(), 6);
++        assert_eq!(rx.try_recv().unwrap(), "commit");
++        for text in expected {
++            assert_eq!(rx.try_recv().unwrap(), text);
++        }
++        assert_eq!(rx.try_recv().unwrap(), "response");
++        assert_eq!(rx.try_recv().unwrap(), "");
++        assert!(rx.try_recv().is_err());
++    }
++}
+--- a/crates/obscura-cdp/src/server.rs
++++ b/crates/obscura-cdp/src/server.rs
+@@ -27,7 +27,7 @@
+ struct PendingRuntimeReply {
+     id: u64,
+     session_id: Option<String>,
+-    reply_tx: mpsc::UnboundedSender<String>,
++    reply_tx: ReplyTx,
+     evaluation: crate::domains::runtime::DeferredEvaluation,
+ }
+
+@@ -257,16 +257,30 @@
+ use crate::types::CdpRequest;
+
+ mod owners;
++mod replies;
++use replies::{reply_channel, ReplyRx, ReplyTx};
+
+ struct CdpMessage {
+     text: String,
+-    reply_tx: mpsc::UnboundedSender<String>,
++    // Keep the decoded request for small commands. The raw frame is still
++    // used by navigation, deferred interception and diagnostics.
++    parsed: Option<Box<CdpRequest>>,
++    reply_tx: ReplyTx,
++}
++
++impl CdpMessage {
++    fn from_wire(text: &str, parsed: Option<CdpRequest>, reply_tx: ReplyTx) -> Self {
++        // Bound retained decoded data on the unbounded command queue. Large
++        // evaluations and uploads keep only the original text while waiting.
++        let parsed = if text.len() <= 1024 { parsed.map(Box::new) } else { None };
++        Self { text: text.to_owned(), parsed, reply_tx }
++    }
+ }
+
+ enum ServerMessage {
+     Cdp(CdpMessage),
+     NewConnection {
+-        reply_tx: mpsc::UnboundedSender<String>,
++        reply_tx: ReplyTx,
+     },
+ }
+
+@@ -1560,7 +1574,7 @@
+                         .to_string(),
+                 );
+             }
+-            ServerMessage::Cdp(cdp_msg) => {
++            ServerMessage::Cdp(mut cdp_msg) => {
+                 // Route navigation and reload through the spawn-and-defer path,
+                 // not just intercepted ones. Holding the V8 lock across a
+                 // multi-second navigate inside the regular dispatch wedges the
+@@ -1569,9 +1583,10 @@
+                 // messages via the `process_with_interception` select loop;
+                 // unrelated requests get deferred only briefly and are drained
+                 // as soon as the nav settles.
++                let parsed = cdp_msg.parsed.take().map(|req| *req)
++                    .or_else(|| serde_json::from_str::<CdpRequest>(&cdp_msg.text).ok());
+                 let (is_navigation, is_fetch_resolution, capture_session) = {
+-                    let command = serde_json::from_str::<CdpRequest>(&cdp_msg.text).ok();
+-                    if let Some(command) = command.as_ref() {
++                    if let Some(command) = parsed.as_ref() {
+                         if command.method == "Page.navigate" && ctx.pages.len() == 1
+                             && pending_runtime.is_empty() && intercepted_paused.is_empty()
+                             && !ctx.fetch_intercept.enabled && !has_active_screencast(&ctx)
+@@ -1602,6 +1617,7 @@
+                 };
+
+                 if is_navigation {
++                    drop(parsed);
+                     process_with_interception(
+                         &cdp_msg.text, &mut ctx, &cdp_msg.reply_tx, &mut rx,
+                         &mut intercept_rx, &mut intercepted_paused,
+@@ -1616,9 +1632,13 @@
+                         );
+                     if !fetch_was_resolved {
+                         if let Some(session) = capture_session {
++                            drop(parsed);
+                             process_capture_with_interception(&cdp_msg.text, &session, &mut ctx, &cdp_msg.reply_tx, &mut rx,
+                                 &mut intercept_rx, &mut intercepted_paused, &mut deferred, &mut pending_runtime).await;
++                        } else if let Some(req) = parsed {
++                            process_parsed_cdp_message(req, &mut ctx, &cdp_msg.reply_tx, Some(&mut pending_runtime)).await;
+                         } else {
++                            // Preserve diagnostics and normal pump rearming for bad input.
+                             process_cdp_message_with_pending(&cdp_msg.text, &mut ctx, &cdp_msg.reply_tx, Some(&mut pending_runtime)).await;
+                         }
+                     }
+@@ -1683,7 +1703,7 @@
+
+ fn advance_fetch_intercept(
+     mut paused: PausedIntercept,
+-    reply_tx: &mpsc::UnboundedSender<String>,
++    reply_tx: &ReplyTx,
+     intercepted_paused: &mut HashMap<String, PausedIntercept>,
+ ) {
+     let route = paused.route.as_mut().expect("subscriber chain");
+@@ -1708,7 +1728,7 @@
+ fn release_fetch_session(
+     detached: bool,
+     session_id: &Option<String>,
+-    reply_tx: &mpsc::UnboundedSender<String>,
++    reply_tx: &ReplyTx,
+     intercepted_paused: &mut HashMap<String, PausedIntercept>,
+ ) {
+     let mut advance = Vec::new();
+@@ -1744,7 +1764,7 @@
+     intercepted: obscura_js::ops::InterceptedRequest,
+     ctx: &CdpContext,
+     navigating_page: Option<(&str, &str, Option<String>)>,
+-    reply_tx: &mpsc::UnboundedSender<String>,
++    reply_tx: &ReplyTx,
+     intercepted_paused: &mut HashMap<String, PausedIntercept>,
+ ) {
+     // Navigation temporarily removes its Page from ctx. Other pages can still
+@@ -1773,7 +1793,7 @@
+     loader: Option<&str>,
+     observers: &[String],
+     subscribers: Option<Vec<Option<String>>>,
+-    reply_tx: &mpsc::UnboundedSender<String>,
++    reply_tx: &ReplyTx,
+     intercepted_paused: &mut HashMap<String, PausedIntercept>,
+ ) {
+     let Some((frame_id, session_id)) = route else {
+@@ -1914,53 +1934,40 @@
+ fn sync_live_page_background_events(ctx: &mut CdpContext) {
+     // Emit script-initiated network/history events for every live page, attributed
+     // to its own session/frame — not just the first live page (#872).
+-    let live_ids: Vec<String> = ctx
+-        .pages
+-        .iter()
+-        .filter(|page| page.has_js())
+-        .map(|page| page.id.clone())
+-        .collect();
+-    for page_id in live_ids {
+-        let Some(session_id) = ctx
+-            .sessions
+-            .iter()
+-            .find(|(_, pid)| *pid == &page_id)
+-            .map(|(session_id, _)| Some(session_id.clone()))
+-        else {
++    // Publication queues events without adding, removing or reordering
++    // pages. Delay cloning identifiers and serializing URLs until needed.
++    for index in 0..ctx.pages.len() {
++        let page = &mut ctx.pages[index];
++        if !page.has_js() { continue; }
++        let Some((session_id, _)) = ctx.sessions.iter().find(|(_, pid)| *pid == &page.id) else {
+             continue;
+         };
+-        let (frame_id, page_url, network_events, same_document_navigation) = {
+-            let Some(page) = ctx.get_page_mut(&page_id) else {
+-                continue;
+-            };
+-            page.sync_js_network_events();
+-            // Timer-driven history changes need the same notification as
+-            // Runtime.evaluate, even when the client is only waiting for an
+-            // event. Leave document navigations to the interception loop.
+-            let same_document_navigation = !page.has_pending_navigation() && page.sync_virtual_url();
+-            (
+-                page.frame_id.clone(),
+-                page.url_string(),
+-                page.network_events.drain(..).collect::<Vec<_>>(),
+-                same_document_navigation,
+-            )
+-        };
+-        if same_document_navigation {
+-            crate::domains::page::emit_same_document_navigation(
+-                ctx, &session_id, &frame_id, &page_url,
+-            );
+-        }
+-        if !network_events.is_empty() {
+-            crate::domains::page::emit_runtime_network_events(
+-                ctx,
+-                &session_id,
+-                &frame_id,
+-                &page_url,
+-                &page_id,
+-                &network_events,
+-            );
+-        }
+-        crate::domains::page::emit_deferred_load_events(ctx, &page_id);
++        page.sync_js_network_events();
++        // These checks may run author getters, including on an otherwise
++        // quiet turn. Never infer an idle history from network state.
++        let same_document = !page.has_pending_navigation() && page.sync_virtual_url();
++        let pending_load = ctx.pending_load_sessions.contains_key(&page.id);
++        if !same_document && page.network_events.is_empty() && !pending_load {
++            continue;
++        }
++        let page_id = page.id.clone();
++        if same_document || !page.network_events.is_empty() {
++            let session_id = Some(session_id.clone());
++            let frame_id = page.frame_id.clone();
++            let url = page.url_string();
++            let events: Vec<_> = page.network_events.drain(..).collect();
++            if same_document {
++                crate::domains::page::emit_same_document_navigation(ctx, &session_id, &frame_id, &url);
++            }
++            if !events.is_empty() {
++                crate::domains::page::emit_runtime_network_events(
++                    ctx, &session_id, &frame_id, &url, &page_id, &events,
++                );
++            }
++        }
++        if pending_load {
++            crate::domains::page::emit_deferred_load_events(ctx, &page_id);
++        }
+     }
+ }
+
+@@ -1974,12 +1981,12 @@
+             .sessions
+             .iter()
+             .find(|(_, page_id)| *page_id == &page.id)
+-            .map(|(session_id, _)| session_id.clone())
++            .map(|(session_id, _)| session_id)
+         else {
+             continue;
+         };
+         if let Some((url, method, body, content_type)) = page.take_pending_navigation_request() {
+-            return Some((session_id, url, method, body, content_type));
++            return Some((session_id.clone(), url, method, body, content_type));
+         }
+     }
+     None
+@@ -1987,7 +1994,7 @@
+
+ fn forward_pending_events(
+     ctx: &mut CdpContext,
+-    reply_tx: Option<&mpsc::UnboundedSender<String>>,
++    reply_tx: Option<&ReplyTx>,
+ ) {
+     let Some(reply_tx) = reply_tx else {
+         return;
+@@ -2013,7 +2020,7 @@
+
+ async fn pump_and_forward_screencast_frames(
+     ctx: &mut CdpContext,
+-    reply_tx: Option<&mpsc::UnboundedSender<String>>,
++    reply_tx: Option<&ReplyTx>,
+ ) {
+     #[cfg(feature = "render")]
+     crate::domains::page::pump_screencast_frames(ctx).await;
+@@ -2053,7 +2060,7 @@
+
+ fn handle_fetch_resolution(
+     text: &str,
+-    reply_tx: &mpsc::UnboundedSender<String>,
++    reply_tx: &ReplyTx,
+     intercepted_paused: &mut HashMap<String, PausedIntercept>,
+ ) -> bool {
+     if let Ok(req) = serde_json::from_str::<CdpRequest>(text) {
+@@ -2202,7 +2209,7 @@
+ async fn process_with_interception(
+     text: &str,
+     ctx: &mut CdpContext,
+-    reply_tx: &mpsc::UnboundedSender<String>,
++    reply_tx: &ReplyTx,
+     rx: &mut mpsc::UnboundedReceiver<ServerMessage>,
+     intercept_rx: &mut Option<mpsc::UnboundedReceiver<obscura_js::ops::InterceptedRequest>>,
+     intercepted_paused: &mut HashMap<String, PausedIntercept>,
+@@ -2217,7 +2224,7 @@
+ async fn process_navigation(
+     text: &str,
+     ctx: &mut CdpContext,
+-    reply_tx: &mpsc::UnboundedSender<String>,
++    reply_tx: &ReplyTx,
+     rx: &mut mpsc::UnboundedReceiver<ServerMessage>,
+     intercept_rx: &mut Option<mpsc::UnboundedReceiver<obscura_js::ops::InterceptedRequest>>,
+     intercepted_paused: &mut HashMap<String, PausedIntercept>,
+@@ -2644,11 +2651,7 @@
+             reached_network_idle,
+         );
+     }
+-    for event in ctx.pending_events.drain(..) {
+-        if let Ok(json) = serde_json::to_string(&event) {
+-            let _ = reply_tx.send(json);
+-        }
+-    }
++    reply_tx.send_events(&mut ctx.pending_events, ctx.fetch_intercept.enabled);
+     cancelled && !committed
+ }
+
+@@ -2668,7 +2671,7 @@
+     text: &str,
+     session_id: &Option<String>,
+     ctx: &mut CdpContext,
+-    reply_tx: &mpsc::UnboundedSender<String>,
++    reply_tx: &ReplyTx,
+     rx: &mut mpsc::UnboundedReceiver<ServerMessage>,
+     intercept_rx: &mut Option<mpsc::UnboundedReceiver<obscura_js::ops::InterceptedRequest>>,
+     intercepted_paused: &mut HashMap<String, PausedIntercept>,
+@@ -2760,7 +2763,7 @@
+ async fn process_cdp_message(
+     text: &str,
+     ctx: &mut CdpContext,
+-    reply_tx: &mpsc::UnboundedSender<String>,
++    reply_tx: &ReplyTx,
+ ) {
+     process_cdp_message_with_pending(text, ctx, reply_tx, None).await;
+ }
+@@ -2768,7 +2771,7 @@
+ async fn process_cdp_message_with_pending(
+     text: &str,
+     ctx: &mut CdpContext,
+-    reply_tx: &mpsc::UnboundedSender<String>,
++    reply_tx: &ReplyTx,
+     pending_runtime: Option<&mut Vec<PendingRuntimeReply>>,
+ ) {
+     let req: CdpRequest = match serde_json::from_str(text) {
+@@ -2779,6 +2782,15 @@
+         }
+     };
+
++    process_parsed_cdp_message(req, ctx, reply_tx, pending_runtime).await;
++}
++
++async fn process_parsed_cdp_message(
++    req: CdpRequest,
++    ctx: &mut CdpContext,
++    reply_tx: &ReplyTx,
++    pending_runtime: Option<&mut Vec<PendingRuntimeReply>>,
++) {
+     tracing::debug!("CDP: {} (id={}, s={:?})", req.method, req.id, req.session_id);
+
+     service_live_page_render_resources(ctx);
+@@ -2800,11 +2812,7 @@
+     // Playwright awaits the response and immediately reads state wired up
+     // by those events; if the response lands first, accessing
+     // Target._page errors with "Cannot read properties of undefined".
+-    for event in ctx.pending_events.drain(..) {
+-        if let Ok(json) = serde_json::to_string(&event) {
+-            let _ = reply_tx.send(json);
+-        }
+-    }
++    reply_tx.send_events(&mut ctx.pending_events, ctx.fetch_intercept.enabled);
+
+     if let (Some(evaluation), Some(pending)) = (evaluation, pending_runtime) {
+         pending.push(PendingRuntimeReply {
+@@ -2850,26 +2858,24 @@
+ }
+
+ fn fast_path_response(
+-    text: &str,
++    req: &CdpRequest,
+     routes: &crate::dispatch::InterruptRoutes,
+     owner: std::thread::ThreadId,
+     user_agent: &str,
+ ) -> Option<(String, bool)> {
+-    let req: CdpRequest = serde_json::from_str(text).ok()?;
+-
+     if req.method == "Runtime.terminateExecution" {
+         let routes = routes.lock().unwrap();
+         let page = req.session_id.as_ref().and_then(|session| routes.get(session));
+         let response = match page {
+             Some(page) if page != "browser" => {
+                 obscura_js::cdp_watchdog::interrupt(owner, page);
+-                crate::types::CdpResponse::success(req.id, json!({}), req.session_id)
++                crate::types::CdpResponse::success(req.id, json!({}), req.session_id.clone())
+             }
+             None if req.session_id.is_some() => crate::types::CdpResponse::error(
+                 req.id, -32001, "Session with given id not found.".into(), None,
+             ),
+             _ => crate::types::CdpResponse::error(req.id, -32601,
+-                "Unknown Runtime method: terminateExecution".into(), req.session_id),
++                "Unknown Runtime method: terminateExecution".into(), req.session_id.clone()),
+         };
+         return serde_json::to_string(&response).ok().map(|response| (response, false));
+     }
+@@ -2895,7 +2901,7 @@
+     };
+
+     if let Some(value) = result {
+-        let resp = crate::types::CdpResponse::success(req.id, value, req.session_id);
++        let resp = crate::types::CdpResponse::success(req.id, value, req.session_id.clone());
+         serde_json::to_string(&resp).ok().map(|response| (response, req.method == "Browser.close"))
+     } else {
+         None
+@@ -2909,7 +2915,7 @@
+ // The final reply is flushed even if the client sends nothing else.
+ async fn write_cdp_replies<S>(
+     mut sink: S,
+-    mut rx: mpsc::UnboundedReceiver<String>,
++    mut rx: ReplyRx,
+ ) -> Result<(), S::Error>
+ where
+     S: futures_util::Sink<Message> + Unpin,
+@@ -2963,7 +2969,7 @@
+     info!("WebSocket connected");
+     let (ws_sender, mut ws_receiver) = ws_stream.split();
+
+-    let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<String>();
++    let (reply_tx, mut reply_rx) = reply_channel();
+
+     let _ = msg_tx.send(ServerMessage::NewConnection {
+         reply_tx: reply_tx.clone(),
+@@ -2987,7 +2993,11 @@
+
+         match msg {
+             Message::Text(text) => {
+-                if let Some((resp, close)) = fast_path_response(&text, &interrupt_routes, *connection_thread.lock().unwrap(), user_agent) {
++                let parsed = serde_json::from_str::<CdpRequest>(&text).ok();
++                let response = parsed.as_ref().and_then(|req| {
++                    fast_path_response(req, &interrupt_routes, *connection_thread.lock().unwrap(), user_agent)
++                });
++                if let Some((resp, close)) = response {
+                     let _ = reply_tx.send(resp);
+                     if close {
+                         let _ = reply_tx.send(String::new());
+@@ -2995,10 +3005,8 @@
+                         return Ok(());
+                     }
+                 } else {
+-                    let _ = msg_tx.send(ServerMessage::Cdp(CdpMessage {
+-                        text: text.to_string(),
+-                        reply_tx: reply_tx.clone(),
+-                    }));
++                    let message = CdpMessage::from_wire(&text, parsed, reply_tx.clone());
++                    let _ = msg_tx.send(ServerMessage::Cdp(message));
+                 }
+             }
+             Message::Close(_) => {
+@@ -3044,7 +3052,7 @@
+             }
+         }
+
+-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
++        let (tx, rx) = super::reply_channel();
+         let mut sink = Recorder::default();
+         for i in 0..35 { tx.send(i.to_string()).unwrap(); }
+         tx.send(String::new()).unwrap();
+@@ -3054,7 +3062,7 @@
+         assert_eq!(sink.flushes, [32, 35]);
+         assert!(sink.closed);
+
+-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
++        let (tx, rx) = super::reply_channel();
+         let mut sink = Recorder::default();
+         tx.send("first".into()).unwrap();
+         tx.send("x".repeat(super::REPLY_BURST_BYTES)).unwrap();
+@@ -3063,6 +3071,28 @@
+         super::write_cdp_replies(&mut sink, rx).await.unwrap();
+         assert_eq!(sink.flushes, [1, 2, 3]);
+         assert!(!sink.closed);
++
++        // The first flush bisects a producer group. Its tail must arrive
++        // before the command response, and close must flush that response.
++        let (tx, rx) = super::reply_channel();
++        let mut sink = Recorder::default();
++        let mut pending: Vec<_> = (0..34).map(|n| crate::types::CdpEvent::new(
++            "Page.lifecycleEvent", json!({"timestamp": n}),
++        )).collect();
++        let commit = r#"{"id":1,"result":{}}"#;
++        let response = r#"{"id":2,"result":{}}"#;
++        let mut expected = vec![commit.to_owned()];
++        expected.extend(pending.iter().map(|event| serde_json::to_string(event).unwrap()));
++        expected.push(response.to_owned());
++        tx.send(commit.into()).unwrap();
++        tx.send_events(&mut pending, false);
++        tx.send(response.into()).unwrap();
++        tx.send(String::new()).unwrap();
++        tx.send("after close".into()).unwrap();
++        super::write_cdp_replies(&mut sink, rx).await.unwrap();
++        assert_eq!(sink.frames, expected);
++        assert_eq!(sink.flushes, [32, 36]);
++        assert!(sink.closed);
+     }
+
+     #[test]
+@@ -3168,7 +3198,7 @@
+             request_id: "fetch-1".into(), page_id: page.clone(), url: "https://example.test/data".into(),
+             method: "GET".into(), headers: Default::default(), resource_type: "Fetch".into(), resolver,
+         };
+-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
++        let (tx, mut rx) = super::reply_channel();
+         let mut paused = HashMap::new();
+         super::emit_intercepted_request(intercepted, &ctx, Some((&page, "frame-1", Some("driver".into()))), &tx, &mut paused);
+         let driver: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+@@ -3192,7 +3222,7 @@
+         let other = ctx.create_page();
+         ctx.sessions.insert("driver".into(), navigating.clone());
+         ctx.sessions.insert("other-driver".into(), other.clone());
+-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
++        let (tx, mut rx) = super::reply_channel();
+         let mut paused = HashMap::new();
+         let navigation_id = format!("{navigating}.1");
+         let other_id = format!("{other}.1");
+@@ -3214,7 +3244,7 @@
+         assert_eq!(paused.len(), 3);
+     }
+
+-    fn next_fetch_pause(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> serde_json::Value {
++    fn next_fetch_pause(rx: &mut super::ReplyRx) -> serde_json::Value {
+         while let Ok(text) = rx.try_recv() {
+             let event: serde_json::Value = serde_json::from_str(&text).unwrap();
+             if event["method"] == "Fetch.requestPaused" { return event; }
+@@ -3231,7 +3261,7 @@
+             crate::domains::fetch::handle("enable", &json!({}), &mut ctx, &Some(session.into())).await.unwrap();
+         }
+         let (resolver, mut resolution) = tokio::sync::oneshot::channel();
+-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
++        let (tx, mut rx) = super::reply_channel();
+         let mut paused = HashMap::new();
+         super::emit_intercepted_request(obscura_js::ops::InterceptedRequest {
+             request_id: "fetch-guard".into(), page_id: page.clone(), url: "https://example.test/script.js".into(),
+@@ -3268,7 +3298,7 @@
+             crate::domains::fetch::handle("enable", &json!({}), &mut ctx, &Some(session.into())).await.unwrap();
+         }
+         let (resolver, mut resolution) = tokio::sync::oneshot::channel();
+-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
++        let (tx, mut rx) = super::reply_channel();
+         let mut paused = HashMap::new();
+         super::emit_intercepted_request(obscura_js::ops::InterceptedRequest {
+             request_id: "fetch-overrides".into(), page_id: page.clone(), url: "https://example.test/original".into(),
+@@ -3323,7 +3353,7 @@
+             ctx.sessions.insert(session.into(), target.clone());
+             crate::domains::fetch::handle("enable", &json!({"patterns": patterns}), &mut ctx, &Some(session.into())).await.unwrap();
+         }
+-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
++        let (tx, mut rx) = super::reply_channel();
+         let mut paused = HashMap::new();
+         for (id, url, kind, expected) in [
+             ("1", "https://example.test/data", "Fetch", Some("driver")),
+@@ -3391,7 +3421,7 @@
+                 });
+             }
+             let (server_tx, mut server_rx) = tokio::sync::mpsc::unbounded_channel();
+-            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
++            let (reply_tx, mut reply_rx) = super::reply_channel();
+             let navigation_reply = reply_tx.clone();
+             let navigation = tokio::task::spawn_local(async move {
+                 let mut paused = HashMap::new();
+@@ -3418,10 +3448,12 @@
+             }
+                 else { json!({"id": 2, "method": "Fetch.disable", "sessionId": removed_session, "params": {}}) };
+             server_tx.send(super::ServerMessage::Cdp(super::CdpMessage {
++                parsed: None,
+                 text: removal.to_string(), reply_tx: reply_tx.clone(),
+             })).unwrap();
+             if other_page {
+                 server_tx.send(super::ServerMessage::Cdp(super::CdpMessage {
++                    parsed: None,
+                     text: json!({"id": 4, "method": "Fetch.continueRequest", "sessionId": "guard",
+                         "params": {"requestId": first["params"]["requestId"]}}).to_string(),
+                     reply_tx: reply_tx.clone(),
+@@ -3436,6 +3468,7 @@
+             };
+             assert_eq!(next["sessionId"], "driver");
+             server_tx.send(super::ServerMessage::Cdp(super::CdpMessage {
++                parsed: None,
+                 text: json!({"id": 3, "method": "Fetch.fulfillRequest", "sessionId": "driver", "params": {
+                     "requestId": next["params"]["requestId"], "responseCode": 200,
+                     "responseHeaders": [{"name": "Content-Type", "value": "text/html"}], "body": "PGJvZHk+cmVhZHk8L2JvZHk+"}}).to_string(),
+@@ -3476,7 +3509,7 @@
+     }
+
+     #[cfg(feature = "render")]
+-    async fn capture_test_reply(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>, id: u64) -> serde_json::Value {
++    async fn capture_test_reply(rx: &mut super::ReplyRx, id: u64) -> serde_json::Value {
+         loop {
+             let value: serde_json::Value = serde_json::from_str(&tokio::time::timeout(
+                 std::time::Duration::from_secs(5), rx.recv()).await.expect("CDP response").unwrap()).unwrap();
+@@ -3493,13 +3526,14 @@
+                 "capture-interception".into(), None, false, None, None, true,
+             );
+             let (server_tx, server_rx) = tokio::sync::mpsc::unbounded_channel();
+-            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
++            let (reply_tx, mut reply_rx) = super::reply_channel();
+             let processor = tokio::task::spawn_local(super::cdp_processor(server_rx, std::sync::Arc::new(context),
+                 std::sync::Arc::new(tokio::sync::Notify::new()), Default::default()));
+             server_tx.send(super::ServerMessage::NewConnection { reply_tx: reply_tx.clone() }).unwrap();
+             reply_rx.recv().await.unwrap();
+             let send = |value: serde_json::Value| {
+                 server_tx.send(super::ServerMessage::Cdp(super::CdpMessage {
++                    parsed: None,
+                     text: value.to_string(), reply_tx: reply_tx.clone(),
+                 })).unwrap();
+             };
+@@ -3638,6 +3672,70 @@
+         assert_capture_services_intercepted_resources("captureScreenshot", Some("Target.detachFromTarget")).await;
+     }
+
++    #[tokio::test(flavor = "current_thread")]
++    async fn server_dispatch_small_large_and_invalid_commands_keep_order_and_identity() {
++        use super::{CdpContext, CdpMessage, CdpRequest, ServerMessage};
++        use tokio::sync::mpsc;
++        let (tx, rx) = mpsc::unbounded_channel();
++        let (reply_tx, mut replies) = super::reply_channel();
++        let mut session = super::new_session(rx, CdpContext::new().default_context, Default::default());
++        let id = session.ctx.create_page();
++        session.ctx.get_page_mut(&id).unwrap().navigate_blank();
++        session.ctx.attach_session("viewer".into(), id);
++        let small = r#"{"id":7,"method":"DOM.get\u0044ocument","sessionId":"viewer","params":{"depth":0,"unused":"Page.navigate"}}"#;
++        let large = json!({"id":8,"method":"DOM.getDocument","sessionId":"viewer",
++            "params":{"depth":0,"unused":"x".repeat(2048)}}).to_string();
++        for (text, retained) in [(small, true), ("{", false), (large.as_str(), false)] {
++            let parsed = serde_json::from_str::<CdpRequest>(text).ok();
++            if let Some(req) = &parsed {
++                assert!(super::fast_path_response(req, &Default::default(),
++                    std::thread::current().id(), "TestUA").is_none());
++            }
++            let msg = CdpMessage::from_wire(text, parsed, reply_tx.clone());
++            assert_eq!(msg.parsed.is_some(), retained);
++            assert_eq!(msg.text, text);
++            tx.send(ServerMessage::Cdp(msg)).unwrap();
++        }
++        drop(tx);
++        drop(reply_tx);
++        assert!(super::drive_session(session, Default::default(), None).await.is_none());
++        let mut ids = Vec::new();
++        while let Ok(text) = replies.try_recv() {
++            let response: serde_json::Value = serde_json::from_str(&text).unwrap();
++            if !response["id"].is_null() {
++                assert_eq!(response["sessionId"], "viewer");
++                assert_eq!(response["result"]["root"]["nodeType"], 9, "{text}");
++                ids.push(response["id"].as_u64().unwrap());
++            }
++        }
++        assert_eq!(ids, [7, 8]);
++    }
++
++    #[test]
++    fn server_dispatch_fast_path_retains_control_and_session_semantics() {
++        for (method, closes, error) in [
++            ("Browser.close", true, false), ("Network.enable", false, false),
++            ("Runtime.terminateExecution", false, true),
++        ] {
++            let request = serde_json::from_value(json!({
++                "id":42, "sessionId":"unknown", "method":method,
++            })).unwrap();
++            let (text, close) = super::fast_path_response(
++                &request, &Default::default(), std::thread::current().id(), "TestUA",
++            ).unwrap();
++            let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
++            assert_eq!(reply["id"], 42);
++            assert_eq!(close, closes);
++            if error {
++                assert_eq!(reply["error"]["code"], -32001);
++                assert!(reply.get("sessionId").is_none());
++            } else {
++                assert_eq!(reply["sessionId"], "unknown");
++                assert_eq!(reply["result"], json!({}));
++            }
++        }
++    }
++
+     #[test]
+     fn lifecycle_subscription_commands_reach_the_stateful_dispatcher() {
+         for enabled in [true, false] {
+@@ -3647,7 +3745,7 @@
+                 "params": {"enabled": enabled},
+                 "sessionId": "page-session",
+             });
+-            assert!(super::fast_path_response(&request.to_string(), &Default::default(), std::thread::current().id(), "TestUA").is_none(),
++            assert!(super::fast_path_response(&serde_json::from_value(request).unwrap(), &Default::default(), std::thread::current().id(), "TestUA").is_none(),
+                 "lifecycle subscriptions must not be acknowledged without updating state");
+         }
+     }
+@@ -4221,7 +4319,7 @@
+         tokio::task::LocalSet::new()
+             .run_until(async {
+                 let (server_tx, server_rx) = tokio::sync::mpsc::unbounded_channel();
+-                let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
++                let (reply_tx, mut reply_rx) = super::reply_channel();
+                 let shutdown = std::sync::Arc::new(tokio::sync::Notify::new());
+                 let default_context = crate::dispatch::CdpContext::new().default_context;
+                 let processor = tokio::task::spawn_local(super::cdp_processor(
+@@ -4242,6 +4340,7 @@
+                 let send = |value: serde_json::Value| {
+                     server_tx
+                         .send(super::ServerMessage::Cdp(super::CdpMessage {
++                            parsed: None,
+                             text: value.to_string(),
+                             reply_tx: reply_tx.clone(),
+                         }))
+@@ -4364,7 +4463,7 @@
+         tokio::task::LocalSet::new()
+             .run_until(async {
+                 let (server_tx, server_rx) = tokio::sync::mpsc::unbounded_channel();
+-                let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
++                let (reply_tx, mut reply_rx) = super::reply_channel();
+                 let shutdown = std::sync::Arc::new(tokio::sync::Notify::new());
+                 let default_context = crate::dispatch::CdpContext::new().default_context;
+                 let processor = tokio::task::spawn_local(super::cdp_processor(
+@@ -4384,6 +4483,7 @@
+                 let send = |value: serde_json::Value| {
+                     server_tx
+                         .send(super::ServerMessage::Cdp(super::CdpMessage {
++                            parsed: None,
+                             text: value.to_string(),
+                             reply_tx: reply_tx.clone(),
+                         }))
+@@ -4533,7 +4633,7 @@
+                 &mut ctx, &session).await.unwrap();
+             ctx.pending_events.clear();
+
+-            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
++            let (reply_tx, mut reply_rx) = super::reply_channel();
+             let (_server_tx, mut server_rx) = tokio::sync::mpsc::unbounded_channel();
+             let mut intercept_rx = None;
+             let mut paused = HashMap::new();
+@@ -4594,7 +4694,7 @@
+         std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+         tokio::task::LocalSet::new().run_until(async {
+             let (server_tx, server_rx) = tokio::sync::mpsc::unbounded_channel();
+-            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
++            let (reply_tx, mut reply_rx) = super::reply_channel();
+             let context = crate::dispatch::CdpContext::new().default_context;
+             let processor = tokio::task::spawn_local(super::cdp_processor(
+                 server_rx, context, std::sync::Arc::new(tokio::sync::Notify::new()), Default::default(),
+@@ -4605,6 +4705,7 @@
+             reply_rx.recv().await.unwrap();
+             let send = |value: Value| {
+                 server_tx.send(super::ServerMessage::Cdp(super::CdpMessage {
++                    parsed: None,
+                     text: value.to_string(), reply_tx: reply_tx.clone(),
+                 })).unwrap();
+             };
+@@ -4692,7 +4793,7 @@
+         use tokio::sync::mpsc;
+         tokio::task::LocalSet::new().run_until(async {
+             let (server_tx, server_rx) = mpsc::unbounded_channel();
+-            let (reply_tx, mut reply_rx) = mpsc::unbounded_channel();
++            let (reply_tx, mut reply_rx) = super::reply_channel();
+             let processor = tokio::task::spawn_local(cdp_processor(
+                 server_rx, CdpContext::new().default_context,
+                 std::sync::Arc::new(tokio::sync::Notify::new()), Default::default(),
+@@ -4701,6 +4802,7 @@
+             reply_rx.recv().await.unwrap();
+             let send = |value: Value| {
+                 server_tx.send(ServerMessage::Cdp(CdpMessage {
++                    parsed: None,
+                     text: value.to_string(), reply_tx: reply_tx.clone(),
+                 })).unwrap();
+             };
+@@ -4785,7 +4887,7 @@
+         std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+         tokio::task::LocalSet::new().run_until(async {
+             let (server_tx, server_rx) = mpsc::unbounded_channel();
+-            let (reply_tx, mut reply_rx) = mpsc::unbounded_channel();
++            let (reply_tx, mut reply_rx) = super::reply_channel();
+             let context = CdpContext::new().default_context;
+             let processor = tokio::task::spawn_local(cdp_processor(
+                 server_rx, context, std::sync::Arc::new(tokio::sync::Notify::new()), Default::default(),
+@@ -4794,6 +4896,7 @@
+             reply_rx.recv().await.unwrap();
+             let send = |value: Value| {
+                 server_tx.send(ServerMessage::Cdp(CdpMessage {
++                    parsed: None,
+                     text: value.to_string(), reply_tx: reply_tx.clone(),
+                 })).unwrap();
+             };
+@@ -4879,7 +4982,7 @@
+         std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+         tokio::task::LocalSet::new().run_until(async {
+             let (server_tx, server_rx) = tokio::sync::mpsc::unbounded_channel();
+-            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
++            let (reply_tx, mut reply_rx) = super::reply_channel();
+             let context = crate::dispatch::CdpContext::new().default_context;
+             let processor = tokio::task::spawn_local(super::cdp_processor(
+                 server_rx, context, std::sync::Arc::new(tokio::sync::Notify::new()), Default::default(),
+@@ -4888,6 +4991,7 @@
+             reply_rx.recv().await.unwrap();
+             let send = |value: Value| {
+                 server_tx.send(super::ServerMessage::Cdp(super::CdpMessage {
++                    parsed: None,
+                     text: value.to_string(), reply_tx: reply_tx.clone(),
+                 })).unwrap();
+             };
+@@ -5045,7 +5149,7 @@
+             let session_id = format!("{page_id}-session");
+             ctx.sessions.insert(session_id.clone(), page_id.clone());
+             let (server_tx, mut server_rx) = tokio::sync::mpsc::unbounded_channel();
+-            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
++            let (reply_tx, mut reply_rx) = super::reply_channel();
+             let (intercept_tx, intercept_rx) = tokio::sync::mpsc::unbounded_channel();
+             ctx.intercept_tx = Some(intercept_tx.clone());
+             let command = json!({"id": 1, "method": "Page.navigate", "sessionId": session_id,
+@@ -5086,6 +5190,7 @@
+             }
+             let send = |value: serde_json::Value| {
+                 server_tx.send(ServerMessage::Cdp(CdpMessage {
++                    parsed: None,
+                     text: value.to_string(), reply_tx: reply_tx.clone(),
+                 })).unwrap();
+             };
+@@ -5207,7 +5312,7 @@
+             ctx.get_page_mut(&page_id).unwrap().resume_js();
+             let original_url = ctx.pages[0].url_string();
+             let (server_tx, mut server_rx) = tokio::sync::mpsc::unbounded_channel();
+-            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
++            let (reply_tx, mut reply_rx) = super::reply_channel();
+             let navigation_reply = reply_tx.clone();
+             let url = format!("http://{address}/");
+             let command = json!({"id": 1, "method": "Page.navigate", "sessionId": session,
+@@ -5223,6 +5328,7 @@
+                 .await.expect("fixture request").unwrap();
+             for (id, session) in [(2, "other-session"), (3, "raw-session")] {
+                 server_tx.send(ServerMessage::Cdp(CdpMessage {
++                    parsed: None,
+                     text: json!({"id": id, "method": if id == 2 { "Page.stopLoading" } else { method },
+                         "sessionId": session, "params": {"targetId": page_id}}).to_string(),
+                     reply_tx: reply_tx.clone(),
+@@ -5280,7 +5386,7 @@
+             ctx.sessions.insert(session.clone(), page_id.clone());
+             let mut intercept_rx = Some(ctx.get_page_mut(&page_id).unwrap().enable_interception());
+             let (server_tx, mut server_rx) = tokio::sync::mpsc::unbounded_channel();
+-            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
++            let (reply_tx, mut reply_rx) = super::reply_channel();
+             let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+             let command = json!({"id": 1, "method": "Page.navigate", "sessionId": session,
+                 "params": {"url": url}}).to_string();
+@@ -5314,6 +5420,7 @@
+                                     "<script>location.reload()</script>"
+                                 } else { "<title>Finished</title>" };
+                                 server_tx.send(super::ServerMessage::Cdp(super::CdpMessage {
++                                    parsed: None,
+                                     text: json!({"id": pauses + 1, "method": method, "sessionId": session,
+                                         "params": {"requestId": request_id, "errorReason": "Aborted", "responseCode": 200,
+                                             "responseHeaders": [{"name": "Content-Type", "value": "text/html"}],
+@@ -5392,7 +5499,7 @@
+             ctx.sessions.insert(session.clone(), page_id.clone());
+             let mut intercept_rx = Some(ctx.get_page_mut(&page_id).unwrap().enable_interception());
+             let (server_tx, mut server_rx) = tokio::sync::mpsc::unbounded_channel();
+-            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
++            let (reply_tx, mut reply_rx) = super::reply_channel();
+             let command = json!({"id": 1, "method": "Page.navigate", "sessionId": session,
+                 "params": {"url": "http://127.0.0.1:9/paused"}}).to_string();
+             let mut paused = HashMap::new();
+@@ -5406,6 +5513,7 @@
+                     if event["method"] == "Fetch.requestPaused" {
+                         network_id = Some(event["params"]["networkId"].clone());
+                         server_tx.send(super::ServerMessage::Cdp(super::CdpMessage {
++                            parsed: None,
+                             text: json!({"id": 2, "method": "Page.stopLoading", "sessionId": session}).to_string(),
+                             reply_tx: reply_tx.clone(),
+                         })).unwrap();
+@@ -5459,7 +5567,7 @@
+     fn fetch_resolution_is_handled_once_by_the_outer_processor() {
+         let (resolution_tx, mut resolution_rx) = tokio::sync::oneshot::channel();
+         let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept {resolver: resolution_tx, main_document: false, route: None})]);
+-        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
++        let (reply_tx, mut reply_rx) = super::reply_channel();
+         assert!(!handle_fetch_resolution(
+             r#"{"id":16,"method":"Network.getResponseBody","params":{"requestId":"request-1"}}"#,
+             &reply_tx,
+@@ -5536,6 +5644,60 @@
+         }).await.expect("versionchange must wake the idle page and retain its delayed-close work");
+     }
+
++    #[test]
++    fn server_dispatch_empty_frame_gate_still_publishes_detach_once_per_session() {
++        let mut ctx = super::CdpContext::new();
++        let id = ctx.create_page();
++        ctx.attach_session("second".into(), id.clone());
++        ctx.attach_session("first".into(), id.clone());
++        super::dispatch::drain_frame_events(&mut ctx);
++        assert!(ctx.announced_frames[&id].is_empty());
++        super::dispatch::drain_frame_events(&mut ctx);
++        assert!(ctx.pending_events.is_empty());
++        ctx.announced_frames.insert(id.clone(), vec!["removed".into()]);
++        super::dispatch::drain_frame_events(&mut ctx);
++        super::dispatch::drain_frame_events(&mut ctx);
++        let detached: Vec<_> = ctx.pending_events.iter().map(|event| {
++            assert_eq!(event.method, "Page.frameDetached");
++            assert_eq!(event.params["frameId"], "removed");
++            event.session_id.as_deref().unwrap()
++        }).collect();
++        assert_eq!(detached, ["first", "second"]);
++        assert!(ctx.announced_frames[&id].is_empty());
++    }
++
++    #[tokio::test(flavor = "current_thread")]
++    async fn server_dispatch_idle_poll_retains_history_and_deferred_load_delivery() {
++        let mut ctx = super::CdpContext::new();
++        let id = ctx.create_page();
++        ctx.attach_session("viewer".into(), id.clone());
++        let page = ctx.get_page_mut(&id).unwrap();
++        page.navigate_blank();
++        page.url = Some(url::Url::parse("https://example.test/doc").unwrap());
++        page.resume_js();
++        super::sync_live_page_background_events(&mut ctx);
++        assert!(ctx.pending_events.is_empty());
++        // A deferred load may be the only reason to emit anything.
++        ctx.current_loader_ids.insert(id.clone(), "loader".into());
++        ctx.lifecycle_timestamps.insert(id.clone(), [None; 5]);
++        ctx.pending_load_sessions.insert(id.clone(), Some("viewer".into()));
++        super::sync_live_page_background_events(&mut ctx);
++        super::sync_live_page_background_events(&mut ctx);
++        assert_eq!(ctx.pending_events.iter().filter(|e| e.method == "Page.loadEventFired").count(), 1);
++        assert!(ctx.pending_events.iter().all(|event| event.session_id.as_deref() == Some("viewer")));
++        assert!(!ctx.pending_load_sessions.contains_key(&id));
++        ctx.pending_events.clear();
++        ctx.get_page_mut(&id).unwrap().js.as_mut().unwrap()
++            .evaluate_script("history.pushState(null, '', '/changed')").unwrap();
++        super::sync_live_page_background_events(&mut ctx);
++        super::sync_live_page_background_events(&mut ctx);
++        assert_eq!(ctx.pending_events.len(), 1);
++        let event = &ctx.pending_events[0];
++        assert_eq!(event.method, "Page.navigatedWithinDocument");
++        assert_eq!(event.params["url"], "https://example.test/changed");
++        assert_eq!(event.session_id.as_deref(), Some("viewer"));
++    }
++
+     #[tokio::test(flavor = "current_thread")]
+     async fn autonomous_pages_do_not_wait_for_another_pages_distant_timer() {
+         let mut ctx = crate::dispatch::CdpContext::new();
+@@ -5612,7 +5774,7 @@
+     fn continue_request_decodes_a_base64_post_data() {
+         let (resolution_tx, mut resolution_rx) = tokio::sync::oneshot::channel();
+         let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept {resolver: resolution_tx, main_document: false, route: None})]);
+-        let (reply_tx, _reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
++        let (reply_tx, _reply_rx) = super::reply_channel();
+
+         // base64 of {"a":1}
+         assert!(handle_fetch_resolution(
+@@ -5638,7 +5800,7 @@
+     fn continue_request_keeps_a_non_utf8_post_data_intact() {
+         let (resolution_tx, mut resolution_rx) = tokio::sync::oneshot::channel();
+         let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept {resolver: resolution_tx, main_document: false, route: None})]);
+-        let (reply_tx, _reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
++        let (reply_tx, _reply_rx) = super::reply_channel();
+
+         // base64 of the three bytes 00 FF FE, which are not valid UTF-8
+         assert!(handle_fetch_resolution(
+@@ -5664,7 +5826,7 @@
+     fn continue_request_rejects_post_data_that_is_not_base64_without_wedging_it() {
+         let (resolution_tx, mut resolution_rx) = tokio::sync::oneshot::channel();
+         let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept {resolver: resolution_tx, main_document: false, route: None})]);
+-        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
++        let (reply_tx, mut reply_rx) = super::reply_channel();
+
+         assert!(handle_fetch_resolution(
+             r#"{"id":9,"method":"Fetch.continueRequest","params":{"requestId":"request-1","postData":"!!!not-base64"}}"#,
+@@ -5710,7 +5872,7 @@
+     fn fulfill_request_preserves_repeated_set_cookie_headers() {
+         let (tx, mut rx) = tokio::sync::oneshot::channel();
+         let mut paused = HashMap::from([("document-1".into(), super::PausedIntercept { resolver: tx, main_document: true, route: None })]);
+-        let (reply_tx, _) = tokio::sync::mpsc::unbounded_channel();
++        let (reply_tx, _) = super::reply_channel();
+         assert!(handle_fetch_resolution(r#"{"id":1,"method":"Fetch.fulfillRequest","params":{"requestId":"document-1","responseCode":200,"responseHeaders":[{"name":"Set-Cookie","value":"first=1; Path=/"},{"name":"Set-Cookie","value":"second=2; Path=/"},{"name":"set-cookie","value":"third=3; Path=/"},{"name":"Content-Type","value":"text/html"}]}}"#,
+             &reply_tx, &mut paused));
+         let Ok(obscura_js::ops::InterceptResolution::Fulfill { headers, .. }) = rx.try_recv() else {
+@@ -5724,7 +5886,7 @@
+     fn fulfill_request_rejects_a_body_that_is_not_base64() {
+         let (resolution_tx, _resolution_rx) = tokio::sync::oneshot::channel();
+         let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept {resolver: resolution_tx, main_document: false, route: None})]);
+-        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
++        let (reply_tx, mut reply_rx) = super::reply_channel();
+
+         assert!(handle_fetch_resolution(
+             r#"{"id":11,"method":"Fetch.fulfillRequest","params":{"requestId":"request-1","responseCode":200,"body":"<html>"}}"#,
+@@ -5749,7 +5911,7 @@
+         for value in [json!(null), json!(42), json!("AA="), json!("AB=="), json!("====")] {
+             let (tx, mut rx) = tokio::sync::oneshot::channel();
+             let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept { resolver: tx, main_document: false, route: None })]);
+-            let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
++            let (reply_tx, mut reply_rx) = super::reply_channel();
+             let command = json!({"id": 1, "method": "Fetch.continueRequest",
+                 "params": {"requestId": "request-1", "postData": value}}).to_string();
+             assert!(handle_fetch_resolution(&command, &reply_tx, &mut paused));
+@@ -5772,7 +5934,7 @@
+     fn continue_request_without_post_data_leaves_the_body_alone() {
+         let (resolution_tx, mut resolution_rx) = tokio::sync::oneshot::channel();
+         let mut paused = HashMap::from([("request-1".to_string(), super::PausedIntercept {resolver: resolution_tx, main_document: false, route: None})]);
+-        let (reply_tx, _reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
++        let (reply_tx, _reply_rx) = super::reply_channel();
+
+         assert!(handle_fetch_resolution(
+             r#"{"id":1,"method":"Fetch.continueRequest","params":{"requestId":"request-1"}}"#,
+@@ -5825,7 +5987,7 @@
+             .expect("initial stream id");
+         ctx.pending_events.clear();
+
+-        let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel();
++        let (reply_tx, mut reply_rx) = super::reply_channel();
+         ctx.get_session_page_mut(&session)
+             .expect("page")
+             .evaluate(
+@@ -6011,7 +6173,7 @@
+                 ctx.sessions.insert(session_id.clone(), page_id);
+                 let (_server_tx, mut server_rx) =
+                     tokio::sync::mpsc::unbounded_channel::<ServerMessage>();
+-                let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
++                let (reply_tx, mut reply_rx) = super::reply_channel();
+                 let command = json!({
+                     "id": 1,
+                     "method": "Page.navigate",
+--- a/crates/obscura-cli/src/main.rs
++++ b/crates/obscura-cli/src/main.rs
+@@ -620,6 +620,9 @@
+ const CLI_STACK_BYTES: usize = 512 * 1024 * 1024;
+
+ fn main() -> anyhow::Result<()> {
++    if obscura_js::private_bake::is_helper() {
++        return obscura_js::private_bake::run_helper();
++    }
+     std::thread::Builder::new()
+         .name("obscura-main".to_string())
+         // V8 derives its stack guard from the current native thread. Deep but
+@@ -705,6 +708,7 @@
+
+     let v8_flags = command_v8_flags(&args);
+     tracing::debug!("V8 flags: {}", v8_flags);
++    obscura_js::private_bake::prepare()?;
+     obscura_js::set_v8_flags(&v8_flags);
+
+     // The js-side fetch path (op_fetch_url) reads OBSCURA_ALLOW_PRIVATE_NETWORK
+--- a/crates/obscura-js/build.rs
++++ b/crates/obscura-js/build.rs
+@@ -1,7 +1,39 @@
+ use std::path::PathBuf;
+ use std::process::Command;
+
++// A trusted helper built from the same source, V8 archive and features
++// may supply the already-bound snapshot. No runtime loading from disk.
++fn embed_bindings(compiler_input: &str, snapshot_path: &std::path::Path) {
++    let Some(helper) = std::env::var_os("OBSCURA_SNAPSHOT_BUILDER") else { return };
++    assert_eq!(std::env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("linux"));
++    let helper = std::fs::canonicalize(helper).expect("trusted native snapshot builder");
++    println!("cargo:rerun-if-changed={}", helper.display());
++    let output = Command::new(helper)
++        .arg("--internal-obscura-bake-only")
++        .env_clear()
++        .env("OBSCURA_PRIVATE_CHILD", "1")
++        .stdin(std::process::Stdio::null())
++        .stderr(std::process::Stdio::inherit())
++        .output()
++        .expect("launch native snapshot builder");
++    assert!(output.status.success(), "snapshot helper failed");
++    let data = output.stdout;
++    assert!(data.len() >= 48 && &data[..8] == b"OBSBIND1", "unexpected snapshot header");
++    let layout = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
++    let size = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
++    assert!((1..=256*1024).contains(&layout) && (1..=32*1024*1024).contains(&size));
++    assert_eq!(48 + layout + size, data.len());
++    let blob = &data[48+layout..];
++    assert!(blob.windows(compiler_input.len()).any(|s| s == compiler_input.as_bytes()),
++        "helper bootstrap differs from build input");
++    std::fs::write(snapshot_path.with_file_name("OBSCURA_OPS.bin"), data).unwrap();
++    println!("cargo:rustc-cfg=obscura_embedded_bindings");
++}
++
+ fn main() {
++    println!("cargo:rerun-if-env-changed=OBSCURA_SNAPSHOT_BUILDER");
++    println!("cargo:rustc-check-cfg=cfg(obscura_embedded_bindings)");
++    println!("cargo:rustc-check-cfg=cfg(obscura_native_baker)");
+     println!("cargo:rustc-check-cfg=cfg(obscura_external_bootstrap)");
+     println!("cargo:rerun-if-changed=js/bootstrap.js");
+     println!("cargo:rerun-if-changed=js/indexed_db.js");
+@@ -213,6 +245,12 @@
+ });
+ "#;
+     let bootstrap_js = format!("{compiler}{bootstrap_js}");
++    if std::env::var("TARGET").unwrap() == std::env::var("HOST").unwrap() {
++        std::fs::write(snapshot_path.with_file_name("OBSCURA_BAKE.js"), &bootstrap_js)
++            .expect("write private snapshot compiler input");
++        println!("cargo:rustc-cfg=obscura_native_baker");
++        embed_bindings(&bootstrap_js, snapshot_path);
++    }
+     let output = deno_core::snapshot::create_snapshot(
+         deno_core::snapshot::CreateSnapshotOptions {
+             cargo_manifest_dir: env!("CARGO_MANIFEST_DIR"),
+--- a/crates/obscura-js/js/bootstrap.js
++++ b/crates/obscura-js/js/bootstrap.js
+@@ -2927,6 +2927,10 @@
+ // Anything else takes the fragment path. `reference` is read after conversion.
+ function _preInsertConverted(parent, args, context, reference, method) {
+   if (args.length === 1 && _isDomNode(args[0])) return _preInsertNode(parent, args[0], reference(), method);
++  return _insertConvertedList(parent, args, context, reference, method);
++}
++const _appendEnd = () => null;
++function _insertConvertedList(parent, args, context, reference, method) {
+   const parentType = parent.nodeType;
+   if (args.length > 1 && (parentType === 1 || parentType === 11) && !(parent instanceof ShadowRoot)) {
+     const nodes = _plainInsertionNodes(parent, args, context);
+@@ -3102,7 +3106,7 @@
+       result = 1;
+     } else {
+       const p = parent._nid, n = handle > 0 ? handle - 1 : node._nid;
+-      if (_isNodeIndex(p) && _isNodeIndex(n) && _nodeCacheGet(p) === parent && _nodeCacheGet(n) === node)
++      if (_isNodeIndex(p) && _isNodeIndex(n) && _nodeCacheGetIndex(p) === parent && _nodeCacheGetIndex(n) === node)
+         result = __obscuraCore.ops.op_dom_append_detached(p, n, _realmFrameId, true);
+     }
+     if (result) {
+@@ -6719,7 +6723,12 @@
+   getAnimations() { return _animationsForTarget(this); }
+   remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+   append(...nodes) {
+-    _preInsertConverted(this, nodes, this, () => null, "append");
++    // Keep append's undefined return and the original number of conversions.
++    if (nodes.length === 1 && _isDomNode(nodes[0])) {
++      _preInsertNode(this, nodes[0], null, "append");
++      return;
++    }
++    _insertConvertedList(this, nodes, this, _appendEnd, "append");
+   }
+   prepend(...nodes) {
+     _preInsertConverted(this, nodes, this, () => this.firstChild, "prepend");
+@@ -7883,6 +7892,11 @@
+   };
+   return {
+     get,
++    // Use only after validating a numeric ID. Keep the sparse fallback for
++    // large IDs and never grow a page while looking up a foreign node.
++    getIndex(nid) {
++      return nid < limit ? pages[nid >>> 8]?.[nid & 255] : otherGet(nid);
++    },
+     set(nid, wrapper) {
+       if (_isNodeIndex(nid) && nid < limit) {
+         const page = pages[nid >>> 8] ??= setPrototypeOf(new Page(256), null);
+@@ -7896,6 +7910,7 @@
+   };
+ })();
+ const _nodeCacheGet = _cache.get;
++const _nodeCacheGetIndex = _cache.getIndex;
+
+ class TextTrackCue {
+   constructor(startTime, endTime, text) {
+@@ -22861,7 +22876,7 @@
+     _browserPostedTaskRunOne, _browserPostedTaskGeneration,
+     _fpRand, _browserPostedTaskDiscardQueue, _eventTargetDispatch, _domEventDispatch,
+     _runPostConnectionSteps, __prepareInsertedSubtree, _relevantNodeList,
+-    _ensureInsertionValidity, _preInsertConverted, _attributeOldValuesWanted,
++    _ensureInsertionValidity, _preInsertConverted, _insertConvertedList, _appendEnd, _attributeOldValuesWanted,
+     _insertOneNode, _resolveUrl, _applyScreenSize, _bodyToUint8Array, _serializeBody,
+     _releaseLinkedStylesheetsIn, _detachStyleSheetsInSubtree,
+     _scheduleIntersectionRenderCheckpoint, _attachResponseAbort, _nodeList,
+@@ -22875,7 +22890,7 @@
+     // Startup and the first DOM writes otherwise compile these in every
+     // new isolate. Keep the selectors and event handlers uninvoked.
+     globalThis.__markParserScripts, globalThis.Event, globalThis.NodeList,
+-    _cache.get, _cache.set, _performanceNow, globalThis.__obscura_nextPendingTimeoutDelay,
++    _cache.get, _cache.set, _nodeCacheGetIndex, _performanceNow, globalThis.__obscura_nextPendingTimeoutDelay,
+     Document.prototype.dispatchEvent, globalThis.dispatchEvent,
+     _fp, _documentRealmMember, _windowReflectingBodyElement, _nativeEventHandler,
+     _eventHandlerValue, _nativeResolveInlineHandler, _scheduleResizeRenderCheckpoint,
+@@ -22906,6 +22921,15 @@
+     HTMLImageElement.prototype._applyImageMetadata, HTMLImageElement.prototype._resolveImageDecodes,
+     HTMLImageElement.prototype._rejectImageDecodes,
+   ]);
++
++  // Build only. Exercise read-only DOM helpers so V8 can record a tiering
++  // decision before it clears feedback cells. No live nodes or host ops.
++  for (let i = 0; i < 32; ++i) {
++    _cache.get(i);
++    _isDomNode(Element.prototype);
++    _hasMutationObservers();
++    _htmlAttrName(null, "data-role");
++  }
+ }
+
+ })();
+--- a/crates/obscura-js/src/lib.rs
++++ b/crates/obscura-js/src/lib.rs
+@@ -5,6 +5,21 @@
+ pub mod markdown;
+ pub mod module_loader;
+ pub mod ops;
++#[doc(hidden)]
++#[cfg(all(obscura_native_baker, target_os = "linux"))]
++pub mod private_bake;
++#[doc(hidden)]
++#[cfg(not(all(obscura_native_baker, target_os = "linux")))]
++pub mod private_bake {
++    pub fn snapshot() -> Option<&'static [u8]> { None }
++    pub fn prepare() -> anyhow::Result<()> {
++        anyhow::ensure!(std::env::var_os("OBSCURA_PRIVATE_BAKE").is_none(), "native Linux builds only");
++        Ok(())
++    }
++    pub fn is_helper() -> bool { false }
++    pub fn run_helper() -> anyhow::Result<()> { anyhow::bail!("native Linux builds only") }
++}
++
+ pub mod runtime;
+ pub mod v8_flags;
+ mod write_stream;
+--- /dev/null
++++ b/crates/obscura-js/src/private_bake.rs
+@@ -0,0 +1,131 @@
++// Linux-only diagnostic. The privileged compiler process never enters the CLI.
++use std::io::Write;
++use std::sync::OnceLock;
++use anyhow::{Result, ensure};
++use deno_core::{JsRuntime, JsRuntimeForSnapshot, RuntimeOptions};
++use sha2::{Digest, Sha256};
++
++type Selected = std::result::Result<Option<&'static [u8]>, String>;
++static BLOB: OnceLock<Selected> = OnceLock::new();
++#[cfg(obscura_embedded_bindings)]
++const FRAME: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/OBSCURA_OPS.bin"));
++#[cfg(not(obscura_embedded_bindings))]
++const FRAME: &[u8] = &[];
++const MAGIC: &[u8; 8] = b"OBSBIND1";
++const CHILD: &str = "--internal-obscura-bake-only";
++const HEADER: usize = 8 + 4 + 4 + 32;
++const MAX_MANIFEST: usize = 256 * 1024;
++const MAX_BLOB: usize = 32 * 1024 * 1024;
++const MAX_FRAME: usize = HEADER + MAX_MANIFEST + MAX_BLOB;
++
++// Freeze the choice on first use, whether through the CLI, a library caller
++// or a test in a downstream crate. Registration must happen only once.
++fn selected() -> &'static Selected {
++    BLOB.get_or_init(|| select_snapshot().map_err(|error| error.to_string()))
++}
++
++pub(crate) fn snapshot() -> Option<&'static [u8]> {
++    *selected().as_ref().expect("embedded op snapshot")
++}
++
++// Preserve early, recoverable diagnostics at CLI entry.
++pub fn prepare() -> Result<()> {
++    selected().as_ref().map(|_| ()).map_err(|error| anyhow::anyhow!("{error}"))
++}
++
++fn select_snapshot() -> Result<Option<&'static [u8]>> {
++    if std::env::var_os("OBSCURA_PRIVATE_BAKE").as_deref() != Some(std::ffi::OsStr::new("1")) {
++        return Ok(None);
++    }
++    ensure!(!FRAME.is_empty(), "rebuild with OBSCURA_SNAPSHOT_BUILDER");
++    let bytes = FRAME;
++    ensure!((HEADER..=MAX_FRAME).contains(&bytes.len()) && &bytes[..8] == MAGIC, "invalid frame");
++    let refs = u32::from_le_bytes(bytes[8..12].try_into()?) as usize;
++    let size = u32::from_le_bytes(bytes[12..16].try_into()?) as usize;
++    ensure!((1..=MAX_MANIFEST).contains(&refs) && (1..=MAX_BLOB).contains(&size)
++            && HEADER + refs + size == bytes.len(), "invalid snapshot frame lengths");
++    let actual: [u8; 32] = Sha256::digest(&bytes[HEADER..]).into();
++    ensure!(bytes[16..HEADER] == actual, "snapshot transport digest mismatch");
++    let (layout, blob) = bytes[HEADER..].split_at(refs);
++    JsRuntime::obscura_begin_binding_check(Some(layout.to_vec()));
++    Ok(Some(blob))
++}
++
++// Called only at process entry. A child can never continue into normal CLI
++// setup, even after an error. No V8 flags are changed in the serving process.
++pub fn is_helper() -> bool {
++    std::env::args_os().len() == 2
++        && std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(CHILD))
++        && std::env::var_os("OBSCURA_PRIVATE_CHILD").as_deref() == Some(std::ffi::OsStr::new("1"))
++}
++
++pub fn run_helper() -> Result<()> {
++    ensure!(is_helper(), "not a private helper invocation");
++    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
++    let _guard = rt.enter();
++    JsRuntime::obscura_begin_binding_check(None);
++    deno_core::v8::V8::set_flags_from_string("--allow-natives-syntax");
++    // The exact concatenation generated by build.rs, including intrinsic
++    // priming, IndexedDB, and any feature-dependent WebGL source.
++    let source = include_str!(concat!(env!("OUT_DIR"), "/OBSCURA_BAKE.js"));
++    let dom = crate::ops::build_extension();
++    let names: Vec<_> = dom.ops.iter().map(|op| op.name).collect();
++    ensure!(!names.is_empty() && names.last() == Some(&"op_frame_preload_scripts"), "unexpected ops");
++    // During bootstrap there is no Page or OpState yet. Preserve the
++    // ordinary snapshot's core-only op table until bootstrap has returned.
++    // The temporary descriptors and names die before creating the snapshot.
++    let keys = serde_json::to_string(&names)?;
++    let source = format!(r#""use strict";
++(() => {{
++    const ops = globalThis.Deno.core.ops;
++    const keys = {keys};
++    const saved = keys.map(key => Object.getOwnPropertyDescriptor(ops, key));
++    for (const key of keys) {{
++        if (!delete ops[key] || key in ops) throw Error("cannot defer " + key);
++    }}
++    (() => {{
++        {source}
++    }})();
++    for (let i = 0; i < keys.length; ++i) {{
++        Object.defineProperty(ops, keys[i], saved[i]);
++    }}
++}})();
++"#);
++    let mut runtime = JsRuntimeForSnapshot::new(RuntimeOptions {
++        startup_snapshot: None,
++        skip_op_registration: true,
++        extensions: vec![
++            deno_core::Extension {
++                name: "obscura_bootstrap",
++                js_files: vec![deno_core::ExtensionFileSource::new_computed(
++                    "<obscura:bootstrap>", source.into(),
++                )].into(),
++                ..Default::default()
++            },
++            dom,
++        ],
++        ..Default::default()
++    });
++    let registered = runtime.op_names();
++    ensure!(registered.ends_with(&names), "snapshot op order mismatch");
++    runtime.execute_script("<obscura:snapshot-check>", format!(r#"
++      if ('__obscura_snapshot_compile' in globalThis) throw Error('compiler hook retained');
++      for (const key of {keys}) {{
++        if (typeof Deno.core.ops[key] !== 'function') throw Error('missing ' + key);
++      }}
++    "#)).map_err(|e| anyhow::anyhow!("snapshot op check failed: {e}"))?;
++    let layout = JsRuntime::obscura_binding_manifest();
++    let snapshot = runtime.snapshot();
++    ensure!((1..=MAX_MANIFEST).contains(&layout.len()) && (1..=MAX_BLOB).contains(&snapshot.len()),
++            "snapshot output exceeds limit");
++    let digest = Sha256::new().chain_update(layout).chain_update(&snapshot).finalize();
++    let mut out = std::io::stdout().lock();
++    out.write_all(MAGIC)?;
++    out.write_all(&(layout.len() as u32).to_le_bytes())?;
++    out.write_all(&(snapshot.len() as u32).to_le_bytes())?;
++    out.write_all(&digest)?;
++    out.write_all(layout)?;
++    out.write_all(&snapshot)?;
++    out.flush()?;
++    Ok(())
++}
+--- a/crates/obscura-js/src/runtime.rs
++++ b/crates/obscura-js/src/runtime.rs
+@@ -561,6 +561,9 @@
+     /// their shims can call ops; nothing else can reach it, including page
+     /// script.
+     ops_handoff: Option<deno_core::v8::Global<deno_core::v8::Value>>,
++    // Bound only to this document's main realm. Drop it along with the
++    // other V8 handles, before disposing or replacing the context.
++    history_poll: Option<v8::Global<v8::Script>>,
+     // Pending commands are runtime-owned, not client handles that releaseObjectGroup can discard.
+     pending_cdp_evaluations: HashMap<String, v8::Global<v8::Value>>,
+     // Keep the runtime last: custom `Drop` enters its isolate, then every
+@@ -1135,7 +1138,7 @@
+                     vec![build_extension()]
+                 },
+                 module_loader: Some(module_loader.clone()),
+-                startup_snapshot: Some(SNAPSHOT),
++                startup_snapshot: Some(crate::private_bake::snapshot().unwrap_or(SNAPSHOT)),
+                 ..Default::default()
+             };
+             let replacement = shell.and_then(|(runtime, guard, generation)| {
+@@ -1189,6 +1192,7 @@
+             loaded_module_specifiers,
+             evaluated_module_specifiers: HashMap::new(),
+             ops_handoff: None,
++            history_poll: None,
+             pending_cdp_evaluations: HashMap::new(),
+             generation,
+             retire_blocked: std::cell::Cell::new(false),
+@@ -3631,8 +3635,38 @@
+         #[cfg(feature = "render")]
+         self.service_render_resources();
+         self.begin_javascript_task();
+-        let result = self.execute_runtime_script("<history-update>",
+-            "(() => { const update = globalThis.__obscuraHistory.take(); if (update) return update; const url = globalThis.__virtualUrl; return typeof url === 'string' ? url : ''; })()".to_owned())?;
++        // Re-execute the same script on every poll. Only compilation is
++        // cached. Both globalThis reads can still run author accessors.
++        let mut compiled = self.history_poll.take();
++        let result = (|| {
++            let mut entered = self.runtime();
++            let context = entered.main_context();
++            v8::scope_with_context!(scope, entered.v8_isolate(), context);
++            v8::tc_scope!(let scope, scope);
++            let script = if let Some(handle) = compiled.as_ref() {
++                v8::Local::new(scope, handle)
++            } else {
++                const SOURCE: &str = "(() => { const update = globalThis.__obscuraHistory.take(); if (update) return update; const url = globalThis.__virtualUrl; return typeof url === 'string' ? url : ''; })()";
++                let source = v8::String::new(scope, SOURCE).ok_or("history source allocation failed")?;
++                let name = v8::String::new(scope, "<history-update>").ok_or("history origin allocation failed")?;
++                let origin = v8::ScriptOrigin::new(
++                    scope, name.into(), 0, 0, false, 0, None, false, false, false, None,
++                );
++                let Some(script) = v8::Script::compile(scope, source, Some(&origin)) else {
++                    let error = scope.exception().ok_or("history compilation interrupted")?;
++                    return Err(deno_core::exception_to_err(scope, error, false, false).to_string());
++                };
++                compiled = Some(v8::Global::new(scope, script));
++                script
++            };
++            let Some(value) = script.run(scope) else {
++                let error = scope.exception().ok_or("history execution interrupted")?;
++                return Err(deno_core::exception_to_err(scope, error, false, false).to_string());
++            };
++            Ok(v8::Global::new(scope, value))
++        })();
++        self.history_poll = compiled;
++        let result = self.finish_heap_checked(result)?;
+         let document_start = self.state.borrow().session_history.document_start;
+         let mut entered = self.runtime();
+         let context = entered.main_context();
+@@ -7214,6 +7248,47 @@
+     }
+
+     #[test]
++    fn append_single_preserves_identity_conversion_order_and_reentry() {
++        let mut rt = setup_runtime("<!doctype html><body><ol></ol>");
++        let result = rt.evaluate_script(r#"(() => {
++            const list = document.querySelector("ol");
++            const link = document.createElement("a");
++            link.href = "/x";
++            link.textContent = "x";
++            const item = document.createElement("li");
++            const children = item.childNodes;
++            const detached = item.append(link) === undefined && children[0] === link &&
++                !link.isConnected && link.parentNode === item;
++            const connected = list.append(item) === undefined && link.isConnected &&
++                list.firstChild === item && item.firstChild === link && link.firstChild.isConnected;
++            const frag = document.createDocumentFragment();
++            const obs = new MutationObserver(() => {});
++            obs.observe(list, {childList:true});
++            frag.append(item);
++            list.append(frag);
++            const records = obs.takeRecords();
++            const moved = records.length === 2 && records[0].removedNodes[0] === item &&
++                records[1].addedNodes[0] === item && !frag.firstChild && link.isConnected;
++            let error;
++            try { link.append(list); } catch(e) { error = e.name; }
++            const order = [];
++            const value = {
++                get _nid() { order.push("check"); },
++                toString() { order.push("coerce"); list.append("inner"); return "outer"; }
++            };
++            list.append(value);
++            list.append("a", "b");
++            const lengths = obs.takeRecords().map(r => r.addedNodes.length);
++            return [Element.prototype.append.length, detached, connected, moved, error,
++                order, list.textContent, lengths];
++        })()"#).unwrap();
++        assert_eq!(result, serde_json::json!([
++            0, true, true, true, "HierarchyRequestError",
++            ["check", "check", "check", "coerce"], "xinnerouterab", [1, 1, 2]
++        ]));
++    }
++
++    #[test]
+     fn packed_anchors_preserve_all_eight_slots_and_mixed_tags() {
+         let mut rt = setup_runtime("<!doctype html><body><nav></nav>");
+         let result = rt.evaluate_script(r#"(() => {
+@@ -10612,6 +10687,99 @@
+         assert_eq!(result["illegal"], serde_json::json!(true));
+     }
+
++    fn assert_history_poll_url(rt: &mut ObscuraJsRuntime, expected: &str) {
++        match rt.take_history_update().unwrap() {
++            HistoryUpdate::Url(actual) => assert_eq!(actual, expected),
++            update => panic!("unexpected history update {update:?}"),
++        }
++    }
++
++    #[test]
++    fn history_poll_reexecutes_accessors_and_recovers_after_exceptions() {
++        let mut rt = setup_runtime("<!doctype html><body></body>");
++        rt.evaluate_script(r#"
++            let reads = 0;
++            Object.defineProperty(this, '__virtualUrl', {
++                configurable: true,
++                get() {
++                    ++reads;
++                    if (reads === 1 || reads === 4) throw new Error('history-read-' + reads);
++                    return reads === 3 ? 123 : 'url-' + reads;
++                }
++            });
++            void 0
++        "#).unwrap();
++        let error = rt.take_history_update().unwrap_err();
++        assert!(error.contains("history-read-1"), "{error}");
++        assert_history_poll_url(&mut rt, "url-2");
++        assert_history_poll_url(&mut rt, "");
++        let error = rt.take_history_update().unwrap_err();
++        assert!(error.contains("history-read-4"), "{error}");
++        for n in 5..=128 {
++            assert_history_poll_url(&mut rt, &format!("url-{n}"));
++        }
++        rt.evaluate_script("delete this.__virtualUrl").unwrap();
++        assert_history_poll_url(&mut rt, "");
++        rt.evaluate_script("this.__virtualUrl = 'restored'").unwrap();
++        assert_history_poll_url(&mut rt, "restored");
++    }
++
++    #[test]
++    fn history_poll_honors_replaced_global_binding_and_live_take_method() {
++        let mut rt = setup_runtime("<!doctype html><body></body>");
++        assert_history_poll_url(&mut rt, "");
++        // The real history bridge is frozen. Redirect the ordinary globalThis
++        // binding after the first poll to test both property lookups.
++        rt.evaluate_script(r#"
++            this.globalThis = {
++                __obscuraHistory: {
++                    count: 0,
++                    take() { return 'take-' + (++this.count); }
++                },
++                get __virtualUrl() { throw new Error('unexpected fallback'); }
++            };
++            void 0
++        "#).unwrap();
++        assert_history_poll_url(&mut rt, "take-1");
++        assert_history_poll_url(&mut rt, "take-2");
++        rt.evaluate_script("this.globalThis.__obscuraHistory.take = () => null; void 0").unwrap();
++        let error = rt.take_history_update().unwrap_err();
++        assert!(error.contains("unexpected fallback"), "{error}");
++        rt.evaluate_script("this.globalThis.__obscuraHistory.take = () => { throw new Error('bad take') }; void 0").unwrap();
++        let error = rt.take_history_update().unwrap_err();
++        assert!(error.contains("bad take"), "{error}");
++        rt.evaluate_script("this.globalThis = this; void 0").unwrap();
++        assert_history_poll_url(&mut rt, "");
++    }
++
++    #[test]
++    fn history_poll_consumes_changes_once_and_preserves_traversal_and_branching() {
++        let mut rt = setup_runtime("<!doctype html><body></body>");
++        rt.set_session_history(vec!["http://example.com/previous".into(),
++            "http://example.com/test".into()], 1, 1);
++        assert_history_poll_url(&mut rt, "");
++        let delta = |rt: &mut ObscuraJsRuntime| {
++            let HistoryUpdate::Entries { url, start, index, old_length, truncate_forward, first, urls } =
++                rt.take_history_update().unwrap() else { panic!("missing history entries"); };
++            (url, start, index, old_length, truncate_forward, first, urls)
++        };
++        rt.evaluate_script("history.pushState({}, '', '/a'); history.pushState({}, '', '/b')").unwrap();
++        assert_eq!(delta(&mut rt), ("http://example.com/b".into(), 1, 2, 1, true, 1,
++            vec!["http://example.com/a".into(), "http://example.com/b".into()]));
++        assert_history_poll_url(&mut rt, "http://example.com/b");
++        rt.evaluate_script("history.replaceState({}, '', '/edited')").unwrap();
++        assert_eq!(delta(&mut rt), ("http://example.com/edited".into(), 1, 2, 3, false, 2,
++            vec!["http://example.com/edited".into()]));
++        rt.evaluate_script("history.back()").unwrap();
++        assert_eq!(delta(&mut rt), ("http://example.com/a".into(), 1, 1, 3, false, 3, vec![]));
++        assert_history_poll_url(&mut rt, "http://example.com/a");
++        rt.evaluate_script("history.pushState({}, '', '/branch')").unwrap();
++        assert_eq!(delta(&mut rt), ("http://example.com/branch".into(), 1, 2, 3, true, 2,
++            vec!["http://example.com/branch".into()]));
++        rt.evaluate_script("history.forward()").unwrap();
++        assert_history_poll_url(&mut rt, "http://example.com/branch");
++    }
++
+     #[test]
+     fn history_sync_retains_predicted_entries_and_detects_same_length_replacement() {
+         let rt = setup_runtime("<!doctype html><body></body>");
+@@ -24947,6 +25115,56 @@
+         assert_eq!(p["docClick"], true);
+         assert_eq!(p["elProtoInput"], true);
+         assert_eq!(p["winInput"], true);
++    }
++
++    #[test]
++    fn global_event_handler_identity_and_brand_matrix() {
++        let mut rt = setup_runtime("<html><body></body></html>");
++        assert_eq!(rt.evaluate(r###"(() => {
++  const names = ["abort","animationcancel","animationend","animationiteration","animationstart","auxclick","beforeinput","beforematch","beforeprint","beforetoggle","beforeunload","beforexrselect","blur","cancel","canplay","canplaythrough","change","click","close","command","contentvisibilityautostatechange","contextlost","contextmenu","contextrestored","cuechange","dblclick","drag","dragend","dragenter","dragleave","dragover","dragstart","drop","durationchange","emptied","ended","error","focus","focusin","focusout","formdata","gotpointercapture","hashchange","input","invalid","keydown","keypress","keyup","languagechange","load","loadeddata","loadedmetadata","loadstart","lostpointercapture","message","mousedown","mouseenter","mouseleave","mousemove","mouseout","mouseover","mouseup","mousewheel","offline","online","pagehide","pageshow","paste","pause","play","playing","pointercancel","pointerdown","pointerenter","pointerleave","pointermove","pointerout","pointerover","pointerrawupdate","pointerup","popstate","progress","ratechange","rejectionhandled","reset","resize","scroll","scrollend","scrollsnapchange","scrollsnapchanging","search","securitypolicyviolation","seeked","seeking","select","selectionchange","selectstart","slotchange","stalled","storage","submit","suspend","timeupdate","toggle","transitioncancel","transitionend","transitionrun","transitionstart","unhandledrejection","unload","volumechange","waiting","webkitanimationend","webkitanimationiteration","webkitanimationstart","webkittransitionend","wheel"].map(n => 'on' + n);
++  const seen = new Set();
++  const targets = [
++    [Element.prototype, document.createElement('button'), 'element'],
++    [Document.prototype, document, 'document'],
++    [globalThis, globalThis, 'window']
++  ];
++  for (const [proto,target,kind] of targets) {
++    for (const key of names) {
++      const label = kind + '.' + key;
++      const d = Object.getOwnPropertyDescriptor(proto,key);
++      if (!d || !d.configurable || 'value' in d || 'writable' in d)
++        return 'shape ' + label;
++      const existing = proto === Element.prototype && (key==='oncancel' || key==='onclose');
++      if (d.enumerable === existing) return 'enumerability ' + label;
++      const again = Object.getOwnPropertyDescriptor(proto,key);
++      if (d.get !== again.get || d.set !== again.set) return 'unstable ' + label;
++      for (const [f,verb,arity] of [[d.get,'get',0],[d.set,'set',1]]) {
++        if (typeof f !== 'function' || f.name !== verb+' '+key || f.length !== arity)
++          return 'metadata ' + label;
++        if (Object.getPrototypeOf(f)!==Function.prototype || Object.hasOwn(f,'prototype'))
++          return 'prototype ' + label;
++        if (seen.has(f)) return 'shared ' + label;
++        seen.add(f);
++        let bad = false;
++        try { f.call({}); } catch (e) { bad = e instanceof TypeError; }
++        if (!bad) return 'invalid receiver ' + label;
++      }
++      const handler = function testHandler(){};
++      if (d.set.call(target,handler) !== undefined || d.get.call(target) !== handler || target[key] !== handler)
++        return 'set ' + label;
++      target[key] = 42;
++      if (d.get.call(target) !== null) return 'convert ' + label;
++      let wrapped=0;
++      Object.defineProperty(proto,key,{set(value){ wrapped++; d.set.call(this,value); }});
++      try {
++        target[key] = handler;
++        if (target[key]!==handler || wrapped!==1) return 'override ' + label;
++      } finally { Object.defineProperty(proto,key,d); }
++      target[key]=null;
++    }
++  }
++  return seen.size===names.length*6 ? 'ok' : 'count';
++})()"###).unwrap(), serde_json::json!("ok"));
+     }
+
+     #[test]

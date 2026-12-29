@@ -45,7 +45,16 @@ async fn one_client_with_fetch(port: u16, id_base: u64, target_url: &str) -> Res
     let url = format!("ws://127.0.0.1:{}/devtools/browser", port);
     let (mut ws, _) = connect_async(&url).await.map_err(|e| e.to_string())?;
 
-    // 1. Target.createTarget
+    // 1. Enable auto-attach and Target.createTarget
+    let auto_attach = json!({
+        "id": id_base + 90,
+        "method": "Target.setAutoAttach",
+        "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true},
+    });
+    ws.send(Message::Text(auto_attach.to_string().into()))
+        .await
+        .map_err(|e| e.to_string())?;
+
     let create = json!({
         "id": id_base,
         "method": "Target.createTarget",

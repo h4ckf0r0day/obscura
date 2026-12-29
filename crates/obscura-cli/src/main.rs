@@ -40,10 +40,9 @@ struct Args {
     #[arg(long, global = true)]
     stealth: bool,
 
-    /// The OS family the stealth identity claims: windows, macos, linux, or
-    /// host (the OS family this binary runs on). Defaults to windows, the
-    /// identity --stealth has always used. The identity is always x86_64.
-    /// Global. In builds without stealth transport support, it has no effect.
+    /// OS for --stealth. Choose windows (default), macos, linux, android
+    /// (phone with a 412 x 839 CSS viewport and touch input), or host.
+    /// Global. Requires a build with stealth transport support.
     #[arg(long, value_name = "PLATFORM", global = true)]
     platform: Option<String>,
 
@@ -567,18 +566,15 @@ fn normalize_v8_flags(raw: Option<&str>) -> Option<String> {
     }
 }
 
-/// Default V8 flags applied at startup unless the user disabled them via
-/// `--v8-flags`. The default heap matches headless Chrome (~4 GB) so pages
+/// Base V8 flags applied before command-specific or user flags.
+/// The default heap matches headless Chrome (~4 GB) so pages
 /// that ship heavy fingerprinting or analytics bundles
 /// (e.g. demo.fingerprint.com — issue #199) don't SIGTRAP out of the box.
 /// V8 parses flags left-to-right and later wins, so anything the user
 /// passes via `--v8-flags` overrides these.
 ///
-/// `--max-semi-space-size=4` caps V8's young generation (default 16 MB per
-/// semi-space) so a parse/JS allocation burst does not inflate RSS, and
-/// `--optimize-for-size` trades memory-heavy codegen choices for a smaller
-/// footprint. Together they cut RSS ~18% on heavy pages (ycombinator.com
-/// 173 MB -> 140 MB) at no measurable speed cost (V8 still JITs hot paths).
+/// `--optimize-for-size` favors a smaller footprint in long-lived workers.
+/// In the current V8 it lowers the requested 4 MiB semi-space cap to 1 MiB.
 ///
 /// `--baseline-batch-compilation-threshold=131072` raises the amount of queued
 /// code that starts a background Sparkplug batch from 4 KB to 128 KB. Every
@@ -599,6 +595,26 @@ fn effective_v8_flags(user: Option<&str>) -> String {
         Some(u) => format!("{} {}", DEFAULT_V8_FLAGS, u),
         None => DEFAULT_V8_FLAGS.to_string(),
     }
+}
+
+fn command_v8_flags(args: &Args) -> String {
+    // CDP navigations also restore a fresh isolate for each document.
+    // Starting at the existing 4 MiB cap avoids repeated young collections
+    // during construction. Preserve the compact profile for batch commands
+    // and callers supplying their own V8 configuration.
+    #[cfg(target_pointer_width = "64")]
+    if args.v8_flags.is_none()
+        && match &args.command {
+            Some(Command::Serve { .. }) => true,
+            Some(Command::Fetch { url: Some(_), file: None, dump, .. }) => {
+                !matches!(dump, Some(DumpFormat::Original))
+            }
+            _ => false,
+        }
+    {
+        return effective_v8_flags(Some("--no-optimize-for-size --min-semi-space-size=4"));
+    }
+    effective_v8_flags(args.v8_flags.as_deref())
 }
 
 const CLI_STACK_BYTES: usize = 512 * 1024 * 1024;
@@ -687,7 +703,7 @@ async fn run_cli() -> anyhow::Result<()> {
         tracing::info!("Identity: {}", name);
     }
 
-    let v8_flags = effective_v8_flags(args.v8_flags.as_deref());
+    let v8_flags = command_v8_flags(&args);
     tracing::debug!("V8 flags: {}", v8_flags);
     obscura_js::set_v8_flags(&v8_flags);
 
@@ -817,6 +833,7 @@ async fn run_cli() -> anyhow::Result<()> {
                     policy,
                     Duration::from_secs(worker_drain_timeout),
                     stealth_platform,
+                    args.v8_flags,
                 )
                 .await?;
             } else {
@@ -1181,6 +1198,7 @@ async fn run_multi_worker_serve(
     policy: pool::RecyclePolicy,
     drain_timeout: Duration,
     platform: StealthPlatform,
+    v8_flags: Option<String>,
 ) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt as _;
     use tokio::net::TcpListener;
@@ -1206,6 +1224,11 @@ async fn run_multi_worker_serve(
     let make_cmd: WorkerCommand = Arc::new(move |worker_port: u16| {
         let mut cmd = TokioCommand::new(&exe);
         cmd.kill_on_drop(true);
+        // Each worker configures V8 independently. Forward explicit overrides
+        // (including the empty string) on both initial launch and recycling.
+        if let Some(flags) = &v8_flags {
+            cmd.arg(format!("--v8-flags={flags}"));
+        }
         cmd.arg("serve").arg("--port").arg(worker_port.to_string());
         // Same limit per worker, not split: connections are not spread evenly,
         // so a split would refuse clients while other workers have room.
@@ -1286,122 +1309,85 @@ async fn run_multi_worker_serve(
         tracing::info!("Worker recycling: {:?}, drain timeout {}s", policy, drain_timeout.as_secs());
     }
 
-    let mut next_worker = 0usize;
-
+    let routing = Arc::new((slots, std::sync::Mutex::new(0)));
+    // Keep silent clients out of worker load counts and bound the number of
+    // sockets waiting for a request line, as the worker does for request heads.
+    let pending = Arc::new(tokio::sync::Semaphore::new(256));
     loop {
-        let (client_stream, peer_addr) = tokio::select! {
+        let permit = tokio::select! {
+            result = pending.clone().acquire_owned() => result.expect("pending semaphore stays open"),
+            _ = &mut shutdown => break,
+        };
+        let (client, peer_addr) = tokio::select! {
             accepted = listener.accept() => accepted?,
             _ = &mut shutdown => break,
         };
-        if let Err(error) = client_stream.set_nodelay(true) {
+        if let Err(error) = client.set_nodelay(true) {
             tracing::warn!("client {} TCP_NODELAY failed: {}", peer_addr, error);
         }
-        let Some(conn) = pool::pick(&slots, &mut next_worker) else {
-            tokio::spawn(async move {
-                let mut client = client_stream;
-                let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n").await;
-                let _ = client.shutdown().await;
-            });
-            continue;
-        };
 
-        let worker_port = conn.port();
-        tracing::debug!("Routing {} to worker port {}", peer_addr, worker_port);
+        let routing = routing.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
 
-        let mut peek_buf = [0u8; 4];
-        match client_stream.peek(&mut peek_buf).await {
-            Ok(0) => continue,
-            Ok(_) => {}
-            Err(error) => {
-                tracing::debug!("client {} closed before dispatch: {}", peer_addr, error);
-                continue;
-            }
-        }
-
-        if &peek_buf == b"GET " {
-            let mut full_peek = [0u8; 256];
-            let n = match client_stream.peek(&mut full_peek).await {
-                Ok(n) => n,
-                Err(error) => {
-                    tracing::debug!("client {} closed before dispatch: {}", peer_addr, error);
-                    continue;
+            let mut client = client;
+            let mut prefix = Box::new([0; 4096]);
+            let line = async {
+                let mut len = 0;
+                loop {
+                    let count = client.read(&mut prefix[len..]).await?;
+                    if count == 0 {
+                        return Ok::<_, std::io::Error>(0);
+                    }
+                    let end = len + count;
+                    if prefix[len..end].contains(&b'\n') || end == prefix.len()
+                        || (end >= 4 && !prefix.starts_with(b"GET "))
+                    {
+                        return Ok(end);
+                    }
+                    len = end;
                 }
             };
-            let request_line = String::from_utf8_lossy(&full_peek[..n]);
-
-            if request_line.contains("/json") {
-                let worker_addr = format!("127.0.0.1:{}", worker_port);
-                match tokio::net::TcpStream::connect(&worker_addr).await {
-                    Ok(mut worker_stream) => {
-                        if let Err(error) = worker_stream.set_nodelay(true) {
-                            tracing::warn!(
-                                "worker {} TCP_NODELAY failed: {}",
-                                worker_addr,
-                                error
-                            );
-                        }
-                        tokio::spawn(async move {
-                            // Held while proxying so a draining worker waits for it.
-                            let _conn = conn;
-                            let std_stream = match client_stream.into_std() {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    tracing::error!(
-                                        "/json: failed to convert client to std stream: {}",
-                                        e
-                                    );
-                                    return;
-                                }
-                            };
-                            let mut client = match tokio::net::TcpStream::from_std(std_stream) {
-                                Ok(c) => c,
-                                Err(e) => {
-                                    tracing::error!(
-                                        "/json: failed to recreate tokio TcpStream: {}",
-                                        e
-                                    );
-                                    return;
-                                }
-                            };
-                            let _ = tokio::io::copy_bidirectional(&mut client, &mut worker_stream)
-                                .await;
-                        });
-                    }
-                    Err(e) => {
-                        tracing::warn!("/json worker {} unreachable: {}", worker_addr, e);
-                        tokio::spawn(async move {
-                            let mut s = client_stream;
-                            let _ = s
-                                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-                                .await;
-                            let _ = s.shutdown().await;
-                        });
-                    }
-                }
-                continue;
+            let Ok(Ok(len)) = tokio::time::timeout(Duration::from_secs(10), line).await else {
+                return;
+            };
+            if len == 0 {
+                return;
             }
-        }
 
-        let worker_addr = format!("127.0.0.1:{}", worker_port);
-        conn.count_session();
-        tokio::spawn(async move {
-            let _conn = conn;
-            match tokio::net::TcpStream::connect(&worker_addr).await {
+            let head = String::from_utf8_lossy(&prefix[..len]);
+            let session = obscura_cdp::server::discovery_endpoint(&head).is_none();
+            // Select and reserve together before any forwarding task connects.
+            let (slots, next) = &*routing;
+            let conn = pool::pick(slots, &mut next.lock().unwrap(), session);
+            drop(permit);
+            let Some(conn) = conn else {
+                let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n").await;
+                let _ = client.shutdown().await;
+                return;
+            };
+
+            let worker_addr = ("127.0.0.1", conn.port());
+            tracing::debug!("Routing {} to worker port {}", peer_addr, conn.port());
+            conn.count_session();
+            match tokio::net::TcpStream::connect(worker_addr).await {
                 Ok(mut worker_stream) => {
                     if let Err(error) = worker_stream.set_nodelay(true) {
-                        tracing::warn!("worker {} TCP_NODELAY failed: {}", worker_addr, error);
-                        return;
+                        tracing::warn!("worker port {} TCP_NODELAY failed: {}", conn.port(), error);
+                        if session {
+                            return;
+                        }
                     }
-                    let mut client = client_stream;
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut worker_stream).await;
+                    let sent = worker_stream.write_all(&prefix[..len]).await;
+                    drop(prefix);
+                    if sent.is_ok() {
+                        let _ = relay_worker(&mut client, &mut worker_stream).await;
+                    }
                 }
-                Err(e) => {
-                    tracing::warn!("worker {} unreachable: {}", worker_addr, e);
-                    let mut s = client_stream;
-                    let _ = s
-                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-                        .await;
-                    let _ = s.shutdown().await;
+                Err(error) => {
+                    tracing::warn!("worker port {} unreachable: {}", conn.port(), error);
+                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n").await;
+                    let _ = client.shutdown().await;
                 }
             }
         });
@@ -1415,6 +1401,30 @@ async fn run_multi_worker_serve(
         while supervisors.join_next().await.is_some() {}
     })
     .await;
+    Ok(())
+}
+
+/// A worker EOF ends the relay even if the client keeps its write half open.
+async fn relay_worker(
+    client: &mut tokio::net::TcpStream,
+    worker: &mut tokio::net::TcpStream,
+) -> std::io::Result<()> {
+    let (mut client_read, mut client_write) = client.split();
+    let (mut worker_read, mut worker_write) = worker.split();
+    let upload = async {
+        tokio::io::copy(&mut client_read, &mut worker_write).await?;
+        worker_write.shutdown().await
+    };
+    let download = tokio::io::copy(&mut worker_read, &mut client_write);
+    tokio::pin!(download);
+    tokio::select! {
+        result = &mut download => { result?; }
+        result = upload => {
+            result?;
+            // A client may finish sending its request before reading the reply.
+            download.await?;
+        }
+    }
     Ok(())
 }
 
@@ -1543,14 +1553,16 @@ async fn run_fetch(
         let width = std::env::var("OBSCURA_SHOT_W")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(1280.0);
+            .unwrap_or(page.viewport.0);
         let height = std::env::var("OBSCURA_SHOT_H")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(720.0);
+            .unwrap_or(page.viewport.1);
         (width, height)
     });
-    if let Some(viewport) = screenshot_viewport {
+    if let Some(viewport) = screenshot_viewport.filter(|_| {
+        std::env::var_os("OBSCURA_SHOT_W").is_some() || std::env::var_os("OBSCURA_SHOT_H").is_some()
+    }) {
         page.set_viewport(viewport);
     }
 
@@ -1728,7 +1740,7 @@ async fn run_fetch(
             // Default CSS-pixel viewport, matching the engine's innerWidth/Height.
             // OBSCURA_SHOT_W / OBSCURA_SHOT_H override it (e.g. a tall viewport to
             // capture below-the-fold content in one shot).
-            let viewport = screenshot_viewport.unwrap_or((1280.0, 720.0));
+            let viewport = screenshot_viewport.unwrap_or(page.viewport);
             // Ordinary screenshots sample the live document timeline. The
             // comparison harness can request an exact instant (normally T=0)
             // so both engines paint the same animation frame.
@@ -2773,6 +2785,34 @@ mod tests {
     use clap::Parser;
     use obscura_dom::parse_html;
 
+    #[tokio::test]
+    async fn relay_worker_releases_on_worker_eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (mut client, (mut client_proxy, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        let (mut worker, (mut worker_proxy, _)) =
+            tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        let relay = tokio::spawn(async move {
+            super::relay_worker(&mut client_proxy, &mut worker_proxy).await.unwrap();
+        });
+
+        worker.write_all(b"reply").await.unwrap();
+        worker.shutdown().await.unwrap();
+
+        // Keep the client write half open while waiting for the proxy to finish.
+        tokio::time::timeout(super::Duration::from_secs(2), relay)
+            .await
+            .expect("worker EOF must release the proxy")
+            .unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, b"reply");
+    }
+
     // Issue #117 — `--dump original` short-circuits the browser stack and
     // streams the raw response body verbatim, including for binary payloads.
     //
@@ -3325,6 +3365,35 @@ mod tests {
         let merged = effective_v8_flags(Some("--expose-gc"));
         assert!(merged.contains(DEFAULT_V8_FLAGS));
         assert!(merged.contains("--expose-gc"));
+    }
+
+    #[test]
+    fn command_v8_flags_scope_the_young_heap_to_serve_and_single_page_fetch() {
+        let flags = |argv: &[&str]| {
+            let args = Args::try_parse_from(argv.iter().copied()).unwrap();
+            super::command_v8_flags(&args)
+        };
+        let fetch = flags(&["obscura", "fetch", "https://example.com"]);
+        assert_eq!(fetch, flags(&["obscura", "fetch", "https://example.com", "--screenshot", "out.png"]));
+        if cfg!(target_pointer_width = "64") {
+            assert_eq!(fetch, format!("{DEFAULT_V8_FLAGS} --no-optimize-for-size --min-semi-space-size=4"));
+        } else {
+            assert_eq!(fetch, DEFAULT_V8_FLAGS);
+        }
+        assert_eq!(flags(&["obscura", "serve"]), fetch);
+        assert_eq!(flags(&["obscura", "serve", "--workers", "2"]), fetch);
+        assert_eq!(flags(&["obscura", "--v8-flags=", "serve"]), DEFAULT_V8_FLAGS);
+        assert_eq!(flags(&["obscura", "fetch", "--file", "urls.txt"]), DEFAULT_V8_FLAGS);
+        assert_eq!(flags(&["obscura", "fetch", "https://example.com", "--dump", "original"]), DEFAULT_V8_FLAGS);
+        let custom = "--max-semi-space-size=2";
+        assert_eq!(
+            flags(&["obscura", "--v8-flags", custom, "serve"]),
+            effective_v8_flags(Some(custom))
+        );
+        assert_eq!(
+            flags(&["obscura", "--v8-flags", custom, "fetch", "https://example.com"]),
+            effective_v8_flags(Some(custom))
+        );
     }
 
     #[test]

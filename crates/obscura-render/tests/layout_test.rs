@@ -7,6 +7,34 @@ use obscura_dom::tree_sink::parse_html;
 use obscura_render::{layout_dom, layout_dom_with_images};
 use std::collections::HashMap;
 
+#[cfg(feature = "paint")]
+#[test]
+fn cached_media_rules_follow_touch_and_density_at_a_fixed_viewport() {
+    use obscura_render::{CssMediaType, RenderResourceCache, StylesheetCache};
+    let tree = parse_html(r#"<style>
+        #target { width:26px; height:26px }
+        @media (pointer:coarse) and (hover:none) { #target { height:48px } }
+        @media (min-resolution:252dpi) { #target { width:48px } }
+        </style><div id="target"></div>"#);
+    let id = tree.get_element_by_id("target").unwrap();
+    let mut resources = RenderResourceCache::default();
+    let mut sheets = StylesheetCache::default();
+    for (touch, scale, size) in [
+        (false, 1.0, (26.0, 26.0)),
+        (true, 1.0, (26.0, 48.0)),
+        (true, 2.625, (48.0, 48.0)),
+        (false, 2.625, (48.0, 26.0)),
+        (false, 1.0, (26.0, 26.0)),
+    ] {
+        let prepared = obscura_render::prepare_dom_with_dynamic_fonts_and_stylesheet_cache_for_media_with_animation_state(
+            &tree, (412.0, 839.0), None, &mut resources, &[], &mut sheets,
+            CssMediaType::Screen.with_device(touch, scale), Default::default(), &mut Default::default(),
+        ).unwrap();
+        let rect = prepared.layout().rects[&id];
+        assert_eq!((rect.width, rect.height), size, "touch={touch}, scale={scale}");
+    }
+}
+
 #[test]
 fn word_spacing_changes_intrinsic_width() {
     let tree = parse_html(r#"<style>
@@ -2351,6 +2379,31 @@ fn absolute_inline_svg_keeps_percentage_width_and_view_box_ratio() {
     assert!((art.x - 640.0).abs() < 0.01, "percentage width must anchor from the right: {art:?}");
     assert!((art.width - 160.0).abs() < 0.01, "percentage width: {art:?}");
     assert!((art.height - 160.0).abs() < 0.01, "viewBox ratio: {art:?}");
+}
+
+#[test]
+fn grid_item_automatic_minimum_only_considers_spanned_tracks() {
+    // The item covers the first two tracks. A flexible third track must
+    // not suppress its content minimum, but a flexible first track does.
+    for (tracks, expected) in [
+        ("auto auto 1fr", 160.0),
+        ("auto auto 0px", 160.0),
+        ("1fr auto auto", 100.0),
+        ("minmax(0,auto) minmax(0,auto) auto", 100.0),
+    ] {
+        let tree = parse_html(&format!(
+            r#"<!doctype html><style>
+               body {{ margin:0 }}
+               main {{ display:grid; width:100px; grid-template-columns:{tracks} }}
+               section {{ grid-column:1/3 }}
+               aside {{ grid-column:3 }}
+               </style><main><section id="item"><div style="width:160px;height:15px"></div></section><aside id="next"></aside></main>"#
+        ));
+        let layout = layout_dom(&tree, (800.0, 600.0));
+        let rect = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("item").width, expected, "{tracks}");
+        assert_eq!(rect("next").x, expected, "{tracks}");
+    }
 }
 
 /// `span 0` is an invalid grid line (CSS Grid 1 section 8.3), so the

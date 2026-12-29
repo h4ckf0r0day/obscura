@@ -105,13 +105,15 @@ obscura serve --workers 50 --worker-max-connections 500 --worker-max-rss 1500
 
 ## V8 heap
 
-The V8 old-generation ceiling is 4 GB on 64-bit systems. The defaults request `--max-semi-space-size=4`, but the current V8's `--optimize-for-size` implication overrides the effective semi-space cap to 1 MiB. Override the old-generation ceiling with:
+The V8 old-generation ceiling is 4 GB on 64-bit systems. A single-URL browser `fetch` on these systems starts with 4 MiB per young-generation semi-space to reduce garbage collections while building the page. This can increase peak memory on some workloads.
+
+Long-running commands, 32-bit builds, raw HTTP fetches and commands with explicit `--v8-flags` keep the memory-oriented defaults. These request `--max-semi-space-size=4`, but the current V8's `--optimize-for-size` setting lowers the effective semi-space cap to 1 MiB. The following command overrides the old-generation ceiling while retaining that setting.
 
 ```bash
 obscura --v8-flags "--max-old-space-size=2048" serve
 ```
 
-Flags you pass are appended after the defaults, so this old-generation override retains memory tuning. To change the young-generation cap, also pass `--no-optimize-for-size`; V8's flag implications otherwise override your cap. Disabling size optimization can save GC CPU but increase peak memory. Benchmark both before changing production defaults.
+Flags you pass are appended after the memory-oriented defaults. To change the young-generation cap, include `--no-optimize-for-size` with your cap. To keep the one-shot fetch profile alongside other explicit flags, include `--no-optimize-for-size --min-semi-space-size=4`. Benchmark both modes before changing production defaults.
 
 ## Parallel scrape
 

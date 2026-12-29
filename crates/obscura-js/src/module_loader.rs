@@ -73,7 +73,12 @@ impl Drop for ModuleLoadGuard {
     }
 }
 
+/// The committed document URL and a diagnostic proxy flag. The actual
+/// transport always comes from the page state, including its configured proxy.
+pub(crate) type FirstDocument = Rc<std::cell::OnceCell<(ModuleSpecifier, bool)>>;
+
 pub struct ObscuraModuleLoader {
+    first_document: Option<FirstDocument>,
     pub base_url: String,
     /// Proxy URL threaded through to every dynamic ES-module fetch (#139).
     /// `None` keeps the pre-#139 direct-connection behaviour for callers
@@ -145,6 +150,7 @@ impl ObscuraModuleLoader {
         ObscuraModuleLoader {
             base_url: base_url.to_string(),
             proxy_url,
+            first_document: None,
             page_state: None,
             standalone_client: Some(standalone_client),
             import_map,
@@ -158,17 +164,28 @@ impl ObscuraModuleLoader {
         base_url: &str,
         proxy_url: Option<String>,
         page_state: &Rc<RefCell<ObscuraState>>,
+        first_document: Option<FirstDocument>,
         import_map: Rc<RefCell<ImportMap>>,
     ) -> Self {
         ObscuraModuleLoader {
             base_url: base_url.to_string(),
             proxy_url,
+            first_document,
             page_state: Some(Rc::downgrade(page_state)),
             standalone_client: None,
             import_map,
             activity: Arc::new(ModuleLoadActivity::default()),
             loaded_specifiers: Rc::new(RefCell::new(Vec::new())),
             inflight: RefCell::new(InflightModules::default()),
+        }
+    }
+
+    fn document(&self) -> Result<(&str, bool), ModuleLoaderError> {
+        match &self.first_document {
+            None => Ok((&self.base_url, self.proxy_url.is_some())),
+            Some(binding) => binding.get()
+                .map(|(url, proxy)| (url.as_str(), *proxy))
+                .ok_or_else(|| io_err("Module loader has no committed document".to_string())),
         }
     }
 
@@ -232,12 +249,13 @@ impl ModuleLoader for ObscuraModuleLoader {
         referrer: &str,
         _kind: deno_core::ResolutionKind,
     ) -> Result<ModuleSpecifier, ModuleLoaderError> {
+        let (document, _) = self.document()?;
         // deno_core represents the root passed to load_side_es_module with a
         // synthetic "." referrer. A browser resolves <script type=module src>
         // as a resource URL before it starts a graph; the document import map
         // must not remap that root URL.
         if referrer == "." {
-            return deno_core::resolve_import(specifier, &self.base_url)
+            return deno_core::resolve_import(specifier, document)
                 .map_err(|error| io_err(error.to_string()));
         }
 
@@ -245,7 +263,7 @@ impl ModuleLoader for ObscuraModuleLoader {
             || referrer.starts_with('<')
             || referrer == "about:blank"
         {
-            &self.base_url
+            document
         } else {
             referrer
         };
@@ -265,18 +283,21 @@ impl ModuleLoader for ObscuraModuleLoader {
         maybe_referrer: Option<&ModuleLoadReferrer>,
         options: ModuleLoadOptions,
     ) -> ModuleLoadResponse {
+        let (document, proxy_configured) = match self.document() {
+            Ok(document) => document,
+            Err(error) => return ModuleLoadResponse::Sync(Err(error)),
+        };
         let url = module_specifier.to_string();
         // Module-graph CORS and same-origin credentials are relative to the
         // owning document, not to the importing module. The importer remains
         // the HTTP referrer for a dependency; keeping these URLs distinct
         // prevents a cross-origin parent module from gaining CDN cookies when
         // it imports a sibling on that CDN.
-        let document_url = ModuleSpecifier::parse(&self.base_url)
+        let document_url = ModuleSpecifier::parse(document)
             .unwrap_or_else(|_| module_specifier.clone());
         let referrer = maybe_referrer
             .map(|referrer| referrer.specifier.clone())
             .unwrap_or_else(|| document_url.clone());
-        let proxy_configured = self.proxy_url.is_some();
         let activity = self.activity.clone();
         let loaded_specifiers = self.loaded_specifiers.clone();
         loaded_specifiers.borrow_mut().push(url.clone());
@@ -506,6 +527,47 @@ async fn fetch_module(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_loader_rejects_early_use_and_binds_the_final_url_once() {
+        let state = Rc::new(RefCell::new(ObscuraState::new()));
+        let map = state.borrow().import_map.clone();
+        let binding = FirstDocument::default();
+        let loader = ObscuraModuleLoader::with_page_state(
+            "", None, &state, Some(binding.clone()), map.clone(),
+        );
+        let resolve = |s: &str, from: &str| {
+            loader.resolve(s, from, deno_core::ResolutionKind::DynamicImport)
+        };
+        let original = ModuleSpecifier::parse("https://original.test/pre-redirect/").unwrap();
+        for from in [".", "<eval>", original.as_str()] {
+            assert!(resolve("./entry.js", from).is_err());
+        }
+        assert!(matches!(loader.load(&original, None, ModuleLoadOptions {
+            is_dynamic_import: true,
+            is_synchronous: false,
+            requested_module_type: deno_core::RequestedModuleType::None,
+        }), ModuleLoadResponse::Sync(Err(_))));
+        assert!(loader.loaded_specifiers.borrow().is_empty());
+        assert!(loader.inflight.borrow().fetches.is_empty());
+        assert_eq!(loader.activity.pending.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        let final_url = "https://final.test/app/index.html";
+        binding.set((ModuleSpecifier::parse(final_url).unwrap(), true)).unwrap();
+        assert!(binding.set((original, false)).is_err());
+        map.borrow_mut().merge(ImportMap::parse(
+            r#"{"imports":{"pkg":"./pkg.js","https://final.test/app/entry.js":"./mapped.js"}}"#,
+            "https://assets.test/config/map.json",
+        ).unwrap());
+        assert_eq!(resolve("./entry.js", ".").unwrap().as_str(), "https://final.test/app/entry.js");
+        for from in ["", "<eval>", "about:blank"] {
+            assert_eq!(resolve("./entry.js", from).unwrap().as_str(), "https://assets.test/config/mapped.js");
+            assert_eq!(resolve("pkg", from).unwrap().as_str(), "https://assets.test/config/pkg.js");
+        }
+        let redirected_module = "https://cdn.test/after/a.js";
+        assert_eq!(resolve("./b.js", redirected_module).unwrap().as_str(), "https://cdn.test/after/b.js");
+        assert_eq!(loader.document().unwrap(), (final_url, true));
+    }
 
     #[test]
     fn inflight_registry_stays_bounded_and_reuses_live_fetches() {

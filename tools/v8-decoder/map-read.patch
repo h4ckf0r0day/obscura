@@ -1,0 +1,35 @@
+--- a/v8/src/snapshot/deserializer.cc
++++ b/v8/src/snapshot/deserializer.cc
+@@ -8,0 +9,2 @@
++#include <type_traits>
++
+@@ -787 +789,28 @@
+-  DirectHandle<Map> map = Cast<Map>(ReadObject());
++  // The map operand is read once per object. Bypass the full handle-slot
++  // dispatcher for common references, using the same decoders for hot-cache
++  // updates, reference descriptors and handle creation. Tracing, recursive
++  // allocations and every other operand retain the generic dispatcher.
++  DirectHandle<HeapObject> map_object;
++  if constexpr (std::is_same_v<IsolateT, Isolate>) {
++    const uint8_t code = source_.Get();
++    SlotAccessorForHandle<IsolateT> slot(&map_object, isolate());
++    int slots;
++    if (V8_UNLIKELY(v8_flags.trace_deserialization)) {
++      slots = ReadSingleBytecodeData(code, slot);
++    } else if (code >= kHotObject && code < kHotObject + kHotObjectCount) {
++      V8_INLINE_STATEMENT slots = ReadHotObject(code, slot);
++    } else if (code >= kRootArrayConstants &&
++               code < kRootArrayConstants + kRootArrayConstantsCount) {
++      V8_INLINE_STATEMENT slots = ReadRootArrayConstants(code, slot);
++    } else if (code == kReadOnlyHeapRef) {
++      V8_INLINE_STATEMENT slots = ReadReadOnlyHeapRef(code, slot);
++    } else if (code == kRootArray) {
++      V8_INLINE_STATEMENT slots = ReadRootArray(code, slot);
++    } else {
++      slots = ReadSingleBytecodeData(code, slot);
++    }
++    CHECK_EQ(slots, 1);
++  } else {
++    map_object = ReadObject();
++  }
++  DirectHandle<Map> map = Cast<Map>(map_object);

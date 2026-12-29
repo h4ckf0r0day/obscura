@@ -21,6 +21,10 @@
   Capture screenshots, screencast live pages, and export PDFs directly with Obscura.
 </p>
 
+<p align="center">
+  <a href="assets/benchmark.svg"><img src="assets/benchmark.svg" width="76.92%" alt="Time to crawl 997 pages. Obscura 4.67 s, Blood Browser 5.94 s, Lightpanda 7.40 s, Chrome 35.70 s." /></a>
+</p>
+
 ---
 
 Obscura is a headless browser engine written in Rust for web scraping and AI
@@ -418,6 +422,9 @@ global `--stealth` flag. The stealth build includes the complete rendering
 engine; enabling stealth does not remove screenshot, screencast, PDF, CDP, or
 MCP functionality.
 
+Use `--stealth --platform android` to test a [phone layout](docs/Configure-stealth-and-proxies.md#android-and-viewport-size)
+with a 412 × 839 viewport, touch input, an Android User-Agent and mobile client hints.
+
 ### Anti-fingerprinting
 - Per-session fingerprint randomization (GPU, screen, canvas, audio, battery)
 - Realistic `navigator.userAgentData` (Chrome 145, high-entropy values)
@@ -495,8 +502,11 @@ Start a CDP WebSocket server.
 | `--font-dir` | — | Recursively load fonts once per worker (repeatable; render build) |
 
 With multiple workers, exited children are reaped and restarted. New connections
-use ready workers only; if none are ready, the balancer returns HTTP 503. A crash
-still closes that worker's existing sessions, which clients must reconnect.
+use ready workers only. CDP connections prefer the worker with the fewest
+active CDP connections, with round robin for ties. Discovery requests still
+use round robin and do not count toward CDP load. A worker returns HTTP 503
+at its CDP connection limit, and the balancer returns HTTP 503 if no worker
+is ready. Clients must reconnect after a worker crash.
 
 The `--worker-max-*` options recycle workers gracefully: a replacement starts
 first, new connections go only to it, and the old worker keeps serving the

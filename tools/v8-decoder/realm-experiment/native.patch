@@ -1,0 +1,27 @@
+--- a/v8/src/heap/finalization-registry-cleanup-task.cc
++++ b/v8/src/heap/finalization-registry-cleanup-task.cc
+@@ -60,6 +60,13 @@
+   // FinalizationRegistry's context.
+   DirectHandle<NativeContext> native_context(
+       finalization_registry->native_context(), isolate);
++  // Embedders can explicitly retire an old page while keeping the isolate.
++  // Its queue will never be serviced again. Advancing the dirty list also
++  // allows live contexts to receive their own scheduled finalizers.
++  if (native_context->IsDetached()) {
++    heap_->PostFinalizationRegistryCleanupTaskIfNeeded();
++    return;
++  }
+   v8::Context::Scope context_scope(v8::Utils::ToLocal(native_context));
+   v8::Isolate* v8_isolate = reinterpret_cast<v8::Isolate*>(isolate);
+   v8::TryCatch catcher(v8_isolate);
+@@ -101,3 +108,10 @@
+
+ }  // namespace internal
+ }  // namespace v8
++
++// This bridge is called only after the host retires a main context. The
++// handle ABI is the one used by the matching rusty_v8 Context bindings.
++extern "C" void obscura_v8_retire_context(v8::Context* context) {
++  context->SetAbortScriptExecution([](v8::Isolate*, v8::Local<v8::Context>) {});
++  context->DetachGlobal();
++}

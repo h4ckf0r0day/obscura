@@ -314,8 +314,10 @@ fn chromium_clip_region(
         return Err("Screenshot clip is too small at the requested scale.".to_string());
     }
     let effective_scale = clip.scale * device_scale_factor;
-    let output_width = (width * effective_scale).round();
-    let output_height = (height * effective_scale).round();
+    // Chromium rounds the scaled size at float precision. A mobile page scale
+    // can otherwise leave a half-pixel boundary just below the midpoint.
+    let output_width = f64::from(((width * effective_scale) as f32).round());
+    let output_height = f64::from(((height * effective_scale) as f32).round());
     if !effective_scale.is_finite()
         || effective_scale <= 0.0
         || !output_width.is_finite()
@@ -731,7 +733,7 @@ pub(crate) fn queue_screencast_frame(
         state.clone()
     };
     let attached_session = Some(cdp_session_id.to_string());
-    let (viewport, scroll, raster, activity_generation) = {
+    let (viewport, scroll, raster, activity_generation, page_scale) = {
         // An automatic capture must not activate a deferred document's realm.
         let page = ctx
             .get_session_page(&attached_session)
@@ -739,7 +741,13 @@ pub(crate) fn queue_screencast_frame(
         let animation_sample = page.live_animation_sample();
         let viewport = page.viewport;
         let scroll = page.screenshot_scroll_offset_with_animation_sample(animation_sample);
-        let (region, output) = screencast_capture_region(viewport, scroll, &state);
+        let (mut region, output) = screencast_capture_region(viewport, scroll, &state);
+        if page.page_scale_factor() != 1.0 {
+            let layout = page.layout_viewport();
+            region = obscura_browser::CaptureRegion::new(
+                scroll.0, scroll.1, layout.0, layout.1, page.page_scale_factor(),
+            );
+        }
         let raster = if page.js.is_none() {
             // Recovered HTML can be painted without activating its scripts.
             // Keep the viewport allocation bound before the DOM-only fallback.
@@ -762,7 +770,7 @@ pub(crate) fn queue_screencast_frame(
             .as_ref()
             .map(|js| js.activity_generation())
             .unwrap_or(0);
-        (viewport, scroll, raster, activity_generation)
+        (viewport, scroll, raster, activity_generation, page.page_scale_factor())
     };
     let encoded = encode_screencast_frame(&raster, &state)?;
     use base64::Engine as _;
@@ -781,7 +789,7 @@ pub(crate) fn queue_screencast_frame(
         params: json!({
             "data": data,
             "metadata": {
-                "offsetTop": 0.0, "pageScaleFactor": 1.0,
+                "offsetTop": 0.0, "pageScaleFactor": page_scale,
                 "deviceWidth": viewport.0, "deviceHeight": viewport.1,
                 "scrollOffsetX": scroll.0, "scrollOffsetY": scroll.1,
                 "timestamp": timestamp(),
@@ -935,35 +943,45 @@ pub fn emit_navigation_events(
         }
     }
 
-    let contexts = ctx.commit_default_context(page_id, frame_id, page_url);
     let runtime_sessions = ctx.runtime_sessions_for_page(page_id);
-    let mut phase1 = vec![CdpEvent {
+    ctx.pending_events.push(CdpEvent {
         method: "Page.lifecycleEvent".into(),
         params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "init", "timestamp": ts}),
         session_id: es.clone(),
-    }];
+    });
     for runtime_session in &runtime_sessions {
-        phase1.push(CdpEvent::with_session(
+        ctx.pending_events.push(CdpEvent::with_session(
             "Runtime.executionContextsCleared",
             json!({}),
             runtime_session.clone(),
         ));
     }
-    phase1.push(CdpEvent {
+    ctx.pending_events.push(CdpEvent {
         method: "Page.frameNavigated".into(),
         params: json!({"frame": frame_value(frame_id, None, loader_id, page_url, &nav_mime), "type": "Navigation"}),
         session_id: es.clone(),
     });
+    // chromedp replaces its frame on frameNavigated and requests the root
+    // on documentUpdated. Publish the new frame before the DOM notification.
+    let contexts = ctx.commit_default_context(page_id, frame_id, page_url);
     for runtime_session in runtime_sessions {
         for context in &contexts {
-            phase1.push(super::runtime::execution_context_created_event(
+            ctx.pending_events.push(super::runtime::execution_context_created_event(
                 context,
                 Some(runtime_session.clone()),
             ));
         }
     }
-    phase1.push(CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "commit", "timestamp": ts}), session_id: es.clone() });
-    ctx.pending_events.extend(phase1);
+    // Some clients process these events serially and synchronously fetch
+    // the root on documentUpdated. Publish the frame's execution contexts
+    // first so the root request cannot block their installation.
+    for (session, state) in &ctx.dom_sessions {
+        if state.page_id != page_id { continue; }
+        ctx.pending_events.push(CdpEvent {
+            method: "DOM.documentUpdated".into(), params: json!({}), session_id: session.clone(),
+        });
+    }
+    ctx.pending_events.push(CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "commit", "timestamp": ts}), session_id: es.clone() });
 
     for (i, net_event) in network_events.iter().enumerate() {
         let rid = &nav_request_ids[i];
@@ -1054,6 +1072,11 @@ pub fn emit_navigation_events(
     } else {
         ctx.pending_load_sessions.remove(page_id);
     }
+    // A navigation waiter can resolve as soon as it sees the top-level
+    // load event. Publish child frames and their realms before that point.
+    if loaded {
+        crate::dispatch::drain_frame_events(ctx);
+    }
     ctx.pending_events.extend(phase3);
     ctx.lifecycle_timestamps.insert(page_id.to_string(), lifecycle_timestamps);
 
@@ -1095,6 +1118,7 @@ pub(crate) fn emit_deferred_load_events(ctx: &mut CdpContext, page_id: &str) {
     timestamps[2] = Some(ts);
     timestamps[3] = Some(ts);
     timestamps[4] = Some(ts);
+    crate::dispatch::drain_frame_events(ctx);
     ctx.pending_events.extend([
         CdpEvent { method: "Page.lifecycleEvent".into(),
             params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "load", "timestamp": ts}),
@@ -1723,15 +1747,30 @@ pub async fn handle(
         "getLayoutMetrics" => {
             // Playwright calls this before every page.screenshot(). Report the
             // same live CSS viewport that responsive page code and paint use.
-            let (width, height) = ctx
+            let (width, height, page_scale) = ctx
                 .get_session_page(session_id)
-                .map(|page| (page.viewport.0 as f64, page.viewport.1 as f64))
-                .unwrap_or((1280.0, 720.0));
+                .map(|page| {
+                    let layout = page.layout_viewport();
+                    (layout.0 as f64, layout.1 as f64, page.page_scale_factor())
+                })
+                .unwrap_or((1280.0, 720.0, 1.0));
             let mut page_x = 0.0;
             let mut page_y = 0.0;
             let mut content_width = width;
             let mut content_height = height;
-            if let Some(values) = ctx
+            // Reading window.scrollX/Y through JS would flush the whole tree
+            // before the viewport capture. The native shortcut only succeeds
+            // for zero scroll and exact dimensions. Match CSSOM integer sizes.
+            #[cfg(feature = "render")]
+            let size = ctx.get_session_page(session_id)
+                .and_then(|page| page.js.as_ref())
+                .and_then(|js| js.cold_table_document_size());
+            #[cfg(not(feature = "render"))]
+            let size: Option<(f32, f32)> = None;
+            if let Some((w, h)) = size {
+                content_width = f64::from(w.round());
+                content_height = f64::from(h.round());
+            } else if let Some(values) = ctx
                 .get_session_page_mut(session_id)
                 .map(|page| {
                     page.evaluate(
@@ -1763,7 +1802,7 @@ pub async fn handle(
                 "offsetX": 0.0, "offsetY": 0.0,
                 "pageX": page_x, "pageY": page_y,
                 "clientWidth": width, "clientHeight": height,
-                "scale": 1.0, "zoom": 1.0,
+                "scale": page_scale, "zoom": 1.0,
             });
             let content_size = json!({
                 "x": 0.0, "y": 0.0,
@@ -1983,7 +2022,8 @@ pub async fn handle(
                 let page = ctx
                     .get_session_page_mut(session_id)
                     .ok_or("No page for session")?;
-                let viewport = page.viewport;
+                let viewport = page.layout_viewport();
+                let surface_scale = page.device_scale_factor * page.page_scale_factor();
                 let device_scale_factor = f64::from(page.device_scale_factor);
                 let clip_region = options
                     .clip
@@ -2004,14 +2044,6 @@ pub async fn handle(
                 } else {
                     None
                 };
-                let scroll = if clip_region.is_none() && full_page_size.is_none() {
-                    let trusted_scroll =
-                        page.screenshot_scroll_offset_with_animation_sample(animation_sample);
-                    (f64::from(trusted_scroll.0), f64::from(trusted_scroll.1))
-                } else {
-                    (0.0, 0.0)
-                };
-
                 let region = if let Some(region) = clip_region {
                     Some(region)
                 } else if let Some(content_size) = full_page_size {
@@ -2022,13 +2054,17 @@ pub async fn handle(
                         content_size.1,
                         page.device_scale_factor,
                     ))
-                } else if page.device_scale_factor != 1.0 {
+                } else if surface_scale != 1.0 {
+                    // Only an explicit scaled region needs a document-space origin.
+                    // Native viewport paint resolves the live scroll itself. Asking
+                    // for clamped offsets here would force a full layout first.
+                    let scroll = page.screenshot_scroll_offset_with_animation_sample(animation_sample);
                     Some(obscura_browser::CaptureRegion::new(
-                        scroll.0 as f32,
-                        scroll.1 as f32,
+                        scroll.0,
+                        scroll.1,
                         viewport.0,
                         viewport.1,
-                        page.device_scale_factor,
+                        surface_scale,
                     ))
                 } else {
                     None
@@ -2074,8 +2110,8 @@ pub async fn handle(
                     None => {
                         obscura_browser::validate_capture_region(
                             obscura_browser::CaptureRegion::new(
-                                scroll.0 as f32,
-                                scroll.1 as f32,
+                                0.0,
+                                0.0,
                                 viewport.0,
                                 viewport.1,
                                 1.0,
@@ -2727,6 +2763,55 @@ mod tests {
         assert_eq!(responses.len(), 2);
         assert_eq!(responses[0].params["requestId"], document.request_id);
         assert_eq!(responses[1].params["requestId"], "fetch-1");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn navigation_publishes_contexts_before_requesting_a_new_dom_root() {
+        let mut ctx = CdpContext::new();
+        let page = ctx.create_page();
+        let other = ctx.create_page();
+        ctx.get_page_mut(&page).unwrap().navigate_blank();
+        for (sid, owner, dom, runtime) in [
+            ("both", &page, true, true), ("dom", &page, true, false),
+            ("runtime", &page, false, true), ("other", &other, true, true),
+        ] {
+            ctx.sessions.insert(sid.into(), owner.clone());
+            if runtime { ctx.runtime_enabled_sessions.insert(sid.into()); }
+            if dom {
+                crate::domains::dom::handle("enable", &json!({}), &mut ctx, &Some(sid.into())).await.unwrap();
+            }
+        }
+        for loader in ["first", "second"] {
+            ctx.pending_events.clear();
+            emit_navigation_events(&mut ctx, &Some("both".into()), &page, loader,
+                "https://example.test/", &page, &[], WaitUntil::Load, true);
+            let events = &ctx.pending_events;
+            let frame = events.iter().position(|e| e.method == "Page.frameNavigated").unwrap();
+            let load = events.iter().position(|e| e.method == "Page.loadEventFired").unwrap();
+            let positions = |method: &str, session: &str| {
+                events.iter().enumerate().filter_map(|(index, e)|
+                    (e.method == method && e.session_id.as_deref() == Some(session)).then_some(index)
+                ).collect::<Vec<_>>()
+            };
+            for session in ["both", "runtime"] {
+                let contexts = positions("Runtime.executionContextCreated", session);
+                assert!(!contexts.is_empty());
+                assert!(contexts.iter().all(|&idx| frame < idx && idx < load));
+                assert_eq!(events[contexts[0]].params["context"]["auxData"]["isDefault"], true);
+                for observer in ["both", "dom"] {
+                    let updates = positions("DOM.documentUpdated", observer);
+                    assert_eq!(updates.len(), 1);
+                    assert!(*contexts.last().unwrap() < updates[0] && updates[0] < load);
+                }
+            }
+            for session in ["other", "dom"] {
+                assert!(positions("Runtime.executionContextCreated", session).is_empty());
+                assert!(positions("Runtime.executionContextsCleared", session).is_empty());
+            }
+            for session in ["other", "runtime"] {
+                assert!(positions("DOM.documentUpdated", session).is_empty());
+            }
+        }
     }
 
     #[test]
@@ -4119,6 +4204,12 @@ mod tests {
         let page = ctx.get_session_page(&session).expect("page");
         assert_eq!(page.viewport, (100.0, 80.0));
         assert_eq!(page.device_scale_factor, 2.0);
+
+        ctx.get_session_page_mut(&session).unwrap().set_device_scale_factor(2.625);
+        let fit = handle("captureScreenshot", &json!({
+            "clip":{"x":0,"y":0,"width":980,"height":60,"scale":412.0_f32 / 980.0}
+        }), &mut ctx, &session).await.unwrap();
+        assert_eq!(decode_capture(&fit).1.dimensions(), (1082, 66));
     }
 
     #[tokio::test]

@@ -177,20 +177,32 @@ Object.defineProperty(globalThis, '__obscura_snapshot_compile', {
   configurable: true,
   value(helpers) {
     const functions = new Set(helpers);
+    // Deno creates the real op wrappers at runtime. Compile the shared
+    // function literals for common arities without invoking an op, allocating
+    // a promise ID or adding anything to the captured op table. Each original
+    // signature includes Deno's leading promise ID.
+    const { setUpAsyncStub } = globalThis.Deno.core;
+    functions.add(setUpAsyncStub);
+    functions.add(setUpAsyncStub('', function(id, a, b) {}));
+    functions.add(setUpAsyncStub('', function(id, a, b, c) {}));
+    functions.add(setUpAsyncStub('', function(id, a, b, c, d, e, f, g, h, i) {}));
     const targets = [
       [Node, ['nodeType', 'textContent', 'parentNode', 'isConnected', 'getRootNode', 'appendChild', 'insertBefore']],
-      [Element, ['tagName', 'innerHTML', 'getAttribute', 'setAttribute', 'querySelector', 'querySelectorAll', 'id']],
-      [Document, ['documentElement', 'getElementById', 'querySelector', 'querySelectorAll', 'createElement', 'createTextNode']],
+      [Element, ['nodeType', 'localName', 'tagName', 'innerHTML', 'getAttribute', 'setAttribute', 'querySelector', 'querySelectorAll', 'id', 'append', 'dispatchEvent']],
+      [Document, ['title', 'body', 'documentElement', 'getElementById', 'querySelector', 'querySelectorAll', 'createElement', 'createTextNode']],
       [HTMLImageElement, ['src']],
-      [Response, ['text', 'json']],
+      [Text, ['nodeType']],
+      [Screen, ['width', 'height', 'availHeight']],
+      [NodeList, [Symbol.iterator]],
+      [Response, ['text', 'json', 'bodyUsed']],
       [Headers, ['get', 'set']],
-      [URL, ['href', 'toString']],
+      [URL, ['href', 'toString', 'origin']],
     ];
     for (const [constructor, names] of targets) {
       functions.add(constructor);
       for (const name of names) {
         const descriptor = Object.getOwnPropertyDescriptor(constructor.prototype, name);
-        if (!descriptor) throw Error('Missing snapshot member: ' + constructor.name + '.' + name);
+        if (!descriptor) throw Error('Missing snapshot member: ' + constructor.name + '.' + String(name));
         for (const fn of [descriptor.value, descriptor.get, descriptor.set]) {
           if (typeof fn === 'function') functions.add(fn);
         }
