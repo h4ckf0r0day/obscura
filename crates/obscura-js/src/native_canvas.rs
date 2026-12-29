@@ -397,6 +397,7 @@ pub(crate) const fn declarations() -> &'static [deno_core::OpDecl] {
         op_native_webgl_buffer_source(),
         op_native_webgl_release_buffer(),
         op_native_webgl_bind_function(),
+        op_native_webgl_bind_prototype(),
         op_native_webgl_metadata(),
     ];
     OPS
@@ -504,6 +505,30 @@ fn native_webgl_call(
     }
 }
 
+fn build_native_webgl_function<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    implementation: v8::Local<'s, v8::Function>,
+    name: v8::Local<'s, v8::String>,
+    arity: i32,
+) -> Result<v8::Local<'s, v8::Function>, deno_error::JsErrorBox> {
+    if arity < 0 {
+        return Err(deno_error::JsErrorBox::type_error("Invalid WebGL operation arity"));
+    }
+    let realm = implementation
+        .get_creation_context(scope)
+        .ok_or_else(|| deno_error::JsErrorBox::type_error("Invalid WebGL operation realm"))?;
+    let scope = &mut v8::ContextScope::new(scope, realm);
+    // Callback data keeps the implementation traced without retaining a native registry.
+    let function = v8::Function::builder(native_webgl_call)
+        .data(implementation.into())
+        .length(arity)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+        .ok_or_else(|| deno_error::JsErrorBox::generic("Could not create WebGL operation"))?;
+    function.set_name(name);
+    Ok(function)
+}
+
 #[deno_core::op2(reentrant)]
 fn op_native_webgl_bind_function<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
@@ -512,24 +537,121 @@ fn op_native_webgl_bind_function<'s, 'i>(
     arity: i32,
 ) -> Result<v8::Local<'s, v8::Function>, deno_error::JsErrorBox> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if arity < 0 {
-            return Err(deno_error::JsErrorBox::type_error("Invalid WebGL operation arity"));
-        }
-        let realm = implementation.get_creation_context(scope)
-            .ok_or_else(|| deno_error::JsErrorBox::type_error("Invalid WebGL operation realm"))?;
-        let scope = &mut v8::ContextScope::new(scope, realm);
-        // Callback data keeps the implementation traced without retaining a native registry.
-        let function = v8::Function::builder(native_webgl_call)
-            .data(implementation.into())
-            .length(arity)
-            .constructor_behavior(v8::ConstructorBehavior::Throw)
-            .build(scope)
-            .ok_or_else(|| deno_error::JsErrorBox::generic("Could not create WebGL operation"))?;
         let name = v8::String::new(scope, name)
             .ok_or_else(|| deno_error::JsErrorBox::generic("Could not name WebGL operation"))?;
-        function.set_name(name);
-        Ok(function)
-    })).unwrap_or_else(|_| Err(deno_error::JsErrorBox::generic("WebGL binding creation panicked")))
+        build_native_webgl_function(scope, implementation, name, arity)
+    }))
+    .unwrap_or_else(|_| Err(deno_error::JsErrorBox::generic("WebGL binding creation panicked")))
+}
+
+/// Batch-bind all named methods and accessors on a WebGL/Canvas prototype in
+/// a single V8->Rust FFI crossing instead of ~350 individual op calls per page.
+#[deno_core::op2(nofast, reentrant)]
+fn op_native_webgl_bind_prototype<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    prototype: v8::Local<'s, v8::Object>,
+    names: v8::Local<'s, v8::Array>,
+    arities: v8::Local<'s, v8::Value>,
+) -> Result<(), deno_error::JsErrorBox> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let overrides = v8::Local::<v8::Object>::try_from(arities).ok();
+        let Some(k_value) = v8::String::new(scope, "value") else {
+            return Ok(());
+        };
+        let Some(k_get) = v8::String::new(scope, "get") else {
+            return Ok(());
+        };
+        let Some(k_set) = v8::String::new(scope, "set") else {
+            return Ok(());
+        };
+        let Some(k_writable) = v8::String::new(scope, "writable") else {
+            return Ok(());
+        };
+        let Some(k_configurable) = v8::String::new(scope, "configurable") else {
+            return Ok(());
+        };
+        let Some(k_length) = v8::String::new(scope, "length") else {
+            return Ok(());
+        };
+        let len = names.length();
+        for i in 0..len {
+            let Some(name_val) = names.get_index(scope, i) else {
+                continue;
+            };
+            let Ok(name_str) = v8::Local::<v8::String>::try_from(name_val) else {
+                continue;
+            };
+            let name_key: v8::Local<v8::Name> = name_str.into();
+            let Some(desc_val) = prototype.get_own_property_descriptor(scope, name_key) else {
+                continue;
+            };
+            let Ok(desc_obj) = v8::Local::<v8::Object>::try_from(desc_val) else {
+                continue;
+            };
+            let configurable = desc_obj
+                .get(scope, k_configurable.into())
+                .is_some_and(|v| v.boolean_value(scope));
+            if let Some(Ok(func)) = desc_obj
+                .get(scope, k_value.into())
+                .map(v8::Local::<v8::Function>::try_from)
+            {
+                let arity = overrides
+                    .and_then(|map| map.get(scope, name_str.into()))
+                    .filter(|v| v.is_number())
+                    .and_then(|v| v.int32_value(scope))
+                    .or_else(|| {
+                        func.get(scope, k_length.into())
+                            .and_then(|v| v.int32_value(scope))
+                    })
+                    .unwrap_or(0);
+                let bound = build_native_webgl_function(scope, func, name_str, arity)?;
+                let writable = desc_obj
+                    .get(scope, k_writable.into())
+                    .is_some_and(|v| v.boolean_value(scope));
+                let mut pd = v8::PropertyDescriptor::new_from_value_writable(bound.into(), writable);
+                pd.set_enumerable(true);
+                pd.set_configurable(configurable);
+                let _ = prototype.define_property(scope, name_key, &pd);
+            } else {
+                let raw_get = desc_obj.get(scope, k_get.into());
+                let raw_set = desc_obj.get(scope, k_set.into());
+                let has_get = raw_get.as_ref().is_some_and(|v| v.is_function());
+                let has_set = raw_set.as_ref().is_some_and(|v| v.is_function());
+                if !has_get && !has_set {
+                    continue;
+                }
+                let rust_name = name_str.to_rust_string_lossy(scope);
+                let bound_get: v8::Local<v8::Value> = if let Some(Ok(g)) =
+                    raw_get.map(v8::Local::<v8::Function>::try_from)
+                {
+                    let gname = v8::String::new(scope, &format!("get {rust_name}"))
+                        .ok_or_else(|| {
+                            deno_error::JsErrorBox::generic("Could not name WebGL getter")
+                        })?;
+                    build_native_webgl_function(scope, g, gname, 0)?.into()
+                } else {
+                    v8::undefined(scope).into()
+                };
+                let bound_set: v8::Local<v8::Value> = if let Some(Ok(s)) =
+                    raw_set.map(v8::Local::<v8::Function>::try_from)
+                {
+                    let sname = v8::String::new(scope, &format!("set {rust_name}"))
+                        .ok_or_else(|| {
+                            deno_error::JsErrorBox::generic("Could not name WebGL setter")
+                        })?;
+                    build_native_webgl_function(scope, s, sname, 1)?.into()
+                } else {
+                    v8::undefined(scope).into()
+                };
+                let mut pd = v8::PropertyDescriptor::new_from_get_set(bound_get, bound_set);
+                pd.set_enumerable(true);
+                pd.set_configurable(configurable);
+                let _ = prototype.define_property(scope, name_key, &pd);
+            }
+        }
+        Ok(())
+    }))
+    .unwrap_or_else(|_| Err(deno_error::JsErrorBox::generic("WebGL prototype binding panicked")))
 }
 
 #[deno_core::op2]
@@ -1352,5 +1474,42 @@ mod tests {
         drop(first);
         assert!(retained.borrow().canvas_surfaces.is_empty());
         assert_eq!(capture(&second, 5, 5), [0, 0, 255, 255]);
+    }
+    #[test]
+    fn batch_webgl_prototype_binding_preserves_native_method_and_accessor_shapes() {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(obscura_dom::parse_html("<!doctype html><html><body></body></html>"));
+        rt.run_page_init();
+        let res = rt
+            .evaluate(
+                r#"(() => {
+                    const checks = [];
+                    for (const [proto, name, arity] of [
+                        [WebGLRenderingContext.prototype, 'getParameter', 1],
+                        [WebGLRenderingContext.prototype, 'texImage2D', 6],
+                        [WebGL2RenderingContext.prototype, 'texSubImage2D', 7],
+                        [HTMLCanvasElement.prototype, 'getContext', 1],
+                    ]) {
+                        const d = Object.getOwnPropertyDescriptor(proto, name);
+                        let ctorErr = null;
+                        try { Reflect.construct(d.value, []); } catch (e) { ctorErr = e.name; }
+                        checks.push([name, d.value.name, d.value.length, d.enumerable, ctorErr]);
+                    }
+                    const wd = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, 'width');
+                    checks.push(['width', wd.get.name, wd.get.length, wd.set.name, wd.set.length, wd.enumerable]);
+                    return checks;
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            res,
+            serde_json::json!([
+                ["getParameter", "getParameter", 1, true, "TypeError"],
+                ["texImage2D", "texImage2D", 6, true, "TypeError"],
+                ["texSubImage2D", "texSubImage2D", 7, true, "TypeError"],
+                ["getContext", "getContext", 1, true, "TypeError"],
+                ["width", "get width", 0, "set width", 1, true]
+            ])
+        );
     }
 }

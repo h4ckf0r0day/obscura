@@ -3447,6 +3447,105 @@ impl ObscuraJsRuntime {
         self.recover_heap_limit();
     }
 
+    /// Delete a property directly from `globalThis` without compiling or
+    /// evaluating a JavaScript snippet.
+    pub fn delete_global_property(&mut self, name: &str) {
+        let mut entered = self.runtime();
+        let main = entered.main_context();
+        let isolate = entered.v8_isolate();
+        v8::scope!(let scope, isolate);
+        let context = v8::Local::new(scope, main);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let global = context.global(scope);
+        if let Some(key) = v8::String::new(scope, name) {
+            let _ = global.delete(scope, key.into());
+        }
+    }
+
+    /// Set a string property directly on `globalThis` without compiling JS.
+    pub fn set_global_string(&mut self, name: &str, value: &str) {
+        let mut entered = self.runtime();
+        let main = entered.main_context();
+        let isolate = entered.v8_isolate();
+        v8::scope!(let scope, isolate);
+        let context = v8::Local::new(scope, main);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let global = context.global(scope);
+        if let (Some(k), Some(v)) = (v8::String::new(scope, name), v8::String::new(scope, value)) {
+            let _ = global.set(scope, k.into(), v.into());
+        }
+    }
+
+    /// Invoke a zero-arg global boolean helper directly in V8 without compiling
+    /// a script or round-tripping through `serde_json::Value`.
+    fn call_global_bool_fn(&mut self, name: &str) -> bool {
+        let result = {
+            let mut entered = self.runtime();
+            let main = entered.main_context();
+            let isolate = entered.v8_isolate();
+            v8::scope!(let scope, isolate);
+            let context = v8::Local::new(scope, main);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            v8::tc_scope!(let tc_scope, scope);
+            let global = context.global(tc_scope);
+            let Some(key) = v8::String::new(tc_scope, name) else {
+                return false;
+            };
+            let Some(val) = global.get(tc_scope, key.into()) else {
+                return false;
+            };
+            let Ok(func) = v8::Local::<v8::Function>::try_from(val) else {
+                return false;
+            };
+            func.call(tc_scope, global.into(), &[])
+                .is_some_and(|ret| ret.is_true())
+        };
+        self.recover_heap_limit();
+        result
+    }
+
+    /// Invoke a pre-compiled global lifecycle helper directly in V8 (with the
+    /// same microtask checkpoint and heap-limit check as `execute_script`).
+    pub fn call_lifecycle_hook(&mut self, name: &str) -> Result<(), String> {
+        self.begin_javascript_task();
+        let result: Result<(), String> = (|| {
+            let mut entered = self.runtime();
+            let main = entered.main_context();
+            let isolate = entered.v8_isolate();
+            v8::scope!(let scope, isolate);
+            let context = v8::Local::new(scope, main);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            v8::tc_scope!(let tc_scope, scope);
+            let global = context.global(tc_scope);
+            let Some(key) = v8::String::new(tc_scope, name) else {
+                return Err(format!("JS error: lifecycle hook key allocation failed ({name})"));
+            };
+            let Some(val) = global.get(tc_scope, key.into()) else {
+                return Ok(());
+            };
+            let Ok(func) = v8::Local::<v8::Function>::try_from(val) else {
+                return Ok(());
+            };
+            if func.call(tc_scope, global.into(), &[]).is_none() {
+                if tc_scope.is_execution_terminating() {
+                    tc_scope.cancel_terminate_execution();
+                    return Ok(());
+                }
+                return match tc_scope.exception() {
+                    Some(exception) => {
+                        let error =
+                            deno_core::error::JsError::from_v8_exception(tc_scope, exception);
+                        Err(format!("JS error: {error}"))
+                    }
+                    None => Err(format!("JS error: {name} failed")),
+                };
+            }
+            tc_scope.perform_microtask_checkpoint();
+            Ok(())
+        })();
+        self.finish_heap_checked(result)
+    }
+
     /// Run __obscura_init() after all per-page properties (UA, platform, stealth, etc.)
     /// have been set. Must be called once per page setup, after all set_* methods.
     pub fn run_page_init(&mut self) {
@@ -4548,19 +4647,13 @@ impl ObscuraJsRuntime {
     /// handler. Those are ordinary post-load enhancement work and should only
     /// be driven when an automation caller explicitly asks the page to settle.
     pub fn has_pending_load_delaying_scripts(&mut self) -> bool {
-        self.evaluate("globalThis.__obscura_hasPendingLoadDelayingScripts?.() === true")
-            .ok()
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false)
+        self.call_global_bool_fn("__obscura_hasPendingLoadDelayingScripts")
     }
 
     /// Whether a parser-blocking script inserted by `document.write()` still
     /// has fetch or evaluation work outstanding.
     pub fn has_pending_parser_blocking_scripts(&mut self) -> bool {
-        self.evaluate("globalThis.__obscura_hasPendingParserBlockingScripts?.() === true")
-        .ok()
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false)
+        self.call_global_bool_fn("__obscura_hasPendingParserBlockingScripts")
     }
 
     /// Consume the native signal that the current parser script called

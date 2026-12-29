@@ -21,7 +21,9 @@ const __obscuraCore = globalThis.Deno.core;
     '__obscura_errors', '__obscura_init', '__obscura_hide_list',
     '__obscura_objects', '__obscura_oid', '__obscura_ua',
     '__obscura_platform', '__obscura_ua_platform', '__obscura_ua_platform_version',
+    '__obscura_language', '__obscura_geo_lat', '__obscura_geo_lon',
     '__obscura_stealth', '__obscura_markTrusted', '__obscura_dispatchDomEvent', '__obscura_fireBeforeUnload', '__obscura_core_handoff',
+    '__obscura_initialFrame', '__virtualUrl',
     // Created by later evaluation, input and emulation paths. Register them
     // before the snapshot hide list is captured, just like the other internals.
     '__obscura_await_rejected', '__obscura_click_target',
@@ -41,6 +43,7 @@ const __obscuraCore = globalThis.Deno.core;
     '__markParserScripts', '__obscura_hasPendingDynamicScripts',
     '__obscura_hasPendingLoadDelayingScripts', '__obscura_hasPendingParserBlockingScripts',
     '__obscura_nextPendingTimeoutDelay',
+    '__obscura_dispatchDomContentLoaded', '__obscura_dispatchLoadEvent',
     '__obscura_hw', '__obscura_mem',
     '__documentReadyState__', '__currentUrl',
     // internal helpers (var-declared throughout the file)
@@ -760,6 +763,10 @@ function _fpNoise(x, y, channel) {
 }
 
 var _fpCache = null;
+const _FP_SCREEN_POOL = [[1920,1080],[2560,1440],[1366,768],[1536,864],[1440,900],[1680,1050],[1280,720],[3840,2160]];
+function _fpScreen() {
+  return _FP_SCREEN_POOL[Math.floor(_fpRand(300) * _FP_SCREEN_POOL.length)];
+}
 // Parenthesized helpers retain compiled bytecode in the startup snapshot.
 const _getFp = (function _getFp() {
   if (_fpCache) return _fpCache;
@@ -811,7 +818,6 @@ const _getFp = (function _getFp() {
     'Google Inc. (Intel)','Google Inc. (AMD)','Google Inc. (NVIDIA)',
   ];
   const idx = Math.floor(_fpRand(42) * gpuPool.length);
-  const screenPool = [[1920,1080],[2560,1440],[1366,768],[1536,864],[1440,900],[1680,1050],[1280,720],[3840,2160]];
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   let cfp = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg';
   for (let i = 0; i < 40; i++) cfp += chars[Math.floor(_fpRand(500 + i) * 64)];
@@ -825,7 +831,7 @@ const _getFp = (function _getFp() {
     compRatio: 12 + (_fpRand(104) - 0.5) * 4,
     batteryLevel: 0.5 + _fpRand(200) * 0.5,
     batteryCharging: _fpRand(201) > 0.3,
-    screen: screenPool[Math.floor(_fpRand(300) * screenPool.length)],
+    screen: _fpScreen(),
     canvasFingerprint: cfp,
   };
   return _fpCache;
@@ -25174,6 +25180,19 @@ globalThis.__obscura_init_frames = function() {
 
 };
 
+globalThis.__obscura_dispatchDomContentLoaded = (function __obscura_dispatchDomContentLoaded() {
+  try { document.dispatchEvent(new Event('DOMContentLoaded', {bubbles:false,cancelable:false})); } catch(e) {}
+  try { window.dispatchEvent(new Event('DOMContentLoaded', {bubbles:false,cancelable:false})); } catch(e) {}
+});
+
+globalThis.__obscura_dispatchLoadEvent = (function __obscura_dispatchLoadEvent() {
+  globalThis.__documentReadyState__ = 'complete';
+  try {
+    const loadEvent = new Event('load', {bubbles:false,cancelable:false});
+    try { window.dispatchEvent(loadEvent); } catch(e) {}
+  } catch(e) {}
+});
+
 globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   // The host sets __obscura_frameId on a frame realm before calling this.
   _realmFrameId = globalThis.__obscura_frameId >>> 0;
@@ -25218,17 +25237,18 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   // canonical so getRootNode(), isConnected, and identity comparisons return
   // the same Document object exposed as globalThis.document.
   _cache.set(documentNid, document);
-  const previousWindowNames = new Set(_windowNamedPropertyNames);
+  const hasPreviousNames = _windowNamedPropertyNames.size > 0;
+  const previousWindowNames = hasPreviousNames ? new Set(_windowNamedPropertyNames) : null;
   _registerWindowNamedTree(document.documentElement);
-  _reconcileWindowNamedProperties(previousWindowNames);
+  if (hasPreviousNames) _reconcileWindowNamedProperties(previousWindowNames);
   // Materialize only parser images whose HTML handlers observe completion.
   document.querySelectorAll('img[onload],img[onerror]');
 
-  const scr = _fp('screen');
-  const sw = Number.isFinite(globalThis.__obscura_screen_w) && globalThis.__obscura_screen_w > 0
-    ? globalThis.__obscura_screen_w : scr[0];
-  const sh = Number.isFinite(globalThis.__obscura_screen_h) && globalThis.__obscura_screen_h > 0
-    ? globalThis.__obscura_screen_h : scr[1];
+  const hasSw = Number.isFinite(globalThis.__obscura_screen_w) && globalThis.__obscura_screen_w > 0;
+  const hasSh = Number.isFinite(globalThis.__obscura_screen_h) && globalThis.__obscura_screen_h > 0;
+  const scr = (hasSw && hasSh) ? null : _fpScreen();
+  const sw = hasSw ? globalThis.__obscura_screen_w : scr[0];
+  const sh = hasSh ? globalThis.__obscura_screen_h : scr[1];
   // The OS screen and the page viewport are different browser concepts.
   // Keep the fingerprinted screen, but let the embedding browser provide the
   // actual CSS viewport so responsive JavaScript, layout, and screenshots all

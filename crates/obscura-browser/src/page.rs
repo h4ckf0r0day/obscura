@@ -3500,10 +3500,7 @@ impl Page {
         // Scripts that check readyState === 'loading' will register DOMContentLoaded
         // listeners instead of calling their callback immediately.
         if let Some(js) = &mut self.js {
-            let _ = js.execute_script(
-                "<ready-state>",
-                "globalThis.__documentReadyState__ = 'loading';",
-            );
+            js.set_global_string("__documentReadyState__", "loading");
         }
 
         // CDP `Page.addScriptToEvaluateOnNewDocument` contract: preload
@@ -3927,11 +3924,7 @@ impl Page {
             // document's load-event delay set, including scripts inserted by
             // a DOMContentLoaded listener.
             js.record_navigation_timing("domContentLoadedEventStart");
-            let completed = js.execute_script(
-                "<dom-content-loaded>",
-                "try { document.dispatchEvent(new Event('DOMContentLoaded', {bubbles:false,cancelable:false})); } catch(e) {}\n\
-                 try { window.dispatchEvent(new Event('DOMContentLoaded', {bubbles:false,cancelable:false})); } catch(e) {}",
-            );
+            let completed = js.call_lifecycle_hook("__obscura_dispatchDomContentLoaded");
             if completed.is_ok() {
                 js.record_navigation_timing("domContentLoadedEventEnd");
             }
@@ -3963,14 +3956,7 @@ impl Page {
         }
         js.record_navigation_timing("domComplete");
         js.record_navigation_timing("loadEventStart");
-        let completed = js.execute_script(
-            "<load-event>",
-            "globalThis.__documentReadyState__ = 'complete';\n\
-             try {\n\
-               const loadEvent = new Event('load', {bubbles:false,cancelable:false});\n\
-               try { window.dispatchEvent(loadEvent); } catch(e) {}\n\
-             } catch(e) {}",
-        );
+        let completed = js.call_lifecycle_hook("__obscura_dispatchLoadEvent");
         if completed.is_ok() {
             js.record_navigation_timing("loadEventEnd");
         }
@@ -4844,13 +4830,10 @@ impl Page {
             }
         }
         // Static registration is complete before page script runs. Remove the
-        // temporary host bridge even when the document had no initial sheets;
-        // dynamic loads use the closure-private function directly.
+        // temporary host bridge directly on globalThis without compiling a JS
+        // script; dynamic loads use the closure-private function directly.
         if let Some(js) = &mut self.js {
-            let _ = js.execute_script(
-                "<fetch_stylesheets-cleanup>",
-                "delete globalThis.__obscura_registerLinkedStylesheet",
-            );
+            js.delete_global_property("__obscura_registerLinkedStylesheet");
         }
         self.document_timeline_origin = std::time::Instant::now();
         #[cfg(feature = "render")]
@@ -5403,6 +5386,12 @@ impl Page {
         let mut loaded = 0;
         self.spawn_pending_render_resources();
         let had_pending = self.has_pending_render_resources();
+        if !had_pending && self.frames.is_empty() {
+            loaded += self.drain_render_resource_results();
+            if !self.has_pending_render_resources() {
+                return loaded;
+            }
+        }
         let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(max_ms);
         let Some(notify) = self.js.as_ref().map(|js| js.render_resource_notify()) else {
             return loaded;
