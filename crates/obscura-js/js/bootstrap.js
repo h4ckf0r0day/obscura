@@ -7406,10 +7406,11 @@ function _convertNodes(nodes) {
 }
 
 // ---- Reflected IDL attributes (WHATWG) ---------------------------------------
-class HTMLOListElement extends Element {
+class HTMLElement extends Element {}
+class HTMLOListElement extends HTMLElement {
   get [Symbol.toStringTag]() { return "HTMLOListElement"; }
 }
-class HTMLLIElement extends Element {
+class HTMLLIElement extends HTMLElement {
   get [Symbol.toStringTag]() { return "HTMLLIElement"; }
 }
 // Installed ONCE on shared prototypes as getter/setter pairs. This is
@@ -7480,7 +7481,6 @@ class HTMLLIElement extends Element {
   reflectStr("slot", "slot");
   reflectEnum("dir", "dir", ["ltr", "rtl", "auto"], "", "");
   reflectBool("autofocus", "autofocus");
-  reflectBool("hidden", "hidden");
   // tabIndex default is element-dependent (0 for natively-focusable, else -1);
   // reflection.js does not assert it, but match the common case anyway.
   reflectLong("tabIndex", "tabindex", function () {
@@ -7508,6 +7508,10 @@ class HTMLLIElement extends Element {
     ariaValueMin: "aria-valuemin", ariaValueNow: "aria-valuenow", ariaValueText: "aria-valuetext",
   };
   for (const prop in ARIA) reflectNullable(prop, ARIA[prop]);
+
+  // Frameworks such as Svelte stop looking for setters at Element.prototype.
+  P = HTMLElement.prototype;
+  reflectBool("hidden", "hidden");
 
   P = HTMLOListElement.prototype;
   reflectBool("reversed", "reversed");
@@ -8661,7 +8665,7 @@ function _imageEncodingError() {
 // layout/paint. The render-only native op owns responsive candidate selection,
 // fetching, and metadata sniffing; bootstrap owns only the observable request
 // state and event timing.
-class HTMLImageElement extends Element {
+class HTMLImageElement extends HTMLElement {
   constructor(nid) {
     super(nid);
     this._imageRequest = 0;
@@ -9012,7 +9016,7 @@ function _mediaRateAllowed(value) {
 
 // Report only capabilities backed by a real decoder. Poster rendering is an
 // image operation and does not make any audio/video container playable.
-class HTMLMediaElement extends Element {
+class HTMLMediaElement extends HTMLElement {
   static NETWORK_EMPTY = 0;
   static NETWORK_IDLE = 1;
   static NETWORK_LOADING = 2;
@@ -9130,7 +9134,7 @@ class HTMLVideoElement extends HTMLMediaElement {
   get videoHeight() { return 0; }
 }
 class HTMLAudioElement extends HTMLMediaElement {}
-class HTMLTrackElement extends Element {
+class HTMLTrackElement extends HTMLElement {
   static NONE = 0;
   static LOADING = 1;
   static LOADED = 2;
@@ -9250,17 +9254,9 @@ const _elementClassFor = (function _elementClassFor(nid) {
   const tag = canonicalHTML ? info : info[0];
   const namespace = canonicalHTML ? "http://www.w3.org/1999/xhtml" : info[1];
   const localName = canonicalHTML ? null : info[2];
-  if (!canonicalHTML && tag.includes(":") && namespace === "http://www.w3.org/1999/xhtml") {
+  // A foreign node must never pick up an HTML interface from its tag alone.
+  if (!canonicalHTML && (namespace !== "http://www.w3.org/1999/xhtml" || tag.includes(":"))) {
     return _elementClassForKnownName(namespace, localName);
-  }
-  // HTML tagName values are ASCII-uppercase. Foreign SVG names retain their
-  // case, so keep the common HTML path fast and only inspect the native
-  // namespace for possible SVG wrappers.
-  if (!canonicalHTML && tag && tag !== tag.toUpperCase()
-      && namespace === "http://www.w3.org/2000/svg") {
-    const svgClass = _svgElementClasses[tag];
-    if (svgClass) return svgClass;
-    if (globalThis.SVGElement) return globalThis.SVGElement;
   }
   if (tag === "FORM" && globalThis.HTMLFormElement) return globalThis.HTMLFormElement;
   if (tag === "INPUT" && globalThis.HTMLInputElement
@@ -9294,7 +9290,7 @@ const _elementClassFor = (function _elementClassFor(nid) {
   const additional = _additionalHtmlElementClasses[tag];
   if (additional && (canonicalHTML || namespace === "http://www.w3.org/1999/xhtml"
       && localName === tag.toLowerCase())) return additional;
-  return Element;
+  return HTMLElement;
 });
 const _elementClassForKnownName = (function _elementClassForKnownName(namespace, localName) {
   if (namespace === "http://www.w3.org/2000/svg") {
@@ -9319,6 +9315,7 @@ const _elementClassForKnownName = (function _elementClassForKnownName(namespace,
     if (tag === "TRACK") return HTMLTrackElement;
     const additional = _additionalHtmlElementClasses[localName];
     if (additional && localName === localName.toLowerCase()) return additional;
+    return HTMLElement;
   }
   return Element;
 });
@@ -9622,6 +9619,11 @@ for (const [_proto, _kind, _names] of [
       _markNative(descriptor.get);
       _markNative(descriptor.set);
       Object.defineProperty(_proto, _on, descriptor);
+      // Keep global handlers available as own descriptors on HTMLElement for
+      // libraries that wrap their setters, while preserving non-HTML handlers.
+      if (_proto === Element.prototype && _globalEventHandlerNames.includes(_ev)) {
+        Object.defineProperty(HTMLElement.prototype, _on, descriptor);
+      }
       if (initial != null) _eventHandlerSet.call(_proto, _on, _kind, initial);
     }
   }
@@ -13042,7 +13044,7 @@ class CustomElementRegistry {
 }
 globalThis.CustomElementRegistry = CustomElementRegistry;
 globalThis.customElements = new CustomElementRegistry();
-globalThis.HTMLUnknownElement = Element;
+globalThis.HTMLUnknownElement = HTMLElement;
 // ElementInternals: form-associated custom element internals. Validity/state
 // are JS-observable; ARIA reflection that needs the accessibility tree is not.
 globalThis.ElementInternals = class ElementInternals {
@@ -16436,13 +16438,13 @@ globalThis.CSS = {
   escape(s){ return s; }
 };
 
-globalThis.HTMLElement = Element;
+globalThis.HTMLElement = HTMLElement;
 globalThis.HTMLDivElement = Element;
 globalThis.HTMLSpanElement = Element;
 globalThis.HTMLParagraphElement = Element;
 globalThis.HTMLAnchorElement = Element;
 globalThis.HTMLImageElement = HTMLImageElement;
-globalThis.HTMLInputElement = class HTMLInputElement extends Element {
+globalThis.HTMLInputElement = class HTMLInputElement extends HTMLElement {
   get readOnly() { return this.hasAttribute('readonly'); }
   set readOnly(v) { if (v) this.setAttribute('readonly', ''); else this.removeAttribute('readonly'); }
 };
@@ -16452,7 +16454,7 @@ Object.defineProperties(HTMLInputElement.prototype, {
   checked: Object.getOwnPropertyDescriptor(Element.prototype, 'checked'),
 });
 globalThis.HTMLButtonElement = Element;
-globalThis.HTMLFormElement = class HTMLFormElement extends Element {
+globalThis.HTMLFormElement = class HTMLFormElement extends HTMLElement {
   get elements() { return _formControls(this); }
   get length() { return this.elements.length; }
   // submit() bypasses the submit event; requestSubmit() dispatches it.
@@ -16473,7 +16475,7 @@ globalThis.HTMLFormElement = class HTMLFormElement extends Element {
     }
   }
 };
-globalThis.HTMLTextAreaElement = class HTMLTextAreaElement extends Element {
+globalThis.HTMLTextAreaElement = class HTMLTextAreaElement extends HTMLElement {
   get readOnly() { return this.hasAttribute('readonly'); }
   set readOnly(v) { if (v) this.setAttribute('readonly', ''); else this.removeAttribute('readonly'); }
   // `rows`/`cols` reflect the content attributes and drive the control's
@@ -16601,7 +16603,7 @@ Object.defineProperty(globalThis, '__obscura_webdriverElementInfo', { writable: 
 // element passed `instanceof HTMLIFrameElement`, so style-loader's
 // "insert target is an iframe" branch took `contentDocument.head` of <head>
 // itself and failed with "Couldn't find a style target".
-globalThis.HTMLIFrameElement = class HTMLIFrameElement extends Element {
+globalThis.HTMLIFrameElement = class HTMLIFrameElement extends HTMLElement {
   get srcdoc() { return this.getAttribute('srcdoc') || ''; }
   set srcdoc(value) { this.setAttribute('srcdoc', value); }
 };
@@ -16610,7 +16612,7 @@ globalThis.HTMLCanvasElement = Element;
 globalThis.HTMLScriptElement = Element;
 globalThis.HTMLStyleElement = Element;
 globalThis.HTMLLinkElement = Element;
-globalThis.HTMLMetaElement = class HTMLMetaElement extends Element {
+globalThis.HTMLMetaElement = class HTMLMetaElement extends HTMLElement {
   get httpEquiv() { return this.getAttribute('http-equiv') || ''; }
   set httpEquiv(value) { this.setAttribute('http-equiv', String(value)); }
 };
@@ -16686,7 +16688,7 @@ function _slotAssignedNodes(slot, flatten) {
   }
   return out;
 }
-globalThis.HTMLSlotElement = class HTMLSlotElement extends Element {
+globalThis.HTMLSlotElement = class HTMLSlotElement extends HTMLElement {
   get name() { return this.getAttribute('name') || ''; }
   set name(v) { this.setAttribute('name', String(v)); }
   assignedNodes(options) { return _slotAssignedNodes(this, !!(options && options.flatten)); }
@@ -16698,7 +16700,7 @@ globalThis.HTMLLegendElement = Element;
 globalThis.HTMLProgressElement = Element;
 globalThis.HTMLDetailsElement = Element;
 globalThis.HTMLDialogElement = Element;
-// Identity-only interfaces still need distinct prototypes. Inheriting Element
+// Identity-only interfaces still need distinct prototypes. Inheriting HTMLElement
 // preserves implemented DOM behavior without making unrelated tags pass brand checks.
 for (const [name, tags] of Object.entries({
   HTMLAnchorElement: ['a'], HTMLBRElement: ['br'], HTMLBodyElement: ['body'],
@@ -16725,13 +16727,13 @@ for (const [name, tags] of Object.entries({
   let Interface;
   if (name === 'HTMLSelectElement') {
     let nativeSelectConstructor = null;
-    Interface = class extends Element {
+    Interface = class extends HTMLElement {
       constructor(nid, token) {
         if (token === _htmlInterfaceToken) {
           if (!nativeSelectConstructor) {
             const allocate = __obscuraCore.ops.op_create_select_allocator(new.target.prototype,
               _selectIndexedSnapshot, _selectIndexedSet);
-            nativeSelectConstructor = class extends Element {
+            nativeSelectConstructor = class extends HTMLElement {
               constructor(nid) {
                 if (typeof nid !== 'number' || (nid >>> 0) !== nid) throw new TypeError('Could not initialize native select');
                 const select = new allocate();
@@ -16751,7 +16753,7 @@ for (const [name, tags] of Object.entries({
       }
     };
   } else {
-    Interface = class extends Element {
+    Interface = class extends HTMLElement {
       constructor(nid, token) {
         if (token !== _htmlInterfaceToken) {
           const entry = _customElementConstructionStack[_customElementConstructionStack.length - 1];
@@ -20879,7 +20881,7 @@ function _canvasSetDimension(canvas, name, value) {
   _canvasApply(_canvasSetAttribute, canvas, [name, String(value)]);
   if (canvas._ctx) canvas._ctx._resizeFromCanvas();
 }
-class HTMLCanvasElement extends Element {
+class HTMLCanvasElement extends HTMLElement {
   constructor(nid, token) {
     if (token !== _htmlInterfaceToken) {
       const entry = _customElementConstructionStack[_customElementConstructionStack.length - 1];
