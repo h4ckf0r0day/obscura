@@ -82,13 +82,14 @@ Read the page:
   are separately capped at 256 characters each; `max_chars: 0` returns only that
   metadata. Descriptions preview at most 80 characters per name or value and
   do not include password control values.
-- `browser_markdown`, `browser_links`, `browser_extract`: page as markdown, link list, or structured content.
+- `browser_markdown`, `browser_links`, `browser_extract`: page as markdown, link list, or structured content. `browser_markdown` accepts an optional `selector` to extract a single matching element instead of the whole document.
 - `browser_interactive_elements`, `browser_detect_forms`: actionable elements and form fields.
 
-Snapshots and interactive-element listings exclude HTML/ARIA-hidden content;
-render builds also apply computed CSS visibility. Hidden text explicitly
-referenced by a visible control can still supply its accessible name. These are
-compact browsing context, not a claim of complete accessibility conformance.
+Snapshots, Markdown extraction, and interactive-element listings exclude
+HTML/ARIA-hidden content; render builds also apply computed CSS visibility.
+Hidden text explicitly referenced by a visible control can still supply its
+accessible name. These are compact browsing context, not a claim of complete
+accessibility conformance.
 - `browser_get_attribute`, `browser_count`, `browser_search`: read an attribute, count matches, find text.
 
 Interact:
