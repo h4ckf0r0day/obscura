@@ -10,7 +10,9 @@ pub const HELPER_NOFILE_LIMIT: u64 = 128;
 // multi-GiB virtual address regions even at low physical RSS so RLIMIT_AS is
 // omitted while CPU, NOFILE, CORE=0, and FSIZE caps remain strictly enforced.
 pub fn apply() -> Result<()> {
-    let limits: &[(libc::c_int, u64)] = &[
+    // `RLIMIT_*` constants are `c_int` on macOS but `c_uint` on Linux, so let
+    // each platform's constant type drive the tuple type.
+    let limits = &[
         #[cfg(target_os = "linux")]
         (libc::RLIMIT_AS, 1024 * 1024 * 1024),
         (libc::RLIMIT_CPU, 5),
