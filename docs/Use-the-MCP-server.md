@@ -112,8 +112,10 @@ Interaction tools also report execution failures as tool errors.
 Internal interaction and extraction scripts have a five-second execution and
 serialization deadline.
 `browser_fill_form` does not submit if any field fails, and completes a queued
-submit navigation before replying. A failed interaction can have partial side
-effects; take a fresh snapshot before deciding whether to retry.
+submit navigation before replying. `browser_scroll` waits briefly for scroll
+and intersection callbacks and any fetches or navigations they trigger to
+settle before replying. A failed interaction can have partial side effects;
+take a fresh snapshot before deciding whether to retry.
 
 Diagnostics:
 
