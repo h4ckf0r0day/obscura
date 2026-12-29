@@ -1,0 +1,97 @@
+--- a/runtime/bindings.rs
++++ b/runtime/bindings.rs
+@@ -42,6 +42,74 @@
+ use crate::runtime::InitMode;
+ use crate::runtime::JsRealm;
+
++// Private same-image diagnostic. Compare positions, never process addresses.
++// No address from this process is sent over the pipe.
++struct ObscuraBindingCheck {
++  expected: Option<Vec<u8>>,
++  actual: std::sync::OnceLock<Vec<u8>>,
++}
++static OBSCURA_BINDINGS: std::sync::OnceLock<ObscuraBindingCheck> =
++  std::sync::OnceLock::new();
++
++impl JsRuntime {
++  #[doc(hidden)]
++  pub fn obscura_begin_binding_check(expected: Option<Vec<u8>>) {
++    assert!(OBSCURA_BINDINGS.set(ObscuraBindingCheck {
++      expected,
++      actual: std::sync::OnceLock::new(),
++    }).is_ok());
++  }
++
++  #[doc(hidden)]
++  pub fn obscura_binding_manifest() -> &'static [u8] {
++    OBSCURA_BINDINGS.get().unwrap().actual.get().unwrap().as_slice()
++  }
++}
++
++fn obscura_check_binding_indices(
++  ops: &[OpCtx],
++  refs: &[v8::ExternalReference],
++  start: usize,
++  source_count: usize,
++  ops_in_snapshot: usize,
++  sources_in_snapshot: usize,
++) {
++  let Some(check) = OBSCURA_BINDINGS.get() else { return };
++  if check.expected.is_some() {
++    assert_eq!(ops_in_snapshot, ops.len(), "wrong baked op count");
++    assert_eq!(sources_in_snapshot, source_count, "unexpected extension sources");
++  } else {
++    assert_eq!((ops_in_snapshot, sources_in_snapshot), (0, 0));
++  }
++  // This binary has one trusted snapshot and one immutable extension list.
++  // Each first main isolate validates before its V8 CreateParams are used.
++  check.actual.get_or_init(|| {
++    use std::fmt::Write;
++    let mut table = format!("{} {start} {source_count} {}\n", refs.len(), ops.len());
++    for (index, op) in ops.iter().enumerate() {
++      assert_eq!(usize::from(op.id), index);
++      assert!(!op.metrics_enabled());
++      let decl = op.decl();
++      let ctx = start + 4 * index;
++      let slow = ctx + 1;
++      // V8 external-reference encoding chooses the first occurrence of
++      // each pointer. Only these two slots are used for baked slow ops.
++      // Include earlier unrelated slots when looking for a collision.
++      let first = |j: usize| refs[..=j].iter().position(|r| *r == refs[j]).unwrap();
++      assert_eq!(first(ctx), ctx);
++      writeln!(table, "{index} {} {} {} {} {} {} {} {} {} {}",
++        decl.name, decl.arg_count, decl.is_async, decl.is_reentrant,
++        decl.no_side_effects, decl.constructable, decl.symbol_for,
++        decl.fast_fn.is_some(), ctx, first(slow)).unwrap();
++    }
++    let bytes = table.into_bytes();
++    if let Some(expected) = check.expected.as_ref() {
++      assert!(expected == &bytes, "baked external-reference layout changed");
++    }
++    bytes
++  });
++}
++
+ pub(crate) fn create_external_references(
+   ops: &[OpCtx],
+   additional_references: &[v8::ExternalReference],
+@@ -97,6 +165,7 @@
+   }
+
+   references.extend_from_slice(additional_references);
++  let op_start = references.len();
+
+   for ctx in &ops[..ops_in_snapshot] {
+     references.extend_from_slice(&ctx.external_references());
+@@ -177,8 +246,11 @@
+   references.push(v8::ExternalReference {
+     pointer: std::ptr::null_mut(),
+   });
+
++  obscura_check_binding_indices(
++    ops, &references, op_start, sources.len(), ops_in_snapshot, sources_in_snapshot,
++  );
+   references
+ }
+
+ /// Result of [`externalize_sources`]: the `v8::OneByteConst` backings, the

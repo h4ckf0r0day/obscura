@@ -647,6 +647,11 @@ async fn get_frame_tree_reports_nested_child_frames() {
     let mut ctx = CdpContext::new();
     let session = &attached_session(&mut ctx).await;
 
+    let target = ctx.sessions[session.as_str()].clone();
+    let second = cdp(&mut ctx, 902, "Target.attachToTarget",
+        json!({"targetId": target, "flatten": true}), session).await;
+    assert_ne!(second["sessionId"].as_str().unwrap(), session.as_str());
+
     // Deliberately no `waitUntil`: that is what Puppeteer and Playwright send,
     // and it resolves to DomContentLoaded rather than to load. Passing
     // "load" here hid the frame build behind a readiness level no real client
@@ -684,7 +689,7 @@ async fn get_frame_tree_reports_nested_child_frames() {
     // A client builds its frame list from the events, so the tree alone is not
     // enough. They have to carry the session the client attached with, because
     // a client discards anything addressed to a session it does not hold, and
-    // Target.createTarget leaves a second session on the same page.
+    // we attached two independent sessions to the same page.
     let child_id = child["frame"]["id"].as_str().unwrap().to_string();
     let page_id = ctx.sessions.get(session.as_str()).cloned().unwrap();
     // Announcing to one arbitrary session of the page is what the ordering of a
@@ -870,4 +875,62 @@ async fn isolated_worlds_are_owned_by_their_exact_frame() {
     assert_eq!(recreated.len(), 1, "only the main-frame world should persist");
     assert_eq!(recreated[0].params["context"]["auxData"]["frameId"], main_id);
 
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn child_frame_is_announced_before_parent_load() {
+    std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+    let url = serve().await;
+    let mut ctx = CdpContext::new();
+    let session = attached_session(&mut ctx).await;
+    cdp(&mut ctx, 1, "Runtime.enable", json!({}), &session).await;
+    ctx.pending_events.clear();
+    cdp(&mut ctx, 2, "Page.navigate", json!({"url":url}), &session).await;
+    let events: Vec<_> = ctx.pending_events.iter()
+        .filter(|e| e.session_id.as_deref() == Some(session.as_str())).collect();
+    let attach = events.iter().position(|e| e.method == "Page.frameAttached").unwrap();
+    let load = events.iter().position(|e| e.method == "Page.lifecycleEvent"
+        && e.params["name"] == "load").unwrap();
+    assert!(attach < load);
+    assert!(events[..load].iter().any(|e| e.method == "Runtime.executionContextCreated"
+        && e.params["context"]["auxData"]["frameId"] == events[attach].params["frameId"]));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn child_frame_backend_ids_follow_the_document_across_worlds() {
+    std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+    let url = serve().await;
+    let mut ctx = CdpContext::new();
+    let session = attached_session(&mut ctx).await;
+    cdp(&mut ctx, 1, "Runtime.enable", json!({}), &session).await;
+    cdp(&mut ctx, 2, "Page.navigate", json!({"url":url}), &session).await;
+    let tree = cdp(&mut ctx, 3, "Page.getFrameTree", json!({}), &session).await;
+    let child = &tree["frameTree"]["childFrames"][0]["frame"]["id"];
+    let world = cdp(&mut ctx, 4, "Page.createIsolatedWorld",
+        json!({"frameId":child,"worldName":"test"}), &session).await;
+    let mut issued = Vec::new();
+    for (expr, tag) in [("document", "#document"), ("document.querySelector('h2')", "H2")] {
+        let obj = cdp(&mut ctx, 5, "Runtime.evaluate",
+            json!({"expression":expr,"contextId":world["executionContextId"]}), &session).await;
+        let description = cdp(&mut ctx, 6, "DOM.describeNode",
+            json!({"objectId":obj["result"]["objectId"]}), &session).await;
+        let backend = description["node"]["backendNodeId"].clone();
+        assert!(backend.as_i64().unwrap() < 0);
+        assert!(!issued.contains(&backend));
+        cdp(&mut ctx, 7, "Runtime.releaseObject",
+            json!({"objectId":obj["result"]["objectId"]}), &session).await;
+        let remote = cdp(&mut ctx, 8, "DOM.resolveNode",
+            json!({"backendNodeId":backend,"executionContextId":world["executionContextId"]}), &session).await;
+        let value = cdp(&mut ctx, 9, "Runtime.callFunctionOn", json!({
+            "objectId":remote["object"]["objectId"], "returnByValue":true,
+            "functionDeclaration":"function(){return [this.nodeName, document.querySelector('h2').textContent]}"
+        }), &session).await;
+        assert_eq!(value["result"]["value"], json!([tag,"Child heading"]));
+        issued.push(backend);
+    }
+    cdp(&mut ctx, 10, "Runtime.evaluate",
+        json!({"expression":"document.querySelector('iframe').remove()"}), &session).await;
+    for id in issued {
+        assert!(!cdp_error(&mut ctx, "DOM.resolveNode", json!({"backendNodeId":id}), &session).await.is_empty());
+    }
 }

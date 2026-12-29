@@ -140,9 +140,14 @@ pub async fn handle(
                 }
                 _ => None,
             };
+            // A blank target stores metrics on Page until init_js applies
+            // them. A live document still receives each update immediately.
             let page = ctx
-                .get_session_page_mut(session_id)
+                .get_session_page_mut_without_js(session_id)
                 .ok_or("No page for session")?;
+            if !page.has_js() && !page.url.as_ref().is_some_and(|url| url.as_str() == "about:blank") {
+                page.resume_js();
+            }
             page.apply_device_metrics_override(
                 (width > 0).then_some(width as f32),
                 (height > 0).then_some(height as f32),
@@ -274,6 +279,22 @@ mod tests {
         assert_eq!(page.evaluate(query), json!([[0,false],[0,false]]));
         #[cfg(feature = "render")]
         assert_eq!(page.evaluate("return document.querySelector('div').offsetHeight;").as_f64(), Some(10.0));
+    }
+
+    #[tokio::test]
+    async fn device_metrics_on_blank_target_apply_on_first_script() {
+        let mut ctx = CdpContext::new();
+        let id = ctx.create_page();
+        let session = Some("metrics-session".to_string());
+        ctx.sessions.insert(session.clone().unwrap(), id);
+        let metrics = json!({"width":727,"height":466,"mobile":false,"deviceScaleFactor":2,
+            "screenWidth":1000,"screenHeight":900,
+            "screenOrientation":{"type":"landscapePrimary","angle":90}});
+        handle("setDeviceMetricsOverride", &metrics, &mut ctx, &session).await.unwrap();
+        assert!(!ctx.get_session_page(&session).unwrap().has_js());
+        let page = ctx.get_session_page_mut(&session).unwrap();
+        assert_eq!(page.evaluate("return [innerWidth,innerHeight,devicePixelRatio,screen.width,screen.orientation.angle];"),
+            json!([727,466,2,1000,90]));
     }
 
     #[tokio::test]

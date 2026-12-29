@@ -875,10 +875,13 @@ async fn hanging_script_prefetch_respects_single_budget_and_preserves_completed_
     let (nav_result, ()) = tokio::join!(page.navigate(&target_url), async {
         // Expect exactly 4 intercepted requests: document + 3 initial classic scripts.
         // /hang2.js must never be requested because prefetch exhausts the script budget.
-        for _ in 0..4 {
-            let Some(req) = requests.recv().await else {
-                break;
-            };
+        // The page retains the sender even if navigation fails before all four requests.
+        let deadline = tokio::time::Instant::from_std(started + Duration::from_secs(5));
+        for index in 0..4 {
+            let req = tokio::time::timeout_at(deadline, requests.recv())
+                .await
+                .unwrap_or_else(|_| panic!("received {index}/4 intercepted requests before timeout"))
+                .expect("interception channel closed during navigation");
             if req.url == target_url {
                 let _ = req.resolver.send(InterceptResolution::Continue {
                     url: None,

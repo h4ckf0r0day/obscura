@@ -1,0 +1,13 @@
+--- a/v8/src/snapshot/deserializer.cc
++++ b/v8/src/snapshot/deserializer.cc
+@@ -986,0 +987,3 @@
++// Keep the dispatcher's call boundary at one call per object. Share this
++// loop between ReadObject and ReadMetaMap when V8_INLINE_STATEMENT can fold
++// the heap-slot switch into the loop.
+@@ -987,0 +991,3 @@
++#if !defined(DEBUG) && defined(__clang__) && V8_HAS_ATTRIBUTE_ALWAYS_INLINE
++V8_NOINLINE
++#endif
+@@ -994 +1000 @@
+-    current += ReadSingleBytecodeData(
++    V8_INLINE_STATEMENT current += ReadSingleBytecodeData(

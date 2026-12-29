@@ -2,8 +2,8 @@
 
 use obscura_dom::parse_html;
 use obscura_render::{
-    paint_dom, paint_dom_scrolled_at_animation_time_with_surface_color, pixmap_into_rgba,
-    AnimationSampleTime,
+    paint_dom, paint_dom_scrolled_at_animation_time_with_surface_color, pixmap_into_png,
+    pixmap_into_rgba, AnimationSampleTime,
 };
 
 #[test]
@@ -20,6 +20,11 @@ fn pixmap_into_rgba_matches_encode_png_on_opaque_surface() {
     )
     .expect("decode reference")
     .into_rgba8();
+
+    let encoded = pixmap_into_png(pixmap.clone()).expect("encode screenshot");
+    let decoded = image::load_from_memory_with_format(&encoded, image::ImageFormat::Png)
+        .expect("decode screenshot");
+    assert_eq!(decoded.as_rgba8(), Some(&reference));
 
     let (width, height, pixels) = pixmap_into_rgba(pixmap);
     assert_eq!((width, height), reference.dimensions());
@@ -49,6 +54,11 @@ fn pixmap_into_rgba_matches_encode_png_on_transparent_surface() {
     )
     .expect("decode reference")
     .into_rgba8();
+
+    let encoded = pixmap_into_png(pixmap.clone()).expect("encode screenshot");
+    let decoded = image::load_from_memory_with_format(&encoded, image::ImageFormat::Png)
+        .expect("decode screenshot");
+    assert_eq!(decoded.as_rgba8(), Some(&reference));
 
     let (width, height, pixels) = pixmap_into_rgba(pixmap);
     assert_eq!((width, height), reference.dimensions());

@@ -38,7 +38,9 @@ async fn evaluate(ws: &mut Ws, session: &str, expression: &str) -> Value {
 
 async fn page(ws: &mut Ws, url: &str) -> String {
     let created = call(ws, "Target.createTarget", json!({"url":"about:blank"}), None).await;
-    let session = format!("{}-session", created["targetId"].as_str().unwrap());
+    let target = created["targetId"].as_str().unwrap();
+    let attached = call(ws, "Target.attachToTarget", json!({"targetId": target, "flatten": true}), None).await;
+    let session = attached["sessionId"].as_str().unwrap().to_string();
     call(ws, "Page.navigate", json!({"url":url, "waitUntil":"load"}), Some(&session)).await;
     session
 }

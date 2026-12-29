@@ -4,7 +4,13 @@ use std::io::{Cursor, Read};
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 pub const MAX_SHADER_SOURCE_BYTES: usize = 64 * 1024;
 pub const MAX_BUFFER_BYTES: usize = 128 * 1024;
+pub fn buffer_transfer_target(target: u32) -> bool {
+    matches!(target, 0x8892 | 0x8893 | 0x8f36 | 0x8f37 | 0x8c8e | 0x8a11)
+}
 pub const MAX_TEXTURE_UPLOAD_BYTES: usize = 128 * 1024;
+pub const MAX_TEXTURES: usize = 128;
+pub const MAX_FRAMEBUFFERS: usize = 128;
+pub const MAX_SYNCS: usize = 512;
 pub const MAX_MATRIX_COMPONENTS: usize = 4096;
 const MAX_READBACK_BYTES: usize = 64 * 1024 * 1024;
 // Status byte zero is success; 1..=5 index these recoverable GL errors.
@@ -22,11 +28,16 @@ pub fn depth_storage_bytes(width: u32, height: u32) -> Result<usize> {
 }
 
 pub fn matrix_count(dimension: u32, transpose: bool, components: usize) -> Result<usize> {
+    ensure!(!transpose, "matrix transpose must be false");
+    matrix_count_2(dimension, dimension, components)
+}
+
+pub fn matrix_count_2(columns: u32, rows: u32, components: usize) -> Result<usize> {
     ensure!(
-        (2..=4).contains(&dimension) && !transpose,
-        "invalid matrix dimension or transpose"
+        (2..=4).contains(&columns) && (2..=4).contains(&rows),
+        "invalid matrix dimensions"
     );
-    let size = (dimension * dimension) as usize;
+    let size = (columns * rows) as usize;
     ensure!(
         components >= size
             && components <= MAX_MATRIX_COMPONENTS
@@ -92,12 +103,27 @@ pub enum Command {
         index: u32,
         name: String,
     },
+    FenceSync(u32),
+    DeleteSync(u32),
+    ClientWaitSync { id: u32, flags: u32 },
+    WaitSync(u32),
+    GetSyncParameter { id: u32, pname: u32 },
+    CreateVertexArray(u32),
+    BindVertexArray(u32),
+    BindElementBuffer(u32),
+    DeleteVertexArray(u32),
     CreateBuffer(u32),
     BufferData {
         id: u32,
         data: Vec<u8>,
     },
     BufferSubData { id: u32, target: u32, offset: u32, data: Vec<u8> },
+    GetBufferSubData { id: u32, target: u32, offset: u32, length: u32 },
+    BufferDataTarget { id: u32, target: u32, data: Vec<u8> },
+    CopyBufferSubData {
+        src: u32, read_target: u32, dst: u32, write_target: u32,
+        read_offset: u32, write_offset: u32, length: u32,
+    },
     DeleteBuffer(u32),
     VertexAttribPointer {
         index: u32,
@@ -119,12 +145,25 @@ pub enum Command {
         index: u32,
         enabled: bool,
     },
+    VertexAttribDivisor { index: u32, divisor: u32 },
+    DrawArraysInstanced { mode: u32, first: u32, count: u32, instances: u32 },
+    DrawElementsInstanced {
+        buffer: u32, mode: u32, count: u32, kind: u32, offset: u32, instances: u32,
+    },
     DrawArrays {
         mode: u32,
         first: u32,
         count: u32,
     },
     CreateTexture(u32),
+    BindCubeMap { unit: u32, id: u32 },
+    CubeParameter { unit: u32, pname: u32, value: u32 },
+    CubeAllocate { unit: u32, face: u32, size: u32 },
+    CubeImage { unit: u32, face: u32, size: u32, data: Vec<u8> },
+    CubeSubImage {
+        unit: u32, face: u32, x: i32, y: i32,
+        width: u32, height: u32, data: Vec<u8>,
+    },
     BindTexture2D {
         unit: u32,
         id: u32,
@@ -189,6 +228,14 @@ pub enum Command {
         transpose: bool,
         value: Vec<f32>,
     },
+    UniformMatrixWebGL2 {
+        program: u32,
+        name: String,
+        columns: u32,
+        rows: u32,
+        transpose: bool,
+        value: Vec<f32>,
+    },
     CreateFramebuffer(u32),
     BindFramebuffer(u32),
     FramebufferTexture2D(u32),
@@ -204,6 +251,27 @@ pub enum Command {
     },
     FramebufferDepthBuffer(u32),
     RenderbufferStorage { id: u32, format: u32, width: u32, height: u32 },
+    TransformFeedbackVaryings { program: u32, mode: u32, names: Vec<String> },
+    CreateFeedback(u32),
+    BindFeedback(u32),
+    DeleteFeedback(u32),
+    FeedbackBuffer { index: u32, id: u32 },
+    BeginFeedback(u32),
+    EndFeedback,
+    PauseFeedback,
+    ResumeFeedback,
+    IntegerPointer { index: u32, buffer: u32, size: u32, kind: u32, stride: u32, offset: u32 },
+    CopyTexture2D {
+        unit: u32, source: [i32; 2], destination: Option<[u32; 2]>, size: [u32; 2],
+    },
+    DrawBuffers(Vec<u32>),
+    UniformIndex { program: u32, name: String, block: bool },
+    UniformProperty { program: u32, index: u32, pname: u32, block: bool },
+    UniformBlockBinding { program: u32, index: u32, binding: u32 },
+    UniformBufferBase { index: u32, id: u32 },
+    UniformBufferRange { index: u32, id: u32, offset: u32, size: u32 },
+    BindTransferBuffer { target: u32, id: u32 },
+    FeedbackVarying { program: u32, index: u32 },
     Capability { capability: u32, enabled: bool },
     ClearStencil(i32),
     StencilFunc { face: u32, function: u32, reference: i32, mask: u32 },
@@ -212,6 +280,12 @@ pub enum Command {
     FramebufferRenderbuffer { attachment: u32, id: u32 },
     DeleteDepthBuffer(u32),
     DepthTest(bool),
+    DepthRange(f32, f32),
+    Hint(u32, u32),
+    LineWidth(f32),
+    PolygonOffset(f32, f32),
+    SampleCoverage(f32, bool),
+    ValidateProgram(u32),
     DepthFunc(u32),
     DepthMask(bool),
     ClearDepth(f32),
@@ -239,9 +313,15 @@ pub enum Command {
     CullFace(u32),
     FrontFace(u32),
     GetError,
+    Flush,
+    Finish,
     ReadDrawingBuffer,
     GetParameter(u32),
     GetAttribLocation {
+        program: u32,
+        name: String,
+    },
+    GetUniform {
         program: u32,
         name: String,
     },
@@ -277,6 +357,12 @@ pub enum Command {
         components: u32,
         value: Vec<i32>,
     },
+    UniformUint {
+        program: u32,
+        name: String,
+        components: u32,
+        value: Vec<u32>,
+    },
     UniformFloat {
         program: u32,
         name: String,
@@ -302,7 +388,9 @@ impl Command {
     pub fn reply_bytes(&self, pixel_bytes: usize) -> Option<usize> {
         match self {
             Self::ReadPixels | Self::ReadDrawingBuffer => Some(pixel_bytes),
-            Self::ShaderStatus(_)
+            Self::ClientWaitSync { .. }
+            | Self::GetSyncParameter { .. }
+            | Self::ShaderStatus(_)
             | Self::ProgramStatus(_)
             | Self::FramebufferStatus
             | Self::GetError => Some(4),
@@ -315,6 +403,11 @@ impl Command {
             | Self::GetUniformLocation { .. }
             | Self::ProgramParameter { .. }
             | Self::ShaderParameter { .. } => Some(4),
+            Self::UniformProperty { block: true, pname: 0x8a41 | 0x8a43, .. } => Some(4100),
+            Self::UniformIndex { .. } | Self::UniformProperty { .. } => Some(4),
+            Self::GetUniform { .. } => Some(72),
+            Self::GetBufferSubData { length, .. } => Some(*length as usize),
+            Self::FeedbackVarying { .. } => Some(268),
             Self::ActiveInfo { .. } => Some(268),
             Self::ShaderPrecision { .. } => Some(12),
             Self::ReadPixelsRect { width, height, .. } => {
@@ -413,6 +506,21 @@ impl Batch {
                         name: String::from_utf8(name)?,
                     }
                 }
+                109 => Command::FenceSync(word(&mut input)?),
+                110 => Command::DeleteSync(word(&mut input)?),
+                111 => Command::ClientWaitSync {
+                    id: word(&mut input)?,
+                    flags: word(&mut input)?,
+                },
+                112 => Command::WaitSync(word(&mut input)?),
+                113 => Command::GetSyncParameter {
+                    id: word(&mut input)?,
+                    pname: word(&mut input)?,
+                },
+                104 => Command::CreateVertexArray(word(&mut input)?),
+                105 => Command::BindVertexArray(word(&mut input)?),
+                108 => Command::BindElementBuffer(word(&mut input)?),
+                106 => Command::DeleteVertexArray(word(&mut input)?),
                 18 => Command::CreateBuffer(word(&mut input)?),
                 19 | 31 => {
                     let id = word(&mut input)?;
@@ -531,28 +639,35 @@ impl Batch {
                     width: word(&mut input)?,
                     height: word(&mut input)?,
                 },
-                34 => {
+                34 | 103 => {
                     let program = word(&mut input)?;
                     let length = word(&mut input)? as usize;
                     ensure!(length <= 256, "uniform name too long");
                     let mut name = vec![0; length];
                     input.read_exact(&mut name)?;
                     let name = String::from_utf8(name)?;
-                    let dimension = word(&mut input)?;
+                    let columns = word(&mut input)?;
+                    let rows = if opcode[0] == 103 { word(&mut input)? } else { columns };
                     let transpose = word(&mut input)?;
-                    ensure!(transpose == 0, "matrix transpose must be false");
+                    ensure!(transpose <= 1, "invalid matrix transpose");
                     let components = word(&mut input)? as usize;
-                    matrix_count(dimension, false, components)?;
+                    if opcode[0] == 103 {
+                        matrix_count_2(columns, rows, components)?;
+                    } else {
+                        matrix_count(columns, transpose != 0, components)?;
+                    }
                     let mut value = Vec::with_capacity(components);
                     for _ in 0..components {
                         value.push(f32::from_bits(word(&mut input)?));
                     }
-                    Command::UniformMatrix {
-                        program,
-                        name,
-                        dimension,
-                        transpose: false,
-                        value,
+                    if opcode[0] == 103 {
+                        Command::UniformMatrixWebGL2 {
+                            program, name, columns, rows, transpose: transpose != 0, value,
+                        }
+                    } else {
+                        Command::UniformMatrix {
+                            program, name, dimension: columns, transpose: false, value,
+                        }
                     }
                 }
                 35 => Command::CreateFramebuffer(word(&mut input)?),
@@ -577,6 +692,20 @@ impl Batch {
                         Command::DepthMask(value != 0)
                     }
                 }
+                128 | 131 => {
+                    let a = f32::from_bits(word(&mut input)?);
+                    let b = f32::from_bits(word(&mut input)?);
+                    if opcode[0] == 128 { Command::DepthRange(a, b) } else { Command::PolygonOffset(a, b) }
+                }
+                129 => Command::Hint(word(&mut input)?, word(&mut input)?),
+                130 => Command::LineWidth(f32::from_bits(word(&mut input)?)),
+                132 => {
+                    let value = f32::from_bits(word(&mut input)?);
+                    let invert = word(&mut input)?;
+                    ensure!(invert <= 1, "invalid sample coverage inversion");
+                    Command::SampleCoverage(value, invert != 0)
+                }
+                133 => Command::ValidateProgram(word(&mut input)?),
                 45 => Command::DepthFunc(word(&mut input)?),
                 47 => Command::ClearDepth(f32::from_bits(word(&mut input)?)),
                 48 => {
@@ -629,7 +758,7 @@ impl Batch {
                 58 => Command::GetError,
                 59 => Command::ReadDrawingBuffer,
                 61 => Command::GetParameter(word(&mut input)?),
-                62 | 63 | 68 | 77 => {
+                62 | 63 | 68 | 77 | 91 | 102 | 135 | 136 => {
                     let program = word(&mut input)?;
                     let length = word(&mut input)? as usize;
                     ensure!(length <= 256, "graphics name too long");
@@ -639,11 +768,19 @@ impl Batch {
                     match opcode[0] {
                         62 => Command::GetAttribLocation { program, name },
                         63 => Command::GetUniformLocation { program, name },
+                        135 | 136 => Command::UniformIndex { program, name, block: opcode[0] == 136 },
+                        91 => Command::GetUniform { program, name },
                         _ => {
                             let components = word(&mut input)?;
                             let length = word(&mut input)? as usize;
                             ensure!(length <= MAX_MATRIX_COMPONENTS, "uniform upload too large");
-                            if opcode[0] == 77 {
+                            if opcode[0] == 102 {
+                                let mut value = Vec::with_capacity(length);
+                                for _ in 0..length {
+                                    value.push(word(&mut input)?);
+                                }
+                                Command::UniformUint { program, name, components, value }
+                            } else if opcode[0] == 77 {
                                 let mut value = Vec::with_capacity(length);
                                 for _ in 0..length {
                                     value.push(word(&mut input)? as i32);
@@ -743,6 +880,27 @@ impl Batch {
                     input.read_exact(&mut data)?;
                     Command::BufferSubData { id, target, offset, data }
                 }
+                107 => Command::GetBufferSubData {
+                    id: word(&mut input)?,
+                    target: word(&mut input)?,
+                    offset: word(&mut input)?,
+                    length: word(&mut input)?,
+                },
+                114 => Command::CopyBufferSubData {
+                    src: word(&mut input)?, read_target: word(&mut input)?,
+                    dst: word(&mut input)?, write_target: word(&mut input)?,
+                    read_offset: word(&mut input)?, write_offset: word(&mut input)?,
+                    length: word(&mut input)?,
+                },
+                115 => {
+                    let id = word(&mut input)?;
+                    let target = word(&mut input)?;
+                    let length = word(&mut input)? as usize;
+                    ensure!(length <= MAX_BUFFER_BYTES, "buffer upload too large");
+                    let mut data = vec![0; length];
+                    input.read_exact(&mut data)?;
+                    Command::BufferDataTarget { id, target, data }
+                }
                 82 => Command::RenderbufferParameter {
                     id: word(&mut input)?,
                     pname: word(&mut input)?,
@@ -766,6 +924,64 @@ impl Batch {
                 85 => Command::FramebufferRenderbuffer {
                     attachment: word(&mut input)?, id: word(&mut input)?,
                 },
+                116 => {
+                    let program = word(&mut input)?;
+                    let mode = word(&mut input)?;
+                    let count = word(&mut input)?;
+                    ensure!(count <= 128, "too many feedback varyings");
+                    let mut names = Vec::with_capacity(count as usize);
+                    for _ in 0..count {
+                        let size = word(&mut input)? as usize;
+                        ensure!(size <= 256, "feedback varying name too long");
+                        let mut name = vec![0; size];
+                        input.read_exact(&mut name)?;
+                        names.push(String::from_utf8(name)?);
+                    }
+                    Command::TransformFeedbackVaryings { program, mode, names }
+                }
+                117 => Command::CreateFeedback(word(&mut input)?),
+                118 => Command::BindFeedback(word(&mut input)?),
+                119 => Command::DeleteFeedback(word(&mut input)?),
+                120 => Command::FeedbackBuffer { index: word(&mut input)?, id: word(&mut input)? },
+                121 => Command::BeginFeedback(word(&mut input)?),
+                122 => Command::EndFeedback,
+                123 => Command::PauseFeedback,
+                124 => Command::ResumeFeedback,
+                125 => Command::IntegerPointer {
+                    index: word(&mut input)?, buffer: word(&mut input)?, size: word(&mut input)?,
+                    kind: word(&mut input)?, stride: word(&mut input)?, offset: word(&mut input)?,
+                },
+                134 => {
+                    let unit = word(&mut input)?;
+                    let source = [word(&mut input)? as i32, word(&mut input)? as i32];
+                    let destination = match word(&mut input)? {
+                        0 => None,
+                        1 => Some([word(&mut input)?, word(&mut input)?]),
+                        _ => bail!("invalid copy destination"),
+                    };
+                    let size = [word(&mut input)?, word(&mut input)?];
+                    Command::CopyTexture2D { unit, source, destination, size }
+                }
+                126 => {
+                    let count = word(&mut input)?;
+                    ensure!(count <= 16, "too many draw buffers");
+                    let buffers = (0..count).map(|_| word(&mut input)).collect::<Result<Vec<_>>>()?;
+                    Command::DrawBuffers(buffers)
+                }
+                137 | 138 => Command::UniformProperty {
+                    program: word(&mut input)?, index: word(&mut input)?,
+                    pname: word(&mut input)?, block: opcode[0] == 138,
+                },
+                139 => Command::UniformBlockBinding {
+                    program: word(&mut input)?, index: word(&mut input)?, binding: word(&mut input)?,
+                },
+                141 => Command::UniformBufferRange {
+                    index: word(&mut input)?, id: word(&mut input)?,
+                    offset: word(&mut input)?, size: word(&mut input)?,
+                },
+                142 => Command::BindTransferBuffer { target: word(&mut input)?, id: word(&mut input)? },
+                140 => Command::UniformBufferBase { index: word(&mut input)?, id: word(&mut input)? },
+                127 => Command::FeedbackVarying { program: word(&mut input)?, index: word(&mut input)? },
                 86 => {
                     let capability = word(&mut input)?;
                     let enabled = word(&mut input)?;
@@ -778,6 +994,43 @@ impl Batch {
                 89 => Command::StencilMask { face: word(&mut input)?, mask: word(&mut input)? },
                 90 => Command::StencilOp { face: word(&mut input)?, fail: word(&mut input)?,
                     depth_fail: word(&mut input)?, depth_pass: word(&mut input)? },
+                92 => Command::VertexAttribDivisor { index: word(&mut input)?, divisor: word(&mut input)? },
+                93 => Command::DrawArraysInstanced {
+                    mode: word(&mut input)?, first: word(&mut input)?,
+                    count: word(&mut input)?, instances: word(&mut input)?,
+                },
+                94 => Command::BindCubeMap { unit: word(&mut input)?, id: word(&mut input)? },
+                95 => Command::CubeParameter {
+                    unit: word(&mut input)?, pname: word(&mut input)?, value: word(&mut input)?,
+                },
+                96 => Command::CubeAllocate {
+                    unit: word(&mut input)?, face: word(&mut input)?, size: word(&mut input)?,
+                },
+                97 | 98 => {
+                    let unit = word(&mut input)?;
+                    let face = word(&mut input)?;
+                    let sub = opcode[0] == 98;
+                    let (x, y) = if sub {
+                        (word(&mut input)? as i32, word(&mut input)? as i32)
+                    } else {
+                        (0, 0)
+                    };
+                    let width = word(&mut input)?;
+                    let height = if sub { word(&mut input)? } else { width };
+                    let mut data = vec![0; texture_upload_bytes(width, height)?];
+                    input.read_exact(&mut data)?;
+                    if sub {
+                        Command::CubeSubImage { unit, face, x, y, width, height, data }
+                    } else {
+                        Command::CubeImage { unit, face, size: width, data }
+                    }
+                }
+                99 => Command::DrawElementsInstanced {
+                    buffer: word(&mut input)?, mode: word(&mut input)?, count: word(&mut input)?,
+                    kind: word(&mut input)?, offset: word(&mut input)?, instances: word(&mut input)?,
+                },
+                100 => Command::Flush,
+                101 => Command::Finish,
                 _ => bail!("unknown graphics command"),
             });
         }
@@ -829,11 +1082,25 @@ impl Batch {
                     *id != 0 && source.len() <= MAX_SHADER_SOURCE_BYTES,
                     "invalid shader source"
                 ),
-                Command::CompileShader(id)
+                Command::ClientWaitSync { id, flags } => {
+                    ensure!(*id != 0 && *flags <= 1, "invalid client wait");
+                    total += 4;
+                }
+                Command::GetSyncParameter { id, pname } => {
+                    ensure!(*id != 0 && (0x9112..=0x9115).contains(pname), "invalid sync query");
+                    total += 4;
+                }
+                Command::FenceSync(id)
+                | Command::DeleteSync(id)
+                | Command::WaitSync(id)
+                | Command::CompileShader(id)
                 | Command::DeleteShader(id)
                 | Command::CreateProgram(id)
+                | Command::ValidateProgram(id)
                 | Command::LinkProgram(id)
                 | Command::DeleteProgram(id)
+                | Command::CreateVertexArray(id)
+                | Command::DeleteVertexArray(id)
                 | Command::CreateBuffer(id)
                 | Command::DeleteBuffer(id)
                 | Command::CreateTexture(id)
@@ -875,6 +1142,16 @@ impl Batch {
                     ensure!(*id != 0, "invalid depth buffer handle");
                     depth_storage_bytes(*width, *height)?;
                 }
+                Command::DepthRange(a, b) => ensure!(
+                    a.is_finite() && b.is_finite() && a <= b, "invalid depth range"
+                ),
+                Command::Hint(target, mode) => ensure!(
+                    matches!(target, 0x8192 | 0x8b8b) && matches!(mode, 0x1100..=0x1102),
+                    "invalid hint"
+                ),
+                Command::LineWidth(width) => ensure!(width.is_finite() && *width > 0., "invalid line width"),
+                Command::PolygonOffset(a, b) => ensure!(a.is_finite() && b.is_finite(), "invalid polygon offset"),
+                Command::SampleCoverage(value, _) => ensure!(value.is_finite(), "invalid sample coverage"),
                 Command::DepthFunc(value) => ensure!(
                     (0x0200..=0x0207).contains(value),
                     "invalid depth comparison"
@@ -882,7 +1159,8 @@ impl Batch {
                 Command::ClearDepth(value) | Command::DepthClearValue(value) => {
                     ensure!(value.is_finite(), "nonfinite clear depth")
                 }
-                Command::ClearMask(_) | Command::ResetDrawingBuffer => {}
+                Command::ClearMask(_) | Command::ResetDrawingBuffer
+                | Command::Flush | Command::Finish => {}
                 Command::ReadPixelsRect { width, height, .. } => {
                     ensure!(
                         *width <= 4096 && *height <= 4096,
@@ -894,8 +1172,11 @@ impl Batch {
                 Command::CurrentVertexAttrib(_) => total += 16,
                 Command::VertexAttribValue { .. } => {},
                 Command::GetAttribLocation { program, name }
+                | Command::UniformIndex { program, name, .. }
                 | Command::GetUniformLocation { program, name }
+                | Command::GetUniform { program, name }
                 | Command::UniformFloat { program, name, .. }
+                | Command::UniformUint { program, name, .. }
                 | Command::UniformInt { program, name, .. } => {
                     ensure!(
                         *program != 0
@@ -906,6 +1187,9 @@ impl Batch {
                     );
                     let shape = match command {
                         Command::UniformFloat {
+                            components, value, ..
+                        } => Some((*components, value.len())),
+                        Command::UniformUint {
                             components, value, ..
                         } => Some((*components, value.len())),
                         Command::UniformInt {
@@ -922,13 +1206,43 @@ impl Batch {
                             "invalid uniform payload"
                         );
                     } else {
-                        total += 4;
+                        total += command.reply_bytes(0).unwrap();
                     }
                 }
                 Command::ProgramParameter { id, .. } | Command::ShaderParameter { id, .. } => {
                     ensure!(*id != 0, "invalid graphics handle");
                     total += 4;
                 }
+                Command::UniformProperty { program, .. } | Command::UniformBlockBinding { program, .. } => {
+                    ensure!(*program != 0, "invalid program handle");
+                    total += command.reply_bytes(0).unwrap_or(0);
+                }
+                Command::UniformBufferBase { .. } => {}
+                Command::UniformBufferRange { id, offset, size, .. } => {
+                    ensure!(*id != 0 && *offset <= i32::MAX as u32 && *size != 0 && *size <= i32::MAX as u32,
+                        "invalid uniform buffer range");
+                }
+                Command::BindTransferBuffer { target, .. } => {
+                    ensure!(*target != 0x8893 && buffer_transfer_target(*target), "invalid generic buffer binding");
+                }
+                Command::TransformFeedbackVaryings { program, names, .. } => {
+                    ensure!(*program != 0 && names.len() <= 128 && names.iter().all(|n|
+                        n.len() <= 256 && n.is_ascii() && !n.contains('\0')), "invalid feedback varying");
+                }
+                Command::CreateFeedback(id) | Command::DeleteFeedback(id) => {
+                    ensure!(*id != 0, "invalid feedback handle");
+                }
+                Command::CopyTexture2D { destination, size: [w, h], .. } => {
+                    texture_storage_bytes(*w, *h)?;
+                    if let Some([x, y]) = destination {
+                        ensure!(*x <= 4096 && *y <= 4096, "invalid texture copy offset");
+                    }
+                }
+                Command::DrawBuffers(buffers) => ensure!(buffers.len() <= 16, "too many draw buffers"),
+                Command::BindFeedback(_) | Command::BeginFeedback(_) | Command::EndFeedback
+                | Command::FeedbackBuffer { .. } | Command::PauseFeedback | Command::ResumeFeedback
+                | Command::IntegerPointer { .. } => {}
+                Command::FeedbackVarying { program, .. } |
                 Command::ActiveInfo { program, .. } => {
                     ensure!(*program != 0, "invalid graphics handle");
                     total += 268;
@@ -982,6 +1296,32 @@ impl Batch {
                         "invalid buffer upload"
                     );
                 }
+                Command::BufferDataTarget { id, target, data } => {
+                    ensure!(
+                        *id != 0 && matches!(target, 0x8f36 | 0x8f37 | 0x8c8e | 0x8a11)
+                            && data.len() <= MAX_BUFFER_BYTES,
+                        "invalid buffer target upload"
+                    );
+                }
+                Command::CopyBufferSubData {
+                    src, read_target, dst, write_target, read_offset, write_offset, length,
+                } => {
+                    ensure!(
+                        *src != 0 && *dst != 0 && buffer_transfer_target(*read_target)
+                            && buffer_transfer_target(*write_target)
+                            && u64::from(*read_offset) + u64::from(*length) <= MAX_BUFFER_BYTES as u64
+                            && u64::from(*write_offset) + u64::from(*length) <= MAX_BUFFER_BYTES as u64,
+                        "invalid buffer copy"
+                    );
+                }
+                Command::GetBufferSubData { id, target, offset, length } => {
+                    ensure!(
+                        *id != 0 && buffer_transfer_target(*target)
+                            && u64::from(*offset) + u64::from(*length) <= MAX_BUFFER_BYTES as u64,
+                        "invalid buffer readback"
+                    );
+                    total += *length as usize;
+                }
                 Command::VertexAttribPointer {
                     buffer,
                     size,
@@ -996,6 +1336,28 @@ impl Batch {
                             && stride.is_multiple_of(4)
                             && offset.is_multiple_of(4),
                         "invalid float attribute format"
+                    );
+                }
+                Command::BindVertexArray(_) | Command::BindElementBuffer(_)
+                | Command::VertexAttribDivisor { .. } => {}
+                Command::DrawArraysInstanced { mode, first, count, instances } => {
+                    ensure!(
+                        *mode <= 6 && *first <= i32::MAX as u32 && *count <= i32::MAX as u32
+                            && *instances <= i32::MAX as u32,
+                        "invalid instanced draw"
+                    );
+                }
+                Command::DrawElementsInstanced { buffer, mode, count, kind, offset, instances } => {
+                    ensure!(
+                        *buffer != 0 && *mode <= 6 && *count <= i32::MAX as u32
+                            && *instances <= i32::MAX as u32
+                            && match kind {
+                                0x1401 => true,
+                                0x1403 => offset.is_multiple_of(2),
+                                0x1405 => offset.is_multiple_of(4),
+                                _ => false,
+                            },
+                        "invalid indexed instanced draw"
                     );
                 }
                 Command::DrawArrays { mode, first, count } => {
@@ -1023,7 +1385,19 @@ impl Batch {
                         "unaligned index offset"
                     );
                 }
-                Command::BindTexture2D { .. } | Command::GenerateMipmap(_) => {}
+                Command::BindTexture2D { .. } | Command::BindCubeMap { .. } | Command::GenerateMipmap(_) => {}
+                Command::CubeAllocate { face, size, .. } => {
+                    ensure!((0x8515..=0x851a).contains(face), "invalid cube face");
+                    texture_storage_bytes(*size, *size)?;
+                }
+                Command::CubeImage { face, size, data, .. } => {
+                    ensure!((0x8515..=0x851a).contains(face), "invalid cube face");
+                    ensure!(data.len() == texture_upload_bytes(*size, *size)?, "cube image size mismatch");
+                }
+                Command::CubeSubImage { face, width, height, data, .. } => {
+                    ensure!((0x8515..=0x851a).contains(face), "invalid cube face");
+                    ensure!(data.len() == texture_upload_bytes(*width, *height)?, "cube patch size mismatch");
+                }
                 Command::TextureAllocate2D { width, height, .. } => {
                     texture_storage_bytes(*width, *height)?;
                 }
@@ -1044,7 +1418,7 @@ impl Batch {
                         "texture byte count mismatch"
                     );
                 }
-                Command::TextureParameter { pname, .. } => {
+                Command::TextureParameter { pname, .. } | Command::CubeParameter { pname, .. } => {
                     ensure!(
                         matches!(*pname, 0x2800..=0x2803),
                         "unsupported texture parameter"
@@ -1052,6 +1426,7 @@ impl Batch {
                 }
                 Command::Uniform1i { program, name, .. }
                 | Command::Uniform4f { program, name, .. }
+                | Command::UniformMatrixWebGL2 { program, name, .. }
                 | Command::UniformMatrix { program, name, .. } => {
                     ensure!(
                         *program != 0
@@ -1068,6 +1443,8 @@ impl Batch {
                     } = command
                     {
                         matrix_count(*dimension, *transpose, value.len())?;
+                    } else if let Command::UniformMatrixWebGL2 { columns, rows, value, .. } = command {
+                        matrix_count_2(*columns, *rows, value.len())?;
                     }
                 }
                 Command::Viewport { width, height, .. }
@@ -1127,21 +1504,47 @@ impl Batch {
                     bytes.push(8);
                     bytes.extend(id.to_le_bytes());
                 }
-                Command::CreateProgram(id)
+                Command::ClientWaitSync { id, flags } => {
+                    bytes.push(111);
+                    bytes.extend(id.to_le_bytes());
+                    bytes.extend(flags.to_le_bytes());
+                }
+                Command::GetSyncParameter { id, pname } => {
+                    bytes.push(113);
+                    bytes.extend(id.to_le_bytes());
+                    bytes.extend(pname.to_le_bytes());
+                }
+                Command::FenceSync(id)
+                | Command::DeleteSync(id)
+                | Command::WaitSync(id)
+                | Command::CreateProgram(id)
+                | Command::ValidateProgram(id)
                 | Command::LinkProgram(id)
                 | Command::ProgramStatus(id)
                 | Command::ProgramInfoLog(id)
                 | Command::DeleteProgram(id)
                 | Command::UseProgram(id)
+                | Command::CreateVertexArray(id)
+                | Command::BindVertexArray(id)
+                | Command::BindElementBuffer(id)
+                | Command::DeleteVertexArray(id)
                 | Command::CreateBuffer(id)
                 | Command::DeleteBuffer(id) => {
                     bytes.push(match command {
+                        Command::FenceSync(_) => 109,
+                        Command::DeleteSync(_) => 110,
+                        Command::WaitSync(_) => 112,
                         Command::CreateProgram(_) => 9,
+                        Command::ValidateProgram(_) => 133,
                         Command::LinkProgram(_) => 12,
                         Command::ProgramStatus(_) => 13,
                         Command::ProgramInfoLog(_) => 14,
                         Command::DeleteProgram(_) => 15,
                         Command::UseProgram(_) => 16,
+                        Command::CreateVertexArray(_) => 104,
+                        Command::BindVertexArray(_) => 105,
+                        Command::BindElementBuffer(_) => 108,
+                        Command::DeleteVertexArray(_) => 106,
                         Command::CreateBuffer(_) => 18,
                         _ => 20,
                     });
@@ -1201,6 +1604,23 @@ impl Batch {
                     bytes.extend(index.to_le_bytes());
                     bytes.extend(u32::from(*enabled).to_le_bytes());
                 }
+                Command::VertexAttribDivisor { index, divisor } => {
+                    bytes.push(92);
+                    bytes.extend(index.to_le_bytes());
+                    bytes.extend(divisor.to_le_bytes());
+                }
+                Command::DrawArraysInstanced { mode, first, count, instances } => {
+                    bytes.push(93);
+                    for word in [mode, first, count, instances] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                }
+                Command::DrawElementsInstanced { buffer, mode, count, kind, offset, instances } => {
+                    bytes.push(99);
+                    for word in [buffer, mode, count, kind, offset, instances] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                }
                 Command::DrawArrays { mode, first, count } => {
                     bytes.push(23);
                     for word in [mode, first, count] {
@@ -1226,6 +1646,32 @@ impl Batch {
                         28
                     });
                     bytes.extend(id.to_le_bytes());
+                }
+                Command::BindCubeMap { unit, id } => {
+                    bytes.push(94);
+                    bytes.extend(unit.to_le_bytes());
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::CubeParameter { unit, pname, value } => {
+                    bytes.push(95);
+                    for word in [unit, pname, value] { bytes.extend(word.to_le_bytes()); }
+                }
+                Command::CubeAllocate { unit, face, size } => {
+                    bytes.push(96);
+                    for word in [unit, face, size] { bytes.extend(word.to_le_bytes()); }
+                }
+                Command::CubeImage { unit, face, size, data } => {
+                    bytes.push(97);
+                    for word in [unit, face, size] { bytes.extend(word.to_le_bytes()); }
+                    bytes.extend(data);
+                }
+                Command::CubeSubImage { unit, face, x, y, width, height, data } => {
+                    bytes.push(98);
+                    for word in [unit, face] { bytes.extend(word.to_le_bytes()); }
+                    bytes.extend(x.to_le_bytes());
+                    bytes.extend(y.to_le_bytes());
+                    for word in [width, height] { bytes.extend(word.to_le_bytes()); }
+                    bytes.extend(data);
                 }
                 Command::BindTexture2D { unit, id } => {
                     bytes.push(25);
@@ -1282,10 +1728,12 @@ impl Batch {
                 }
                 Command::Uniform1i { program, name, .. }
                 | Command::Uniform4f { program, name, .. }
+                | Command::UniformMatrixWebGL2 { program, name, .. }
                 | Command::UniformMatrix { program, name, .. } => {
                     bytes.push(match command {
                         Command::Uniform1i { .. } => 29,
                         Command::Uniform4f { .. } => 30,
+                        Command::UniformMatrixWebGL2 { .. } => 103,
                         _ => 34,
                     });
                     bytes.extend(program.to_le_bytes());
@@ -1298,13 +1746,12 @@ impl Batch {
                                 bytes.extend(component.to_le_bytes());
                             }
                         }
-                        Command::UniformMatrix {
-                            dimension,
-                            transpose,
-                            value,
-                            ..
-                        } => {
+                        Command::UniformMatrix { dimension, transpose, value, .. }
+                        | Command::UniformMatrixWebGL2 { columns: dimension, transpose, value, .. } => {
                             bytes.extend(dimension.to_le_bytes());
+                            if let Command::UniformMatrixWebGL2 { rows, .. } = command {
+                                bytes.extend(rows.to_le_bytes());
+                            }
                             bytes.extend(u32::from(*transpose).to_le_bytes());
                             bytes.extend((value.len() as u32).to_le_bytes());
                             for component in value {
@@ -1345,6 +1792,27 @@ impl Batch {
                     }
                     bytes.extend(data);
                 }
+                Command::GetBufferSubData { id, target, offset, length } => {
+                    bytes.push(107);
+                    for word in [id, target, offset, length] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                }
+                Command::BufferDataTarget { id, target, data } => {
+                    bytes.push(115);
+                    for word in [*id, *target, data.len() as u32] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                    bytes.extend(data);
+                }
+                Command::CopyBufferSubData {
+                    src, read_target, dst, write_target, read_offset, write_offset, length,
+                } => {
+                    bytes.push(114);
+                    for word in [src, read_target, dst, write_target, read_offset, write_offset, length] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                }
                 Command::RenderbufferStorage { id, format, width, height } => {
                     bytes.push(84);
                     for word in [id, format, width, height] { bytes.extend(word.to_le_bytes()); }
@@ -1353,6 +1821,89 @@ impl Batch {
                     bytes.push(85);
                     bytes.extend(attachment.to_le_bytes());
                     bytes.extend(id.to_le_bytes());
+                }
+                Command::TransformFeedbackVaryings { program, mode, names } => {
+                    bytes.push(116);
+                    bytes.extend(program.to_le_bytes());
+                    bytes.extend(mode.to_le_bytes());
+                    bytes.extend((names.len() as u32).to_le_bytes());
+                    for name in names {
+                        bytes.extend((name.len() as u32).to_le_bytes());
+                        bytes.extend(name.as_bytes());
+                    }
+                }
+                Command::CreateFeedback(id) | Command::BindFeedback(id)
+                | Command::DeleteFeedback(id) | Command::BeginFeedback(id) => {
+                    bytes.push(match command {
+                        Command::CreateFeedback(_) => 117,
+                        Command::BindFeedback(_) => 118,
+                        Command::DeleteFeedback(_) => 119,
+                        _ => 121,
+                    });
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::FeedbackBuffer { index, id } => {
+                    bytes.push(120);
+                    bytes.extend(index.to_le_bytes());
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::EndFeedback => bytes.push(122),
+                Command::PauseFeedback => bytes.push(123),
+                Command::ResumeFeedback => bytes.push(124),
+                Command::IntegerPointer { index, buffer, size, kind, stride, offset } => {
+                    bytes.push(125);
+                    for word in [index, buffer, size, kind, stride, offset] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                }
+                Command::CopyTexture2D { unit, source, destination, size } => {
+                    bytes.push(134);
+                    bytes.extend(unit.to_le_bytes());
+                    for word in source { bytes.extend(word.to_le_bytes()); }
+                    bytes.extend(u32::from(destination.is_some()).to_le_bytes());
+                    if let Some(offset) = destination {
+                        for word in offset { bytes.extend(word.to_le_bytes()); }
+                    }
+                    for word in size { bytes.extend(word.to_le_bytes()); }
+                }
+                Command::DrawBuffers(buffers) => {
+                    bytes.push(126);
+                    bytes.extend((buffers.len() as u32).to_le_bytes());
+                    for buffer in buffers { bytes.extend(buffer.to_le_bytes()); }
+                }
+                Command::UniformProperty { program, index, pname, block } => {
+                    bytes.push(if *block { 138 } else { 137 });
+                    bytes.extend(program.to_le_bytes());
+                    bytes.extend(index.to_le_bytes());
+                    bytes.extend(pname.to_le_bytes());
+                }
+                Command::UniformBlockBinding { program, index, binding } => {
+                    bytes.push(139);
+                    bytes.extend(program.to_le_bytes());
+                    bytes.extend(index.to_le_bytes());
+                    bytes.extend(binding.to_le_bytes());
+                }
+                Command::UniformBufferRange { index, id, offset, size } => {
+                    bytes.push(141);
+                    bytes.extend(index.to_le_bytes());
+                    bytes.extend(id.to_le_bytes());
+                    bytes.extend(offset.to_le_bytes());
+                    bytes.extend(size.to_le_bytes());
+                }
+                Command::BindTransferBuffer { target, id } => {
+                    bytes.push(142);
+                    bytes.extend(target.to_le_bytes());
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::UniformBufferBase { index, id } => {
+                    bytes.push(140);
+                    bytes.extend(index.to_le_bytes());
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::FeedbackVarying { program, index } => {
+                    bytes.push(127);
+                    bytes.extend(program.to_le_bytes());
+                    bytes.extend(index.to_le_bytes());
                 }
                 Command::Capability { capability, enabled } => {
                     bytes.push(86); bytes.extend(capability.to_le_bytes()); bytes.extend(u32::from(*enabled).to_le_bytes());
@@ -1430,6 +1981,25 @@ impl Batch {
                     bytes.extend(rgb.to_le_bytes());
                     bytes.extend(alpha.to_le_bytes());
                 }
+                Command::DepthRange(a, b) | Command::PolygonOffset(a, b) => {
+                    bytes.push(if matches!(command, Command::DepthRange(..)) { 128 } else { 131 });
+                    bytes.extend(a.to_le_bytes());
+                    bytes.extend(b.to_le_bytes());
+                }
+                Command::Hint(target, mode) => {
+                    bytes.push(129);
+                    bytes.extend(target.to_le_bytes());
+                    bytes.extend(mode.to_le_bytes());
+                }
+                Command::LineWidth(width) => {
+                    bytes.push(130);
+                    bytes.extend(width.to_le_bytes());
+                }
+                Command::SampleCoverage(value, invert) => {
+                    bytes.push(132);
+                    bytes.extend(value.to_le_bytes());
+                    bytes.extend(u32::from(*invert).to_le_bytes());
+                }
                 Command::BlendColor(value) => {
                     bytes.push(51);
                     for component in value {
@@ -1471,19 +2041,28 @@ impl Batch {
                     bytes.extend(value.to_le_bytes());
                 }
                 Command::GetError => bytes.push(58),
+                Command::Flush => bytes.push(100),
+                Command::Finish => bytes.push(101),
                 Command::ReadDrawingBuffer => bytes.push(59),
                 Command::GetParameter(pname) => {
                     bytes.push(61);
                     bytes.extend(pname.to_le_bytes());
                 }
                 Command::GetAttribLocation { program, name }
+                | Command::UniformIndex { program, name, .. }
                 | Command::GetUniformLocation { program, name }
+                | Command::GetUniform { program, name }
                 | Command::UniformFloat { program, name, .. }
+                | Command::UniformUint { program, name, .. }
                 | Command::UniformInt { program, name, .. } => {
                     bytes.push(match command {
                         Command::GetAttribLocation { .. } => 62,
+                        Command::UniformIndex { block: false, .. } => 135,
+                        Command::UniformIndex { block: true, .. } => 136,
                         Command::GetUniformLocation { .. } => 63,
+                        Command::GetUniform { .. } => 91,
                         Command::UniformInt { .. } => 77,
+                        Command::UniformUint { .. } => 102,
                         _ => 68,
                     });
                     bytes.extend(program.to_le_bytes());
@@ -1493,6 +2072,13 @@ impl Batch {
                         Command::UniformFloat {
                             components, value, ..
                         } => {
+                            bytes.extend(components.to_le_bytes());
+                            bytes.extend((value.len() as u32).to_le_bytes());
+                            for v in value {
+                                bytes.extend(v.to_le_bytes());
+                            }
+                        }
+                        Command::UniformUint { components, value, .. } => {
                             bytes.extend(components.to_le_bytes());
                             bytes.extend((value.len() as u32).to_le_bytes());
                             for v in value {
@@ -1629,6 +2215,24 @@ pub fn validate_blend_equations(rgb: u32, alpha: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flush_and_finish_only_return_command_status() {
+        let batch = Batch {
+            width: 4096,
+            height: 4096,
+            commands: vec![Command::Flush, Command::Finish],
+        };
+        let mut wire = batch.encode().unwrap();
+        assert_eq!(&wire[14..], &[100, 101]);
+        assert_eq!(Batch::decode(&wire).unwrap(), batch);
+        assert_eq!(batch.readback_bytes().unwrap(), 0);
+        for command in &batch.commands {
+            assert_eq!(command.reply_bytes(batch.pixel_bytes().unwrap()), None);
+        }
+        wire.push(0);
+        assert!(Batch::decode(&wire).is_err());
+    }
 
     #[test]
     fn stencil_commands_are_fixed_size_and_keep_native_validation() {
@@ -1775,6 +2379,41 @@ mod tests {
             wire.push(0);
             assert!(Batch::decode(&wire).is_err());
         }
+    }
+
+    #[test]
+    fn webgl2_uniform_commands_keep_shapes_and_lengths_bounded() {
+        for (opcode, command) in [
+            (102, Command::UniformUint {
+                program: 1, name: "u".into(), components: 2, value: vec![1, u32::MAX],
+            }),
+            (103, Command::UniformMatrixWebGL2 {
+                program: 1, name: "m".into(), columns: 2, rows: 3, transpose: true,
+                value: vec![0.5; 12],
+            }),
+        ] {
+            let batch = Batch { width: 1, height: 1, commands: vec![command] };
+            let wire = batch.encode().unwrap();
+            assert_eq!(wire[14], opcode);
+            assert_eq!(batch.readback_bytes().unwrap(), 0);
+            assert_eq!(Batch::decode(&wire).unwrap(), batch);
+            for end in 0..wire.len() {
+                assert!(Batch::decode(&wire[..end]).is_err());
+            }
+            // Header, opcode, program, name length and one-byte name.
+            let fields = 14 + 1 + 4 + 4 + 1;
+            let words = if opcode == 102 { 2 } else { 4 };
+            for i in 0..words {
+                let mut invalid = wire.clone();
+                let offset = fields + i * 4;
+                invalid[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+                assert!(Batch::decode(&invalid).is_err());
+            }
+        }
+        assert!(matrix_count_2(2, 3, 5).is_err());
+        assert!(matrix_count_2(1, 3, 3).is_err());
+        assert!(matrix_count_2(3, 5, 15).is_err());
+        assert!(matrix_count_2(2, 4, MAX_MATRIX_COMPONENTS + 8).is_err());
     }
 
     #[test]
@@ -1962,6 +2601,27 @@ mod tests {
                 invalid[offset..offset + 4].copy_from_slice(&u32::to_le_bytes(value));
             }
             assert!(Batch::decode(&invalid).is_err());
+        }
+    }
+    #[test]
+    fn validates_raster_state_and_program_commands() {
+        let mut batch = Batch { width: 1, height: 1, commands: vec![
+            Command::DepthRange(0.25, 0.75), Command::PolygonOffset(-2., 4.),
+            Command::LineWidth(1.), Command::Hint(0x8192, 0x1101),
+            Command::ValidateProgram(1), Command::SampleCoverage(0.5, true),
+        ] };
+        let mut wire = batch.encode().unwrap();
+        assert_eq!(Batch::decode(&wire).unwrap().encode().unwrap(), wire);
+        let end = wire.len();
+        wire[end - 4] = 2;
+        assert!(Batch::decode(&wire).is_err());
+        for invalid in [
+            Command::DepthRange(1., 0.), Command::PolygonOffset(f32::NAN, 0.),
+            Command::LineWidth(0.), Command::Hint(0x8192, 0),
+            Command::ValidateProgram(0), Command::SampleCoverage(f32::INFINITY, false),
+        ] {
+            batch.commands = vec![invalid];
+            assert!(batch.encode().is_err());
         }
     }
     #[test]
@@ -2273,6 +2933,100 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn cube_face_commands_are_bounded_and_round_trip() {
+        let mut batch = Batch {
+            width: 4,
+            height: 4,
+            commands: vec![
+                Command::BindCubeMap { unit: 2, id: 1 },
+                Command::CubeParameter { unit: 2, pname: 0x2801, value: 0x2600 },
+                Command::CubeAllocate { unit: 2, face: 0x851a, size: 4 },
+                Command::CubeImage { unit: 2, face: 0x8515, size: 2, data: vec![1; 16] },
+                Command::CubeSubImage {
+                    unit: 2, face: 0x8516, x: 0, y: 1, width: 2, height: 1, data: vec![3; 8],
+                },
+            ],
+        };
+        let wire = batch.encode().unwrap();
+        assert_eq!(Batch::decode(&wire).unwrap(), batch);
+        assert!(Batch::decode(&wire[..wire.len() - 1]).is_err());
+        batch.commands[3] = Command::CubeImage { unit: 2, face: 0x8515, size: 2, data: vec![1; 15] };
+        assert!(batch.encode().is_err());
+        batch.commands[3] = Command::CubeAllocate { unit: 2, face: 0x851b, size: 1 };
+        assert!(batch.encode().is_err());
+    }
+
+    #[test]
+    fn sync_commands_validate_names_flags_and_scalar_queries() {
+        let mut batch = Batch {
+            width: 1,
+            height: 1,
+            commands: vec![
+                Command::FenceSync(1),
+                Command::ClientWaitSync { id: 1, flags: 1 },
+                Command::WaitSync(1),
+                Command::GetSyncParameter { id: 1, pname: 0x9114 },
+                Command::DeleteSync(1),
+            ],
+        };
+        let wire = batch.encode().unwrap();
+        assert_eq!(Batch::decode(&wire).unwrap(), batch);
+        assert_eq!(batch.commands[1].reply_bytes(4), Some(4));
+        assert_eq!(batch.commands[3].reply_bytes(4), Some(4));
+        for invalid in [
+            Command::FenceSync(0),
+            Command::ClientWaitSync { id: 1, flags: 2 },
+            Command::GetSyncParameter { id: 1, pname: 0x9116 },
+        ] {
+            batch.commands[0] = invalid;
+            assert!(batch.encode().is_err());
+        }
+    }
+
+    #[test]
+    fn instanced_attributes_and_draws_round_trip_with_signed_limits() {
+        let batch = |instances| Batch {
+            width: 4,
+            height: 4,
+            commands: vec![
+                Command::CreateVertexArray(1),
+                Command::BindVertexArray(1),
+                Command::BindElementBuffer(1),
+                Command::BindElementBuffer(0),
+                Command::VertexAttribDivisor { index: 1, divisor: 3 },
+                Command::BindVertexArray(0),
+                Command::DeleteVertexArray(1),
+                Command::DrawArraysInstanced { mode: 4, first: 0, count: 3, instances },
+                Command::DrawElementsInstanced { buffer: 1, mode: 4, count: 3, kind: 0x1405, offset: 4, instances },
+            ],
+        };
+        let wire = batch(2).encode().unwrap();
+        assert_eq!(Batch::decode(&wire).unwrap(), batch(2));
+        assert!(Batch::decode(&wire[..wire.len() - 1]).is_err());
+        assert!(batch(u32::MAX).encode().is_err());
+    }
+
+    #[test]
+    fn uniform_query_checks_program_name_and_fixed_readback() {
+        let query = |program, name: &str| Batch {
+            width: 1,
+            height: 1,
+            commands: vec![Command::GetUniform {
+                program,
+                name: name.into(),
+            }],
+        };
+        let batch = query(1, "c[1]");
+        assert_eq!(batch.readback_bytes().unwrap(), 72);
+        let wire = batch.encode().unwrap();
+        assert_eq!(Batch::decode(&wire).unwrap(), batch);
+        assert!(Batch::decode(&wire[..wire.len() - 1]).is_err());
+        assert!(query(0, "c").encode().is_err());
+        assert!(query(1, "x\0y").encode().is_err());
+        assert!(query(1, &"a".repeat(257)).encode().is_err());
     }
 
     #[test]
@@ -2784,5 +3538,131 @@ mod tests {
         ] {
             assert!(batch.encode().is_err());
         }
+    }
+
+    #[test]
+    fn buffer_copy_wire_checks_both_ranges_and_generic_uploads() {
+        let copy = |src, read_target, dst, write_target, read_offset, write_offset, length| {
+            Command::CopyBufferSubData {
+                src, read_target, dst, write_target, read_offset, write_offset, length,
+            }
+        };
+        let max = MAX_BUFFER_BYTES as u32;
+        let mut batch = Batch {
+            width: 1, height: 1,
+            commands: vec![
+                copy(1, 0x8f36, 2, 0x8f37, 1, 0, max - 1),
+                Command::BufferDataTarget { id: 2, target: 0x8c8e, data: vec![5; 8] },
+                Command::GetBufferSubData { id: 2, target: 0x8f37, offset: 0, length: 8 },
+            ],
+        };
+        let wire = batch.encode().unwrap();
+        assert_eq!(wire[14], 114);
+        assert_eq!(wire[43], 115);
+        assert_eq!(Batch::decode(&wire).unwrap(), batch);
+        assert_eq!(batch.readback_bytes().unwrap(), 8);
+        for cut in 0..wire.len() {
+            assert!(Batch::decode(&wire[..cut]).is_err());
+        }
+        for invalid in [
+            copy(0, 0x8892, 2, 0x8f37, 0, 0, 1),
+            copy(1, 0x8f36, 0, 0x8892, 0, 0, 1),
+            copy(1, 0x8f36, 2, 0, 0, 0, 1),
+            copy(1, 0x8f36, 2, 0x8f37, max, 0, 1),
+            copy(1, 0x8f36, 2, 0x8f37, 0, u32::MAX, 1),
+            Command::BufferDataTarget { id: 1, target: 0x8f36, data: vec![0; MAX_BUFFER_BYTES + 1] },
+            Command::BufferDataTarget { id: 1, target: 0, data: vec![] },
+        ] {
+            batch.commands = vec![invalid];
+            assert!(batch.encode().is_err());
+        }
+    }
+
+    #[test]
+    fn buffer_readback_wire_bounds_the_entire_requested_range() {
+        let read = |id, target, offset, length| Command::GetBufferSubData { id, target, offset, length };
+        let max = MAX_BUFFER_BYTES as u32;
+        let mut batch = Batch {
+            width: 1, height: 1,
+            commands: vec![read(1, 0x8892, 0, max), read(2, 0x8893, max - 1, 1)],
+        };
+        let wire = batch.encode().unwrap();
+        assert_eq!(wire[14], 107);
+        assert_eq!(batch.readback_bytes().unwrap(), MAX_BUFFER_BYTES + 1);
+        assert_eq!(Batch::decode(&wire).unwrap(), batch);
+        for end in 0..wire.len() {
+            assert!(Batch::decode(&wire[..end]).is_err());
+        }
+        for invalid in [
+            read(0, 0x8892, 0, 1), read(1, 0, 0, 1), read(1, 0x8892, 1, max),
+            read(1, 0x8892, u32::MAX, 2), read(1, 0x8892, 0, u32::MAX),
+        ] {
+            batch.commands = vec![invalid];
+            assert!(batch.encode().is_err());
+        }
+    }
+
+    #[test]
+    fn uniform_blocks_bound_names_and_vector_replies() {
+        let mut batch = Batch {
+            width: 1, height: 1,
+            commands: vec![
+                Command::UniformIndex { program: 1, name: "Color".into(), block: true },
+                Command::UniformIndex { program: 1, name: "tint".into(), block: false },
+                Command::UniformProperty { program: 1, index: 0, pname: 0x8a3b, block: false },
+                Command::UniformProperty { program: 1, index: 0, pname: 0x8a43, block: true },
+                Command::UniformBlockBinding { program: 1, index: 0, binding: 3 },
+                Command::UniformBufferBase { index: 3, id: 2 },
+                Command::UniformBufferRange { index: 0, id: 2, offset: 256, size: 16 },
+                Command::BindTransferBuffer { target: 0x8f37, id: 0 },
+                Command::BufferDataTarget { id: 2, target: 0x8a11, data: vec![0;16] },
+            ],
+        };
+        let bytes = batch.encode().unwrap();
+        assert_eq!(Batch::decode(&bytes).unwrap(), batch);
+        assert_eq!(batch.readback_bytes().unwrap(), 4112);
+        assert!(Batch::decode(&bytes[..bytes.len() - 1]).is_err());
+        batch.commands = vec![Command::UniformBufferRange { index: 1, id: 2, offset: 0, size: 0 }];
+        assert!(batch.encode().is_err());
+        batch.commands = vec![Command::BindTransferBuffer { target: 0x8893, id: 0 }];
+        assert!(batch.encode().is_err());
+        batch.commands = vec![Command::UniformIndex { program: 1, name: "x".repeat(257), block: true }];
+        assert!(batch.encode().is_err());
+        batch.commands = vec![Command::UniformBlockBinding { program: 0, index: 0, binding: 0 }];
+        assert!(batch.encode().is_err());
+    }
+
+    #[test]
+    fn feedback_commands_bound_names_and_draw_buffer_counts() {
+        let mut batch = Batch {
+            width: 1,
+            height: 1,
+            commands: vec![
+                Command::TransformFeedbackVaryings {
+                    program: 1, mode: 0x8c8d, names: vec!["out_a".into(), "out_b".into()],
+                },
+                Command::CreateFeedback(1),
+                Command::BindFeedback(1),
+                Command::FeedbackBuffer { index: 0, id: 1 },
+                Command::IntegerPointer { index: 0, buffer: 2, size: 1, kind: 0x1405, stride: 4, offset: 0 },
+                Command::DrawBuffers(vec![0]),
+                Command::BeginFeedback(0),
+                Command::PauseFeedback,
+                Command::ResumeFeedback,
+                Command::EndFeedback,
+                Command::FeedbackVarying { program: 1, index: 0 },
+                Command::DeleteFeedback(1),
+            ],
+        };
+        let encoded = batch.encode().unwrap();
+        assert_eq!(Batch::decode(&encoded).unwrap(), batch);
+        assert_eq!(batch.readback_bytes().unwrap(), 268);
+        assert!(Batch::decode(&encoded[..encoded.len() - 1]).is_err());
+        for names in [vec![String::new(); 129], vec!["a".repeat(257)], vec!["a\0b".into()]] {
+            batch.commands = vec![Command::TransformFeedbackVaryings { program: 1, mode: 0x8c8c, names }];
+            assert!(batch.encode().is_err());
+        }
+        batch.commands = vec![Command::DrawBuffers(vec![0; 17])];
+        assert!(batch.encode().is_err());
     }
 }

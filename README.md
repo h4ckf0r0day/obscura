@@ -21,6 +21,10 @@
   Capture screenshots, screencast live pages, and export PDFs directly with Obscura.
 </p>
 
+<p align="center">
+  <a href="assets/benchmark.svg"><img src="assets/benchmark.svg" width="76.92%" alt="Time to crawl 997 pages. Obscura 4.67 s, Blood Browser 5.94 s, Lightpanda 7.40 s, Chrome 35.70 s." /></a>
+</p>
+
 ---
 
 Obscura is a headless browser engine written in Rust for web scraping and AI
@@ -67,58 +71,6 @@ The open-source engine stays Apache-2.0, fully featured. No feature gating, ever
 <a href="https://vercel.com/open-source-program">
   <img alt="Vercel OSS Program" src="https://vercel.com/oss/program-badge-2026.svg" />
 </a>
-
-## Sponsors
-
-**Obscura** is supported by organizations helping us build independent open-source browser infrastructure.
-
-Want to sponsor? Email [hello@obscura.sh](mailto:hello@obscura.sh).
-
-<table>
-   <tr>
-    <td width="200" align="center" valign="middle">
-      <a href="https://go.nodemaven.com/obscurareadmeoctober" target="_blank">
-        <img alt="NodeMaven" src="assets/sponsors/nodemaven4.png" width="180"/>
-      </a>
-    </td>
-    <td valign="middle">
-      <a href="https://go.nodemaven.com/obscurareadmeoctober" target="_blank"><b>NodeMaven</b></a>: The most efficient proxy provider for Web Scraping and Automation with the Highest Quality IP on the market.<br><br>
-      <b>Why <a href="https://go.nodemaven.com/obscurareadmeoctober" target="_blank">NodeMaven</a>?</b><br>
-      ZIP targeting<br>
-      99.9% uptime<br>
-      IP filtering: all proxies have fraud score &lt;97%<br>
-      No KYC required<br>
-      Check Nodemaven's new GitHub for more web scraping and automation solutions - https://github.com/nodemaven<br>
-      Unique free tools: Proxy Bandwidth Checker, Meta Tag Checker, IP Lookup and others!<br><br>
-      🎁 <b>Special codes for Obscura users:</b><br>
-      <b>OBSCURA35</b> - 35% off to Mobile and Residential Proxies<br>
-      <b>OBSCURA40</b> - 40% off to ISP (Static) Proxies <br>
-      <b>OBSCURA2X</b> - 2X traffic for Black Friday
-    </td>
-    <tr>
-  <td width="200" align="center" valign="middle">
-    <a href="https://ipstar.io/?referrer=obscura" target="_blank">
-      <img alt="IPStar" src="assets/sponsors/ipstar2.png" width="180"/>
-    </a>
-  </td>
-  <td valign="middle">
-    <a href="https://ipstar.io/?referrer=obscura" target="_blank"><b>IPStar</b></a>: A professional provider of global residential IP proxy solutions, ideal for web scraping, large-scale cross-region downloading, e-commerce operations, and automation tasks.<br><br>
-    <b>Why <a href="https://ipstar.io/?referrer=obscura" target="_blank">IPStar</a>?</b><br>
-    Over 90 million residential IPs across 190+ countries and regions<br>
-    100% genuine, legally sourced residential IPs<br>
-    Above 99.9% request success rate<br>
-    Ultra-high concurrency<br>
-    SOCKS5 and HTTP(S) support<br>
-    Affordable pricing with non-expiring traffic<br><br>
-    🎁 <b>Exclusive Offers:</b><br>
-    Dynamic Residential Proxies: From <b>$0.33/GB</b><br>
-    Static Residential Proxies: From <b>$0.60/IP</b><br>
-    Up to <b>8% extra bonus</b> on recharges<br>
-    Extra <b>5% bonus</b> on prepaid wallet top-ups<br><br>
-    <a href="https://ipstar.io/?referrer=obscura" target="_blank"><b>Visit IPStar →</b></a>
-  </td>
-</tr>
-</table>
 
 ## Install
 
