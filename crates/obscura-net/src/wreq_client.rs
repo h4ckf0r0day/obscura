@@ -23,7 +23,7 @@ pub const STEALTH_UA_PLATFORM: &str = StealthPlatform::Windows.ua_platform();
 pub const STEALTH_UA_PLATFORM_VERSION: &str = StealthPlatform::Windows.ua_platform_version();
 #[cfg(feature = "stealth")]
 use crate::client::{
-    chrome_client_hints, cors_required, env_allows_private_network, error_chain, request_error, fetch_file_url, is_forbidden_ip,
+    chrome_client_hints, cors_required, env_allowed_networks, env_allows_private_network, error_chain, request_error, fetch_file_url, is_forbidden_ip, is_forbidden_ip_allowing,
     redirect_taints_origin, request_fetch_site, request_origin_header, request_referrer, response_too_large,
     same_site_context, serialized_request_origin, validate_cors_response, validate_request_mode,
     validate_url, CallbackRegistry, InFlightGuard, ObscuraNetError, RequestInfo, RequestMode,
@@ -42,6 +42,7 @@ use crate::cookies::{CookieJar, SameSiteContext};
 impl wreq::dns::Resolve for SsrfGuardResolver {
     fn resolve(&self, name: wreq::dns::Name) -> wreq::dns::Resolving {
         let allow = self.allow_private || env_allows_private_network();
+        let allowed = env_allowed_networks();
         let host = name.as_str().to_string();
         Box::pin(async move {
             let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
@@ -49,7 +50,10 @@ impl wreq::dns::Resolve for SsrfGuardResolver {
                 .map_err(|e| -> Box<dyn Error + Send + Sync> { Box::new(e) })?
                 .collect();
             if !allow {
-                if let Some(bad) = addrs.iter().find(|sa| is_forbidden_ip(sa.ip())) {
+                if let Some(bad) = addrs
+                    .iter()
+                    .find(|sa| is_forbidden_ip_allowing(sa.ip(), &allowed))
+                {
                     return Err(ObscuraNetError::Blocked(format!(
                         "SSRF blocked: '{}' resolves to forbidden address {}",
                         host,
