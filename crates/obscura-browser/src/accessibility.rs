@@ -153,6 +153,11 @@ fn map_role(data: &NodeData) -> &'static str {
                     "table" => "table",
                     "row" => "row",
                     "cell" | "gridcell" => "cell",
+                    "columnheader" => "columnheader",
+                    "rowheader" => "rowheader",
+                    "rowgroup" => "rowgroup",
+                    "option" => "option",
+                    "group" => "group",
                     "img" => "image",
                     "dialog" => "dialog",
                     "alert" => "alert",
@@ -198,9 +203,13 @@ fn map_role(data: &NodeData) -> &'static str {
                 }
                 "textarea" => "textbox",
                 "select" => {
+                    // A list box only when it shows more than one row; a
+                    // size of 1, 0 or anything that is not a number is the
+                    // collapsed control.
                     if attrs.iter().any(|a| {
                         a.name.local.as_ref() == "multiple"
-                            || a.name.local.as_ref() == "size"
+                            || (a.name.local.as_ref() == "size"
+                                && a.value.trim().parse::<u32>().is_ok_and(|size| size > 1))
                     }) {
                         "listbox"
                     } else {
@@ -213,7 +222,13 @@ fn map_role(data: &NodeData) -> &'static str {
                 "li" => "listitem",
                 "table" => "table",
                 "tr" => "row",
+                // Chrome exposes a header and a footer group. A body group
+                // adds nothing to the rows it holds and is left out.
+                "thead" | "tfoot" => "rowgroup",
+                // A header cell's role depends on its row; see `role_of`.
                 "td" | "th" => "cell",
+                "option" => "option",
+                "optgroup" => "group",
                 "nav" => "navigation",
                 "header" => "banner",
                 "main" => "main",
@@ -241,6 +256,119 @@ fn map_role(data: &NodeData) -> &'static str {
     }
 }
 
+/// The role of a node in its place in the tree. Only a `<th>` needs more than
+/// `map_role`: it is a row header when its `scope` says so, or when it shares
+/// its row with a data cell, and a column header otherwise.
+fn role_of(dom: &DomTree, node: &obscura_dom::Node) -> &'static str {
+    let role = map_role(&node.data);
+    if role != "cell" || tag(node) != "th" || node.get_attribute("role").is_some() {
+        return role;
+    }
+    match node.get_attribute("scope").map(str::to_ascii_lowercase).as_deref() {
+        Some("row" | "rowgroup") => return "rowheader",
+        Some("col" | "colgroup") => return "columnheader",
+        _ => {}
+    }
+    // A data cell with nothing in it, such as the corner cell above a
+    // column of row headers, does not make its row a row of data.
+    let beside_data_cell = node.parent.is_some_and(|row| {
+        dom.children(row).into_iter().any(|id| {
+            dom.with_node(id, |sibling| tag(sibling) == "td").unwrap_or(false) && !dom.children(id).is_empty()
+        })
+    });
+    if beside_data_cell { "rowheader" } else { "columnheader" }
+}
+
+/// The `<select>` that owns an `<option>`, if any.
+fn owning_select(dom: &DomTree, option: NodeId) -> Option<NodeId> {
+    let mut current = dom.with_node(option, |node| node.parent).flatten();
+    while let Some(id) = current {
+        let node = dom.get_node(id)?;
+        match tag(&node) {
+            "select" => return Some(id),
+            "optgroup" => current = node.parent,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether a select shows a list instead of a single collapsed row.
+fn is_list_select(select: &obscura_dom::Node) -> bool {
+    select.get_attribute("multiple").is_some()
+        || select.get_attribute("size").and_then(|size| size.trim().parse::<u32>().ok()).is_some_and(|size| size > 1)
+}
+
+/// Whether an option cannot be chosen: disabled itself, or through its
+/// group or its select.
+fn option_disabled(dom: &DomTree, option: &obscura_dom::Node) -> bool {
+    if option.get_attribute("disabled").is_some() {
+        return true;
+    }
+    let mut current = option.parent;
+    while let Some(id) = current {
+        let Some(node) = dom.get_node(id) else { return false };
+        match tag(&node) {
+            "optgroup" | "select" if node.get_attribute("disabled").is_some() => return true,
+            "optgroup" => current = node.parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether an option or option group belongs to a select that shows a single
+/// collapsed row. Such a select renders none of its options, and offers all
+/// of them.
+fn in_collapsed_select(dom: &DomTree, node: &obscura_dom::Node) -> bool {
+    let select = match tag(node) {
+        "option" => owning_select(dom, node.id),
+        "optgroup" => node.parent.filter(|parent| dom.with_node(*parent, |parent| tag(parent) == "select").unwrap_or(false)),
+        _ => None,
+    };
+    select.and_then(|id| dom.get_node(id)).is_some_and(|select| !is_list_select(&select))
+}
+
+/// The options of a select that are selected. Script keeps the `selected`
+/// attribute in step with `option.selected`. A select that takes one value
+/// keeps the last option marked; with none marked, a collapsed select shows
+/// the option its value names, or else its first option that can be chosen.
+fn selected_options(dom: &DomTree, select: &obscura_dom::Node) -> Vec<NodeId> {
+    let options: Vec<_> = dom
+        .select_options(select.id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|id| dom.get_node(id))
+        .collect();
+    let marked: Vec<NodeId> = options
+        .iter()
+        .filter(|option| option.get_attribute("selected").is_some())
+        .map(|option| option.id)
+        .collect();
+    if select.get_attribute("multiple").is_some() {
+        return marked;
+    }
+    if let Some(last) = marked.last() {
+        return vec![*last];
+    }
+    if is_list_select(select) {
+        return Vec::new();
+    }
+    if let Some(value) = dom.form_control_state(select.id).and_then(|state| state.value) {
+        let option_value = |node: &obscura_dom::Node| {
+            node.get_attribute("value").map(str::to_string).unwrap_or_else(|| flat_string(&dom.text_content(node.id)))
+        };
+        if let Some(named) = options.iter().find(|option| option_value(option) == value) {
+            return vec![named.id];
+        }
+    }
+    options
+        .iter()
+        .find(|option| !option_disabled(dom, option))
+        .map(|first| vec![first.id])
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Copy, Default)]
 struct Visibility {
     subtree_hidden: bool,
@@ -252,9 +380,24 @@ pub struct AccessibilityContext {
     visibility: HashMap<NodeId, Visibility>,
     elements_by_id: HashMap<String, NodeId>,
     labels: HashMap<NodeId, Vec<NodeId>>,
+    /// The selected options of each select asked about, worked out once per
+    /// select instead of once per option.
+    selected_by_select: std::cell::RefCell<HashMap<NodeId, std::collections::HashSet<NodeId>>>,
 }
 
 impl AccessibilityContext {
+    fn option_is_selected(&self, dom: &DomTree, select: NodeId, option: NodeId) -> bool {
+        if let Some(known) = self.selected_by_select.borrow().get(&select) {
+            return known.contains(&option);
+        }
+        let selected: std::collections::HashSet<NodeId> = dom.get_node(select)
+            .map(|select| selected_options(dom, &select).into_iter().collect())
+            .unwrap_or_default();
+        let is_selected = selected.contains(&option);
+        self.selected_by_select.borrow_mut().insert(select, selected);
+        is_selected
+    }
+
     pub fn for_document(dom: &DomTree, styles: &HashMap<NodeId, AccessibilityStyle>) -> Self {
         let mut ids = vec![dom.document()];
         ids.extend(dom.descendants(dom.document()));
@@ -265,12 +408,12 @@ impl AccessibilityContext {
     pub fn describe_node(&self, dom: &DomTree, id: NodeId) -> Option<Value> {
         if self.is_hidden(id) { return None; }
         let node = dom.get_node(id)?;
-        let role = map_role(&node.data);
+        let role = role_of(dom, &node);
         if role.is_empty() { return None; }
         let mut result = json!({"backendDOMNodeId":id.raw(),"role":ax_value_role(role)});
         if let Some(name) = compute_name(dom, &node, self) { result["name"] = ax_value_string(&name); }
         if let Some(value) = compute_value(dom, &node) { result["value"] = ax_value_string(&value); }
-        let properties = compute_properties(dom, &node);
+        let properties = compute_properties(dom, &node, self);
         if !properties.is_empty() { result["properties"] = json!(properties); }
         Some(result)
     }
@@ -280,6 +423,7 @@ impl AccessibilityContext {
             visibility: HashMap::new(),
             elements_by_id: HashMap::new(),
             labels: HashMap::new(),
+            selected_by_select: Default::default(),
         };
         for id in ids {
             let Some(node) = dom.get_node(*id) else {
@@ -291,7 +435,14 @@ impl AccessibilityContext {
                 .copied()
                 .unwrap_or_default();
             let style = styles.get(id).copied().unwrap_or_default();
-            let hidden = node.get_attribute("hidden").is_some()
+            // A collapsed select does not render its options, yet they are
+            // what the control offers, and assistive technology lists them.
+            // Its options are still offered, hidden ones included, as Chrome
+            // lists them. The options of a list box have no boxes here
+            // either, so only the hidden attribute can take one out of it.
+            let offered_unrendered = in_collapsed_select(dom, &node);
+            let unrendered = style.display_none && !matches!(tag(&node), "option" | "optgroup");
+            let hidden = (node.get_attribute("hidden").is_some() && !offered_unrendered)
                 || node
                     .get_attribute("aria-hidden")
                     .is_some_and(|value| value.eq_ignore_ascii_case("true"))
@@ -303,7 +454,7 @@ impl AccessibilityContext {
             context.visibility.insert(
                 *id,
                 Visibility {
-                    subtree_hidden: parent.subtree_hidden || hidden || style.display_none,
+                    subtree_hidden: parent.subtree_hidden || hidden || unrendered,
                     visibility_hidden: style.visibility_hidden.unwrap_or(parent.visibility_hidden),
                 },
             );
@@ -531,8 +682,15 @@ fn compute_name(dom: &DomTree, node: &obscura_dom::Node, context: &Accessibility
     if let Some(alternative) = text_alternative(node) {
         return Some(alternative);
     }
+    if matches!(tag(node), "optgroup" | "option") {
+        // An option's label attribute replaces its text.
+        if let Some(label) = node.get_attribute("label").and_then(nonempty) {
+            return Some(label);
+        }
+        if tag(node) == "optgroup" { return None; }
+    }
     if matches!(
-        map_role(&node.data),
+        role_of(dom, node),
         "button"
             | "link"
             | "heading"
@@ -541,6 +699,9 @@ fn compute_name(dom: &DomTree, node: &obscura_dom::Node, context: &Accessibility
             | "menuitem"
             | "tab"
             | "cell"
+            | "columnheader"
+            | "rowheader"
+            | "option"
             | "row"
             | "LabelText"
             | "StaticText"
@@ -625,7 +786,7 @@ fn is_content_editing_host(dom: &DomTree, node: &obscura_dom::Node) -> bool {
 }
 
 /// Compute accessibility properties for a node.
-fn compute_properties(dom: &DomTree, node: &obscura_dom::Node) -> Vec<Value> {
+fn compute_properties(dom: &DomTree, node: &obscura_dom::Node, context: &AccessibilityContext) -> Vec<Value> {
     if let NodeData::Element { name, attrs, .. } = &node.data {
         let tag = name.local.as_ref();
         let mut props = Vec::new();
@@ -671,7 +832,10 @@ fn compute_properties(dom: &DomTree, node: &obscura_dom::Node) -> Vec<Value> {
         }
 
         // disabled
-        if node.get_attribute("disabled").is_some() {
+        let native_option = tag == "option" && node.get_attribute("role").is_none();
+        if tag == "optgroup" {
+            // A disabled group disables its options; Chrome states it on them.
+        } else if node.get_attribute("disabled").is_some() || (native_option && option_disabled(dom, node)) {
             props.push(json!({"name": "disabled", "value": ax_value_boolean(true)}));
         } else if let Some(value) = node.get_attribute("aria-disabled").filter(|value| matches!(*value, "true" | "false")) {
             props.push(json!({"name":"disabled","value":ax_value_boolean(value == "true")}));
@@ -680,6 +844,23 @@ fn compute_properties(dom: &DomTree, node: &obscura_dom::Node) -> Vec<Value> {
             if let Some(value) = node.get_attribute(attribute).filter(|value| matches!(*value, "true" | "false")) {
                 props.push(json!({"name":property,"value":ax_value_boolean(value == "true")}));
             }
+        }
+
+        // What a native select and its options state about themselves.
+        if tag == "select" && node.get_attribute("role").is_none() {
+            if is_list_select(node) {
+                let multiple = node.get_attribute("multiple").is_some();
+                props.push(json!({"name": "multiselectable", "value": ax_value_boolean(multiple)}));
+            } else {
+                props.push(json!({"name": "hasPopup", "value": {"type": "token", "value": "menu"}}));
+                if node.get_attribute("aria-expanded").is_none() {
+                    props.push(json!({"name": "expanded", "value": ax_value_boolean(false)}));
+                }
+            }
+        }
+        if native_option && !option_disabled(dom, node) && node.get_attribute("aria-selected").is_none() {
+            let selected = owning_select(dom, node.id).is_some_and(|select| context.option_is_selected(dom, select, node.id));
+            props.push(json!({"name": "selected", "value": ax_value_boolean(selected)}));
         }
 
         // level for headings
@@ -890,6 +1071,178 @@ mod tests {
         );
         assert_name(&dom, "field", Some("Account Help"));
         assert_name(&dom, "button", Some("Open folder"));
+    }
+
+    /// `role "name" [properties]` for the nodes with one of `roles`, in tree
+    /// order. Only the properties named here are listed, sorted by name.
+    fn outline(nodes: &[Value], roles: &[&str]) -> Vec<String> {
+        nodes
+            .iter()
+            .filter(|node| roles.contains(&node["role"]["value"].as_str().unwrap()))
+            .map(|node| {
+                let mut properties: Vec<String> = node["properties"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|property| {
+                        ["selected", "expanded", "multiselectable", "disabled", "hasPopup"]
+                            .contains(&property["name"].as_str().unwrap())
+                    })
+                    .map(|property| format!("{}={}", property["name"].as_str().unwrap(), property["value"]["value"]))
+                    .collect();
+                properties.sort();
+                format!(
+                    "{} {:?} [{}]",
+                    node["role"]["value"].as_str().unwrap(),
+                    node["name"]["value"].as_str().unwrap_or(""),
+                    properties.join(",")
+                )
+            })
+            .collect()
+    }
+
+    // Roles, names and states are what headless Chromium 159 reports for the
+    // same markup. Chromium also wraps a combobox's options in a
+    // MenuListPopup node, which is not reproduced.
+    #[test]
+    fn select_options_are_exposed_with_their_selection() {
+        let dom = parse_html(
+            r#"<select aria-label="Status"><option>Scheduled</option><option selected>Completed</option>
+                <optgroup label="More"><option disabled>Canceled</option></optgroup></select>
+            <select aria-label="Tags" multiple><option selected>a</option><option>b</option></select>
+            <select aria-label="Sized" size="3"><option>x</option><option>y</option></select>
+            <select aria-label="Unmarked"><option disabled>skip</option><option>first</option><option>second</option></select>"#,
+        );
+        assert_eq!(
+            outline(&build_ax_nodes(&dom), &["combobox", "listbox", "option", "group"]),
+            [
+                r#"combobox "Status" [expanded=false,hasPopup="menu"]"#,
+                r#"option "Scheduled" [selected=false]"#,
+                r#"option "Completed" [selected=true]"#,
+                r#"group "More" []"#,
+                r#"option "Canceled" [disabled=true]"#,
+                r#"listbox "Tags" [multiselectable=true]"#,
+                r#"option "a" [selected=true]"#,
+                r#"option "b" [selected=false]"#,
+                r#"listbox "Sized" [multiselectable=false]"#,
+                r#"option "x" [selected=false]"#,
+                r#"option "y" [selected=false]"#,
+                // With nothing marked, a collapsed select shows its first
+                // option that is not disabled.
+                r#"combobox "Unmarked" [expanded=false,hasPopup="menu"]"#,
+                r#"option "skip" [disabled=true]"#,
+                r#"option "first" [selected=true]"#,
+                r#"option "second" [selected=false]"#,
+            ]
+        );
+    }
+
+    // The renderer reports a collapsed select's options as display:none.
+    // They stay in the tree; anything else that is not rendered leaves it.
+    #[test]
+    fn unrendered_options_stay_in_the_tree() {
+        let dom = parse_html(
+            r#"<select id="s"><option id="a">one</option><optgroup id="g" label="G"><option id="b">two</option></optgroup></select>
+            <p id="gone">gone</p>"#,
+        );
+        let mut styles = HashMap::new();
+        for id in ["a", "g", "b", "gone"] {
+            styles.insert(
+                dom.get_element_by_id(id).unwrap(),
+                AccessibilityStyle { display_none: true, visibility_hidden: None },
+            );
+        }
+        let nodes = build_ax_nodes_with_styles(&dom, &styles);
+        assert_eq!(
+            outline(&nodes, &["option", "group"]),
+            [r#"option "one" [selected=true]"#, r#"group "G" []"#, r#"option "two" [selected=false]"#]
+        );
+        let gone = dom.get_element_by_id("gone").unwrap();
+        assert!(!nodes.iter().any(|node| node["backendDOMNodeId"] == gone.raw()));
+    }
+
+    // Header cell roles as headless Chromium 159 assigns them: `scope`
+    // decides when present, otherwise a header that shares its row with a
+    // data cell heads the row and any other heads a column.
+    #[test]
+    fn header_cells_are_column_or_row_headers() {
+        let dom = parse_html(
+            r#"<table><thead><tr><th>Patient</th><th>Date</th></tr></thead><tbody>
+                <tr><th>Alice</th><td>2026-11-09</td></tr><tr><td>mid</td><th>Bob</th></tr>
+                <tr><th scope="col">C1</th><th scope="row">R1</th></tr><tr><th>only</th></tr>
+                <tr><th scope="rowgroup">RG</th><td>x</td></tr><tr><th scope="colgroup">CG</th><td>y</td></tr></tbody>
+                <tfoot><tr><th>F1</th><td>f</td></tr></tfoot></table>
+            <div role="columnheader">rch</div><div role="rowheader">rrh</div><table><tr><th role="cell">plain</th></tr></table>"#,
+        );
+        assert_eq!(
+            outline(&build_ax_nodes(&dom), &["rowgroup", "columnheader", "rowheader", "cell"]),
+            [
+                r#"rowgroup "" []"#,
+                r#"columnheader "Patient" []"#, r#"columnheader "Date" []"#,
+                r#"rowheader "Alice" []"#, r#"cell "2026-11-09" []"#,
+                r#"cell "mid" []"#, r#"rowheader "Bob" []"#,
+                r#"columnheader "C1" []"#, r#"rowheader "R1" []"#,
+                r#"columnheader "only" []"#,
+                r#"rowheader "RG" []"#, r#"cell "x" []"#,
+                r#"columnheader "CG" []"#, r#"cell "y" []"#,
+                r#"rowgroup "" []"#,
+                r#"rowheader "F1" []"#, r#"cell "f" []"#,
+                r#"columnheader "rch" []"#, r#"rowheader "rrh" []"#,
+                // An explicit role wins over the element.
+                r#"cell "plain" []"#,
+            ]
+        );
+    }
+
+    // Rows and selects where the simple rules go wrong, with the roles,
+    // names and states headless Chromium 159 gives the same markup.
+    #[test]
+    fn header_cells_and_options_follow_chromium_in_the_awkward_cases() {
+        let cells = |html: &str| {
+            let dom = parse_html(html);
+            outline(&build_ax_nodes(&dom), &["columnheader", "rowheader", "cell"])
+        };
+        // An empty data cell, such as a corner cell, does not make the row a
+        // row of data. A cell holding only a space does.
+        assert_eq!(cells("<table><tr><td></td><th>Mon</th><th>Tue</th></tr></table>"),
+            [r#"cell "" []"#, r#"columnheader "Mon" []"#, r#"columnheader "Tue" []"#]);
+        assert_eq!(cells("<table><tr><th>X</th><td></td></tr></table>"), [r#"columnheader "X" []"#, r#"cell "" []"#]);
+        assert_eq!(cells("<table><tr><th>X</th><td> </td></tr></table>"), [r#"rowheader "X" []"#, r#"cell "" []"#]);
+        assert_eq!(cells("<table><tr><th>A</th><th>B</th><td>1</td></tr></table>"),
+            [r#"rowheader "A" []"#, r#"rowheader "B" []"#, r#"cell "1" []"#]);
+        assert_eq!(cells("<table><tr><td></td><th>X</th><td>1</td></tr></table>"),
+            [r#"cell "" []"#, r#"rowheader "X" []"#, r#"cell "1" []"#]);
+        assert_eq!(cells("<table><thead><tr><th>Q</th><td>Total</td></tr></thead></table>"),
+            [r#"rowheader "Q" []"#, r#"cell "Total" []"#]);
+
+        let controls = |html: &str| {
+            let dom = parse_html(html);
+            outline(&build_ax_nodes(&dom), &["combobox", "listbox", "option", "group"])
+        };
+        let collapsed = r#"combobox "" [expanded=false,hasPopup="menu"]"#;
+        // A size that does not show a list leaves the control collapsed.
+        for size in ["1", "0", "x"] {
+            assert_eq!(controls(&format!("<select size='{size}'><option>a</option><option>b</option></select>")),
+                [collapsed, r#"option "a" [selected=true]"#, r#"option "b" [selected=false]"#], "size {size}");
+        }
+        // A select that takes one value keeps the last option marked.
+        assert_eq!(controls("<select><option selected>a</option><option selected>b</option><option>c</option></select>"),
+            [collapsed, r#"option "a" [selected=false]"#, r#"option "b" [selected=true]"#, r#"option "c" [selected=false]"#]);
+        // A collapsed select offers its hidden options too; a list box does not.
+        assert_eq!(controls("<select><option>a</option><option style='display:none'>b</option><option hidden>c</option></select>"),
+            [collapsed, r#"option "a" [selected=true]"#, r#"option "b" [selected=false]"#, r#"option "c" [selected=false]"#]);
+        assert_eq!(controls("<select size='3'><option>a</option><option hidden>b</option></select>"),
+            [r#"listbox "" [multiselectable=false]"#, r#"option "a" [selected=false]"#]);
+        // A disabled group or select disables its options, which then state
+        // no selection, and the first option that can be chosen is selected.
+        assert_eq!(controls("<select><optgroup label='G' disabled><option>x</option></optgroup><option>y</option></select>"),
+            [collapsed, r#"group "G" []"#, r#"option "x" [disabled=true]"#, r#"option "y" [selected=true]"#]);
+        assert_eq!(controls("<select disabled><option>x</option><option>y</option></select>"),
+            [r#"combobox "" [disabled=true,expanded=false,hasPopup="menu"]"#,
+             r#"option "x" [disabled=true]"#, r#"option "y" [disabled=true]"#]);
+        // An option's label replaces its text.
+        assert_eq!(controls("<select><option label='X'>y</option><option>z</option></select>"),
+            [collapsed, r#"option "X" [selected=true]"#, r#"option "z" [selected=false]"#]);
     }
 
     #[test]
