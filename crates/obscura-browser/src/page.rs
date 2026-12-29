@@ -2419,12 +2419,14 @@ impl Page {
         // attacker-controlled state, trigger a navigation, and then
         // run code in the next document's context.
         self.pending_frame_work.clear();
-        if self.js.is_some() {
-            // Every frame realm holds a V8 handle into this isolate, so the
-            // frames of the outgoing document must go before the runtime does.
+        let history_urls = if let Some(outgoing) = self.js.take() {
+            // Drop frame handles before the outgoing isolate. Only the URL
+            // strings survive, and the page checks them against its history.
             self.frames.clear();
-            let _ = self.js.take();
-        }
+            outgoing.into_session_history_urls()
+        } else {
+            Vec::new()
+        };
 
         // Thread the BrowserContext's proxy through to the ES-module loader
         // and op_fetch_url so dynamic imports and JS fetch() honour the
@@ -2450,7 +2452,7 @@ impl Page {
         rt.set_content_type(&self.content_type);
         rt.set_title(&self.title);
         rt.set_referrer(&self.referrer);
-        let (session_history, session_index) = self.predicted_session_history();
+        let (session_history, session_index) = self.predicted_session_history(history_urls);
         rt.set_session_history(session_history, session_index, session_index);
 
         let locale = self.locale_override.as_deref();
@@ -3393,7 +3395,7 @@ impl Page {
         // parser-discovered script before running page code so React/Next
         // hydration can move or hoist those nodes without appendChild
         // executing them a second time.
-        if let Some(js) = &mut self.js {
+        if let Some(js) = self.js.as_mut().filter(|_| !all_scripts.is_empty()) {
             let ids = all_scripts
                 .iter()
                 .map(|script| script.nid.to_string())
@@ -4436,21 +4438,29 @@ impl Page {
     /// The session history as it will be once the document being created
     /// commits through `push_history`: the entry a traversal targets, the
     /// current entry on a reload, or a new entry replacing the forward ones.
-    fn predicted_session_history(&self) -> (Vec<String>, usize) {
+    fn predicted_session_history(&self, mut urls: Vec<String>) -> (Vec<String>, usize) {
         let url = self.url_string();
         let traversal = self.pending_history_traversal.lock().ok().and_then(|index| *index);
-        if let Some(index) = traversal.filter(|&index| self.history.get(index) == Some(&url)) {
-            return (self.history.clone(), index);
+        let existing = traversal.filter(|&index| self.history.get(index) == Some(&url))
+            .or_else(|| (self.history.get(self.history_index) == Some(&url)).then_some(self.history_index));
+        let retained = if existing.is_some() {
+            self.history.len()
+        } else {
+            self.history.len().min(self.history_index.saturating_add(1))
+        };
+        // The Page is authoritative even when an entry away from the cursor
+        // changed without changing the length or the current URL.
+        let prefix = &self.history[..retained];
+        urls.truncate(retained);
+        if urls.as_slice() != prefix {
+            urls = Vec::with_capacity(retained + usize::from(existing.is_none()));
+            urls.extend_from_slice(prefix);
         }
-        if self.history.get(self.history_index) == Some(&url) {
-            return (self.history.clone(), self.history_index);
+        if let Some(index) = existing {
+            return (urls, index);
         }
-        let retained = self.history.len().min(self.history_index.saturating_add(1));
-        let mut urls = Vec::with_capacity(retained + 1);
-        urls.extend_from_slice(&self.history[..retained]);
         urls.push(url);
-        let index = urls.len() - 1;
-        (urls, index)
+        (urls, retained)
     }
 
     /// Move the history cursor without re-navigating; used by
@@ -5207,7 +5217,7 @@ impl Page {
                         urls.extend(css_resource_urls(css, &base_url));
                     }
                 };
-                for id in dom.descendants(dom.document()) {
+                for id in dom.descendants_iter(dom.document()) {
                     // Read in place: `get_node` clones the node, and this
                     // scan visits every node of the document on each warmup.
                     let Some((is_style, inline_style, use_href)) = dom.with_node(id, |node| {
@@ -7997,6 +8007,51 @@ mod tests {
         let page = page_without_chain_limit("chain-from-environment");
 
         assert_eq!(page.navigation_chain_limit(), 17);
+    }
+
+    #[test]
+    fn history_prediction_reuses_only_matching_entries() {
+        let mut page = page_without_chain_limit("history-prediction");
+        let a = "https://example.com/a";
+        let b = "https://example.com/b";
+        let c = "https://example.com/c";
+        page.set_history(vec![a.into(), b.into(), a.into()], 2);
+        let urls = page.history.clone();
+        let first = urls[0].as_ptr();
+        page.url = Some(url::Url::parse(a).unwrap());
+        let (reload, cursor) = page.predicted_session_history(urls);
+        assert_eq!(cursor, 2);
+        assert_eq!(reload, page.history);
+        assert_eq!(reload[0].as_ptr(), first);
+
+        *page.pending_history_traversal.lock().unwrap() = Some(0);
+        let (back, cursor) = page.predicted_session_history(reload);
+        assert_eq!(cursor, 0);
+        assert_eq!(back, page.history);
+        assert_eq!(back[0].as_ptr(), first);
+
+        *page.pending_history_traversal.lock().unwrap() = None;
+        page.url = Some(url::Url::parse(c).unwrap());
+        let (append, cursor) = page.predicted_session_history(back);
+        assert_eq!(cursor, 3);
+        assert_eq!(append, [a, b, a, c]);
+        assert_eq!(append[0].as_ptr(), first);
+
+        page.history_index = 1;
+        let (branch, cursor) = page.predicted_session_history(append);
+        assert_eq!(cursor, 2);
+        assert_eq!(branch, [a, b, c]);
+        assert_eq!(branch[0].as_ptr(), first);
+        assert_eq!(page.history, [a, b, a]);
+
+        // Same length and cursor, but an earlier URL has changed.
+        page.history[0] = c.into();
+        page.history[2] = c.into();
+        page.url = Some(url::Url::parse(b).unwrap());
+        let (corrected, cursor) = page.predicted_session_history(branch);
+        assert_eq!(cursor, 1);
+        assert_eq!(corrected, [c, b, c]);
+        assert_eq!(page.predicted_session_history(Vec::new()), (corrected, cursor));
     }
 
     /// Issue #1068: page script sees the tab's session history. history.length

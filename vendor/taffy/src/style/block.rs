@@ -4,6 +4,11 @@ use crate::{CoreStyle, Style};
 
 /// The set of styles required for a Block layout container
 pub trait BlockContainerStyle: CoreStyle {
+    /// Default inline alignment of in-flow block children.
+    fn block_justify_items(&self) -> Option<super::AlignSelf> {
+        None
+    }
+
     /// Defines which row in the grid the item should start and end at
     #[inline(always)]
     fn text_align(&self) -> TextAlign {
@@ -19,6 +24,28 @@ pub trait BlockContainerStyle: CoreStyle {
 
 /// The set of styles required for a Block layout item (child of a Block container)
 pub trait BlockItemStyle: CoreStyle {
+    /// Inline alignment in a block formatting context.
+    fn block_justify_self(&self) -> Option<super::AlignSelf> {
+        None
+    }
+
+    /// Block-axis alignment for absolute children with definite insets.
+    fn block_align_self(&self) -> Option<super::AlignSelf> {
+        None
+    }
+
+    /// Whether the item explicitly establishes an independent block formatting context.
+    #[inline(always)]
+    fn is_flow_root(&self) -> bool {
+        false
+    }
+
+    /// Minimum free inline space for the first unbreakable box on this line.
+    #[cfg(feature = "float_layout")]
+    fn float_fit_width(&self) -> f32 {
+        0.0
+    }
+
     /// Whether the item is a table. Table children are handled specially in block layout.
     #[inline(always)]
     fn is_table(&self) -> bool {

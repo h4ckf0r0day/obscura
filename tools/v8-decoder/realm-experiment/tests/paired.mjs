@@ -9,6 +9,8 @@ import {realpathSync} from 'node:fs';
 import {resolve} from 'node:path';
 
 const args=process.argv.slice(2);
+const limit=Number(process.env.OBSCURA_TEST_REALM_LIMIT ?? 8);
+assert([8,12,16].includes(limit),'Unsupported document limit');
 const controlOnly=args.includes('--control-only');
 const binaries=args.filter(a=>!a.startsWith('--'));
 assert(args.every(a=>!a.startsWith('--')||a==='--control-only'));
@@ -168,7 +170,7 @@ async function exercise(binary,role){
 
     const env={...process.env,OBSCURA_PARALLEL_RUNTIME:'1',OBSCURA_EARLY_PREPARE:'1',
       RUST_LOG:'obscura_cdp::server::owners=debug'};
-    if(role==='candidate')Object.assign(env,{OBSCURA_PAIRED_REALMS:'1',OBSCURA_REALM_TRACE:'1',OBSCURA_REALM_LIMIT:'8'});
+    if(role==='candidate')Object.assign(env,{OBSCURA_PAIRED_REALMS:'1',OBSCURA_REALM_TRACE:'1',OBSCURA_REALM_LIMIT:String(limit)});
     else for(const k of ['OBSCURA_REALM_TRACE','OBSCURA_REALM_LIMIT','OBSCURA_PAIRED_REALMS'])delete env[k];
     proc=spawn(binary,['serve','--allow-private-network','--port',port],{env,detached:true,stdio:['ignore','ignore','pipe']});
     proc.on('error',e=>{issue=e});proc.stderr.on('data',s=>{stderr+=s.toString()});
@@ -254,7 +256,7 @@ async function exercise(binary,role){
       if(bound.length){
         assert(i>=2&&rows[i-2].site===site,'bound a different origin on the returning owner at '+i);
         assert.equal(bound[0],(rows[i-2].bound??1)+1,'owner generation mismatch at '+i);
-        assert(bound[0]>=2&&bound[0]<=8,'generation out of range');
+        assert(bound[0]>=2&&bound[0]<=limit,'generation out of range');
       }
       if(rollbackAt.has(i))await rollback(i,site,rollbackAt.get(i),current);
       phase='visit '+i+' retired listeners';
@@ -325,8 +327,8 @@ const runs=[];
 try{
   runs.push(await exercise(control,'control'));
   if(candidate)runs.push(await exercise(candidate,'candidate'));
-  console.log(JSON.stringify({ok:true,mode,runs},null,2));
+  console.log(JSON.stringify({ok:true,mode,limit,runs},null,2));
 }catch(e){
-  console.log(JSON.stringify({ok:false,mode,runs,error:e.stack,...e.evidence},null,2));
+  console.log(JSON.stringify({ok:false,mode,limit,runs,error:e.stack,...e.evidence},null,2));
   process.exitCode=1;
 }

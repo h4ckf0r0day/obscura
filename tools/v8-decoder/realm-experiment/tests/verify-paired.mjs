@@ -6,6 +6,9 @@ const [file,flag]=process.argv.slice(2);
 assert(file&&(!flag||flag==='--control-only'),'Expected report.json [--control-only]');
 const report=JSON.parse(readFileSync(file,'utf8'));
 assert.equal(report.ok,true,report.error);
+const limit=Number(process.env.OBSCURA_TEST_REALM_LIMIT ?? 8);
+assert([8,12,16].includes(limit),'Unsupported document limit');
+assert.equal(report.limit ?? 8,limit,'Report used a different document limit');
 assert.equal(report.mode,'paired');
 assert.deepEqual(report.runs.map(r=>r.role),flag?['control']:['control','candidate']);
 const site=i=>i>=52&&i<=55?'B':'A';
@@ -26,7 +29,7 @@ for(const run of report.runs){
     requests.push(site(i)+'/doc/'+i);
     if(r.bound!==null){
       assert(i>=2&&site(i)===site(i-2),'Owner origin mismatch');
-      assert(Number.isInteger(r.bound)&&r.bound>=2&&r.bound<=8,'Invalid generation');
+      assert(Number.isInteger(r.bound)&&r.bound>=2&&r.bound<=limit,'Invalid generation');
       assert.equal(r.bound,(run.rows[i-2].bound??1)+1,'Wrong generation for returning owner');
       expected.push('B'+r.bound);bound.push(r.bound);
       if(i<52)perOwner[i%2]++;

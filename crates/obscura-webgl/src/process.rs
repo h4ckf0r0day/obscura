@@ -1,4 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
+#[path = "radv.rs"]
+mod radv;
 use std::io::{Cursor, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
@@ -26,9 +28,35 @@ pub struct WebGlAttributes {
     pub stencil: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Software,
+    Auto,
+    Radv,
+}
+
+impl Backend {
+    fn select(request: Option<&str>, require_hardware: bool) -> Result<Self> {
+        match request {
+            Some("auto") if require_hardware => Ok(Self::Radv),
+            Some("auto") => Ok(Self::Auto),
+            Some("radv") => Ok(Self::Radv),
+            Some("software") | None if !require_hardware => Ok(Self::Software),
+            Some("software") | None => bail!("software graphics backend"),
+            Some(_) => bail!("unknown WebGL backend"),
+        }
+    }
+
+    fn gpu_budget(self, timeout: Duration) -> Duration {
+        // Reserve part of the original deadline for a fresh software helper.
+        if self == Self::Auto { timeout - timeout / 3 } else { timeout }
+    }
+}
+
 /// One sandboxed context, retained until dropped or a transport failure occurs.
 pub struct Session {
     child: Option<OwnedChild>,
+    hardware: bool,
     input: std::process::ChildStdin,
     output: std::process::ChildStdout,
     errors: std::process::ChildStderr,
@@ -43,7 +71,7 @@ impl Session {
         height: u32,
         timeout: Duration,
     ) -> Result<Self> {
-        Self::start_profile(helper, runtime, width, height, timeout, None)
+        Self::start_profile(helper, runtime, [width, height], timeout, None, false, Backend::Software)
     }
     pub fn start_webgl(
         helper: &Path,
@@ -76,23 +104,51 @@ impl Session {
         timeout: Duration,
         attributes: WebGlAttributes,
     ) -> Result<Self> {
-        Self::start_profile(
-            helper,
-            runtime,
-            width,
-            height,
-            timeout,
-            Some(u32::from(attributes.alpha) | (u32::from(attributes.depth) << 1)
-                | (u32::from(attributes.stencil) << 2)),
-        )
+        Self::start_webgl_version(helper, runtime, width, height, timeout, attributes, false)
     }
-    fn start_profile(
+
+    pub fn start_webgl_version(
         helper: &Path,
         runtime: &Path,
         width: u32,
         height: u32,
         timeout: Duration,
+        attributes: WebGlAttributes,
+        webgl2: bool,
+    ) -> Result<Self> {
+        Self::start_webgl_context(helper, runtime, [width, height], timeout, attributes, webgl2, false)
+    }
+
+    pub fn start_webgl_context(
+        helper: &Path,
+        runtime: &Path,
+        size: [u32; 2],
+        timeout: Duration,
+        attributes: WebGlAttributes,
+        webgl2: bool,
+        require_hardware: bool,
+    ) -> Result<Self> {
+        let request = std::env::var("OBSCURA_WEBGL_BACKEND").ok();
+        let backend = Backend::select(request.as_deref(), require_hardware)?;
+        Self::start_profile(
+            helper,
+            runtime,
+            size,
+            timeout,
+            Some(u32::from(attributes.alpha) | (u32::from(attributes.depth) << 1)
+                | (u32::from(attributes.stencil) << 2)),
+            webgl2,
+            backend,
+        )
+    }
+    fn start_profile(
+        helper: &Path,
+        runtime: &Path,
+        [width, height]: [u32; 2],
+        timeout: Duration,
         webgl: Option<u32>,
+        webgl2: bool,
+        backend: Backend,
     ) -> Result<Self> {
         ensure!(!timeout.is_zero(), "helper deadline must be positive");
         crate::protocol::Batch {
@@ -101,24 +157,51 @@ impl Session {
             commands: vec![],
         }
         .pixel_bytes()?;
-        let child = sandbox_command(&helper.canonicalize()?, &runtime.canonicalize()?)
-            .args(["--session", "--runtime-dir", "/runtime"])
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .context("start graphics session")?;
-        let mut session = Self::from_child(child, width, height)?;
-        let mut request = (if webgl.is_some() { b"OGW1" } else { b"OGS2" }).to_vec();
-        request.extend(width.to_le_bytes());
-        request.extend(height.to_le_bytes());
-        if let Some(flags) = webgl {
-            request.extend(flags.to_le_bytes());
+        let helper = helper.canonicalize()?;
+        let runtime = runtime.canonicalize()?;
+        let started = Instant::now();
+        let launch = |gpu: Option<&radv::Device>| -> Result<Self> {
+            let budget = if gpu.is_some() { backend.gpu_budget(timeout) } else { timeout };
+            ensure!(started.elapsed() < budget, "graphics startup deadline elapsed");
+            let mut command = sandbox_for(&helper, &runtime, gpu);
+            let mode = if gpu.is_some() { "--session-radv" } else { "--session" };
+            let child = command
+                .args([mode, "--runtime-dir", "/runtime"])
+                .env_clear()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .context("start graphics session")?;
+            let mut session = Self::from_child(child, width, height)?;
+            let mut request = (if webgl2 { b"OGW2" } else if webgl.is_some() { b"OGW1" } else { b"OGS2" }).to_vec();
+            request.extend(width.to_le_bytes());
+            request.extend(height.to_le_bytes());
+            if let Some(flags) = webgl {
+                request.extend(flags.to_le_bytes());
+            }
+            session.exchange(&request, 0, budget.saturating_sub(started.elapsed()))?;
+            session.hardware = gpu.is_some();
+            Ok(session)
+        };
+        // A fresh software helper is safe only before the page obtains a
+        // context. Never replay commands on another device after context loss.
+        match backend {
+            Backend::Radv => return launch(Some(&radv::Device::discover()?)),
+            Backend::Auto => {
+                if let Ok(session) = radv::Device::discover().and_then(|device| launch(Some(&device))) {
+                    return Ok(session);
+                }
+            }
+            Backend::Software => {}
         }
-        session.exchange(&request, 0, timeout)?;
-        Ok(session)
+        launch(None)
+    }
+
+    /// True only after successful device and renderer validation in the helper.
+    pub fn hardware_accelerated(&self) -> bool {
+        self.hardware
     }
 
     pub fn resize(&mut self, width: u32, height: u32, timeout: Duration) -> Result<()> {
@@ -154,6 +237,7 @@ impl Session {
         nonblocking(&errors)?;
         Ok(Self {
             child: Some(child),
+            hardware: false,
             input,
             output,
             errors,
@@ -483,6 +567,10 @@ fn validate_probe(result: &serde_json::Value) -> Result<()> {
 }
 
 fn sandbox_command(helper: &Path, runtime: &Path) -> Command {
+    sandbox_for(helper, runtime, None)
+}
+
+fn sandbox_for(helper: &Path, runtime: &Path, gpu: Option<&radv::Device>) -> Command {
     let mut command = Command::new("bwrap");
     command.args([
         "--unshare-all",
@@ -510,6 +598,9 @@ fn sandbox_command(helper: &Path, runtime: &Path) -> Command {
             .arg("--ro-bind")
             .arg(runtime.join(name))
             .arg(Path::new("/runtime").join(name));
+    }
+    if let Some(device) = gpu {
+        device.bind(&mut command);
     }
     command
         .arg("--ro-bind")
@@ -674,6 +765,20 @@ fn collect_io(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_context_never_starts_a_fallback_or_splits_its_deadline() {
+        let timeout = Duration::from_secs(3);
+        let strict = Backend::select(Some("auto"), true).unwrap();
+        assert_eq!(strict, Backend::Radv);
+        assert_eq!(strict.gpu_budget(timeout), timeout);
+        assert!(Backend::select(None, true).is_err());
+        assert!(Backend::select(Some("software"), true).is_err());
+        assert_eq!(Backend::select(None, false).unwrap(), Backend::Software);
+        assert_eq!(Backend::select(Some("auto"), false).unwrap().gpu_budget(timeout),
+                   Duration::from_secs(2));
+    }
+
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::time::Instant;

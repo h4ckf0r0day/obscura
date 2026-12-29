@@ -83,7 +83,8 @@
 
    for ctx in &ops[..ops_in_snapshot] {
      references.extend_from_slice(&ctx.external_references());
-@@ -178,5 +247,8 @@
+@@ -177,8 +246,11 @@
+   references.push(v8::ExternalReference {
      pointer: std::ptr::null_mut(),
    });
 
@@ -92,3 +93,5 @@
 +  );
    references
  }
+
+ /// Result of [`externalize_sources`]: the `v8::OneByteConst` backings, the

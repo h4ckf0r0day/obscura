@@ -145,7 +145,7 @@ static HEAP_STARTUP: std::sync::OnceLock<HeapStartup> = std::sync::OnceLock::new
 /// frees it when the last of them is disposed. A page that navigates disposes
 /// its isolate before creating the next, so a process with one page rebuilt
 /// that heap from the snapshot on every navigation. One idle runtime on a
-/// parked thread holds a reference, so every later isolate reuses it.
+/// dedicated thread holds a reference, so every later isolate reuses it.
 ///
 /// Idempotent, and returns at once: the runtime is created on its own thread.
 pub fn retain_read_only_heap() {
@@ -155,18 +155,22 @@ pub fn retain_read_only_heap() {
             .name("obscura-v8-keepalive".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
-                let _runtime = match std::panic::catch_unwind(ObscuraJsRuntime::new) {
-                    Ok(runtime) => runtime,
-                    Err(panic) => {
-                        // The waiter must not hang or announce a broken server.
-                        let _ = HEAP_STARTUP.set(HeapStartup::Failed);
-                        std::panic::resume_unwind(panic);
-                    }
-                };
-                let _ = HEAP_STARTUP.set(HeapStartup::Retained);
-                // Never dropped: the thread parks until the process exits.
-                loop {
-                    std::thread::park();
+                // Drive delayed V8 tasks on this thread. Creating the anchor
+                // outside Tokio would start a second, otherwise idle worker.
+                let startup = std::panic::catch_unwind(|| {
+                    let driver = tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .build()
+                        .expect("V8 keepalive runtime");
+                    driver.block_on(async {
+                        let _anchor = ObscuraJsRuntime::new();
+                        let _ = HEAP_STARTUP.set(HeapStartup::Retained);
+                        std::future::pending::<()>().await;
+                    });
+                });
+                if let Err(panic) = startup {
+                    let _ = HEAP_STARTUP.set(HeapStartup::Failed);
+                    std::panic::resume_unwind(panic);
                 }
             });
         if let Err(error) = spawned {
@@ -435,6 +439,57 @@ struct CdpObjectRecord {
     retrieval: String,
     // The evaluation world can differ from the value's creation realm.
     frame: Option<(u32, v8::Global<v8::Context>)>,
+}
+
+// CDP clients often install the same helper after every navigation. Keep
+// one entry per owner thread, keyed by tab identity, origin and exact source.
+struct CdpHelper {
+    tab: std::sync::Weak<OriginStorage>,
+    origin: url::Origin,
+    expression: String,
+    bytecode: Option<Vec<u8>>,
+}
+
+thread_local! {
+    static CDP_HELPER: RefCell<Option<CdpHelper>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    static CDP_HELPER_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn compile_cdp_helper<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    source: v8::Local<'s, v8::String>,
+    script_origin: &v8::ScriptOrigin<'_>,
+    expression: &str,
+    tab: std::sync::Weak<OriginStorage>,
+    origin: url::Origin,
+) -> Option<v8::Local<'s, v8::Script>> {
+    use v8::script_compiler::{self, CachedData, CompileOptions, NoCacheReason, Source};
+    let entry = CDP_HELPER.take().filter(|entry| {
+        entry.tab.ptr_eq(&tab) && entry.origin == origin && entry.expression == expression
+    });
+    let Some(mut entry) = entry else {
+        // Only pay for eager compilation on the second identical request.
+        let script = v8::Script::compile(scope, source, Some(script_origin))?;
+        CDP_HELPER.set(Some(CdpHelper { tab, origin, expression: expression.into(), bytecode: None }));
+        return Some(script);
+    };
+    let (mut input, options) = match entry.bytecode.as_deref() {
+        Some(bytes) => (Source::new_with_cached_data(source, Some(script_origin), CachedData::new(bytes)),
+            CompileOptions::ConsumeCodeCache),
+        None => (Source::new(source, Some(script_origin)), CompileOptions::EagerCompile),
+    };
+    let script = script_compiler::compile(scope, &mut input, options, NoCacheReason::NoReason)?;
+    let hit = input.get_cached_data().is_some_and(|data| !data.rejected());
+    drop(input);
+    if !hit {
+        entry.bytecode = script.get_unbound_script(scope).create_code_cache()
+            .filter(|data| data.len() <= 256 * 1024).map(|data| data.to_vec());
+    }
+    #[cfg(test)]
+    if hit { CDP_HELPER_HITS.set(CDP_HELPER_HITS.get() + 1); }
+    if entry.bytecode.is_some() { CDP_HELPER.set(Some(entry)); }
+    Some(script)
 }
 
 /// Browser identity for a pristine page, before DOM and frame installation.
@@ -1669,7 +1724,6 @@ impl ObscuraJsRuntime {
             gs.pending_style_mutations.clear();
             let render_resources = crate::ops::fresh_render_resources(&gs);
             gs.render_resources = render_resources;
-            #[cfg(feature = "native-webgl")]
             gs.webgl_image_provenance.clear();
             gs.render_image_in_flight.clear();
             for task in gs.render_resource_tasks.drain(..) {
@@ -1765,6 +1819,13 @@ impl ObscuraJsRuntime {
     /// page script traversed to another document with `history.go()`.
     pub fn take_pending_history_traversal(&self) -> Option<usize> {
         self.state.borrow_mut().pending_history_traversal.take()
+    }
+
+    /// Retire this document and keep only its session URL strings for the page.
+    #[doc(hidden)]
+    pub fn into_session_history_urls(self) -> Vec<String> {
+        let history = std::mem::take(&mut self.state.borrow_mut().session_history);
+        history.urls
     }
 
     pub fn set_session_history(&self, urls: Vec<String>, document_start: usize, current: usize) {
@@ -3535,6 +3596,13 @@ impl ObscuraJsRuntime {
         self.begin_javascript_task();
         let oid = self.make_oid(Some(self.cdp_context_id));
         // Compile the script itself, not a string passed through the page's eval.
+        let cache_key = if frame_id.is_none() && !return_by_value && (4096..=65536).contains(&expression.len()) {
+            let state = self.state.borrow();
+            url::Url::parse(&state.url).ok()
+                .filter(|url| matches!(url.scheme(), "http" | "https"))
+                .and_then(|url| state.session_storage.as_ref()
+                    .map(|tab| (std::sync::Arc::downgrade(tab), url.origin())))
+        } else { None };
         let record = (|| {
             let mut entered = self.runtime();
             v8::scope_with_context!(scope, entered.v8_isolate(), context.clone());
@@ -3544,8 +3612,11 @@ impl ObscuraJsRuntime {
             let origin = v8::ScriptOrigin::new(
                 scope, name.into(), 0, 0, false, 0, None, false, false, false, None,
             );
-            let result = v8::Script::compile(scope, source, Some(&origin))
-                .and_then(|script| script.run(scope));
+            let script = match cache_key {
+                Some((tab, site)) => compile_cdp_helper(scope, source, &origin, expression, tab, site),
+                None => v8::Script::compile(scope, source, Some(&origin)),
+            };
+            let result = script.and_then(|script| script.run(scope));
             if scope.is_execution_terminating() {
                 scope.cancel_terminate_execution();
                 return Err("JS error: Uncaught Error: execution terminated".to_string());
@@ -5047,7 +5118,6 @@ impl ObscuraJsRuntime {
             state.pending_style_mutations.clear();
             let render_resources = crate::ops::fresh_render_resources(&state);
             state.render_resources = render_resources;
-            #[cfg(feature = "native-webgl")]
             state.webgl_image_provenance.clear();
             for task in state.render_resource_tasks.drain(..) {
                 task.abort();
@@ -5506,7 +5576,7 @@ impl ObscuraJsRuntime {
                 }}
                 else if (t === 'object') {{
                     cn = (v.constructor && v.constructor.name) || 'Object';
-                    if ((cn === 'NodeList' || cn === 'DOMTokenList') &&
+                    if ((cn === 'NodeList' || cn === 'DOMTokenList' || cn === 'HTMLCollection') &&
                         (v.length | 0) === v.length) {{
                         st = 'array'; desc = cn + '(' + v.length + ')';
                     }} else {{ desc = cn; }}
@@ -5631,23 +5701,12 @@ impl ObscuraJsRuntime {
             return Ok(serde_json::Value::String(s));
         }
 
-        let global = scope.get_current_context().global(scope);
-        let json_obj_str = deno_core::v8::String::new(scope, "JSON").unwrap();
-        if let Some(json_obj) = global.get(scope, json_obj_str.into()) {
-            if let Some(json_obj) = json_obj.to_object(scope) {
-                let stringify_str = deno_core::v8::String::new(scope, "stringify").unwrap();
-                if let Some(stringify_fn) = json_obj.get(scope, stringify_str.into()) {
-                    if let Ok(stringify_fn) =
-                        deno_core::v8::Local::<deno_core::v8::Function>::try_from(stringify_fn)
-                    {
-                        let args = [local];
-                        if let Some(result) = stringify_fn.call(scope, json_obj.into(), &args) {
-                            let json_str = result.to_rust_string_lossy(scope);
-                            if let Ok(val) = serde_json::from_str(&json_str) {
-                                return Ok(val);
-                            }
-                        }
-                    }
+        // The page can replace globalThis.JSON or its stringify method.
+        {
+            v8::tc_scope!(let scope, scope);
+            if let Some(json) = v8::json::stringify(scope, local) {
+                if let Ok(value) = serde_json::from_str(&json.to_rust_string_lossy(scope)) {
+                    return Ok(value);
                 }
             }
         }
@@ -6573,6 +6632,41 @@ mod tests {
     }
 
     #[test]
+    fn cdp_helper_cache_preserves_tab_origin_source_and_fresh_execution() {
+        let tab = std::sync::Arc::new(OriginStorage::default());
+        let source = format!(r#"/*{}*/ (() => {{
+            globalThis.calls = (globalThis.calls || 0) + 1;
+            return {{ value() {{ return 123 + calls; }} }};
+        }})()"#, "x".repeat(4096));
+        let run = |tab: &std::sync::Arc<OriginStorage>, url: &str, expression: &str, expected: f64| {
+            let mut rt = ObscuraJsRuntime::new();
+            rt.set_url(url);
+            rt.set_session_storage(tab.clone());
+            let CdpEvaluation::Complete(handle) = rt.start_cdp_evaluation(expression, false, false).unwrap()
+                else { panic!("expected a handle") };
+            let id = handle.object_id.unwrap();
+            let CdpEvaluation::Complete(result) = rt.start_cdp_call(
+                "function() { return this.value(); }", Some(&id), &[], true, false,
+            ).unwrap() else { panic!("expected a number") };
+            assert_eq!(result.value.unwrap().as_f64(), Some(expected));
+            rt.release_object(&id);
+        };
+        let page = "https://helper.test/";
+        CDP_HELPER_HITS.set(0);
+        for path in ["a", "b", "c"] {
+            run(&tab, &format!("{page}{path}"), &source, 124.0);
+        }
+        assert_eq!(CDP_HELPER_HITS.get(), 1);
+        run(&tab, page, &source.replace("123", "456"), 457.0);
+        for _ in 0..2 { run(&tab, page, &source, 124.0); }
+        run(&tab, "https://other.test/", &source, 124.0);
+        run(&tab, "https://other.test/", &source, 124.0);
+        run(&std::sync::Arc::new(OriginStorage::default()), "https://other.test/", &source, 124.0);
+        for _ in 0..3 { run(&tab, "about:blank", &source, 124.0); }
+        assert_eq!(CDP_HELPER_HITS.get(), 1);
+    }
+
+    #[test]
     fn cdp_suspension_recipes_never_restore_child_handles_in_the_main_world() {
         let mut rt = setup_runtime("<html><body><h1>Main</h1></body></html>");
         let frame = crate::frame::FrameRealm::new(&mut rt, 1, 0,
@@ -6620,6 +6714,30 @@ mod tests {
         assert_eq!(rt.finish_cdp_evaluation(pending, true).unwrap_err(),
             "Execution context was destroyed");
         assert!(rt.pending_cdp_evaluations.is_empty());
+    }
+
+    #[test]
+    fn collection_indices_ignore_page_regexp_hooks() {
+        let mut rt = setup_runtime("<table><tbody><tr></tr></tbody></table>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const rows = document.querySelector('table').rows;
+            const children = document.querySelector('tbody').childNodes;
+            const row = rows[0];
+            const original = RegExp.prototype.test;
+            try {
+                RegExp.prototype.test = () => { throw new Error('unexpected regexp'); };
+                for (const list of [rows, children]) {
+                    if (list[0] !== row || !(0 in list) ||
+                        Object.getOwnPropertyDescriptor(list, '0').value !== row ||
+                        Reflect.set(list, '0', null) || Reflect.deleteProperty(list, '0')) return false;
+                    list['01'] = 'expando';
+                    if (list['01'] !== 'expando' || list[1] !== undefined) return false;
+                }
+                return true;
+            } finally {
+                RegExp.prototype.test = original;
+            }
+        })()"#).unwrap(), serde_json::json!(true));
     }
 
     #[test]
@@ -10462,6 +10580,17 @@ mod tests {
     }
 
     #[test]
+    fn retiring_document_moves_history_strings_without_copying() {
+        let rt = setup_runtime("<body></body>");
+        let urls = vec!["https://example.com/a".to_string(), "https://example.com/b".to_string()];
+        let first = urls[0].as_ptr();
+        rt.set_session_history(urls, 1, 1);
+        let moved = rt.into_session_history_urls();
+        assert_eq!(moved[0].as_ptr(), first);
+        assert_eq!(moved[1], "https://example.com/b");
+    }
+
+    #[test]
     fn history_reads_host_session_entries_and_queues_cross_document_traversal() {
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.set_session_history(
@@ -10536,6 +10665,35 @@ mod tests {
     }
 
     #[test]
+    fn cssom_orders_length_sums_without_rewriting_custom_properties() {
+        let mut rt = setup_runtime("<!doctype html><div id=d></div>");
+        let values = rt.evaluate(r#"(() => {
+            const d = document.getElementById("d");
+            d.setAttribute("style", "width: calc(4vmin - 2em + 5%)");
+            const s = d.style;
+            const first = [s.width, s.cssText, d.getAttribute("style")];
+            s.height = "calc(2px - 3CQI + 5rem)";
+            const height = s.getPropertyValue("height");
+            s.setProperty("--size", "calc(1px + 1em)");
+            s.marginLeft = "calc(1px + var(--size))";
+            return [...first, height, s.removeProperty("height"),
+                s.getPropertyValue("--size"), s.marginLeft];
+        })()"#).unwrap();
+        assert_eq!(
+            values,
+            serde_json::json!([
+                "calc(5% - 2em + 4vmin)",
+                "width: calc(5% - 2em + 4vmin);",
+                "width: calc(4vmin - 2em + 5%)",
+                "calc(-3cqi + 2px + 5rem)",
+                "calc(-3cqi + 2px + 5rem)",
+                "calc(1px + 1em)",
+                "calc(1px + var(--size))"
+            ])
+        );
+    }
+
+    #[test]
     fn style_attribute_parses_into_style_object() {
         // Inline styles present in the parsed HTML must be visible via el.style.*
         let mut rt = setup_runtime(
@@ -10565,6 +10723,44 @@ mod tests {
     }
 
     #[test]
+    fn invalid_contain_intrinsic_assignment_keeps_the_previous_fallback() {
+        let mut rt = setup_runtime("<!doctype html><div id=d></div>");
+        let result = rt.evaluate(r#"(() => {
+            const d = document.getElementById("d");
+            const s = d.style;
+            const known = "containIntrinsicSize" in s;
+            s.cssText = "contain-intrinsic-size:160px 112px;contain-intrinsic-size:22px -1px";
+            const specified = s.containIntrinsicSize;
+            s.containIntrinsicSize = "auto";
+            s.containIntrinsicHeight = "auto 3em";
+            s.containIntrinsicHeight = "5px 8px";
+            return [known, specified, s.containIntrinsicSize, s.containIntrinsicHeight];
+        })()"#).unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([true, "160px 112px", "160px 112px", "auto 3em"])
+        );
+    }
+
+    #[test]
+    fn intrinsic_size_serializes_zero_lengths_and_identical_axes() {
+        let mut rt = setup_runtime(r#"<div id="d"></div>"#);
+        let result = rt.evaluate(r#"(() => {
+            const s = document.getElementById("d").style;
+            return ["0", "0 0", "auto 0 auto 1em", "auto 2px auto 2px",
+                    "calc(100px + 1em)", "var(--size)"].map(value => {
+                s.containIntrinsicSize = value;
+                return s.containIntrinsicSize;
+            });
+        })()"#).unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!(["0px", "0px", "auto 0px auto 1em", "auto 2px",
+                               "calc(1em + 100px)", "var(--size)"])
+        );
+    }
+
+    #[test]
     fn null_namespace_style_attribute_stays_in_sync() {
         let mut rt = setup_runtime(r#"<html><body><div id="d">hi</div></body></html>"#);
         let result = rt
@@ -10573,6 +10769,82 @@ mod tests {
             )
             .unwrap();
         assert_eq!(result, serde_json::json!("green||null"));
+    }
+
+    #[test]
+    fn cssom_color_read_ignores_replaced_page_intrinsics() {
+        let mut rt = setup_runtime(
+            r#"<!doctype html><body style="color: color(srgb 25% 0 .5 / 2); background-color: rgb(1, 2, 3)"></body>"#,
+        );
+        let values = rt.evaluate(r#"(() => {
+            const style = document.body.style;
+            const number = Number, finite = Number.isFinite;
+            const {min, max} = Math;
+            const every = Array.prototype.every, includes = String.prototype.includes;
+            const fail = () => { throw new Error("page intrinsic called"); };
+            try {
+                Number.isFinite = fail;
+                globalThis.Number = Math.min = Math.max = fail;
+                Array.prototype.every = String.prototype.includes = fail;
+                return [style.color, style.backgroundColor];
+            } finally {
+                globalThis.Number = number;
+                number.isFinite = finite;
+                Math.min = min;
+                Math.max = max;
+                Array.prototype.every = every;
+                String.prototype.includes = includes;
+            }
+        })()"#).unwrap();
+        assert_eq!(values, serde_json::json!(["color(srgb 0.25 0 0.5)", "rgb(1, 2, 3)"]));
+    }
+
+    #[test]
+    fn invalid_color_assignment_preserves_the_previous_declaration() {
+        let mut rt = setup_runtime("<!doctype html><div id=d></div>");
+        let values = rt
+            .evaluate(r#"(() => {
+                const e = document.getElementById("d");
+                e.style.color = "green";
+                for (const bad of [
+                    "rgb(255, 0%, 0)", "rgb(none, 0, 0)", "rgba(1, 2, 3, 45deg)",
+                    "rgb(from red r h b)", "hwb(from blue 10% w b)",
+                    "color(from color(srgb 0 0 0) xyz r y z)",
+                    "color(from blue srgb r g b / 20deg)"
+                ]) {
+                    e.style.setProperty("color", bad);
+                    if (e.style.color !== "green") return bad;
+                }
+                const previous = e.getAttribute("style");
+                e.style.cssText = "color: blue; color: hsl(from red, h, s, l); background-color: rgb(1, 2)";
+                return [previous, e.style.color, e.style.backgroundColor];
+            })()"#)
+            .unwrap();
+        assert_eq!(values, serde_json::json!(["color: green;", "blue", ""]));
+    }
+
+    #[test]
+    fn color_assignment_retains_valid_channels_and_deferred_values() {
+        let mut rt = setup_runtime("<!doctype html>");
+        let accepted = rt
+            .evaluate(r#"(() => {
+                const s = document.createElement("div").style;
+                for (const value of [
+                    "rgb(100%, 0%, 20%, 25%)", "rgb(120 20% none / none)",
+                    "rgb(from rgb(1, 2, 3) b r g / alpha)",
+                    "hsl(from green 0.5turn s l)", "oklch(from red l c 90deg)",
+                    "color(from #cab xyz y z x)", "color(from green display-p3 b r g)",
+                    "rgb(from var(--source) calc(r / 2) g b)", "rgba(var(--channels), 0.5)"
+                ]) {
+                    s.color = "";
+                    s.color = value;
+                    if (!s.color) return value;
+                }
+                s.setProperty("--raw", "rgb(1, 2)");
+                return s.getPropertyValue("--raw");
+            })()"#)
+            .unwrap();
+        assert_eq!(accepted, serde_json::json!("rgb(1, 2)"));
     }
 
     #[test]
@@ -10591,6 +10863,36 @@ mod tests {
             html.as_str().unwrap().contains("color: blue"),
             "outerHTML should carry the style set via el.style: {html}"
         );
+    }
+
+    #[test]
+    fn cssom_serializes_absolute_color_channels_without_gamut_clipping() {
+        let mut rt = setup_runtime("<!doctype html><div id=d></div>");
+        let values = rt.evaluate(r#"(() => {
+            const e = document.getElementById("d");
+            e.style.color = "COLOR(Display-P3 125% -.25 1e-2 / 25%)";
+            const first = e.style.getPropertyValue("color");
+            e.style.color = first;
+            const reflected = e.getAttribute("style");
+            e.style.setProperty("background-color", "color(srgb 20% 50% none/140%)");
+            const surface = e.style.backgroundColor;
+            e.style.cssText = "color: color(xyz .25 0 100% / -1); --theme: color(srgb 80% 0 0)";
+            const text = e.style.color;
+            const custom = e.style.getPropertyValue("--theme");
+            e.setAttribute("style", "color: color(a98-rgb none 25% 1/none)");
+            const missing = e.style.color;
+            e.style.color = "color(srgb var(--r) 25% 0)";
+            return [first, reflected, surface, text, custom, missing, e.style.color];
+        })()"#).unwrap();
+        assert_eq!(values, serde_json::json!([
+            "color(display-p3 1.25 -0.25 0.01 / 0.25)",
+            "color: color(display-p3 1.25 -0.25 0.01 / 0.25);",
+            "color(srgb 0.2 0.5 none)",
+            "color(xyz-d65 0.25 0 1 / 0)",
+            "color(srgb 80% 0 0)",
+            "color(a98-rgb none 0.25 1 / none)",
+            "color(srgb var(--r) 25% 0)"
+        ]));
     }
 
     #[test]
@@ -13794,6 +14096,40 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
+    async fn computed_font_axes_track_inline_validation_and_shorthand_resets() {
+        let mut rt = setup_runtime("<!doctype html><div id='target'></div>");
+        let values = rt
+            .evaluate(
+                r#"(() => {
+                    const e = document.getElementById("target");
+                    const c = getComputedStyle(e);
+                    const supported = "font-variation-settings" in c;
+                    e.style.fontOpticalSizing = "none";
+                    e.style.fontVariationSettings = '"wght" 300, "wdth" 80, "wght" 500';
+                    const axes = c.getPropertyValue("font-variation-settings");
+                    e.style.fontVariationSettings = '"wght" calc(10px + 2px)';
+                    e.style.fontOpticalSizing = "enabled";
+                    const retained = [c.fontOpticalSizing, c.fontVariationSettings,
+                        e.style.fontOpticalSizing, e.style.fontVariationSettings];
+                    e.style.font = "16px serif";
+                    return [supported, axes, retained, c.fontOpticalSizing, c.fontVariationSettings];
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            values,
+            serde_json::json!([
+                true,
+                r#""wdth" 80, "wght" 500"#,
+                ["none", r#""wdth" 80, "wght" 500"#, "none", r#""wght" 300, "wdth" 80, "wght" 500"#],
+                "auto",
+                "normal"
+            ])
+        );
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
     async fn computed_style_uses_renderer_stylesheet_cascade_and_invalidates() {
         let dom = parse_html(
             r#"<html><head><style>
@@ -15219,6 +15555,28 @@ mod tests {
             .evaluate("document.querySelectorAll('li').length")
             .unwrap();
         assert_eq!(count.as_f64().unwrap() as i64, 3);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn css_gradient_assignment_keeps_the_last_valid_image() {
+        let mut rt = setup_runtime("<html><body><div id='box'></div></body></html>");
+        let result = rt.evaluate(r#"(() => {
+            const box = document.getElementById("box");
+            const good = "linear-gradient(in hsl longer hue 20deg, lime, navy)";
+            const bad = "linear-gradient(in srgb longer hue, lime, navy)";
+            box.style.backgroundImage = good;
+            box.style.setProperty("background-image", bad);
+            if (!CSS.supports("background-image", good) || CSS.supports("background-image", bad)
+                || box.style.backgroundImage !== good) return false;
+            const image = getComputedStyle(box).backgroundImage;
+            if (image !== "linear-gradient(20deg in hsl longer hue, rgb(0, 255, 0), rgb(0, 0, 128))") return false;
+            box.style.cssText = "background-image: " + bad;
+            if (box.style.backgroundImage !== "") return false;
+            box.style.backgroundImage = "linear-gradient(var(--direction), aqua, yellow)";
+            return box.style.backgroundImage.includes("var(--direction)");
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!(true));
     }
 
     #[test]
@@ -21519,6 +21877,61 @@ mod tests {
                 "value": "bar",
             })
         );
+    }
+
+    #[test]
+    fn grid_declarations_round_trip_through_longhands_and_priorities() {
+        let mut rt = setup_runtime("<!doctype html><div id='target'></div>");
+        let result = rt
+            .evaluate(
+                r#"(() => {
+                    const style = document.getElementById('target').style;
+                    style.cssText = 'grid: auto-flow 24px / repeat(2, 1fr) !important; grid-auto-rows: 4px';
+                    const important = [style.grid, style.gridAutoRows, style.getPropertyPriority('grid')];
+                    style.gridAutoRows = 'minmax(1fr, 20px)';
+                    const retained = style.gridAutoRows;
+                    style.gridAutoRows = '24px';
+                    const mixed = [style.grid, style.gridTemplate, style.getPropertyPriority('grid')];
+                    style.setProperty('grid-auto-rows', '24px', 'important');
+                    const removed = style.removeProperty('grid');
+                    const empty = style.length;
+                    style.gridTemplate = '[a] "one   one" [b] [c] "two three" 1fr / auto 1fr';
+                    const template = [style.grid, style.gridTemplate, style.gridTemplateRows];
+                    style.gridTemplateAreas = '"one one" "one two"';
+                    return [important, retained, mixed, removed, empty, template, style.gridTemplateAreas];
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                ["auto-flow 24px / repeat(2, 1fr)", "24px", "important"],
+                "24px",
+                ["", "none / repeat(2, 1fr)", ""],
+                "auto-flow 24px / repeat(2, 1fr)",
+                0,
+                ["", "[a] \"one one\" [b c] \"two three\" 1fr / auto 1fr", "[a] auto [b c] 1fr"],
+                "\"one one\" \"two three\""
+            ])
+        );
+    }
+
+    #[test]
+    fn cssom_shadows_and_insets_reject_invalid_literals_without_dropping_valid_css() {
+        let mut rt = setup_runtime("<!doctype html><div id='target'></div>");
+        let values = rt.evaluate(r#"(() => {
+            const s = document.getElementById('target').style;
+            s.boxShadow = '0 1ch hwb(120 0% 0%)';
+            s.boxShadow = '4px red 2px';
+            s.insetInlineStart = 'anchor(--card right)';
+            s.insetInlineStart = 'calc(20deg)';
+            const first = [s.boxShadow, s.insetInlineStart];
+            s.cssText = 'box-shadow:0 0 calc(-1px) red;box-shadow:1px 2px -3px;inset:auto 4px;inset:none';
+            return [...first, s.boxShadow, s.inset];
+        })()"#).unwrap();
+        assert_eq!(values, serde_json::json!([
+            "0 1ch hwb(120 0% 0%)", "anchor(--card right)", "0 0 calc(-1px) red", "auto 4px"
+        ]));
     }
 
     #[test]

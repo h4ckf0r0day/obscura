@@ -46,3 +46,15 @@ Run the [lifecycle checks](README.md) and `cargo nextest run --release --feature
 The developer flag `--trace-deserialization` caused a segmentation fault in both the reference and modified native release builds during a separate diagnostic. The cause is unresolved. Ordinary runs, compaction and fresh-engine probes are separate tests. A release without V8 allocation-timeout instrumentation cannot force a collection at one specific dispatch-allocation retry.
 
 For the optional Linux x86-64 predecoded context experiment, keep a copy of the exact embedded frame. The [compact reader instructions](compact/README.md) explain how to verify its operations and build a matching native archive.
+
+## Optional CDP document notification
+
+When staging the private tree, add `--document-commit` to the `prepare.py --bindings` command. After both builds, export `OBSCURA_DOCUMENT_COMMIT=1` for the server. Omit the variable to keep the original publication point. The [loopback test](tests/document-commit.mjs) requires Node 22 or later. Pass the private CLI or its launcher as the only argument.
+
+```sh
+node "$kit/tests/document-commit.mjs" "$candidate"
+```
+
+The [patch](document-commit.patch) adapts the document handoff in [PR #1854](https://github.com/h4ckf0r0day/obscura/pull/1854) to an ordinary single-session navigation. Its scope excludes Fetch interception. The pinned tree already has a one-shot commit notifier. The new path copies metadata for a single successful GET document through an optional channel. Only the connection owner changes frame, realm and DOM bookkeeping. It publishes the installed document, execution contexts and completed main request while the renderer can continue with scripts and subresources. If the page returns first, the normal emitter handles the whole sequence. The load boundary still follows page execution.
+
+The loopback test holds a parser-blocking script until document publication. It checks frame and document ordering, completion of each main request, a server redirect, a script navigation, distinct loader IDs, response-body lookup and the final document state. Keep this experiment isolated from other early-commit patches and retest cancellation, interception and multiple observers on rebase.

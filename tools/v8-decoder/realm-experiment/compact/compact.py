@@ -51,7 +51,16 @@ def frame_data(path):
     require(sha256(frame[HEADER:]).digest() == frame[16:HEADER], "Bindings frame digest mismatch")
     layout = frame[HEADER:HEADER + size]
     lines = layout.decode("ascii").splitlines()
-    require(len(lines) == 214 and lines[0] == "882 10 1 213", "Expected render profile with 213 ops")
+    # The external-reference layout adds four entries for each extension op.
+    # Pin the name order as well as the size of each supported render profile.
+    profiles = {
+        "882 10 1 213": (213, "c91e383a8a077badd50d9e7e3a8de719e487058c29403dc856bcad03b89bcd25"),
+        "906 10 1 219": (219, "250cf2147ccadec1f4ab0d28c7be1fe77631e6e593ecbc4698829612312d02ba"),
+        "922 10 1 223": (223, "9a2a73be8445adb744b53d275417385655eda3cd219d6fec4e417f505c9c0737"),
+    }
+    require(lines and lines[0] in profiles, "Unknown render profile")
+    count, expected_order = profiles[lines[0]]
+    require(len(lines) == count + 1, "Unexpected binding manifest length")
     names = []
     for index, row in enumerate(lines[1:]):
         fields = row.split()
@@ -61,8 +70,14 @@ def frame_data(path):
                 and fields[9] == str(slot) and fields[10].isdigit() and int(fields[10]) <= slot + 1,
                 f"Invalid op declaration at index {index}")
         names.append(fields[1])
-    require(len(set(names)) == 213 and names[99] == "op_dom" and names[-1] == "op_frame_preload_scripts",
+    require(len(set(names)) == count
+            and sha256("\n".join(names).encode()).hexdigest() == expected_order
+            and names[99] == "op_dom" and names[-1] == "op_frame_preload_scripts",
             "Unexpected binding names or extension order")
+    if count == 223:
+        require(sha256(layout).hexdigest()
+                == "50aa5bb3318e9029167737a627bc9103e0bb329eaadbfa8411560214c64c10b4",
+                "Unexpected render binding metadata or slot aliases")
 
     blob = frame[-length:]
     require(blob[16:80].split(b"\0", 1)[0] == b"15.0.245.2-rusty", "Expected V8 15.0.245.2-rusty")
