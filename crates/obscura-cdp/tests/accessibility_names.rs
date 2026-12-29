@@ -76,6 +76,30 @@ async fn accessibility_names_use_live_dom_and_backend_ids() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn accessibility_reaches_shadow_roots_and_slotted_content() {
+    let mut ctx = setup("").await;
+    cdp(&mut ctx, "Runtime.evaluate", json!({
+        "expression": r#"
+            const host = document.createElement('x-widget');
+            host.innerHTML = '<span slot="label">Coupon code</span>';
+            document.body.appendChild(host);
+            const root = host.attachShadow({mode: 'open'});
+            root.innerHTML = '<label><slot name="label"></slot><input></label><button>Apply coupon</button>';
+        "#,
+    })).await;
+    let tree = cdp(&mut ctx, "Accessibility.getFullAXTree", json!({})).await;
+    let nodes = tree["nodes"].as_array().unwrap();
+    for (role, name) in [("button", "Apply coupon"), ("textbox", "Coupon code")] {
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node["role"]["value"] == role && node["name"]["value"] == name),
+            "missing {role} {name:?} from shadow tree: {tree}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn accessibility_labels_preserve_link_text() {
     let mut ctx = setup(
         r#"<span id="label">Read <a href="/terms">terms</a></span>
