@@ -1597,7 +1597,58 @@ impl Page {
     /// Creates, fetches, and runs the front frame. The record remains Page-
     /// owned at each await, so cancellation resumes the current URL and leaves
     /// every untouched sibling in order.
+    async fn fetch_frame_scripts_bounded(
+        &self,
+        urls: &[String],
+        deadline: Option<tokio::time::Instant>,
+    ) -> Vec<(String, String)> {
+        const FRAME_SCRIPT_FETCH_CONCURRENCY: usize = 6;
+        use futures::StreamExt as _;
+        if urls.is_empty() {
+            return Vec::new();
+        }
+        let fetch_all = async {
+            let futs = urls.iter().cloned().map(|url| async move {
+                if self.should_block_url(&url) {
+                    return None;
+                }
+                let Ok(parsed) = Url::parse(&url) else {
+                    return None;
+                };
+                match self.do_fetch(&parsed).await {
+                    Ok(response) => Some((url, String::from_utf8_lossy(&response.body).into_owned())),
+                    Err(error) => {
+                        tracing::warn!("frame script {} failed: {}", url, error);
+                        None
+                    }
+                }
+            });
+            futures::stream::iter(futs)
+                .buffer_unordered(FRAME_SCRIPT_FETCH_CONCURRENCY)
+                .filter_map(std::future::ready)
+                .collect::<Vec<_>>()
+                .await
+        };
+        match deadline {
+            Some(dl) => tokio::time::timeout_at(dl, fetch_all)
+                .await
+                .unwrap_or_default(),
+            None => fetch_all.await,
+        }
+    }
+
+    #[cfg(test)]
     async fn run_next_pending_frame(&mut self) -> bool {
+        self.run_next_pending_frame_until(None).await
+    }
+
+    async fn run_next_pending_frame_until(
+        &mut self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> bool {
+        if deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+            return false;
+        }
         if matches!(self.pending_frame_work.front(), Some(PendingFrameWork::Unattached(_))) {
             let Some(PendingFrameWork::Unattached(frame)) = self.pending_frame_work.pop_front()
             else {
@@ -1675,49 +1726,153 @@ impl Page {
             });
         }
 
-        while let Some((frame_id, url)) = self.pending_frame_work.front().and_then(|pending| {
-            let PendingFrameWork::Attached {
+        // Plan child-iframe external stylesheets before fetching scripts so
+        // stylesheet and classic-script fetches can overlap concurrently while
+        // still installing stylesheets before any frame script executes.
+        let (prefetched_sheet_plan, remaining_script_urls) = match self.pending_frame_work.front() {
+            Some(PendingFrameWork::Attached {
                 frame_id,
+                frame_url,
                 urls,
                 next_url,
                 ..
-            } = pending
-            else {
-                return None;
-            };
-            urls.get(*next_url).cloned().map(|url| (*frame_id, url))
-        }) {
-            let source = if self.should_block_url(&url) {
-                None
-            } else if let Ok(parsed) = Url::parse(&url) {
-                match self.do_fetch(&parsed).await {
-                    Ok(response) => Some(String::from_utf8_lossy(&response.body).into_owned()),
-                    Err(error) => {
-                        tracing::warn!("frame script {} failed: {}", url, error);
-                        None
-                    }
-                }
-            } else {
-                None
-            };
+            }) => {
+                let sheet_plan = if frame_url != "about:blank" {
+                    Url::parse(frame_url).ok().and_then(|parsed_frame_url| {
+                        let idx = self.frames.iter().position(|f| f.frame_id() == *frame_id)?;
+                        let (all_links, inline_imports, base_href) = self.frames[idx]
+                            .with_dom(|dom| {
+                                let base = dom
+                                    .query_selector("base[href]")
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|n| {
+                                        dom.with_node(n, |node| {
+                                            node.get_attribute("href").map(str::to_owned)
+                                        })
+                                        .flatten()
+                                    });
+                                (
+                                    linked_stylesheet_requests(dom),
+                                    inline_stylesheet_import_requests(dom),
+                                    base,
+                                )
+                            })
+                            .unwrap_or_default();
+                        let frame_base = base_href
+                            .and_then(|href| parsed_frame_url.join(&href).ok())
+                            .unwrap_or_else(|| parsed_frame_url.clone());
+                        self.plan_stylesheets_for_dom(
+                            parsed_frame_url,
+                            frame_base,
+                            all_links,
+                            inline_imports,
+                        )
+                    })
+                } else {
+                    None
+                };
+                let remaining = urls.get(*next_url..).unwrap_or(&[]).to_vec();
+                (sheet_plan, remaining)
+            }
+            _ => (None, Vec::new()),
+        };
 
-            let Some(PendingFrameWork::Attached {
-                frame_id: pending_frame_id,
+        let mut fetched_stylesheets: Option<(
+            Vec<(AuthorStylesheetTarget, String, bool, String)>,
+            Vec<FetchedStylesheetNetworkEvent>,
+        )> = None;
+
+        if prefetched_sheet_plan.is_some() {
+            let fetch_sheets = async {
+                match deadline {
+                    Some(dl) => tokio::time::timeout_at(
+                        dl,
+                        self.fetch_stylesheets_from_plan(prefetched_sheet_plan),
+                    )
+                    .await
+                    .unwrap_or_default(),
+                    None => self.fetch_stylesheets_from_plan(prefetched_sheet_plan).await,
+                }
+            };
+            let (script_pairs, sheets_and_events) = tokio::join!(
+                self.fetch_frame_scripts_bounded(&remaining_script_urls, deadline),
+                fetch_sheets
+            );
+            fetched_stylesheets = Some(sheets_and_events);
+            if let Some(PendingFrameWork::Attached {
                 urls,
                 next_url,
                 sources,
                 ..
             }) = self.pending_frame_work.front_mut()
-            else {
+            {
+                for (url, source) in script_pairs {
+                    sources.insert(url, source);
+                }
+                *next_url = urls.len();
+            } else {
                 return false;
-            };
-            if *pending_frame_id != frame_id || urls.get(*next_url) != Some(&url) {
-                continue;
             }
-            if let Some(source) = source {
-                sources.insert(url, source);
+        } else {
+            while let Some((frame_id, url)) = self.pending_frame_work.front().and_then(|pending| {
+                let PendingFrameWork::Attached {
+                    frame_id,
+                    urls,
+                    next_url,
+                    ..
+                } = pending
+                else {
+                    return None;
+                };
+                urls.get(*next_url).cloned().map(|url| (*frame_id, url))
+            }) {
+                if deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+                    break;
+                }
+                let source = if self.should_block_url(&url) {
+                    None
+                } else if let Ok(parsed) = Url::parse(&url) {
+                    let fetch_result = match deadline {
+                        Some(dl) => match tokio::time::timeout_at(dl, self.do_fetch(&parsed)).await
+                        {
+                            Ok(res) => res,
+                            Err(_) => {
+                                tracing::debug!("frame script {} exceeded navigation deadline", url);
+                                break;
+                            }
+                        },
+                        None => self.do_fetch(&parsed).await,
+                    };
+                    match fetch_result {
+                        Ok(response) => Some(String::from_utf8_lossy(&response.body).into_owned()),
+                        Err(error) => {
+                            tracing::warn!("frame script {} failed: {}", url, error);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let Some(PendingFrameWork::Attached {
+                    frame_id: pending_frame_id,
+                    urls,
+                    next_url,
+                    sources,
+                    ..
+                }) = self.pending_frame_work.front_mut()
+                else {
+                    return false;
+                };
+                if *pending_frame_id != frame_id || urls.get(*next_url) != Some(&url) {
+                    continue;
+                }
+                if let Some(source) = source {
+                    sources.insert(url, source);
+                }
+                *next_url += 1;
             }
-            *next_url += 1;
         }
 
         let Some(PendingFrameWork::Attached {
@@ -1744,9 +1899,80 @@ impl Page {
         };
         // Initial blank documents finish synchronously during insertion.
         if frame_url != "about:blank" {
+            if let Some((author_stylesheets, stylesheet_events)) = fetched_stylesheets {
+                for event in stylesheet_events {
+                    self.record_network_event_with_body(
+                        &event.url,
+                        "GET",
+                        "Stylesheet",
+                        event.status,
+                        &event.headers,
+                        &event.body,
+                        false,
+                    );
+                }
+                if let Some(live_idx) = self.frames.iter().position(|f| f.frame_id() == frame_id) {
+                    if !author_stylesheets.is_empty() {
+                        self.frames[live_idx].with_dom(|dom| {
+                            let styles = dom.query_selector_all("style").unwrap_or_default();
+                            for (target, css, origin_clean, _) in &author_stylesheets {
+                                let owner = match target {
+                                    AuthorStylesheetTarget::Linked(nid) => {
+                                        let id = obscura_dom::NodeId::new(*nid as u32);
+                                        dom.get_node(id).map(|_| id)
+                                    }
+                                    AuthorStylesheetTarget::InlineImport(style_idx) => {
+                                        styles.get(*style_idx).copied()
+                                    }
+                                };
+                                if let Some(owner) = owner {
+                                    dom.append_external_stylesheet(
+                                        owner,
+                                        css.clone(),
+                                        *origin_clean,
+                                    );
+                                }
+                            }
+                        });
+                        if let Some(js) = self.js.as_mut() {
+                            for (target, _, _, response_url) in &author_stylesheets {
+                                if let AuthorStylesheetTarget::Linked(link_index) = target {
+                                    let _ = self.frames[live_idx].execute_script(
+                                        js,
+                                        &register_linked_stylesheet_script(
+                                            *link_index,
+                                            response_url,
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if let Some(js) = self.js.as_mut() {
+                        let _ = self.frames[live_idx].execute_script(
+                            js,
+                            "delete globalThis.__obscura_registerLinkedStylesheet",
+                        );
+                    }
+                }
+            } else if let Some(js) = self.js.as_mut() {
+                let _ = self.frames[index].execute_script(
+                    js,
+                    "delete globalThis.__obscura_registerLinkedStylesheet",
+                );
+            }
+            let Some(index) = self
+                .frames
+                .iter()
+                .position(|frame| frame.frame_id() == frame_id)
+            else {
+                self.pending_frame_work.pop_front();
+                return true;
+            };
             if let Some(js) = self.js.as_mut() {
                 for problem in self.frames[index]
-                    .run_document_scripts(js, |url| sources.get(url).cloned())
+                    .run_document_scripts_async_until(js, |url| sources.get(url).cloned(), deadline)
+                    .await
                 {
                     tracing::debug!("frame {}: {}", frame_url, problem);
                 }
@@ -1999,6 +2225,13 @@ impl Page {
     /// frame runs scripts that can post, and a message usually causes a reply,
     /// so neither queue is finished until both are quiet.
     async fn advance_frames(&mut self) -> bool {
+        self.advance_frames_until(None).await
+    }
+
+    async fn advance_frames_until(&mut self, deadline: Option<tokio::time::Instant>) -> bool {
+        if deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+            return false;
+        }
         if self.js.as_ref().map_or_else(
             || self.dom.as_ref().is_some_and(DomTree::is_document_incomplete),
             ObscuraJsRuntime::document_is_incomplete,
@@ -2012,7 +2245,10 @@ impl Page {
         let queued = self.pending_frame_work.len();
         let mut scripts_ran = false;
         for _ in 0..queued {
-            scripts_ran |= self.run_next_pending_frame().await;
+            if deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+                break;
+            }
+            scripts_ran |= self.run_next_pending_frame_until(deadline).await;
         }
         let navigated = self.advance_frame_navigations();
         let delivered = self.deliver_frame_messages();
@@ -2584,13 +2820,23 @@ impl Page {
             inline_imports.len()
         );
 
-        if all_links.is_empty() && inline_imports.is_empty() {
-            return None;
-        }
         let document_url = self.url.clone()?;
         let document_base = self
             .resolve_base_url()
             .unwrap_or_else(|| document_url.clone());
+        self.plan_stylesheets_for_dom(document_url, document_base, all_links, inline_imports)
+    }
+
+    fn plan_stylesheets_for_dom(
+        &self,
+        document_url: Url,
+        document_base: Url,
+        all_links: Vec<(usize, String)>,
+        inline_imports: Vec<(usize, StylesheetImport)>,
+    ) -> Option<InitialStylesheetPlan> {
+        if all_links.is_empty() && inline_imports.is_empty() {
+            return None;
+        }
         let mut roots = Vec::new();
         let mut scheduled = std::collections::HashSet::new();
         let mut pending = Vec::new();
@@ -2602,7 +2848,7 @@ impl Page {
             if !subresource_allowed(Some(&document_url), resolved.as_str()) {
                 tracing::warn!(
                     "blocking cross-scheme <link rel=stylesheet href>: page={} href={}",
-                    self.url_string(),
+                    document_url,
                     resolved,
                 );
                 continue;
@@ -4936,7 +5182,7 @@ impl Page {
         // send `Page.navigate` with no `waitUntil`, which lands here and returns
         // on the next line, so building frames further down left every real CDP
         // client seeing a page with no frames at all.
-        self.build_document_frames().await;
+        self.build_document_frames_until(Some(deadline)).await;
 
         #[cfg(feature = "render")]
         self.finish_deferred_load_if_ready().await;
@@ -5053,7 +5299,12 @@ impl Page {
     /// event loop rather than being ready the moment parsing ends. Pages
     /// without an iframe skip the pumping entirely and pay one native selector
     /// query.
+    #[cfg(test)]
     async fn build_document_frames(&mut self) {
+        self.build_document_frames_until(None).await;
+    }
+
+    async fn build_document_frames_until(&mut self, deadline: Option<tokio::time::Instant>) {
         // How many rounds of "attach a frame, let it start its own" to follow.
         // A frame can add a frame, so this needs a bound rather than a loop
         // until quiet: a page that adds one on every turn would never finish.
@@ -5068,12 +5319,22 @@ impl Page {
         }
 
         for _ in 0..ROUNDS {
-            if let Some(js) = &mut self.js {
+            if let Some(dl) = deadline {
+                let remaining_ms = dl
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis() as u64;
+                if remaining_ms == 0 {
+                    break;
+                }
+                if let Some(js) = &mut self.js {
+                    let _ = js.run_event_loop_bounded(ROUND_MS.min(remaining_ms)).await;
+                }
+            } else if let Some(js) = &mut self.js {
                 // A Tokio timeout cannot interrupt synchronous microtasks.
                 // Use the same cooperative, watchdog-bounded pump as settling.
                 let _ = js.run_event_loop_bounded(ROUND_MS).await;
             }
-            if !self.advance_frames().await {
+            if !self.advance_frames_until(deadline).await {
                 break;
             }
         }

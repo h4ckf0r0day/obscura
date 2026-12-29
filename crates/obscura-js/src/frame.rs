@@ -232,6 +232,11 @@ impl FrameRealm {
         self.frame_id
     }
 
+    #[cfg(test)]
+    pub(crate) fn context(&self) -> &deno_core::v8::Global<deno_core::v8::Context> {
+        &self.context
+    }
+
     /// Sets the frame document's viewport before any of its scripts run.
     pub fn set_viewport(
         &self,
@@ -275,6 +280,16 @@ impl FrameRealm {
         &self.url
     }
 
+    /// Inspects the frame's live DOM tree without cloning it.
+    pub fn with_dom<F, R>(&self, f: F) -> Option<R>
+    where
+        F: FnOnce(&obscura_dom::DomTree) -> R,
+    {
+        let state = self.realms.borrow().by_frame_id(self.frame_id)?;
+        let borrowed = state.borrow();
+        borrowed.dom.as_ref().map(f)
+    }
+
     /// The frame's origin, or `"null"` for a document with an opaque origin.
     pub fn origin(&self) -> &str {
         &self.origin
@@ -290,7 +305,8 @@ impl FrameRealm {
     /// Runs `source` in the frame's realm. Ops called from it find the frame's
     /// document by looking up the realm they were called from.
     fn run(&self, parent: &mut ObscuraJsRuntime, source: &str) -> Result<String, String> {
-        parent.eval_in_realm(&self.context, source, true)
+        let base = self.document_base_or_url();
+        parent.eval_in_realm_with_frame_origin(self.frame_id, &self.context, &base, source, true)
     }
 
     /// Runs a script inside the frame, reporting a script error as `Err`.
@@ -299,7 +315,52 @@ impl FrameRealm {
         parent: &mut ObscuraJsRuntime,
         source: &str,
     ) -> Result<(), String> {
-        parent.eval_in_realm(&self.context, source, false).map(|_| ())
+        let base = self.document_base_or_url();
+        parent
+            .eval_in_realm_with_frame_origin(self.frame_id, &self.context, &base, source, false)
+            .map(|_| ())
+    }
+
+    fn execute_script_with_referrer(
+        &self,
+        parent: &mut ObscuraJsRuntime,
+        referrer_url: &str,
+        source: &str,
+    ) -> Result<(), String> {
+        parent
+            .eval_in_realm_with_frame_origin(
+                self.frame_id,
+                &self.context,
+                referrer_url,
+                source,
+                false,
+            )
+            .map(|_| ())
+    }
+
+    fn document_base_or_url(&self) -> String {
+        self.realms
+            .borrow()
+            .by_frame_id(self.frame_id)
+            .and_then(|state| crate::ops::document_base_url(&state.borrow()))
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| self.url.clone())
+    }
+
+    /// Parses and merges an import map into this child frame's isolated import map.
+    pub fn add_import_map(&self, source: &str, base_url: &str) -> Result<(), String> {
+        let state = self
+            .realms
+            .borrow()
+            .by_frame_id(self.frame_id)
+            .ok_or_else(|| "could not add frame import map: missing realm".to_string())?;
+        let parsed = crate::import_map::ImportMap::parse(source, base_url)?;
+        let import_map = state.borrow().import_map.clone();
+        let mut current = import_map
+            .try_borrow_mut()
+            .map_err(|_| "frame import map is already borrowed".to_string())?;
+        current.merge(parsed);
+        Ok(())
     }
 
     /// Evaluates an expression inside the frame and decodes it as JSON.
@@ -345,48 +406,183 @@ impl FrameRealm {
         };
 
         let mut problems = Vec::new();
+        self.apply_import_maps(&scripts, &mut problems);
         for deferred in [false, true] {
             for (index, script) in scripts.iter().enumerate() {
-                if script.is_deferred_external() != deferred {
+                if script.is_import_map() || script.is_deferred_external() != deferred {
                     continue;
                 }
                 if !script.is_classic() {
-                    if script.type_attribute == "module" {
+                    if script.is_module() && !deferred {
                         problems.push(format!("frame module script {index} skipped: not supported"));
                     }
                     continue;
                 }
-
-                let (name, source) = if script.src.is_empty() {
-                    (format!("inline {index}"), script.text.clone())
-                } else {
-                    let resolved = self.resolve(&script.src);
-                    match load_external(&resolved) {
-                        Some(source) => (resolved, source),
-                        None => {
-                            problems.push(format!("frame script {resolved} could not be loaded"));
-                            continue;
-                        }
-                    }
-                };
-                if source.trim().is_empty() {
+                if script.nomodule {
                     continue;
                 }
-                let (previous, generation) = {
-                    let mut state = state.borrow_mut();
-                    (state.current_script.replace(script.node), state.document_generation)
-                };
-                let result = self.execute_script(parent, &source);
-                {
-                    let mut state = state.borrow_mut();
-                    if state.document_generation == generation { state.current_script = previous; }
+                self.run_one_classic_script(parent, &state, index, script, &load_external, &mut problems);
+            }
+        }
+        problems
+    }
+
+    /// Runs the frame document's scripts asynchronously in HTML spec order:
+    /// 1. `<script type="importmap">` merged into this frame's isolated import map.
+    /// 2. Non-deferred classic scripts in document order.
+    /// 3. Deferred classic external scripts and `<script type="module">`
+    ///    (external and inline) interleaved in document order, bounded by a
+    ///    shared wall-clock deadline (`10_000 ms`).
+    pub async fn run_document_scripts_async(
+        &self,
+        parent: &mut ObscuraJsRuntime,
+        load_external: impl Fn(&str) -> Option<String>,
+    ) -> Vec<String> {
+        self.run_document_scripts_async_until(parent, load_external, None)
+            .await
+    }
+
+    /// Variant of [`Self::run_document_scripts_async`] that clamps the frame's
+    /// script and ES-module execution budget to an optional outer navigation
+    /// deadline (`min(outer_deadline, FRAME_MODULE_BATCH_BUDGET_MS)`).
+    pub async fn run_document_scripts_async_until(
+        &self,
+        parent: &mut ObscuraJsRuntime,
+        load_external: impl Fn(&str) -> Option<String>,
+        outer_deadline: Option<tokio::time::Instant>,
+    ) -> Vec<String> {
+        let scripts = match self.list_scripts() {
+            Ok(scripts) => scripts,
+            Err(error) => return vec![error],
+        };
+        let Some(state) = self.realms.borrow().by_frame_id(self.frame_id) else {
+            return vec!["could not run frame scripts: missing realm".to_string()];
+        };
+
+        let mut problems = Vec::new();
+        // Phase 1: parse all inline `<script type="importmap">` before any module runs.
+        self.apply_import_maps(&scripts, &mut problems);
+
+        // Phase 2: non-deferred classic scripts in document order.
+        for (index, script) in scripts.iter().enumerate() {
+            if outer_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+                problems.push("frame scripts exceeded navigation deadline".to_string());
+                return problems;
+            }
+            if !script.is_classic() || script.is_deferred_external() || script.nomodule {
+                continue;
+            }
+            self.run_one_classic_script(parent, &state, index, script, &load_external, &mut problems);
+        }
+
+        // Phase 3: deferred classic external scripts + `<script type="module">`
+        // interleaved in document order under one shared wall-clock deadline.
+        let batch_deadline = tokio::time::Instant::now()
+            + tokio::time::Duration::from_millis(crate::frame_modules::FRAME_MODULE_BATCH_BUDGET_MS);
+        let deadline = match outer_deadline {
+            Some(outer) => outer.min(batch_deadline),
+            None => batch_deadline,
+        };
+        for (index, script) in scripts.iter().enumerate() {
+            if tokio::time::Instant::now() >= deadline {
+                problems.push("frame scripts exceeded navigation deadline".to_string());
+                break;
+            }
+            if script.is_deferred_external() {
+                if script.nomodule {
+                    continue;
                 }
-                if let Err(error) = result {
-                    problems.push(format!("frame script {name} failed: {error}"));
+                self.run_one_classic_script(parent, &state, index, script, &load_external, &mut problems);
+            } else if script.is_module() {
+                let (root_url, inline_source, label) = if !script.src.is_empty() {
+                    let resolved = self.resolve(&script.src);
+                    (Some(resolved.clone()), None, resolved)
+                } else if !script.text.trim().is_empty() {
+                    (None, Some(script.text.clone()), format!("inline module {index}"))
+                } else {
+                    continue;
+                };
+                if let Err(error) = crate::frame_modules::run_frame_module_script_async(
+                    parent,
+                    self.frame_id,
+                    &self.context,
+                    &state,
+                    root_url,
+                    inline_source,
+                    deadline,
+                )
+                .await
+                {
+                    problems.push(format!("frame module {label} failed: {error}"));
                 }
             }
         }
         problems
+    }
+
+    fn apply_import_maps(&self, scripts: &[DocumentScript], problems: &mut Vec<String>) {
+        let base_url = self.document_base_or_url();
+        for (index, script) in scripts.iter().enumerate() {
+            if !script.is_import_map() {
+                continue;
+            }
+            if !script.src.is_empty() {
+                problems.push(format!(
+                    "frame importmap {index} skipped: external import maps are not supported"
+                ));
+                continue;
+            }
+            if let Err(error) = self.add_import_map(&script.text, &base_url) {
+                problems.push(format!("frame importmap {index} failed: {error}"));
+            }
+        }
+    }
+
+    fn run_one_classic_script(
+        &self,
+        parent: &mut ObscuraJsRuntime,
+        state: &crate::ops::SharedState,
+        index: usize,
+        script: &DocumentScript,
+        load_external: &impl Fn(&str) -> Option<String>,
+        problems: &mut Vec<String>,
+    ) {
+        let (name, referrer, source) = if script.src.is_empty() {
+            (
+                format!("inline {index}"),
+                self.document_base_or_url(),
+                script.text.clone(),
+            )
+        } else {
+            let resolved = self.resolve(&script.src);
+            match load_external(&resolved) {
+                Some(source) => (resolved.clone(), resolved, source),
+                None => {
+                    problems.push(format!("frame script {resolved} could not be loaded"));
+                    return;
+                }
+            }
+        };
+        if source.trim().is_empty() {
+            return;
+        }
+        let (previous, generation) = {
+            let mut state = state.borrow_mut();
+            (
+                state.current_script.replace(script.node),
+                state.document_generation,
+            )
+        };
+        let result = self.execute_script_with_referrer(parent, &referrer, &source);
+        {
+            let mut state = state.borrow_mut();
+            if state.document_generation == generation {
+                state.current_script = previous;
+            }
+        }
+        if let Err(error) = result {
+            problems.push(format!("frame script {name} failed: {error}"));
+        }
     }
 
     /// Absolute URLs of the frame's `src=` classic scripts, in document order.
@@ -434,10 +630,11 @@ impl FrameRealm {
             dom.with_node(id, |node| DocumentScript {
                 node: id,
                 src: node.get_attribute("src").unwrap_or("").to_string(),
-                type_attribute: node.get_attribute("type").unwrap_or("").to_lowercase(),
+                type_attribute: node.get_attribute("type").unwrap_or("").trim().to_lowercase(),
                 text,
                 defer: node.get_attribute("defer").is_some(),
                 async_script: node.get_attribute("async").is_some(),
+                nomodule: node.get_attribute("nomodule").is_some(),
             })
         }).collect())
     }
@@ -450,6 +647,7 @@ struct DocumentScript {
     text: String,
     defer: bool,
     async_script: bool,
+    nomodule: bool,
 }
 
 impl DocumentScript {
@@ -461,6 +659,14 @@ impl DocumentScript {
                 self.type_attribute.as_str(),
                 "text/javascript" | "application/javascript" | "text/ecmascript"
             )
+    }
+
+    fn is_module(&self) -> bool {
+        self.type_attribute == "module"
+    }
+
+    fn is_import_map(&self) -> bool {
+        self.type_attribute == "importmap"
     }
 
     /// A classic external script the parser defers until the document is
@@ -1179,6 +1385,7 @@ mod tests {
             text: String::new(),
             defer: true,
             async_script: true,
+            nomodule: false,
         };
         assert!(!script.is_deferred_external());
     }

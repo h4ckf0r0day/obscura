@@ -603,7 +603,7 @@ pub struct ObscuraJsRuntime {
 }
 
 /// Renders a caught V8 exception as a message for realm evaluation errors.
-fn exception_text(
+pub(crate) fn exception_text(
     scope: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>,
 ) -> String {
     match scope.exception() {
@@ -760,7 +760,7 @@ const WATCHDOG_SCHEDULING_MARGIN_MS: u64 = 500;
 /// So the isolate is exited once construction finishes and entered again only
 /// around work that touches V8. Entries are then properly nested no matter how
 /// many pages exist or what order they are used and dropped in.
-struct EnteredRuntime<'a> {
+pub(crate) struct EnteredRuntime<'a> {
     runtime: &'a mut JsRuntime,
     execution_scope: Option<&'a crate::cdp_watchdog::ExecutionScope>,
 }
@@ -915,6 +915,19 @@ impl ObscuraJsRuntime {
         EnteredRuntime { runtime: &mut self.js_runtime, execution_scope: self.watchdog_scope.as_ref() }
     }
 
+    pub(crate) fn enter_runtime(&mut self) -> EnteredRuntime<'_> {
+        self.runtime()
+    }
+
+    pub(crate) fn root_state_weak(&self) -> std::rc::Weak<RefCell<ObscuraState>> {
+        Rc::downgrade(&self.state)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loaded_module_specifiers_count(&self) -> usize {
+        self.loaded_module_specifiers.borrow().len()
+    }
+
     /// Read native isolate statistics without evaluating scripts or forcing GC.
     pub fn heap_statistics(&mut self) -> v8::HeapStatistics {
         self.runtime().v8_isolate().get_heap_statistics()
@@ -1040,12 +1053,25 @@ impl ObscuraJsRuntime {
             });
 
             {
+                let main_ctx = runtime.main_context();
                 let op_state = runtime.op_state();
                 let mut op_state = op_state.borrow_mut();
                 op_state.put(state_clone);
                 // Empty until a frame realm exists, which is what keeps the
                 // lookup free for pages that have no frames.
                 op_state.put(Rc::new(RefCell::new(crate::ops::RealmStates::default())));
+                op_state.put(crate::frame_modules::MainRealmContext(main_ctx));
+            }
+            {
+                let main_ctx = runtime.main_context();
+                let isolate = runtime.v8_isolate();
+                v8::scope!(let scope, isolate);
+                let ctx = v8::Local::new(scope, &main_ctx);
+                let scope = &mut v8::ContextScope::new(scope, ctx);
+                deno_core::register_external_module_import_meta_cb(
+                    scope,
+                    crate::frame_modules::external_module_import_meta_cb,
+                );
             }
 
             let isolate_handle = runtime.v8_isolate().thread_safe_handle();
@@ -1335,6 +1361,32 @@ impl ObscuraJsRuntime {
         source: &str,
         stringify_result: bool,
     ) -> Result<String, String> {
+        self.eval_in_realm_inner(0, realm, "", source, stringify_result)
+    }
+
+    /// Runs author script `source` inside a child `realm` with a `v8::ScriptOrigin`
+    /// carrying `VM_DYNAMIC_IMPORT_CALLBACK` for `(frame_id, referrer_url)` so
+    /// dynamic `import()` from classic child-frame scripts stays strictly isolated
+    /// inside that child frame.
+    pub(crate) fn eval_in_realm_with_frame_origin(
+        &mut self,
+        frame_id: u32,
+        realm: &deno_core::v8::Global<deno_core::v8::Context>,
+        referrer_url: &str,
+        source: &str,
+        stringify_result: bool,
+    ) -> Result<String, String> {
+        self.eval_in_realm_inner(frame_id, realm, referrer_url, source, stringify_result)
+    }
+
+    fn eval_in_realm_inner(
+        &mut self,
+        frame_id: u32,
+        realm: &deno_core::v8::Global<deno_core::v8::Context>,
+        referrer_url: &str,
+        source: &str,
+        stringify_result: bool,
+    ) -> Result<String, String> {
         use deno_core::v8;
 
         let mut entered = self.runtime();
@@ -1345,9 +1397,37 @@ impl ObscuraJsRuntime {
         v8::tc_scope!(let tc_scope, scope);
 
         let code = v8::String::new(tc_scope, source).ok_or("source too large")?;
-        let script = match v8::Script::compile(tc_scope, code, None) {
-            Some(script) => script,
-            None => return Err(exception_text(tc_scope)),
+        let script = if frame_id != 0 {
+            let host_options = crate::frame_modules::host_defined_options_for_frame(
+                tc_scope,
+                frame_id,
+                referrer_url,
+            );
+            let name = if referrer_url.is_empty() {
+                v8::String::empty(tc_scope)
+            } else {
+                v8::String::new(tc_scope, referrer_url)
+                    .unwrap_or_else(|| v8::String::empty(tc_scope))
+            };
+            let origin = v8::ScriptOrigin::new(
+                tc_scope,
+                name.into(),
+                0,
+                0,
+                false,
+                0,
+                None,
+                false,
+                false,
+                false,
+                host_options,
+            );
+            v8::Script::compile(tc_scope, code, Some(&origin))
+        } else {
+            v8::Script::compile(tc_scope, code, None)
+        };
+        let Some(script) = script else {
+            return Err(exception_text(tc_scope));
         };
         match script.run(tc_scope) {
             Some(value) if stringify_result => Ok(value.to_rust_string_lossy(tc_scope)),
