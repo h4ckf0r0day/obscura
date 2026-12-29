@@ -104,15 +104,23 @@ pub(crate) struct Context {
     uniform_blocks: Option<uniform_blocks::UniformBlocks>,
     feedback: Option<feedback::Feedback>,
     syncs: Option<sync::Syncs>,
+    occlusion: Option<occlusion::OcclusionQueries>,
     vertex_arrays: Option<VertexArrays>,
+    webgl2: bool,
+    webgl2_tex: Option<WebGl2TextureApi>,
+    webgl2_fb: Option<WebGl2FramebufferApi>,
+    webgl2_attrib_i: Option<WebGl2VertexAttribI>,
     textures: HashMap<u32, ImageStorage>,
     texture_bytes: usize,
     last_texture_id: u32,
     texture_units: Vec<u32>,
     cube_units: Vec<u32>,
+    texture_3d_units: Vec<u32>,
+    texture_2d_array_units: Vec<u32>,
     texture_api: TextureApi,
     framebuffers: HashMap<u32, Framebuffer>,
     current_framebuffer: u32,
+    current_read_framebuffer: u32,
     framebuffer_override: u32,
     last_framebuffer_id: u32,
     framebuffer_api: FramebufferApi,
@@ -227,9 +235,29 @@ mod uniform_blocks;
 mod feedback;
 #[path = "native_sync.rs"]
 mod sync;
+#[path = "native_occlusion.rs"]
+mod occlusion;
 #[path = "vertex_arrays.rs"]
 mod vertex_arrays;
 use vertex_arrays::VertexArrays;
+
+struct WebGl2TextureApi {
+    tex_storage_2d: unsafe extern "C" fn(u32, i32, u32, i32, i32),
+    tex_image_3d:
+        unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
+    tex_sub_image_3d:
+        unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
+}
+
+struct WebGl2FramebufferApi {
+    blit: unsafe extern "C" fn(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32),
+    read_buffer: unsafe extern "C" fn(u32),
+}
+
+struct WebGl2VertexAttribI {
+    i4iv: unsafe extern "C" fn(u32, *const i32),
+    i4uiv: unsafe extern "C" fn(u32, *const u32),
+}
 
 struct Instancing {
     divisor: unsafe extern "C" fn(u32, u32),
@@ -862,6 +890,12 @@ impl Context {
             color: proc!("glBlendColor", unsafe extern "C" fn(f32, f32, f32, f32)),
         };
         let query = proc!("glGetIntegerv", unsafe extern "C" fn(u32, *mut i32));
+        let pixel_storei = proc!("glPixelStorei", unsafe extern "C" fn(u32, i32));
+        unsafe {
+            // All IPC texture uploads are tightly packed rows (UNPACK_ALIGNMENT=1)
+            // so 1-, 2-, and 3-byte formats (R8, RG8, RGB8) never overread.
+            pixel_storei(0x0cf5, 1);
+        }
         let mut units = 0;
         unsafe {
             query(0x8b4d, &mut units);
@@ -937,19 +971,92 @@ impl Context {
                 proc!("glWaitSync", unsafe extern "C" fn(Handle, u32, u64)),
                 proc!("glGetSynciv", unsafe extern "C" fn(Handle, u32, i32, *mut i32, *mut i32)),
             )) } else { None },
+            occlusion: if webgl2 { Some(occlusion::OcclusionQueries::new(
+                proc!("glGenQueries", unsafe extern "C" fn(i32, *mut u32)),
+                proc!("glDeleteQueries", unsafe extern "C" fn(i32, *const u32)),
+                proc!("glBeginQuery", unsafe extern "C" fn(u32, u32)),
+                proc!("glEndQuery", unsafe extern "C" fn(u32)),
+                proc!("glGetQueryObjectuiv", unsafe extern "C" fn(u32, u32, *mut u32)),
+            )) } else { None },
             vertex_arrays: if webgl2 { Some(VertexArrays::new(
                 proc!("glGenVertexArrays", unsafe extern "C" fn(i32, *mut u32)),
                 proc!("glBindVertexArray", unsafe extern "C" fn(u32)),
                 proc!("glDeleteVertexArrays", unsafe extern "C" fn(i32, *const u32)),
             )) } else { None },
+            webgl2,
+            webgl2_tex: if webgl2 {
+                Some(WebGl2TextureApi {
+                    tex_storage_2d: proc!(
+                        "glTexStorage2D",
+                        unsafe extern "C" fn(u32, i32, u32, i32, i32)
+                    ),
+                    tex_image_3d: proc!(
+                        "glTexImage3D",
+                        unsafe extern "C" fn(
+                            u32,
+                            i32,
+                            i32,
+                            i32,
+                            i32,
+                            i32,
+                            i32,
+                            u32,
+                            u32,
+                            *const c_void,
+                        )
+                    ),
+                    tex_sub_image_3d: proc!(
+                        "glTexSubImage3D",
+                        unsafe extern "C" fn(
+                            u32,
+                            i32,
+                            i32,
+                            i32,
+                            i32,
+                            i32,
+                            i32,
+                            i32,
+                            u32,
+                            u32,
+                            *const c_void,
+                        )
+                    ),
+                })
+            } else {
+                None
+            },
+            webgl2_fb: if webgl2 {
+                Some(WebGl2FramebufferApi {
+                    blit: proc!(
+                        "glBlitFramebuffer",
+                        unsafe extern "C" fn(
+                            i32, i32, i32, i32, i32, i32, i32, i32, u32, u32,
+                        )
+                    ),
+                    read_buffer: proc!("glReadBuffer", unsafe extern "C" fn(u32)),
+                })
+            } else {
+                None
+            },
+            webgl2_attrib_i: if webgl2 {
+                Some(WebGl2VertexAttribI {
+                    i4iv: proc!("glVertexAttribI4iv", unsafe extern "C" fn(u32, *const i32)),
+                    i4uiv: proc!("glVertexAttribI4uiv", unsafe extern "C" fn(u32, *const u32)),
+                })
+            } else {
+                None
+            },
             textures: HashMap::new(),
             texture_bytes: 0,
             last_texture_id: 0,
             texture_units: vec![0; units as usize],
             cube_units: vec![0; units as usize],
+            texture_3d_units: vec![0; units as usize],
+            texture_2d_array_units: vec![0; units as usize],
             texture_api,
             framebuffers: HashMap::new(),
             current_framebuffer: 0,
+            current_read_framebuffer: 0,
             framebuffer_override: 0,
             last_framebuffer_id: 0,
             framebuffer_api,
@@ -1436,7 +1543,7 @@ impl Context {
     pub(crate) fn create_buffer(&mut self, id: u32) -> Result<()> {
         ensure!(id > self.last_buffer_id, "buffer handle is stale or reused");
         let retained = self.vertex_arrays.as_ref().map_or(0, VertexArrays::retained_count);
-        if self.buffers.len() + retained >= 128 {
+        if self.buffers.len() + retained >= obscura_webgl::protocol::MAX_BUFFERS {
             return Err(GlError(0x0505).into());
         }
         self.buffers.try_reserve(1).map_err(|_| GlError(0x0505))?;
@@ -1557,7 +1664,7 @@ impl Context {
         }
         let old_size = self.buffer_storage_size(id, target)?;
         let total = self.buffer_bytes - old_size + data.len();
-        if total > 8 * 1024 * 1024 {
+        if total > obscura_webgl::protocol::MAX_TOTAL_GPU_BYTES {
             return Err(GlError(0x0505).into());
         }
         self.bind_buffer(id, target)?;
@@ -1749,6 +1856,18 @@ impl Context {
         unsafe {
             (self.vertex_api.value)(index, value.as_ptr());
         }
+        self.check_error()
+    }
+
+    pub(crate) fn vertex_attrib_i4i(&self, index: u32, value: [i32; 4]) -> Result<()> {
+        let api = self.webgl2_attrib_i.as_ref().ok_or(GlError(0x0502))?;
+        unsafe { (api.i4iv)(index, value.as_ptr()) };
+        self.check_error()
+    }
+
+    pub(crate) fn vertex_attrib_i4ui(&self, index: u32, value: [u32; 4]) -> Result<()> {
+        let api = self.webgl2_attrib_i.as_ref().ok_or(GlError(0x0502))?;
+        unsafe { (api.i4uiv)(index, value.as_ptr()) };
         self.check_error()
     }
 
@@ -1955,6 +2074,447 @@ impl Context {
         Ok(())
     }
 
+    pub(crate) fn bind_texture_target(&mut self, unit: u32, target: u32, id: u32) -> Result<()> {
+        if !self.webgl2 {
+            return Err(GlError(0x0500).into());
+        }
+        ensure!(
+            matches!(target, 0x806f | 0x8c1a),
+            "invalid 3D/array texture target"
+        );
+        ensure!(
+            (unit as usize) < self.texture_units.len(),
+            "invalid texture unit"
+        );
+        let native = if id == 0 {
+            0
+        } else {
+            let texture = self.textures.get(&id).context("unknown texture handle")?;
+            ensure!(!texture.deleted, "texture is deleted");
+            texture.native
+        };
+        unsafe {
+            (self.texture_api.active)(0x84c0 + unit);
+            (self.texture_api.bind)(target, native);
+        }
+        self.check_error()?;
+        let units = if target == 0x806f {
+            &mut self.texture_3d_units
+        } else {
+            &mut self.texture_2d_array_units
+        };
+        units[unit as usize] = id;
+        Ok(())
+    }
+
+    fn bound_texture_for_target(&self, unit: u32, target: u32) -> Result<u32> {
+        let units = match target {
+            0x0de1 => &self.texture_units,
+            0x8513 | 0x8515..=0x851a => &self.cube_units,
+            0x806f => &self.texture_3d_units,
+            0x8c1a => &self.texture_2d_array_units,
+            _ => return Err(GlError(0x0500).into()),
+        };
+        let id = *units.get(unit as usize).context("invalid texture unit")?;
+        ensure!(id != 0, "no texture bound");
+        Ok(id)
+    }
+
+    pub(crate) fn tex_storage_2d(
+        &mut self,
+        unit: u32,
+        target: u32,
+        levels: u32,
+        internalformat: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        let api = self.webgl2_tex.as_ref().ok_or(GlError(0x0502))?;
+        let tex_storage_2d = api.tex_storage_2d;
+        let bytes = obscura_webgl::protocol::tex_storage_2d_bytes(
+            target,
+            levels,
+            internalformat,
+            width,
+            height,
+        )?;
+        let id = self.bound_texture_for_target(unit, target)?;
+        let old_bytes = self.textures[&id].bytes;
+        let total = self.texture_bytes - old_bytes + bytes;
+        if total > obscura_webgl::protocol::MAX_TOTAL_GPU_BYTES {
+            return Err(GlError(0x0505).into());
+        }
+        unsafe {
+            (self.texture_api.active)(0x84c0 + unit);
+            tex_storage_2d(target, levels as i32, internalformat, width as i32, height as i32);
+        }
+        self.check_error()?;
+        let texture = self.textures.get_mut(&id).unwrap();
+        texture.bytes = bytes;
+        texture.extent = [width, height];
+        texture.format = internalformat;
+        self.texture_bytes = total;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tex_image_3d(
+        &mut self,
+        unit: u32,
+        target: u32,
+        level: u32,
+        internalformat: u32,
+        width: u32,
+        height: u32,
+        depth: u32,
+        format: u32,
+        kind: u32,
+        data: Option<&[u8]>,
+    ) -> Result<()> {
+        let api = self.webgl2_tex.as_ref().ok_or(GlError(0x0502))?;
+        let tex_image_3d = api.tex_image_3d;
+        let bytes = obscura_webgl::protocol::tex_image_3d_storage_bytes(
+            internalformat,
+            width,
+            height,
+            depth,
+        )?;
+        let ptr = if let Some(pixels) = data {
+            ensure!(
+                pixels.len()
+                    == obscura_webgl::protocol::pixel_transfer_bytes(
+                        width, height, depth, format, kind
+                    )?,
+                "texImage3D byte count mismatch"
+            );
+            pixels.as_ptr().cast()
+        } else {
+            ptr::null()
+        };
+        let id = self.bound_texture_for_target(unit, target)?;
+        let old_bytes = if level == 0 { self.textures[&id].bytes } else { 0 };
+        let total = self.texture_bytes - old_bytes + bytes;
+        if total > obscura_webgl::protocol::MAX_TOTAL_GPU_BYTES {
+            return Err(GlError(0x0505).into());
+        }
+        unsafe {
+            (self.texture_api.active)(0x84c0 + unit);
+            tex_image_3d(
+                target,
+                level as i32,
+                internalformat as i32,
+                width as i32,
+                height as i32,
+                depth as i32,
+                0,
+                format,
+                kind,
+                ptr,
+            );
+        }
+        self.check_error()?;
+        let texture = self.textures.get_mut(&id).unwrap();
+        if level == 0 {
+            texture.bytes = bytes;
+            texture.extent = [width, height];
+            texture.format = internalformat;
+        } else {
+            texture.bytes += bytes;
+        }
+        self.texture_bytes = total;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tex_sub_image_3d(
+        &mut self,
+        unit: u32,
+        target: u32,
+        level: u32,
+        x: i32,
+        y: i32,
+        z: i32,
+        width: u32,
+        height: u32,
+        depth: u32,
+        format: u32,
+        kind: u32,
+        data: &[u8],
+    ) -> Result<()> {
+        let api = self.webgl2_tex.as_ref().ok_or(GlError(0x0502))?;
+        let tex_sub_image_3d = api.tex_sub_image_3d;
+        ensure!(
+            data.len()
+                == obscura_webgl::protocol::pixel_transfer_bytes(
+                    width, height, depth, format, kind
+                )?,
+            "texSubImage3D byte count mismatch"
+        );
+        self.bound_texture_for_target(unit, target)?;
+        unsafe {
+            (self.texture_api.active)(0x84c0 + unit);
+            tex_sub_image_3d(
+                target,
+                level as i32,
+                x,
+                y,
+                z,
+                width as i32,
+                height as i32,
+                depth as i32,
+                format,
+                kind,
+                data.as_ptr().cast(),
+            );
+        }
+        self.check_error()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tex_image_2d_typed(
+        &mut self,
+        unit: u32,
+        target: u32,
+        level: u32,
+        internalformat: u32,
+        width: u32,
+        height: u32,
+        format: u32,
+        kind: u32,
+        data: Option<&[u8]>,
+    ) -> Result<()> {
+        if !self.webgl2 {
+            return Err(GlError(0x0502).into());
+        }
+        let bytes = obscura_webgl::protocol::tex_image_3d_storage_bytes(
+            internalformat,
+            width,
+            height,
+            1,
+        )?;
+        let ptr = if let Some(pixels) = data {
+            ensure!(
+                pixels.len()
+                    == obscura_webgl::protocol::pixel_transfer_bytes(
+                        width, height, 1, format, kind
+                    )?,
+                "texImage2D byte count mismatch"
+            );
+            pixels.as_ptr().cast()
+        } else {
+            ptr::null()
+        };
+        let id = self.bound_texture_for_target(unit, target)?;
+        let old_bytes = if level == 0 && target == 0x0de1 {
+            self.textures[&id].bytes
+        } else {
+            0
+        };
+        let total = self.texture_bytes - old_bytes + bytes;
+        if total > obscura_webgl::protocol::MAX_TOTAL_GPU_BYTES {
+            return Err(GlError(0x0505).into());
+        }
+        unsafe {
+            (self.texture_api.active)(0x84c0 + unit);
+            (self.texture_api.image)(
+                target,
+                level as i32,
+                internalformat as i32,
+                width as i32,
+                height as i32,
+                0,
+                format,
+                kind,
+                ptr,
+            );
+        }
+        self.check_error()?;
+        let texture = self.textures.get_mut(&id).unwrap();
+        if level == 0 && target == 0x0de1 {
+            texture.bytes = bytes;
+            texture.extent = [width, height];
+            texture.format = internalformat;
+        } else {
+            texture.bytes += bytes;
+        }
+        self.texture_bytes = total;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tex_sub_image_2d_typed(
+        &mut self,
+        unit: u32,
+        target: u32,
+        level: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        format: u32,
+        kind: u32,
+        data: &[u8],
+    ) -> Result<()> {
+        if !self.webgl2 {
+            return Err(GlError(0x0502).into());
+        }
+        ensure!(
+            data.len()
+                == obscura_webgl::protocol::pixel_transfer_bytes(
+                    width, height, 1, format, kind
+                )?,
+            "texSubImage2D byte count mismatch"
+        );
+        self.bound_texture_for_target(unit, target)?;
+        unsafe {
+            (self.texture_api.active)(0x84c0 + unit);
+            (self.texture_api.sub_image)(
+                target,
+                level as i32,
+                x,
+                y,
+                width as i32,
+                height as i32,
+                format,
+                kind,
+                data.as_ptr().cast(),
+            );
+        }
+        self.check_error()
+    }
+
+    pub(crate) fn set_texture_parameter_target(
+        &mut self,
+        unit: u32,
+        target: u32,
+        pname: u32,
+        value: i32,
+    ) -> Result<()> {
+        if !self.webgl2 && !matches!(target, 0x0de1 | 0x8513) {
+            return Err(GlError(0x0500).into());
+        }
+        self.bound_texture_for_target(unit, target)?;
+        unsafe {
+            (self.texture_api.active)(0x84c0 + unit);
+            (self.texture_api.parameter)(target, pname, value);
+        }
+        self.check_error()
+    }
+
+    pub(crate) fn bind_framebuffer_target(&mut self, target: u32, id: u32) -> Result<()> {
+        if !self.webgl2 && target != 0x8d40 {
+            return Err(GlError(0x0500).into());
+        }
+        let native = if id == 0 {
+            self.stencil_drawing_buffer
+                .as_ref()
+                .map_or(0, |storage| storage.framebuffer)
+        } else {
+            self.framebuffers
+                .get(&id)
+                .context("unknown framebuffer handle")?
+                .native
+        };
+        unsafe {
+            (self.framebuffer_api.bind)(target, native);
+        }
+        self.check_error()?;
+        if target == 0x8d40 || target == 0x8ca9 {
+            self.current_framebuffer = id;
+            self.framebuffer_override = if id == 0 {
+                0
+            } else {
+                self.framebuffers[&id].status_override
+            };
+            if !self.alpha {
+                self.color_mask(self.color_write_mask)?;
+            }
+        }
+        if target == 0x8d40 || target == 0x8ca8 {
+            self.current_read_framebuffer = id;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn blit_framebuffer(
+        &mut self,
+        src: [i32; 4],
+        dst: [i32; 4],
+        mask: u32,
+        filter: u32,
+    ) -> Result<()> {
+        let api = self.webgl2_fb.as_ref().ok_or(GlError(0x0502))?;
+        let blit = api.blit;
+        unsafe {
+            blit(
+                src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3], mask, filter,
+            );
+        }
+        self.check_error()
+    }
+
+    pub(crate) fn read_buffer(&self, mode: u32) -> Result<()> {
+        let api = self.webgl2_fb.as_ref().ok_or(GlError(0x0502))?;
+        unsafe { (api.read_buffer)(mode) };
+        self.check_error()
+    }
+
+    pub(crate) fn framebuffer_texture_2d_attachment(
+        &mut self,
+        target: u32,
+        attachment: u32,
+        textarget: u32,
+        texture: u32,
+        level: u32,
+    ) -> Result<()> {
+        if !self.webgl2 {
+            return Err(GlError(0x0502).into());
+        }
+        let fb_id = if target == 0x8ca8 {
+            self.current_read_framebuffer
+        } else {
+            self.current_framebuffer
+        };
+        if fb_id == 0 {
+            return Err(GlError(0x0502).into());
+        }
+        let native = if texture == 0 {
+            0
+        } else {
+            let image = self
+                .textures
+                .get(&texture)
+                .context("unknown texture handle")?;
+            ensure!(!image.deleted, "texture is deleted");
+            image.native
+        };
+        unsafe {
+            (self.framebuffer_api.texture)(target, attachment, textarget, native, level as i32);
+        }
+        self.check_error()?;
+        if attachment == 0x8ce0 {
+            let previous = match self.framebuffers[&fb_id].color {
+                ColorAttachment::Texture(id) => Some(id),
+                _ => None,
+            };
+            if previous != Some(texture) {
+                if let Some(old) = previous {
+                    self.textures.get_mut(&old).unwrap().attachments -= 1;
+                    self.collect_texture(old);
+                }
+                if texture != 0 {
+                    self.textures.get_mut(&texture).unwrap().attachments += 1;
+                }
+                self.framebuffers.get_mut(&fb_id).unwrap().color = if texture == 0 {
+                    ColorAttachment::None
+                } else {
+                    ColorAttachment::Texture(texture)
+                };
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn bind_texture_2d(&mut self, unit: u32, id: u32) -> Result<()> {
         self.bind_texture(unit, id, false)
     }
@@ -2025,7 +2585,7 @@ impl Context {
             if dx > width || dy > height || w > width - dx || h > height - dy {
                 return Err(GlError(0x0501).into());
             }
-        } else if self.texture_bytes - old + bytes > 8 * 1024 * 1024 {
+        } else if self.texture_bytes - old + bytes > obscura_webgl::protocol::MAX_TOTAL_GPU_BYTES {
             return Err(GlError(0x0505).into());
         }
         unsafe {
@@ -2063,7 +2623,7 @@ impl Context {
         let texture = &self.textures[&id];
         let old_base = texture.extent[0] as usize * texture.extent[1] as usize * 4;
         let total = self.texture_bytes - old_base + bytes;
-        if total > 8 * 1024 * 1024 {
+        if total > obscura_webgl::protocol::MAX_TOTAL_GPU_BYTES {
             return Err(GlError(0x0505).into());
         }
         unsafe {
@@ -2103,7 +2663,7 @@ impl Context {
         let previous = self.textures[&id].cube_sizes[index] as usize;
         let old_bytes = previous * previous * 4;
         let total = self.texture_bytes - old_bytes + bytes;
-        if total > 8 * 1024 * 1024 {
+        if total > obscura_webgl::protocol::MAX_TOTAL_GPU_BYTES {
             return Err(GlError(0x0505).into());
         }
         unsafe {
@@ -2122,7 +2682,7 @@ impl Context {
         let id = self.bound_texture(unit)?;
         let texture = &self.textures[&id];
         let [mut width, mut height] = texture.extent;
-        if !width.is_power_of_two() || !height.is_power_of_two() {
+        if !self.webgl2 && (!width.is_power_of_two() || !height.is_power_of_two()) {
             return Err(GlError(0x0502).into());
         }
         let mut levels = texture.mip_levels.as_deref().copied().unwrap_or([0; 12]);
@@ -2137,7 +2697,7 @@ impl Context {
         let bytes = texture.extent[0] as usize * texture.extent[1] as usize * 4
             + levels.iter().map(|bytes| *bytes as usize).sum::<usize>();
         let total = self.texture_bytes - texture.bytes + bytes;
-        if total > 8 * 1024 * 1024 {
+        if total > obscura_webgl::protocol::MAX_TOTAL_GPU_BYTES {
             return Err(GlError(0x0505).into());
         }
         unsafe {
@@ -2229,7 +2789,13 @@ impl Context {
                 self.textures.get_mut(&id).unwrap().attachments -= 1;
             }
         }
-        for bound in self.texture_units.iter_mut().chain(&mut self.cube_units) {
+        for bound in self
+            .texture_units
+            .iter_mut()
+            .chain(&mut self.cube_units)
+            .chain(&mut self.texture_3d_units)
+            .chain(&mut self.texture_2d_array_units)
+        {
             if *bound == id {
                 *bound = 0;
             }
@@ -2423,6 +2989,9 @@ impl Context {
         if id == self.current_framebuffer {
             self.bind_framebuffer(0)?;
         }
+        if id == self.current_read_framebuffer {
+            self.current_read_framebuffer = 0;
+        }
         self.release_color_attachment(removed.color);
         for attachment in [removed.depth, removed.stencil, removed.depth_stencil] {
             if attachment != 0 {
@@ -2497,7 +3066,28 @@ impl Context {
             Some(buffer) if !buffer.deleted => buffer,
             _ => return Err(GlError(0x0502).into()),
         };
-        if !matches!(format, 0x81a5 | 0x8056 | 0x8d62 | 0x8057 | 0x8d48 | 0x84f9) {
+        let valid_format = matches!(format, 0x81a5 | 0x8056 | 0x8d62 | 0x8057 | 0x8d48 | 0x84f9)
+            || (self.webgl2
+                && matches!(
+                    format,
+                    0x8051
+                        | 0x8058
+                        | 0x8059
+                        | 0x81a6
+                        | 0x8229
+                        | 0x822b
+                        | 0x822d
+                        | 0x822e
+                        | 0x822f
+                        | 0x8230
+                        | 0x8814
+                        | 0x881a
+                        | 0x88f0
+                        | 0x8c43
+                        | 0x8cac
+                        | 0x8cad
+                ));
+        if !valid_format {
             return Err(GlError(0x0500).into());
         }
         if width > 4096 || height > 4096 {
@@ -2506,7 +3096,7 @@ impl Context {
         // Charge four bytes per pixel, including formats implemented with wider native storage.
         let bytes = width as usize * height as usize * 4;
         let total = self.depth_bytes - buffer.bytes + bytes;
-        if total > 8 * 1024 * 1024 {
+        if total > obscura_webgl::protocol::MAX_TOTAL_GPU_BYTES {
             return Err(GlError(0x0505).into());
         }
         unsafe {

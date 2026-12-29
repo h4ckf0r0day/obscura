@@ -644,6 +644,162 @@ fn serve_session(directory: &Path, radv: bool) -> Result<()> {
                         output.write_all(&4u32.to_le_bytes())?;
                         output.write_all(&error.to_le_bytes())?;
                     }
+                    Command::TexStorage2D {
+                        unit,
+                        target,
+                        levels,
+                        internalformat,
+                        width,
+                        height,
+                    } => context.tex_storage_2d(
+                        unit,
+                        target,
+                        levels,
+                        internalformat,
+                        width,
+                        height,
+                    )?,
+                    Command::BindFramebufferTarget { target, id } => {
+                        context.bind_framebuffer_target(target, id)?
+                    }
+                    Command::BlitFramebuffer {
+                        src,
+                        dst,
+                        mask,
+                        filter,
+                    } => context.blit_framebuffer(src, dst, mask, filter)?,
+                    Command::BindTextureTarget { unit, target, id } => {
+                        context.bind_texture_target(unit, target, id)?
+                    }
+                    Command::TextureParameterTarget {
+                        unit,
+                        target,
+                        pname,
+                        value,
+                    } => context.set_texture_parameter_target(unit, target, pname, value)?,
+                    Command::TexImage3D {
+                        unit,
+                        target,
+                        level,
+                        internalformat,
+                        width,
+                        height,
+                        depth,
+                        format,
+                        kind,
+                        data,
+                    } => context.tex_image_3d(
+                        unit,
+                        target,
+                        level,
+                        internalformat,
+                        width,
+                        height,
+                        depth,
+                        format,
+                        kind,
+                        data.as_deref(),
+                    )?,
+                    Command::TexSubImage3D {
+                        unit,
+                        target,
+                        level,
+                        x,
+                        y,
+                        z,
+                        width,
+                        height,
+                        depth,
+                        format,
+                        kind,
+                        data,
+                    } => context.tex_sub_image_3d(
+                        unit,
+                        target,
+                        level,
+                        x,
+                        y,
+                        z,
+                        width,
+                        height,
+                        depth,
+                        format,
+                        kind,
+                        &data,
+                    )?,
+                    Command::VertexAttribI4i { index, value } => {
+                        context.vertex_attrib_i4i(index, value)?
+                    }
+                    Command::VertexAttribI4ui { index, value } => {
+                        context.vertex_attrib_i4ui(index, value)?
+                    }
+                    Command::CreateQuery(id) => context.create_query(id)?,
+                    Command::DeleteQuery(id) => context.delete_query(id)?,
+                    Command::BeginQuery { target, id } => context.begin_query(target, id)?,
+                    Command::EndQuery(target) => context.end_query(target)?,
+                    Command::GetQueryParameter { id, pname } => {
+                        let reply = context.get_query_parameter(id, pname)?;
+                        output.write_all(&4u32.to_le_bytes())?;
+                        output.write_all(&reply.to_le_bytes())?;
+                    }
+                    Command::TexImage2DTyped {
+                        unit,
+                        target,
+                        level,
+                        internalformat,
+                        width,
+                        height,
+                        format,
+                        kind,
+                        data,
+                    } => context.tex_image_2d_typed(
+                        unit,
+                        target,
+                        level,
+                        internalformat,
+                        width,
+                        height,
+                        format,
+                        kind,
+                        data.as_deref(),
+                    )?,
+                    Command::TexSubImage2DTyped {
+                        unit,
+                        target,
+                        level,
+                        x,
+                        y,
+                        width,
+                        height,
+                        format,
+                        kind,
+                        data,
+                    } => context.tex_sub_image_2d_typed(
+                        unit,
+                        target,
+                        level,
+                        x,
+                        y,
+                        width,
+                        height,
+                        format,
+                        kind,
+                        &data,
+                    )?,
+                    Command::ReadBuffer(mode) => context.read_buffer(mode)?,
+                    Command::FramebufferTexture2DAttachment {
+                        target,
+                        attachment,
+                        textarget,
+                        texture,
+                        level,
+                    } => context.framebuffer_texture_2d_attachment(
+                        target,
+                        attachment,
+                        textarget,
+                        texture,
+                        level,
+                    )?,
                 }
                 Ok(())
             })();

@@ -2420,6 +2420,8 @@ impl ObscuraJsRuntime {
         animation_sample_time: obscura_render::AnimationSampleTime,
         surface_color: [u8; 4],
     ) -> Option<obscura_render::Pixmap> {
+        #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+        native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
         let ObscuraState {
             dom,
