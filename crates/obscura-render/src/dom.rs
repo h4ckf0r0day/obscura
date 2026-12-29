@@ -1048,14 +1048,85 @@ fn sticky_axis_position(
     position
 }
 
+#[derive(Clone, Copy, Default)]
+struct DerivedStyleFlags {
+    has_fixed: bool,
+    has_sticky: bool,
+    has_scroll_container: bool,
+    has_overflow_clip: bool,
+}
+
+fn find_document_element(tree: &DomTree) -> Option<NodeId> {
+    let mut child = tree.with_node(tree.document(), |n| n.first_child).flatten();
+    while let Some(id) = child {
+        let (is_el, next) = tree
+            .with_node(id, |n| (n.is_element(), n.next_sibling))
+            .unwrap_or((false, None));
+        if is_el {
+            return Some(id);
+        }
+        child = next;
+    }
+    None
+}
+
 impl DomLayout {
+    fn derived_style_flags(&self) -> DerivedStyleFlags {
+        let mut flags = DerivedStyleFlags::default();
+        for style in self.styles.values() {
+            if style.position_fixed {
+                flags.has_fixed = true;
+            }
+            if style.position_sticky {
+                flags.has_sticky = true;
+            }
+            if !style.overflow_propagated_to_viewport {
+                if style.overflow_scroll_container {
+                    flags.has_scroll_container = true;
+                }
+                if style.overflow_hidden {
+                    flags.has_overflow_clip = true;
+                }
+            }
+        }
+        flags
+    }
+
     pub(crate) fn derived_layout_state(
         &self,
         tree: &DomTree,
         viewport: (f32, f32),
     ) -> DerivedLayoutState {
-        let viewport_fixed = self.viewport_fixed_nodes(tree);
-        let geometry = self.derived_geometry_with_fixed(tree, viewport, &viewport_fixed);
+        self.derived_layout_state_internal(tree, viewport, true)
+    }
+
+    pub(crate) fn derived_layout_state_for_paint(
+        &self,
+        tree: &DomTree,
+        viewport: (f32, f32),
+    ) -> DerivedLayoutState {
+        self.derived_layout_state_internal(tree, viewport, false)
+    }
+
+    fn derived_layout_state_internal(
+        &self,
+        tree: &DomTree,
+        viewport: (f32, f32),
+        compute_node_content_sizes: bool,
+    ) -> DerivedLayoutState {
+        let flags = self.derived_style_flags();
+        let viewport_fixed = if flags.has_fixed {
+            self.viewport_fixed_nodes(tree)
+        } else {
+            HashSet::new()
+        };
+        let geometry = self.derived_geometry_with_fixed_and_flags(
+            tree,
+            viewport,
+            &viewport_fixed,
+            flags,
+            compute_node_content_sizes,
+        );
         DerivedLayoutState {
             content_size: geometry.content_size,
             viewport_fixed,
@@ -1070,9 +1141,37 @@ impl DomLayout {
         viewport: (f32, f32),
         viewport_fixed: &HashSet<NodeId>,
     ) -> DerivedGeometryState {
-        let content_size = self.scrolling_content_size_with_fixed(tree, viewport, viewport_fixed);
-        let scroll_tree = self.scroll_tree(tree, viewport, content_size, viewport_fixed);
-        let sticky = self.sticky_layout_with_geometry(tree, viewport, content_size, &scroll_tree);
+        let flags = self.derived_style_flags();
+        self.derived_geometry_with_fixed_and_flags(tree, viewport, viewport_fixed, flags, true)
+    }
+
+    fn derived_geometry_with_fixed_and_flags(
+        &self,
+        tree: &DomTree,
+        viewport: (f32, f32),
+        viewport_fixed: &HashSet<NodeId>,
+        flags: DerivedStyleFlags,
+        compute_node_content_sizes: bool,
+    ) -> DerivedGeometryState {
+        let content_size = self.scrolling_content_size_with_fixed_and_flags(
+            tree,
+            viewport,
+            viewport_fixed,
+            flags.has_overflow_clip,
+        );
+        let scroll_tree = self.scroll_tree_internal(
+            tree,
+            viewport,
+            content_size,
+            viewport_fixed,
+            flags,
+            compute_node_content_sizes,
+        );
+        let sticky = if flags.has_sticky {
+            self.sticky_layout_with_geometry(tree, viewport, content_size, &scroll_tree)
+        } else {
+            StickyLayout::default()
+        };
         DerivedGeometryState {
             content_size,
             sticky,
@@ -1117,30 +1216,29 @@ impl DomLayout {
         self.translates.clear();
         self.transforms.clear();
 
-        let root = rendered_descendants(tree, tree.document())
-            .into_iter()
-            .find(|id| tree.borrow_node(*id).is_some_and(|node| node.is_element()));
-        if let Some(root_id) = root {
-            let root_font_size = self
-                .styles
-                .get(&root_id)
-                .and_then(|style| style.font_size)
-                .unwrap_or(16.0);
-            resolve_clip_rects(
-                tree,
-                root_id,
-                None,
-                0.0,
-                0.0,
-                &self.rects,
-                &self.styles,
-                &mut self.clip_rects,
-                &mut self.translates,
-                crate::Affine2::IDENTITY,
-                &mut self.transforms,
-                root_font_size,
-                viewport,
-            );
+        if styles_need_clip_or_transform(&self.styles) {
+            if let Some(root_id) = find_document_element(tree) {
+                let root_font_size = self
+                    .styles
+                    .get(&root_id)
+                    .and_then(|style| style.font_size)
+                    .unwrap_or(16.0);
+                resolve_clip_rects(
+                    tree,
+                    root_id,
+                    None,
+                    0.0,
+                    0.0,
+                    &self.rects,
+                    &self.styles,
+                    &mut self.clip_rects,
+                    &mut self.translates,
+                    crate::Affine2::IDENTITY,
+                    &mut self.transforms,
+                    root_font_size,
+                    viewport,
+                );
+            }
         }
 
         #[cfg(feature = "paint")]
@@ -1193,6 +1291,9 @@ impl DomLayout {
     /// transformed/filter/contain ancestor remains in the document scrolling
     /// coordinate space instead.
     pub fn viewport_fixed_nodes(&self, tree: &DomTree) -> HashSet<NodeId> {
+        if !self.styles.values().any(|style| style.position_fixed) {
+            return HashSet::new();
+        }
         let mut fixed = HashSet::new();
         let mut has_fixed_cb: HashMap<NodeId, bool> = HashMap::new();
 
@@ -1232,6 +1333,45 @@ impl DomLayout {
         root_content_size: (f32, f32),
         viewport_fixed: &HashSet<NodeId>,
     ) -> ScrollTree {
+        let flags = self.derived_style_flags();
+        self.scroll_tree_internal(tree, viewport, root_content_size, viewport_fixed, flags, true)
+    }
+
+    fn scroll_tree_internal(
+        &self,
+        tree: &DomTree,
+        viewport: (f32, f32),
+        root_content_size: (f32, f32),
+        viewport_fixed: &HashSet<NodeId>,
+        style_flags: DerivedStyleFlags,
+        compute_node_content_sizes: bool,
+    ) -> ScrollTree {
+        let root_container = ScrollContainer {
+            node: None,
+            parent: None,
+            client_size: viewport,
+            content_size: root_content_size,
+            max_offset: (
+                crate::quantized_scroll_range(root_content_size.0, viewport.0, 1.0),
+                crate::quantized_scroll_range(root_content_size.1, viewport.1, 1.0),
+            ),
+        };
+        // One-shot paint without nested scrollers, sticky frames, or viewport-
+        // fixed subtrees only needs the root scroll container and the
+        // `has_overflow_clips` flag; CSSOM `node_content_size` is unreachable.
+        if !compute_node_content_sizes
+            && !style_flags.has_scroll_container
+            && !style_flags.has_sticky
+            && viewport_fixed.is_empty()
+        {
+            return ScrollTree {
+                has_overflow_clips: style_flags.has_overflow_clip,
+                containers: vec![root_container],
+                node_container: Vec::new(),
+                node_content_size: Vec::new(),
+                movement_owner: Vec::new(),
+            };
+        }
         let nodes = rendered_descendants(tree, tree.document());
         let node_capacity = nodes
             .iter()
@@ -1241,16 +1381,7 @@ impl DomLayout {
         let mut node_container = vec![None; node_capacity];
         let mut movement_owner = vec![None; node_capacity];
         let mut node_content_size = vec![None; node_capacity];
-        let mut containers = vec![ScrollContainer {
-            node: None,
-            parent: None,
-            client_size: viewport,
-            content_size: root_content_size,
-            max_offset: (
-                crate::quantized_scroll_range(root_content_size.0, viewport.0, 1.0),
-                crate::quantized_scroll_range(root_content_size.1, viewport.1, 1.0),
-            ),
-        }];
+        let mut containers = vec![root_container];
 
         // `transforms` is accumulated top-down, so a non-translation matrix on
         // the candidate identifies either its own transform or an affine
@@ -1360,17 +1491,25 @@ impl DomLayout {
             }
         }
         if let Some(root) = root {
-            assign(
-                self,
-                tree,
-                root,
-                Some(ScrollId::ROOT),
-                viewport_fixed,
-                &sources,
-                &mut containers,
-                &mut node_container,
-                &mut movement_owner,
-            );
+            if !style_flags.has_scroll_container && viewport_fixed.is_empty() {
+                for &id in &nodes {
+                    if let Some(slot) = movement_owner.get_mut(id.index()) {
+                        *slot = Some(ScrollId::ROOT);
+                    }
+                }
+            } else {
+                assign(
+                    self,
+                    tree,
+                    root,
+                    Some(ScrollId::ROOT),
+                    viewport_fixed,
+                    &sources,
+                    &mut containers,
+                    &mut node_container,
+                    &mut movement_owner,
+                );
+            }
         }
 
         // Compute scrolling overflow for every boxed node in one reverse pass.
@@ -1578,14 +1717,32 @@ impl DomLayout {
         viewport: (f32, f32),
         fixed: &HashSet<NodeId>,
     ) -> (f32, f32) {
+        let has_overflow_clip = self
+            .styles
+            .values()
+            .any(|s| s.overflow_hidden && !s.overflow_propagated_to_viewport);
+        self.scrolling_content_size_with_fixed_and_flags(tree, viewport, fixed, has_overflow_clip)
+    }
+
+    fn scrolling_content_size_with_fixed_and_flags(
+        &self,
+        tree: &DomTree,
+        viewport: (f32, f32),
+        fixed: &HashSet<NodeId>,
+        has_overflow_clip: bool,
+    ) -> (f32, f32) {
         let mut right = viewport.0.max(0.0);
         let mut bottom = viewport.1.max(0.0);
 
-        if let Some(root) = tree
-            .descendants(tree.document())
-            .into_iter()
-            .find(|id| tree.borrow_node(*id).is_some_and(|node| node.is_element()))
-        {
+        if fixed.is_empty() && self.transforms.is_empty() && !has_overflow_clip {
+            for rect in self.rects.values() {
+                right = right.max(rect.x + rect.width);
+                bottom = bottom.max(rect.y + rect.height);
+            }
+            return (right.ceil(), bottom.ceil());
+        }
+
+        if let Some(root) = find_document_element(tree) {
             accumulate_scrolling_overflow(
                 tree,
                 root,
@@ -1622,6 +1779,9 @@ impl DomLayout {
         content: (f32, f32),
         scroll_tree: &ScrollTree,
     ) -> StickyLayout {
+        if !self.styles.values().any(|style| style.position_sticky) {
+            return StickyLayout::default();
+        }
         let root_containing = Rect {
             x: 0.0,
             y: 0.0,
@@ -1636,10 +1796,7 @@ impl DomLayout {
         // from a real but affine/otherwise unsupported scrolling coordinate
         // space, which must not accidentally promote sticky to the viewport.
         let mut nearest_scrollport = vec![None; scroll_tree.movement_owner.len()];
-        let root_font_size = tree
-            .query_selector("html")
-            .ok()
-            .flatten()
+        let root_font_size = find_document_element(tree)
             .and_then(|root| self.styles.get(&root).and_then(|style| style.font_size))
             .unwrap_or(16.0);
 
@@ -1892,7 +2049,7 @@ fn accumulate_scrolling_overflow(
         }
         _ => inherited_clip,
     };
-    for child in rendered_children(tree, id) {
+    for_each_rendered_child(tree, id, |child| {
         accumulate_scrolling_overflow(
             tree,
             child,
@@ -1905,7 +2062,7 @@ fn accumulate_scrolling_overflow(
             right,
             bottom,
         );
-    }
+    });
 }
 
 fn is_viewport_overflow_source(id: NodeId, styles: &HashMap<NodeId, crate::LayoutStyle>) -> bool {
@@ -1969,7 +2126,7 @@ fn sync_resolved_percentage_padding(
     taffy_tree: &TaffyTree<usize>,
     taffy_root: taffy::NodeId,
     initial_containing_block_width: f32,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
+    id_map: &crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
     generated: &[GeneratedBoxBuild],
     styles: &mut HashMap<NodeId, crate::LayoutStyle>,
 ) {
@@ -2007,7 +2164,7 @@ fn sync_resolved_percentage_padding(
         taffy_tree: &TaffyTree<usize>,
         node: taffy::NodeId,
         containing_block_width: f32,
-        id_map: &HashMap<taffy::NodeId, NodeId>,
+        id_map: &crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
         generated: &HashMap<taffy::NodeId, (NodeId, GeneratedBoxKind)>,
         styles: &mut HashMap<NodeId, crate::LayoutStyle>,
     ) {
@@ -2084,7 +2241,7 @@ fn resolve_inline_percentage_heights(
     tree: &DomTree,
     taffy_tree: &mut TaffyTree<usize>,
     taffy_root: taffy::NodeId,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
+    id_map: &crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     definite_height_nodes: &HashSet<NodeId>,
 ) -> bool {
@@ -2102,7 +2259,7 @@ fn resolve_inline_percentage_heights(
         node: taffy::NodeId,
         nearest_dom_parent: Option<NodeId>,
         containing_block_height: f32,
-        id_map: &HashMap<taffy::NodeId, NodeId>,
+        id_map: &crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
         styles: &HashMap<NodeId, crate::LayoutStyle>,
         definite_height_nodes: &HashSet<NodeId>,
         changed: &mut bool,
@@ -2339,6 +2496,21 @@ struct FloatContinuation {
 ///
 /// The same walk records each node's accumulated translate in `translates`
 /// (one pass here instead of an ancestor walk per painted node).
+#[inline]
+fn style_has_transform(style: &crate::LayoutStyle) -> bool {
+    style.individual_translate.is_some()
+        || style.individual_rotate.is_some()
+        || style.individual_scale.is_some()
+        || !style.transform_ops.is_empty()
+}
+
+fn styles_need_clip_or_transform(styles: &HashMap<NodeId, crate::LayoutStyle>) -> bool {
+    styles.values().any(|style| {
+        (style.overflow_hidden && !style.overflow_propagated_to_viewport)
+            || style_has_transform(style)
+    })
+}
+
 fn resolve_clip_rects(
     tree: &DomTree,
     id: NodeId,
@@ -2354,29 +2526,25 @@ fn resolve_clip_rects(
     root_font_size: f32,
     viewport: (f32, f32),
 ) {
-    clip_rects.insert(id, inherited.clone());
+    if inherited.is_some() {
+        clip_rects.insert(id, inherited.clone());
+    }
+    let style = styles.get(&id);
     // This node's own translate joins the accumulation for its box and its
     // whole subtree (percentages resolve against its own border box).
-    let (own_tx, own_ty) = styles.get(&id).map_or((0.0, 0.0), |style| {
-        if style.ignores_used_box_sizes() {
-            (0.0, 0.0)
-        } else {
+    let (own_tx, own_ty, own_transform) = match style {
+        Some(style) if !style.ignores_used_box_sizes() && style_has_transform(style) => {
             let rect = rects.get(&id).copied().unwrap_or_default();
-            resolved_own_translate(style, &rect, root_font_size, viewport)
+            let (otx, oty) = resolved_own_translate(style, &rect, root_font_size, viewport);
+            let omat = resolved_transform_matrix(style, &rect, root_font_size, viewport);
+            (otx, oty, omat)
         }
-    });
+        _ => (0.0, 0.0, crate::Affine2::IDENTITY),
+    };
     let (tx, ty) = (tx + own_tx, ty + own_ty);
     if tx != 0.0 || ty != 0.0 {
         translates.insert(id, (tx, ty));
     }
-    let own_transform = styles.get(&id).map_or(crate::Affine2::IDENTITY, |style| {
-        if style.ignores_used_box_sizes() {
-            crate::Affine2::IDENTITY
-        } else {
-            let rect = rects.get(&id).copied().unwrap_or_default();
-            resolved_transform_matrix(style, &rect, root_font_size, viewport)
-        }
-    });
     let transform = parent_transform.then(own_transform);
     if !transform.is_identity() {
         transforms.insert(id, transform);
@@ -2386,7 +2554,7 @@ fn resolve_clip_rects(
     // coordinates, and the pixmap already supplies that viewport clip.
     // Materializing it here as an ordinary descendant clip would make root
     // scrolling translate the viewport itself offscreen.
-    let next = match (styles.get(&id), rects.get(&id)) {
+    let next = match (style, rects.get(&id)) {
         (Some(style), Some(rect))
             if style.overflow_hidden && !is_viewport_overflow_source(id, styles) =>
         {
@@ -2398,7 +2566,7 @@ fn resolve_clip_rects(
         }
         _ => inherited,
     };
-    for cid in rendered_children(tree, id) {
+    for_each_rendered_child(tree, id, |cid| {
         resolve_clip_rects(
             tree,
             cid,
@@ -2414,7 +2582,7 @@ fn resolve_clip_rects(
             root_font_size,
             viewport,
         );
-    }
+    });
 }
 
 fn resolved_own_translate(
@@ -5869,8 +6037,10 @@ fn layout_dom_once(
     // The leaf context is the index of a cosmic-text inline formatting
     // context in `engine`; leaves without text carry no context.
     let mut taffy_tree: TaffyTree<usize> = crate::new_taffy_tree();
-    let mut id_map: HashMap<taffy::NodeId, NodeId> = HashMap::new();
-    let mut words: HashMap<taffy::NodeId, (NodeId, String)> = HashMap::new();
+    let mut id_map: crate::fxhash::FxHashMap<taffy::NodeId, NodeId> =
+        crate::fxhash::fx_hash_map_with_capacity(styles.len());
+    let mut words: crate::fxhash::FxHashMap<taffy::NodeId, (NodeId, String)> =
+        crate::fxhash::fx_hash_map();
     let mut engine = make_text_engine(&styles, needs_emoji_font);
     let mut ifc_items = IfcRegistry::default();
 
@@ -5884,7 +6054,7 @@ fn layout_dom_once(
     let mut text_runs = HashMap::new();
     // Final absolute rects of anonymous inline-run leaves, keyed by the
     // engine item index (they have no DOM id to key `rects` by).
-    let mut anon_rects: HashMap<usize, Rect> = HashMap::new();
+    let mut anon_rects: crate::fxhash::FxHashMap<usize, Rect> = crate::fxhash::fx_hash_map();
     let mut generated_rects: Vec<Option<Rect>> = Vec::new();
     if let Some(root_id) = root {
         let initial_cb = initial_containing_block(viewport,
@@ -7849,7 +8019,8 @@ fn layout_dom_once(
                         group_end += 1;
                     }
                     let group = &tables[table_index..group_end];
-                    let mut available_widths: HashMap<taffy::NodeId, f32> = HashMap::new();
+                    let mut available_widths: crate::fxhash::FxHashMap<taffy::NodeId, f32> =
+                        crate::fxhash::fx_hash_map();
                     let needs_layout_snapshot = group.iter().any(|(_, dom, _)| {
                         styles.get(dom).is_some_and(|style| {
                             (style.width == crate::Dimension::Auto
@@ -8531,26 +8702,29 @@ fn layout_dom_once(
     let mut clip_rects = HashMap::new();
     let mut translates = HashMap::new();
     let mut transforms = HashMap::new();
-    if let Some(root_id) = root {
-        let root_font_size = styles
-            .get(&root_id)
-            .and_then(|style| style.font_size)
-            .unwrap_or(16.0);
-        resolve_clip_rects(
-            tree,
-            root_id,
-            None,
-            0.0,
-            0.0,
-            &rects,
-            &styles,
-            &mut clip_rects,
-            &mut translates,
-            crate::Affine2::IDENTITY,
-            &mut transforms,
-            root_font_size,
-            viewport,
-        );
+    let needs_clip_or_transform = styles_need_clip_or_transform(&styles);
+    if needs_clip_or_transform {
+        if let Some(root_id) = root {
+            let root_font_size = styles
+                .get(&root_id)
+                .and_then(|style| style.font_size)
+                .unwrap_or(16.0);
+            resolve_clip_rects(
+                tree,
+                root_id,
+                None,
+                0.0,
+                0.0,
+                &rects,
+                &styles,
+                &mut clip_rects,
+                &mut translates,
+                crate::Affine2::IDENTITY,
+                &mut transforms,
+                root_font_size,
+                viewport,
+            );
+        }
     }
 
     // Pin each shaped inline context to its final content-box origin/width now
@@ -8669,26 +8843,28 @@ fn layout_dom_once(
             clip_rects.clear();
             translates.clear();
             transforms.clear();
-            if let Some(root_id) = root {
-                let root_font_size = styles
-                    .get(&root_id)
-                    .and_then(|style| style.font_size)
-                    .unwrap_or(16.0);
-                resolve_clip_rects(
-                    tree,
-                    root_id,
-                    None,
-                    0.0,
-                    0.0,
-                    &rects,
-                    &styles,
-                    &mut clip_rects,
-                    &mut translates,
-                    crate::Affine2::IDENTITY,
-                    &mut transforms,
-                    root_font_size,
-                    viewport,
-                );
+            if needs_clip_or_transform {
+                if let Some(root_id) = root {
+                    let root_font_size = styles
+                        .get(&root_id)
+                        .and_then(|style| style.font_size)
+                        .unwrap_or(16.0);
+                    resolve_clip_rects(
+                        tree,
+                        root_id,
+                        None,
+                        0.0,
+                        0.0,
+                        &rects,
+                        &styles,
+                        &mut clip_rects,
+                        &mut translates,
+                        crate::Affine2::IDENTITY,
+                        &mut transforms,
+                        root_font_size,
+                        viewport,
+                    );
+                }
             }
             for (nid, &idx) in &ifc_items.whole {
                 engine.set_clip(
@@ -9138,6 +9314,44 @@ enum EffectiveGridChild {
         host: NodeId,
         kind: GeneratedBoxKind,
     },
+}
+
+fn collect_effective_grid_children_of(
+    tree: &DomTree,
+    parent: NodeId,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    out: &mut Vec<EffectiveGridChild>,
+) {
+    for_each_rendered_child(tree, parent, |child| {
+        let transparent = styles
+            .get(&child)
+            .is_some_and(|style| style.display_contents && style.display != crate::Display::None);
+        if !transparent {
+            out.push(EffectiveGridChild::Dom(child));
+            return;
+        }
+        if styles
+            .get(&child)
+            .and_then(|style| style.before_pseudo.as_ref())
+            .is_some()
+        {
+            out.push(EffectiveGridChild::Generated {
+                host: child,
+                kind: GeneratedBoxKind::Before,
+            });
+        }
+        collect_effective_grid_children_of(tree, child, styles, out);
+        if styles
+            .get(&child)
+            .and_then(|style| style.after_pseudo.as_ref())
+            .is_some()
+        {
+            out.push(EffectiveGridChild::Generated {
+                host: child,
+                kind: GeneratedBoxKind::After,
+            });
+        }
+    });
 }
 
 fn collect_effective_grid_children(
@@ -9639,7 +9853,7 @@ fn fixed_grid_tracks(widths: &[f32]) -> Vec<taffy::GridTemplateComponent<String>
 fn apply_full_span_column_subgrids<F>(
     tree: &DomTree,
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
+    id_map: &crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     mut measure_max_content: F,
 ) -> bool
@@ -9880,13 +10094,13 @@ fn compute_absolute_rects(
     taffy_id: taffy::NodeId,
     abs_x: f32,
     abs_y: f32,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
-    words: &HashMap<taffy::NodeId, (NodeId, String)>,
+    id_map: &crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
+    words: &crate::fxhash::FxHashMap<taffy::NodeId, (NodeId, String)>,
     rects: &mut HashMap<NodeId, Rect>,
     grid_overflow: &mut HashMap<NodeId, Rect>,
     #[cfg(feature = "paint")] record_grid: &mut impl FnMut(NodeId, &[f32], &[f32]),
     text_runs: &mut HashMap<NodeId, Vec<(Rect, String)>>,
-    anon_rects: &mut HashMap<usize, Rect>,
+    anon_rects: &mut crate::fxhash::FxHashMap<usize, Rect>,
     generated_nodes: &HashMap<taffy::NodeId, usize>,
     generated_rects: &mut [Option<Rect>],
 ) {
@@ -9976,11 +10190,11 @@ fn reparent_inset_positioned_nodes(
     tree: &DomTree,
     taffy_tree: &mut TaffyTree<usize>,
     taffy_root: taffy::NodeId,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
+    id_map: &crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     static_positions: &HashMap<NodeId, taffy::NodeId>,
 ) -> Vec<StaticPositionCandidate> {
-    let reverse: HashMap<NodeId, taffy::NodeId> = id_map
+    let reverse: crate::fxhash::FxHashMap<NodeId, taffy::NodeId> = id_map
         .iter()
         .map(|(&taffy_id, &dom_id)| (dom_id, taffy_id))
         .collect();
@@ -10074,7 +10288,7 @@ fn collect_taffy_global_rects(
     node: taffy::NodeId,
     parent_x: f32,
     parent_y: f32,
-    rects: &mut HashMap<taffy::NodeId, Rect>,
+    rects: &mut crate::fxhash::FxHashMap<taffy::NodeId, Rect>,
 ) {
     let Ok(layout) = taffy_tree.layout(node) else {
         return;
@@ -10107,7 +10321,7 @@ struct FloatBand {
 fn narrow_node_to_float_band(
     taffy_tree: &mut TaffyTree<usize>,
     node: taffy::NodeId,
-    preliminary_rects: &HashMap<taffy::NodeId, Rect>,
+    preliminary_rects: &crate::fxhash::FxHashMap<taffy::NodeId, Rect>,
     band: FloatBand,
 ) -> bool {
     let Some(&rect) = preliminary_rects.get(&node) else {
@@ -10162,7 +10376,7 @@ fn narrow_node_to_float_band(
 fn grow_bfc_to_float_bottom(
     taffy_tree: &mut TaffyTree<usize>,
     node: taffy::NodeId,
-    preliminary_rects: &HashMap<taffy::NodeId, Rect>,
+    preliminary_rects: &crate::fxhash::FxHashMap<taffy::NodeId, Rect>,
     float_bottom: f32,
 ) -> bool {
     let Some(&rect) = preliminary_rects.get(&node) else {
@@ -10200,7 +10414,7 @@ fn narrow_intersecting_descendants(
     reverse: &HashMap<NodeId, taffy::NodeId>,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     ifc_items: &IfcRegistry,
-    preliminary_rects: &HashMap<taffy::NodeId, Rect>,
+    preliminary_rects: &crate::fxhash::FxHashMap<taffy::NodeId, Rect>,
     band: FloatBand,
 ) -> bool {
     let Some(&node) = reverse.get(&id) else {
@@ -10262,7 +10476,7 @@ fn narrow_intersecting_descendants(
 fn apply_float_continuations(
     tree: &DomTree,
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
+    id_map: &crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     ifc_items: &IfcRegistry,
 ) -> bool {
@@ -10278,7 +10492,7 @@ fn apply_float_continuations(
     else {
         return false;
     };
-    let mut preliminary_rects = HashMap::with_capacity(id_map.len());
+    let mut preliminary_rects = crate::fxhash::fx_hash_map_with_capacity(id_map.len());
     collect_taffy_global_rects(taffy_tree, root, 0.0, 0.0, &mut preliminary_rects);
     let mut changed = false;
     for continuation in &ifc_items.float_continuations {
@@ -10359,7 +10573,7 @@ fn apply_float_continuations(
 /// measure cells at those widths, then derive rows bottom-up.
 fn apply_table_row_geometry(
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
+    id_map: &crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     ifc_items: &IfcRegistry,
 ) -> bool {
@@ -10765,7 +10979,7 @@ fn apply_multicol_balance(taffy_tree: &mut TaffyTree<usize>, multicol: &[Multico
 fn apply_table_cell_block_alignment(
     tree: &DomTree,
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
+    id_map: &crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
 ) -> bool {
     let mut changed = false;
@@ -10848,7 +11062,7 @@ fn apply_table_cell_block_alignment(
 /// min/max sizing and ancestor layout consume the corrected contribution.
 fn repair_intrinsic_column_flex_negative_margins(
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
+    id_map: &crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
 ) -> bool {
     let mut repairs = Vec::new();
@@ -11068,42 +11282,106 @@ fn first_html_summary_child(tree: &DomTree, id: NodeId) -> Option<NodeId> {
     })
 }
 
-fn rendered_descendants_without_shadow(tree: &DomTree, root: NodeId, limit: usize) -> Vec<NodeId> {
-    // Ordinary children already have preorder links. Keep only deferred
-    // siblings, rather than building a child list for each visited node.
-    let links = |id| {
-        tree.with_node(id, |node| {
-            (node.first_child, node.next_sibling, is_closed_html_details(node))
-        }).unwrap_or_default()
-    };
-    let first_rendered_child = |id, child: Option<NodeId>, closed_details| {
+pub(crate) fn for_each_rendered_child<F: FnMut(NodeId)>(tree: &DomTree, id: NodeId, mut f: F) {
+    if !tree.has_shadow_roots() {
+        let Some((first_child, closed_details)) =
+            tree.with_node(id, |node| (node.first_child, is_closed_html_details(node)))
+        else {
+            return;
+        };
         if closed_details {
-            // Do not follow the summary's siblings, even after its subtree.
-            first_html_summary_child(tree, id).map(|summary| (summary, false))
-        } else {
-            child.map(|child| (child, true))
-        }
-    };
-    let (child, _, closed_details) = links(root);
-    let mut next = first_rendered_child(root, child, closed_details);
-    let mut result = Vec::new();
-    let mut deferred_siblings = Vec::new();
-    while let Some((id, follow_siblings)) = next {
-        result.push(id);
-        if result.len() >= limit {
-            break;
-        }
-        let (child, sibling, closed_details) = links(id);
-        let sibling = sibling.filter(|_| follow_siblings);
-        if let Some(child) = first_rendered_child(id, child, closed_details) {
-            if let Some(sibling) = sibling {
-                deferred_siblings.push(sibling);
+            if let Some(summary) = first_html_summary_child(tree, id) {
+                f(summary);
             }
-            next = Some(child);
-        } else {
-            next = sibling.or_else(|| deferred_siblings.pop()).map(|id| (id, true));
+            return;
         }
+        let mut child = first_child;
+        while let Some(cid) = child {
+            let next = tree.with_node(cid, |node| node.next_sibling).flatten();
+            f(cid);
+            child = next;
+        }
+        return;
     }
+    for cid in rendered_children(tree, id) {
+        f(cid);
+    }
+}
+
+fn any_rendered_child<F: FnMut(NodeId) -> bool>(tree: &DomTree, id: NodeId, mut f: F) -> bool {
+    if !tree.has_shadow_roots() {
+        let Some((first_child, closed_details)) =
+            tree.with_node(id, |node| (node.first_child, is_closed_html_details(node)))
+        else {
+            return false;
+        };
+        if closed_details {
+            return first_html_summary_child(tree, id).is_some_and(f);
+        }
+        let mut child = first_child;
+        while let Some(cid) = child {
+            let next = tree.with_node(cid, |node| node.next_sibling).flatten();
+            if f(cid) {
+                return true;
+            }
+            child = next;
+        }
+        return false;
+    }
+    rendered_children(tree, id).into_iter().any(f)
+}
+
+pub(crate) fn for_each_rendered_descendant<F: FnMut(NodeId)>(
+    tree: &DomTree,
+    root: NodeId,
+    mut f: F,
+) {
+    let limit = tree.len();
+    if !tree.has_shadow_roots() {
+        let links = |id| {
+            tree.with_node(id, |node| {
+                (node.first_child, node.next_sibling, is_closed_html_details(node))
+            })
+            .unwrap_or_default()
+        };
+        let first_rendered_child = |id, child: Option<NodeId>, closed_details| {
+            if closed_details {
+                first_html_summary_child(tree, id).map(|summary| (summary, false))
+            } else {
+                child.map(|child| (child, true))
+            }
+        };
+        let (child, _, closed_details) = links(root);
+        let mut next = first_rendered_child(root, child, closed_details);
+        let mut visited_count = 0usize;
+        let mut deferred_siblings = Vec::new();
+        while let Some((id, follow_siblings)) = next {
+            f(id);
+            visited_count += 1;
+            if visited_count >= limit {
+                break;
+            }
+            let (child, sibling, closed_details) = links(id);
+            let sibling = sibling.filter(|_| follow_siblings);
+            if let Some(child) = first_rendered_child(id, child, closed_details) {
+                if let Some(sibling) = sibling {
+                    deferred_siblings.push(sibling);
+                }
+                next = Some(child);
+            } else {
+                next = sibling.or_else(|| deferred_siblings.pop()).map(|id| (id, true));
+            }
+        }
+        return;
+    }
+    for nid in rendered_descendants(tree, root) {
+        f(nid);
+    }
+}
+
+fn rendered_descendants_without_shadow(tree: &DomTree, root: NodeId, limit: usize) -> Vec<NodeId> {
+    let mut result = Vec::with_capacity(limit.min(1024));
+    for_each_rendered_descendant(tree, root, |id| result.push(id));
     result
 }
 
@@ -11163,7 +11441,7 @@ fn has_inline_content(
     id: NodeId,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
 ) -> bool {
-    rendered_children(tree, id).into_iter().any(|cid| {
+    any_rendered_child(tree, id, |cid| {
         let Some(node) = tree.borrow_node(cid) else {
             return false;
         };
@@ -11276,69 +11554,66 @@ fn build_any(
     tree: &DomTree,
     id: NodeId,
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &mut HashMap<taffy::NodeId, NodeId>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    id_map: &mut crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
+    words: &mut crate::fxhash::FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
 ) -> Vec<taffy::NodeId> {
+    let mut out = Vec::new();
+    build_any_into(
+        tree, id, taffy_tree, id_map, words, engine, ifc_items, styles, &mut out,
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_any_into(
+    tree: &DomTree,
+    id: NodeId,
+    taffy_tree: &mut TaffyTree<usize>,
+    id_map: &mut crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
+    words: &mut crate::fxhash::FxHashMap<taffy::NodeId, (NodeId, String)>,
+    engine: &mut crate::inline::TextEngine,
+    ifc_items: &mut IfcRegistry,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    out: &mut Vec<taffy::NodeId>,
+) {
     let is_text = tree
-        .with_node(id, |node| matches!(node.data, obscura_dom::tree::NodeData::Text { .. }))
+        .with_node(id, |node| {
+            matches!(node.data, obscura_dom::tree::NodeData::Text { .. })
+        })
         .unwrap_or(false);
     if is_text {
-        return build_text_words(tree, id, taffy_tree, styles, words, engine, ifc_items);
+        out.extend(build_text_words(
+            tree, id, taffy_tree, styles, words, engine, ifc_items,
+        ));
+        return;
     }
-    // `display: contents` removes the element's own box; its children lay out as
-    // if they were direct children of its parent (CSS Display 3). Splice them
-    // into the caller's child list (same trick as inline wrappers below).
-    // Without this the wrapper became a normal auto-sized box (news-site card
-    // anchors are `<a style="display:contents">` around the image), which
-    // collapsed to zero area and blanked the image inside (bbc.com/news hero,
-    // theguardian.com cards). `display:none` still wins.
     let splices_children = styles
         .get(&id)
         .map(|s| s.display_contents && s.display != crate::Display::None)
         .unwrap_or(false);
     if splices_children {
-        return rendered_children(tree, id)
-            .into_iter()
-            .flat_map(|cid| {
-                build_any(
-                    tree, cid, taffy_tree, id_map, words, engine, ifc_items, styles,
-                )
-            })
-            .collect();
+        for_each_rendered_child(tree, id, |cid| {
+            build_any_into(
+                tree, cid, taffy_tree, id_map, words, engine, ifc_items, styles, out,
+            );
+        });
+        return;
     }
     if is_flattenable_inline(tree, id, styles) {
-        // A plain inline wrapper (`<span>`, `<a>`, `<b>`, ...) around text
-        // with no box appearance of its own: giving it its own flex-wrap
-        // container, like every other element gets, would make *it* the
-        // inline-formatting context instead of the enclosing block, which is
-        // backwards. Real inline boxes do not wrap independently; the words
-        // they contain wrap as part of the single line-breaking process run
-        // by their nearest block ancestor. Concretely, a taffy flex-wrap
-        // container with an auto width sizes itself from a "measure" pass
-        // that does not yet know the final available width, so it collapses
-        // toward a min-content (one word wide) guess — visible on Wikipedia's
-        // "53 languages" label, which wrapped to "53" / "languages" on two
-        // lines purely because the wrapping `<span>` around that text was
-        // itself an independent auto-width wrap container. Flattening the
-        // wrapper's children into the caller's list (same trick already used
-        // for text nodes in `build_text_words`) fixes this at the root: the
-        // words become flat siblings that wrap only at the real block level.
-        return rendered_children(tree, id)
-            .into_iter()
-            .flat_map(|cid| {
-                build_any(
-                    tree, cid, taffy_tree, id_map, words, engine, ifc_items, styles,
-                )
-            })
-            .collect();
+        for_each_rendered_child(tree, id, |cid| {
+            build_any_into(
+                tree, cid, taffy_tree, id_map, words, engine, ifc_items, styles, out,
+            );
+        });
+        return;
     }
     let Some(inner) = build(
         tree, id, taffy_tree, id_map, words, engine, ifc_items, styles,
     ) else {
-        return Vec::new();
+        return;
     };
     let inline_align = styles.get(&id).and_then(|style| {
         if !crate::is_inline_level_box(style) {
@@ -11365,14 +11640,10 @@ fn build_any(
                 let _ = taffy_tree.set_style(inner, adjusted);
             }
         }
-        return vec![inner];
+        out.push(inner);
+        return;
     }
 
-    // Taffy stores only the inner display mode. If an inline-flex/grid node is
-    // handed directly to block or flex layout, its auto width is stretched to
-    // the available width. A transparent atomic outer node supplies the
-    // shrink-wrapping inline participation while the authored node retains its
-    // real Flex/Grid layout and remains the DOM geometry/paint owner.
     let transfers_inline_constraint = styles.get(&id).is_some_and(|style| {
         style.min_width != crate::Dimension::Auto
             || style.max_width != crate::Dimension::Auto
@@ -11417,8 +11688,8 @@ fn build_any(
         ..Default::default()
     };
     match taffy_tree.new_with_children(outer_style, &[inner]) {
-        Ok(outer) => vec![outer],
-        Err(_) => vec![inner],
+        Ok(outer) => out.push(outer),
+        Err(_) => out.push(inner),
     }
 }
 
@@ -11436,46 +11707,62 @@ fn build_flex_grid_children(
     tree: &DomTree,
     parent: NodeId,
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &mut HashMap<taffy::NodeId, NodeId>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    id_map: &mut crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
+    words: &mut crate::fxhash::FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
 ) -> Vec<taffy::NodeId> {
     let mut effective_children = Vec::new();
-    collect_effective_grid_children(
-        tree,
-        &rendered_children(tree, parent),
-        styles,
-        &mut effective_children,
-    );
+    collect_effective_grid_children_of(tree, parent, styles, &mut effective_children);
     effective_children.retain(|child| match child {
-        EffectiveGridChild::Dom(node) => {
-            tree.borrow_node(*node).is_some_and(|node| node.is_element())
-                || !tree.text_content(*node).trim_ascii().is_empty()
-        }
+        EffectiveGridChild::Dom(node) => tree
+            .with_node(*node, |n| match &n.data {
+                obscura_dom::tree::NodeData::Element { .. } => true,
+                obscura_dom::tree::NodeData::Text { contents } => {
+                    !contents.trim_ascii().is_empty()
+                }
+                _ => false,
+            })
+            .unwrap_or(false),
         EffectiveGridChild::Generated { .. } => true,
     });
-    effective_children.sort_by_key(|child| {
-        effective_grid_child_style(*child, styles)
-            .map(|style| style.order)
-            .unwrap_or(0)
-    });
+    if effective_children.len() > 1
+        && effective_children.iter().any(|child| {
+            effective_grid_child_style(*child, styles).is_some_and(|style| style.order != 0)
+        })
+    {
+        effective_children.sort_by_key(|child| {
+            effective_grid_child_style(*child, styles)
+                .map(|style| style.order)
+                .unwrap_or(0)
+        });
+    }
 
-    let mut children = Vec::new();
+    let mut children = Vec::with_capacity(effective_children.len());
     let mut index = 0;
     while index < effective_children.len() {
         let is_text = match effective_children[index] {
             EffectiveGridChild::Dom(node) => tree
-                .borrow_node(node)
-                .is_some_and(|node| matches!(node.data, obscura_dom::tree::NodeData::Text { .. })),
+                .with_node(node, |n| {
+                    matches!(n.data, obscura_dom::tree::NodeData::Text { .. })
+                })
+                .unwrap_or(false),
             EffectiveGridChild::Generated { .. } => false,
         };
         if !is_text {
             match effective_children[index] {
-                EffectiveGridChild::Dom(node) => children.extend(build_any(
-                    tree, node, taffy_tree, id_map, words, engine, ifc_items, styles,
-                )),
+                EffectiveGridChild::Dom(node) => build_any_into(
+                    tree,
+                    node,
+                    taffy_tree,
+                    id_map,
+                    words,
+                    engine,
+                    ifc_items,
+                    styles,
+                    &mut children,
+                ),
                 EffectiveGridChild::Generated { host, kind } => {
                     let pseudo = effective_grid_child_style(effective_children[index], styles);
                     if let Some((nodes, _)) = build_in_flow_pseudo(
@@ -11492,8 +11779,10 @@ fn build_flex_grid_children(
         let mut run = Vec::new();
         while let Some(EffectiveGridChild::Dom(node)) = effective_children.get(index).copied() {
             if !tree
-                .borrow_node(node)
-                .is_some_and(|node| matches!(node.data, obscura_dom::tree::NodeData::Text { .. }))
+                .with_node(node, |n| {
+                    matches!(n.data, obscura_dom::tree::NodeData::Text { .. })
+                })
+                .unwrap_or(false)
             {
                 break;
             }
@@ -11512,9 +11801,17 @@ fn build_flex_grid_children(
             }
         }
         for text in run {
-            children.extend(build_any(
-                tree, text, taffy_tree, id_map, words, engine, ifc_items, styles,
-            ));
+            build_any_into(
+                tree,
+                text,
+                taffy_tree,
+                id_map,
+                words,
+                engine,
+                ifc_items,
+                styles,
+                &mut children,
+            );
         }
     }
     children
@@ -11570,7 +11867,7 @@ fn build_text_words(
     id: NodeId,
     taffy_tree: &mut TaffyTree<usize>,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    words: &mut crate::fxhash::FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
 ) -> Vec<taffy::NodeId> {
@@ -11655,7 +11952,7 @@ fn build_shaped_word_leaves(
     text: &str,
     style: &crate::LayoutStyle,
     taffy_tree: &mut TaffyTree<usize>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    words: &mut crate::fxhash::FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
 ) -> Vec<taffy::NodeId> {
@@ -11743,7 +12040,7 @@ fn build_word_leaves(
     letter_spacing: f32,
     word_spacing: f32,
     taffy_tree: &mut TaffyTree<usize>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    words: &mut crate::fxhash::FxHashMap<taffy::NodeId, (NodeId, String)>,
 ) -> Vec<taffy::NodeId> {
     tokenize_with_spaces(text)
         .into_iter()
@@ -11784,7 +12081,7 @@ fn build_pseudo_content(
     content: &str,
     style: &crate::LayoutStyle,
     taffy_tree: &mut TaffyTree<usize>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    words: &mut crate::fxhash::FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
 ) -> Vec<taffy::NodeId> {
@@ -11853,7 +12150,7 @@ fn build_in_flow_pseudo(
     kind: GeneratedBoxKind,
     pseudo: Option<&crate::LayoutStyle>,
     taffy_tree: &mut TaffyTree<usize>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    words: &mut crate::fxhash::FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
 ) -> Option<(Vec<taffy::NodeId>, bool)> {
@@ -12342,7 +12639,7 @@ fn reliable_table_available_width(
 /// preferred width before the final root layout.
 fn apply_fit_content_widths<F>(
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
+    id_map: &crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     initial_cb_width: f32,
     mut intrinsic_width: F,
@@ -12907,8 +13204,8 @@ fn build_table(
     tree: &DomTree,
     id: NodeId,
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &mut HashMap<taffy::NodeId, NodeId>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    id_map: &mut crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
+    words: &mut crate::fxhash::FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
@@ -14194,7 +14491,7 @@ fn defer_cyclic_flex_inline_sizes(
 fn resolve_deferred_flex_inline_sizes<F>(
     tree: &DomTree,
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
+    id_map: &crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
     styles: &mut HashMap<NodeId, crate::LayoutStyle>,
     deferred: &[DeferredCyclicInlineSize],
     root_fs: f32,
@@ -14471,8 +14768,8 @@ fn build(
     tree: &DomTree,
     id: NodeId,
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &mut HashMap<taffy::NodeId, NodeId>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    id_map: &mut crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
+    words: &mut crate::fxhash::FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
@@ -14481,12 +14778,15 @@ fn build(
     // copying every attribute (including inline data URLs) for each box.
     let (_name, has_controls, has_embed_source, is_open) = tree.with_node(id, |node| {
         let name = node.as_element()?;
+        let local = name.local.as_ref();
         Some((
             name.clone(),
-            node.get_attribute("controls").is_some(),
-            name.local.as_ref() != "embed"
-                || node.get_attribute("src").is_some_and(|value| !value.trim().is_empty()),
-            node.get_attribute("open").is_some(),
+            matches!(local, "audio" | "video") && node.get_attribute("controls").is_some(),
+            local != "embed"
+                || node
+                    .get_attribute("src")
+                    .is_some_and(|value| !value.trim().is_empty()),
+            local == "details" && node.get_attribute("open").is_some(),
         ))
     })??;
     let style = styles.get(&id)?;
@@ -15190,14 +15490,13 @@ fn build(
             tree, id, taffy_tree, id_map, words, engine, ifc_items, styles,
         )
     } else {
-        dom_children
-            .into_iter()
-            .flat_map(|cid| {
-                build_any(
-                    tree, cid, taffy_tree, id_map, words, engine, ifc_items, styles,
-                )
-            })
-            .collect()
+        let mut out = Vec::with_capacity(dom_children.len());
+        for cid in dom_children {
+            build_any_into(
+                tree, cid, taffy_tree, id_map, words, engine, ifc_items, styles, &mut out,
+            );
+        }
+        out
     };
     if !native_float_band {
         if let Some((mut before, _)) = build_in_flow_pseudo(
@@ -15558,8 +15857,8 @@ fn build_mixed_block(
     mut taffy_style: taffy::Style,
     dom_children: &[NodeId],
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &mut HashMap<taffy::NodeId, NodeId>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    id_map: &mut crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
+    words: &mut crate::fxhash::FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
@@ -16164,8 +16463,8 @@ fn align_inline_controls(
     parent: NodeId,
     atoms: &[taffy::NodeId],
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
-    words: &HashMap<taffy::NodeId, (NodeId, String)>,
+    id_map: &crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
+    words: &crate::fxhash::FxHashMap<taffy::NodeId, (NodeId, String)>,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     ifc_items: &IfcRegistry,
     engine: &mut crate::inline::TextEngine,
@@ -16297,7 +16596,7 @@ fn align_short_inline_atoms(
     atoms: &[taffy::NodeId],
     parent: &crate::LayoutStyle,
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
+    id_map: &crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     engine: &crate::inline::TextEngine,
 ) {
@@ -16358,7 +16657,7 @@ fn align_checkable_with_text(
     atoms: &[taffy::NodeId],
     parent: &crate::LayoutStyle,
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
+    id_map: &crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     engine: &crate::inline::TextEngine,
 ) -> Option<()> {
@@ -16957,8 +17256,8 @@ fn build_children_with_native_float_band(
     parent_style: &crate::LayoutStyle,
     dom_children: &[NodeId],
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &mut HashMap<taffy::NodeId, NodeId>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    id_map: &mut crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
+    words: &mut crate::fxhash::FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
@@ -17012,8 +17311,8 @@ fn build_children_with_float_zone(
     parent_id: NodeId,
     dom_children: &[NodeId],
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &mut HashMap<taffy::NodeId, NodeId>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    id_map: &mut crate::fxhash::FxHashMap<taffy::NodeId, NodeId>,
+    words: &mut crate::fxhash::FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
     styles: &HashMap<NodeId, crate::LayoutStyle>,

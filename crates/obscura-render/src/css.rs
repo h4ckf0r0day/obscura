@@ -1675,6 +1675,7 @@ struct Rule {
     normal_flags: DeclarationStreamFlags,
     important_flags: DeclarationStreamFlags,
     candidate_slot: u32,
+    always_matches: bool,
     /// Source order, for breaking specificity ties (later wins).
     order: usize,
     container_condition_id: ContainerConditionId,
@@ -2655,6 +2656,118 @@ pub struct Stylesheet {
 
 const MAX_STYLESHEET_CACHE_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STYLESHEET_CACHE_RULES: usize = 100_000;
+const MAX_SHARED_STYLESHEET_CACHE_ENTRIES: usize = 16;
+const MAX_SHARED_STYLESHEET_CACHE_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+
+struct SharedStylesheetEntry {
+    key_hash: u64,
+    viewport_bits: (u32, u32),
+    media_type: CssMediaType,
+    quirks: bool,
+    source_bytes: usize,
+    sources: Vec<String>,
+    sheet: Arc<Stylesheet>,
+}
+
+#[derive(Default)]
+struct SharedStylesheetCache {
+    entries: Vec<SharedStylesheetEntry>,
+    total_bytes: usize,
+}
+
+impl SharedStylesheetCache {
+    fn get(
+        &mut self,
+        key_hash: u64,
+        viewport_bits: (u32, u32),
+        media_type: CssMediaType,
+        quirks: bool,
+        sources: &[String],
+    ) -> Option<Arc<Stylesheet>> {
+        let pos = self.entries.iter().rposition(|entry| {
+            entry.key_hash == key_hash
+                && entry.viewport_bits == viewport_bits
+                && entry.media_type == media_type
+                && entry.quirks == quirks
+                && entry.sources == sources
+        })?;
+        let sheet = Arc::clone(&self.entries[pos].sheet);
+        if pos + 1 != self.entries.len() {
+            let entry = self.entries.remove(pos);
+            self.entries.push(entry);
+        }
+        Some(sheet)
+    }
+
+    fn insert(&mut self, entry: SharedStylesheetEntry) {
+        if entry.source_bytes > MAX_SHARED_STYLESHEET_CACHE_TOTAL_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|existing| {
+            existing.key_hash == entry.key_hash
+                && existing.viewport_bits == entry.viewport_bits
+                && existing.media_type == entry.media_type
+                && existing.quirks == entry.quirks
+                && existing.sources == entry.sources
+        }) {
+            let old = self.entries.remove(pos);
+            self.total_bytes = self.total_bytes.saturating_sub(old.source_bytes);
+        }
+        while self.entries.len() >= MAX_SHARED_STYLESHEET_CACHE_ENTRIES
+            || self.total_bytes.saturating_add(entry.source_bytes)
+                > MAX_SHARED_STYLESHEET_CACHE_TOTAL_BYTES
+        {
+            let evicted = self.entries.remove(0);
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.source_bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry.source_bytes);
+        self.entries.push(entry);
+    }
+}
+
+thread_local! {
+    static SHARED_STYLESHEET_CACHE: std::cell::RefCell<SharedStylesheetCache> =
+        std::cell::RefCell::new(SharedStylesheetCache::default());
+}
+
+fn stylesheet_cache_key_hash(
+    viewport_bits: (u32, u32),
+    media_type: CssMediaType,
+    quirks: bool,
+    sources: &[String],
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = crate::fxhash::FxHasher::default();
+    viewport_bits.hash(&mut hasher);
+    match media_type {
+        CssMediaType::Screen => 0u8.hash(&mut hasher),
+        CssMediaType::Print => 1u8.hash(&mut hasher),
+        CssMediaType::ScreenReducedMotion => 2u8.hash(&mut hasher),
+        CssMediaType::PrintReducedMotion => 3u8.hash(&mut hasher),
+        CssMediaType::ScreenDark => 4u8.hash(&mut hasher),
+        CssMediaType::PrintDark => 5u8.hash(&mut hasher),
+        CssMediaType::ScreenDarkReducedMotion => 6u8.hash(&mut hasher),
+        CssMediaType::PrintDarkReducedMotion => 7u8.hash(&mut hasher),
+        CssMediaType::DeviceScreen {
+            reduce,
+            dark,
+            touch,
+            scale_bits,
+        } => {
+            8u8.hash(&mut hasher);
+            reduce.hash(&mut hasher);
+            dark.hash(&mut hasher);
+            touch.hash(&mut hasher);
+            scale_bits.hash(&mut hasher);
+        }
+    }
+    quirks.hash(&mut hasher);
+    sources.len().hash(&mut hasher);
+    for src in sources {
+        src.hash(&mut hasher);
+    }
+    hasher.finish()
+}
 
 /// One document-local compiled author stylesheet.
 ///
@@ -2738,19 +2851,53 @@ impl StylesheetCache {
         }
 
         self.misses = self.misses.saturating_add(1);
-        let sheet = Arc::new(Stylesheet::parse_for_viewport_and_media(
-            tree,
-            sources,
-            viewport,
-            media_type,
-        ));
+        let quirks = tree.is_quirks();
         let source_bytes = sources
             .iter()
             .try_fold(0usize, |total, source| total.checked_add(source.len()));
+        let key_hash = source_bytes
+            .filter(|&bytes| bytes <= MAX_SHARED_STYLESHEET_CACHE_TOTAL_BYTES)
+            .map(|_| stylesheet_cache_key_hash(viewport_bits, media_type, quirks, sources));
+        let shared_hit = key_hash.and_then(|hash| {
+            SHARED_STYLESHEET_CACHE.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut cache| cache.get(hash, viewport_bits, media_type, quirks, sources))
+            })
+        });
+        let (sheet, from_shared) = match shared_hit {
+            Some(sheet) => (sheet, true),
+            None => (
+                Arc::new(Stylesheet::parse_for_viewport_and_media(
+                    tree,
+                    sources,
+                    viewport,
+                    media_type,
+                )),
+                false,
+            ),
+        };
         let compiled_rules = sheet.rules.len()
             + sheet.before_rules.rules.len()
             + sheet.after_rules.rules.len()
             + sheet.placeholder_rules.rules.len();
+        if !from_shared && compiled_rules <= MAX_STYLESHEET_CACHE_RULES {
+            if let (Some(bytes), Some(hash)) = (source_bytes, key_hash) {
+                SHARED_STYLESHEET_CACHE.with(|cell| {
+                    if let Ok(mut cache) = cell.try_borrow_mut() {
+                        cache.insert(SharedStylesheetEntry {
+                            key_hash: hash,
+                            viewport_bits,
+                            media_type,
+                            quirks,
+                            source_bytes: bytes,
+                            sources: sources.to_vec(),
+                            sheet: Arc::clone(&sheet),
+                        });
+                    }
+                });
+            }
+        }
         if source_bytes.is_some_and(|bytes| bytes <= MAX_STYLESHEET_CACHE_SOURCE_BYTES)
             && compiled_rules <= MAX_STYLESHEET_CACHE_RULES
         {
@@ -2759,7 +2906,7 @@ impl StylesheetCache {
                 sources: sources.to_vec(),
                 viewport_bits,
                 media_type,
-                quirks: tree.is_quirks(),
+                quirks,
                 tree_identity: tree.form_cache_generation_handle(),
                 external_generation: tree.external_stylesheet_generation(),
                 source_bytes,
@@ -3281,6 +3428,7 @@ impl Stylesheet {
                         SelectorKey::Universal => sheet.universal.push(idx),
                     }
                 }
+                let always_matches = sel_trim == "*" || sel.matches_single_bucket_key();
                 sheet.rules.push(Rule {
                     sel,
                     specificity,
@@ -3289,6 +3437,7 @@ impl Stylesheet {
                     normal_flags,
                     important_flags,
                     candidate_slot,
+                    always_matches,
                     order,
                     container_condition_id,
                     layer,
@@ -3966,7 +4115,7 @@ impl Stylesheet {
                         }
                         // Container lookup is an ancestor walk. Keep it behind
                         // selector matching and cache the result per condition.
-                        if matcher.matches(tree, nid, &rule.sel)
+                        if (rule.always_matches || matcher.matches(tree, nid, &rule.sel))
                             && self.container_condition_is_active(
                                 rule.container_condition_id,
                                 nid,
@@ -4005,12 +4154,14 @@ impl Stylesheet {
                 &mut important_matched,
             );
         }
-        for c in classes {
-            consider(
-                self.by_class.get(selector_bucket_key(c, tree.is_quirks()).as_ref()),
-                &mut normal_matched,
-                &mut important_matched,
-            );
+        if !self.by_class.is_empty() {
+            for c in classes {
+                consider(
+                    self.by_class.get(selector_bucket_key(c, tree.is_quirks()).as_ref()),
+                    &mut normal_matched,
+                    &mut important_matched,
+                );
+            }
         }
         if !self.by_attribute.is_empty() {
             if let Some(node) = tree.borrow_node(nid) {
@@ -10906,5 +11057,39 @@ mod tests {
         assert!(wide
             .iter()
             .any(|(_, declarations)| declarations.contains("display: flex")));
+    }
+
+    #[test]
+    fn shared_stylesheet_cache_reuses_exact_key_without_skewing_instance_counters() {
+        let tree = obscura_dom::parse_html("<!doctype html><html><body><div class=\"card\">x</div></body></html>");
+        let quirks_tree = obscura_dom::parse_html("<html><body><div class=\"card\">x</div></body></html>");
+        let sources = vec![".card { color: #112233; padding: 8px; }".to_string()];
+
+        let mut first = StylesheetCache::default();
+        let (sheet_a, hit_a) = first.get_or_parse(&tree, &sources, (1280.0, 800.0), CssMediaType::Screen);
+        assert!(!hit_a);
+        assert_eq!(first.miss_count(), 1);
+        assert_eq!(first.hit_count(), 0);
+
+        // Fresh StylesheetCache instance still reports an instance miss, but
+        // shares the compiled Arc<Stylesheet> from the bounded TLS cache.
+        let mut second = StylesheetCache::default();
+        let (sheet_b, hit_b) = second.get_or_parse(&tree, &sources, (1280.0, 800.0), CssMediaType::Screen);
+        assert!(!hit_b);
+        assert_eq!(second.miss_count(), 1);
+        assert!(Arc::ptr_eq(&sheet_a, &sheet_b));
+
+        // Different viewport, media type, quirks mode, or source bytes must not reuse.
+        let mut diff_vp = StylesheetCache::default();
+        let (sheet_vp, _) = diff_vp.get_or_parse(&tree, &sources, (800.0, 600.0), CssMediaType::Screen);
+        assert!(!Arc::ptr_eq(&sheet_a, &sheet_vp));
+
+        let mut diff_media = StylesheetCache::default();
+        let (sheet_media, _) = diff_media.get_or_parse(&tree, &sources, (1280.0, 800.0), CssMediaType::Print);
+        assert!(!Arc::ptr_eq(&sheet_a, &sheet_media));
+
+        let mut diff_quirks = StylesheetCache::default();
+        let (sheet_quirks, _) = diff_quirks.get_or_parse(&quirks_tree, &sources, (1280.0, 800.0), CssMediaType::Screen);
+        assert!(!Arc::ptr_eq(&sheet_a, &sheet_quirks));
     }
 }

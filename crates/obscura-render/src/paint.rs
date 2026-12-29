@@ -3654,8 +3654,26 @@ pub fn paint_dom_scrolled_at_animation_time_with_surface_color_and_resources(
     surface_color: [u8; 4],
     resources: &mut RenderResourceCache,
 ) -> Option<Pixmap> {
-    let mut prepared =
-        prepare_dom_at_animation_time(tree, viewport, base_url, resources, animation_sample_time)?;
+    let mut stylesheet_cache = crate::css::StylesheetCache::default();
+    let mut animation_timeline = crate::AnimationTimelineState::default();
+    let mut prepared = prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
+        tree,
+        viewport,
+        base_url,
+        resources,
+        &[],
+        &mut stylesheet_cache,
+        None,
+        None,
+        None,
+        crate::CssMediaType::Screen,
+        crate::AnimationSample {
+            time: animation_sample_time,
+            mode: crate::AnimationSampleMode::DocumentTime,
+        },
+        &mut animation_timeline,
+        false,
+    )?;
     paint_prepared_with_surface_color(tree, &mut prepared, resources, scroll, surface_color)
 }
 
@@ -3828,6 +3846,7 @@ pub fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_for_media_with_animat
         media_type,
         animation_sample,
         animation_timeline,
+        true,
     )
 }
 
@@ -4102,6 +4121,7 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
         crate::CssMediaType::Screen,
         animation_sample,
         animation_timeline,
+        true,
     )
 }
 
@@ -4148,17 +4168,39 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
     media_type: crate::CssMediaType,
     animation_sample: crate::AnimationSample,
     animation_timeline: &mut crate::AnimationTimelineState,
+    compute_node_content_sizes: bool,
 ) -> Option<PreparedRender> {
     if !viewport.0.is_finite() || !viewport.1.is_finite() || viewport.0 <= 0.0 || viewport.1 <= 0.0
     {
         return None;
     }
+    // Single zero-alloc preorder scan discovering image/video candidates,
+    // stylesheet/font-face hosts, and inline SVG text elements at once.
+    let mut image_nodes = Vec::new();
+    let mut font_style_nodes = Vec::new();
+    let mut has_svg_text = false;
+    crate::dom::for_each_rendered_descendant(tree, tree.document(), |nid| {
+        let _ = tree.with_node(nid, |node| {
+            let Some(el) = node.as_element() else {
+                return;
+            };
+            match el.local.as_ref() {
+                "img" | "video" => image_nodes.push(nid),
+                "style" | "link" => font_style_nodes.push(nid),
+                "text" | "tspan" | "textPath" => has_svg_text = true,
+                _ => {}
+            }
+        });
+    });
     // Fetch <img> bytes up front to learn intrinsic sizes for layout (a
     // CSS-sized image with no width/height attribute would otherwise be 0x0
     // and never paint). This seeds the same cache the paint pass reads, so
     // each URL is still fetched at most once.
-    let (mut intrinsic, mut selected_images) =
-        collect_image_intrinsics(tree, viewport, base_url, resources);
+    let (mut intrinsic, mut selected_images) = if image_nodes.is_empty() {
+        (HashMap::new(), HashMap::new())
+    } else {
+        collect_image_intrinsics_from_nodes(tree, &image_nodes, viewport, base_url, resources)
+    };
     // Preserve the HTML source fallback separately: a remembered CSS content
     // image temporarily overrides it, but a changed/removed/failed content
     // selection must restore the source before the correction layout.
@@ -4179,7 +4221,14 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         .collect::<HashMap<_, _>>();
     let seeded_content_images =
         resources.seed_content_image_intrinsics(tree, &mut intrinsic, &mut selected_images);
-    let sources = collect_font_sources(tree, viewport, media_type, base_url, dynamic_fonts);
+    let sources = collect_font_sources_from_nodes(
+        tree,
+        &font_style_nodes,
+        viewport,
+        media_type,
+        base_url,
+        dynamic_fonts,
+    );
     let mut fonts = None;
     let mut layout = |resources: &mut RenderResourceCache, intrinsic: &HashMap<NodeId, crate::ReplacedIntrinsic>,
         retained, mutations: &[crate::dom::RetainedStyleMutation], query_seed: &mut Option<RetainedStyleMaps>| {
@@ -4228,19 +4277,38 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         laid = layout(resources, &intrinsic, None, &[], &mut query_seed);
         query_seed = None;
     }
-    let svg_fonts = if has_inline_svg_text(tree) {
+    let svg_fonts = if has_svg_text {
         svg_font_database_with_web_fonts(fonts.as_deref().unwrap_or(&[]))
     } else {
         svg_font_database()
     };
-    let derived = laid.derived_layout_state(tree, viewport);
-    let root_font_size = tree
-        .query_selector("html")
-        .ok()
-        .flatten()
-        .and_then(|root| laid.styles.get(&root))
-        .and_then(|style| style.font_size)
-        .unwrap_or(16.0);
+    let derived = if compute_node_content_sizes {
+        laid.derived_layout_state(tree, viewport)
+    } else {
+        laid.derived_layout_state_for_paint(tree, viewport)
+    };
+    let root_font_size = {
+        let mut fs = 16.0;
+        let mut child = tree.with_node(tree.document(), |n| n.first_child).flatten();
+        while let Some(id) = child {
+            let (is_html, next) = tree
+                .with_node(id, |n| {
+                    (
+                        n.as_element().is_some_and(|e| e.local.as_ref() == "html"),
+                        n.next_sibling,
+                    )
+                })
+                .unwrap_or((false, None));
+            if is_html {
+                if let Some(size) = laid.styles.get(&id).and_then(|s| s.font_size) {
+                    fs = size;
+                }
+                break;
+            }
+            child = next;
+        }
+        fs
+    };
     Some(PreparedRender {
         viewport,
         animation_sample,
@@ -4311,13 +4379,29 @@ fn paint_prepared_with_surface_color(
     .ok()?;
     let (w, h) = (prepared.viewport.0 as u32, prepared.viewport.1 as u32);
     let mut pixmap = Pixmap::new(w, h)?;
-    pixmap.fill(Color::from_rgba8(
-        surface_color[0],
-        surface_color[1],
-        surface_color[2],
-        surface_color[3],
-    ));
     let canvas_background = canvas_background_source(tree, &prepared.layout);
+    let canvas_overwrites_surface = canvas_background.is_some_and(|canvas| {
+        prepared
+            .layout
+            .styles
+            .get(&canvas.root)
+            .is_some_and(|s| !s.effectively_invisible)
+            && prepared
+                .layout
+                .styles
+                .get(&canvas.source)
+                .and_then(|s| s.background_color)
+                .is_some_and(|c| c[3] == 255)
+            && prepared.layout.rects.contains_key(&canvas.source)
+    });
+    if !canvas_overwrites_surface {
+        pixmap.fill(Color::from_rgba8(
+            surface_color[0],
+            surface_color[1],
+            surface_color[2],
+            surface_color[3],
+        ));
+    }
     paint_laid_dom_scrolled(
         tree,
         prepared.viewport,
@@ -4400,13 +4484,29 @@ pub fn paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
     .ok()?;
     let (w, h) = (prepared.viewport.0 as u32, prepared.viewport.1 as u32);
     let mut pixmap = Pixmap::new(w, h)?;
-    pixmap.fill(Color::from_rgba8(
-        surface_color[0],
-        surface_color[1],
-        surface_color[2],
-        surface_color[3],
-    ));
     let canvas_background = canvas_background_source(tree, &prepared.layout);
+    let canvas_overwrites_surface = canvas_background.is_some_and(|canvas| {
+        prepared
+            .layout
+            .styles
+            .get(&canvas.root)
+            .is_some_and(|s| !s.effectively_invisible)
+            && prepared
+                .layout
+                .styles
+                .get(&canvas.source)
+                .and_then(|s| s.background_color)
+                .is_some_and(|c| c[3] == 255)
+            && prepared.layout.rects.contains_key(&canvas.source)
+    });
+    if !canvas_overwrites_surface {
+        pixmap.fill(Color::from_rgba8(
+            surface_color[0],
+            surface_color[1],
+            surface_color[2],
+            surface_color[3],
+        ));
+    }
     paint_laid_dom_scrolled(
         tree,
         prepared.viewport,
@@ -4819,45 +4919,250 @@ fn has_authored_transform(style: &crate::LayoutStyle) -> bool {
         || style.individual_scale.is_some()
 }
 
-// A solid box subtree has known ink bounds. Text, generated content,
-// replaced elements and transformed layers retain the full paint surface.
+// Compute conservative paint-space ink bounds for an opacity/filter/clip-path
+// group layer subtree so offscreen layers are culled before allocating a
+// Pixmap and on-screen layers allocate only their tight ink bounding box.
+// Returns `None` (falling back to the full paint surface) for subtrees with
+// transforms, generated pseudos, `background-clip: text`, `<svg>`, or missing
+// box geometry.
 fn opacity_box_bounds(
     tree: &DomTree,
     laid: &crate::DomLayout,
     scroll: &ScrollPaintState<'_>,
+    resolved_scroll: Option<&ResolvedScrollState>,
+    scroll_tree: &crate::dom::ScrollTree,
     root: NodeId,
     descendants: &[NodeId],
 ) -> Option<crate::Rect> {
     let mut bounds: Option<crate::Rect> = None;
+    let mut union_rect = |r: crate::Rect| {
+        if r.width > 0.0 && r.height > 0.0 {
+            bounds = Some(bounds.map_or(r, |prev| prev.union(&r)));
+        }
+    };
     for id in std::iter::once(root).chain(descendants.iter().copied()) {
-        let style = laid.styles.get(&id)?;
-        if laid.ifc_items.contains_key(&id)
-            || laid.run_ifc_items.contains_key(&id)
-            || laid.inline_fragments.contains_key(&id)
-            || has_authored_transform(style)
-            || style.before_pseudo.is_some() || style.after_pseudo.is_some()
-            || style.background_image.is_some() || style.content_image.is_some()
-            || style.mask_image.is_some()
+        let node = tree.get_node(id)?;
+        if node.is_text() {
+            if let Some(items) = laid.word_ifc_items.get(&id) {
+                let off = scroll.translation_for(laid, id);
+                for &item in items {
+                    if let Some(ink) = laid.text_engine.item_paint_bounds(item, off) {
+                        union_rect(ink);
+                    }
+                }
+            } else if let Some(runs) = laid.text_runs.get(&id) {
+                if !runs.is_empty() {
+                    let (dx, dy) = scroll.translation_for(laid, id);
+                    let font_size = crate::dom::rendered_parent(tree, id)
+                        .and_then(|parent| laid.styles.get(&parent))
+                        .and_then(|style| style.font_size)
+                        .unwrap_or(16.0);
+                    let guard = font_size.mul_add(2.0, 4.0);
+                    for (run_rect, _) in runs {
+                        union_rect(crate::Rect {
+                            x: run_rect.x + dx - guard,
+                            y: run_rect.y + dy - guard,
+                            width: run_rect.width + 2.0 * guard,
+                            height: run_rect.height + 2.0 * guard,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(name) = node.as_element() else {
+            continue;
+        };
+        if name.ns.as_ref() != "http://www.w3.org/1999/xhtml" || name.local.as_ref() == "svg" {
+            return None;
+        }
+        let Some(style) = laid.styles.get(&id) else {
+            continue;
+        };
+        if style.effectively_invisible || matches!(style.display, crate::Display::None) {
+            continue;
+        }
+        if has_authored_transform(style)
+            || style.before_pseudo.is_some()
+            || style.after_pseudo.is_some()
             || style.background_clip_text
         {
             return None;
         }
-        let plain = tree.with_node(id, |node| node.as_element().is_some_and(|name| {
-            name.ns.as_ref() == "http://www.w3.org/1999/xhtml" && matches!(name.local.as_ref(),
-                "div" | "span" | "section" | "article" | "aside" | "main" | "header" |
-                "footer" | "nav" | "b" | "i" | "strong" | "em" | "p")
-        }))?;
-        if !plain {
-            return None;
+        if style.display_contents {
+            continue;
         }
-        let mut rect = *laid.rects.get(&id)?;
+        let Some(mut rect) = laid.rects.get(&id).copied() else {
+            return None;
+        };
         let (dx, dy) = scroll.translation_for(laid, id);
         rect.x += dx;
         rect.y += dy;
-        let ink = non_text_ink_bounds(&rect, style);
-        bounds = Some(bounds.map_or(ink, |prev| prev.union(&ink)));
+        let mut ink = non_text_ink_bounds(&rect, style);
+        // Reserve room for list markers and native form control focus/glyph
+        // overhang without falling back to the full viewport surface.
+        if style.list_style.is_some() || name.local.as_ref() == "li" {
+            let marker_guard = style.font_size.unwrap_or(16.0) * 4.0 + 4.0;
+            ink = crate::Rect {
+                x: ink.x - marker_guard,
+                y: ink.y - marker_guard,
+                width: ink.width + 2.0 * marker_guard,
+                height: ink.height + 2.0 * marker_guard,
+            };
+        }
+        union_rect(ink);
+        if let Some(fragments) = laid.inline_fragments.get(&id) {
+            for fragment in fragments {
+                let shifted = crate::Rect {
+                    x: fragment.x + dx,
+                    y: fragment.y + dy,
+                    ..*fragment
+                };
+                union_rect(non_text_ink_bounds(&shifted, style));
+            }
+        }
+        let has_ifc = laid.ifc_items.contains_key(&id) || laid.run_ifc_items.contains_key(&id);
+        if has_ifc {
+            let mut text_off = (dx, dy);
+            if let Some(resolved) = resolved_scroll {
+                let (cx, cy) = resolved.content_offset(scroll_tree, id);
+                text_off.0 -= cx;
+                text_off.1 -= cy;
+            }
+            if let Some(&idx) = laid.ifc_items.get(&id) {
+                if let Some(text_ink) = laid.text_engine.item_paint_bounds(idx, text_off) {
+                    union_rect(text_ink);
+                }
+            }
+            if let Some(items) = laid.run_ifc_items.get(&id) {
+                for &idx in items {
+                    if let Some(text_ink) = laid.text_engine.item_paint_bounds(idx, text_off) {
+                        union_rect(text_ink);
+                    }
+                }
+            }
+        }
     }
-    bounds
+    bounds.or(Some(crate::Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0,
+    }))
+}
+
+#[inline]
+fn div255_round(x: u32) -> u32 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// Fast axis-aligned premultiplied RGBA8 `source_over` composite for group
+/// layers (`Transform::identity()`). Skips fully transparent source pixels in
+/// tight integer loops instead of running `tiny-skia`'s generic float raster
+/// pipeline across empty surface regions.
+fn composite_layer_over(
+    dst: &mut Pixmap,
+    src: &Pixmap,
+    dst_x: i32,
+    dst_y: i32,
+    opacity: f32,
+    clip_mask: Option<&tiny_skia::Mask>,
+) {
+    let op_u32 = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+    if op_u32 == 0 {
+        return;
+    }
+    let dst_w = dst.width() as i32;
+    let dst_h = dst.height() as i32;
+    let src_w = src.width() as i32;
+    let src_h = src.height() as i32;
+    let x0 = dst_x.max(0);
+    let y0 = dst_y.max(0);
+    let x1 = (dst_x + src_w).min(dst_w);
+    let y1 = (dst_y + src_h).min(dst_h);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let copy_w = (x1 - x0) as usize;
+    let src_x0 = (x0 - dst_x) as usize;
+    let src_y0 = (y0 - dst_y) as usize;
+    let dst_x0 = x0 as usize;
+    let dst_y0 = y0 as usize;
+    let dst_stride = dst.width() as usize;
+    let src_stride = src.width() as usize;
+    let src_data = src.data();
+    let dst_data = dst.data_mut();
+    let mask_data = clip_mask.map(|m| m.data());
+
+    for row in 0..(y1 - y0) as usize {
+        let s_row_start = ((src_y0 + row) * src_stride + src_x0) * 4;
+        let d_row_start = ((dst_y0 + row) * dst_stride + dst_x0) * 4;
+        let s_row = &src_data[s_row_start..s_row_start + copy_w * 4];
+        let d_row = &mut dst_data[d_row_start..d_row_start + copy_w * 4];
+        let m_row = mask_data.map(|m| {
+            let start = (dst_y0 + row) * dst_stride + dst_x0;
+            &m[start..start + copy_w]
+        });
+
+        for col in 0..copy_w {
+            let off = col * 4;
+            let sr = s_row[off];
+            let sg = s_row[off + 1];
+            let sb = s_row[off + 2];
+            let sa = s_row[off + 3];
+            if (sr | sg | sb | sa) == 0 {
+                continue;
+            }
+            let scale = match m_row {
+                Some(mask) => {
+                    let ma = mask[col];
+                    if ma == 0 {
+                        continue;
+                    }
+                    if ma == 255 {
+                        op_u32
+                    } else {
+                        div255_round(op_u32 * u32::from(ma))
+                    }
+                }
+                None => op_u32,
+            };
+            if scale == 0 {
+                continue;
+            }
+            let (pr, pg, pb, pa) = if scale == 255 {
+                (
+                    u32::from(sr),
+                    u32::from(sg),
+                    u32::from(sb),
+                    u32::from(sa),
+                )
+            } else {
+                (
+                    div255_round(u32::from(sr) * scale),
+                    div255_round(u32::from(sg) * scale),
+                    div255_round(u32::from(sb) * scale),
+                    div255_round(u32::from(sa) * scale),
+                )
+            };
+            if pa >= 255 {
+                d_row[off] = pr.min(255) as u8;
+                d_row[off + 1] = pg.min(255) as u8;
+                d_row[off + 2] = pb.min(255) as u8;
+                d_row[off + 3] = 255;
+            } else {
+                let inv_a = 255 - pa;
+                d_row[off] = (pr + div255_round(u32::from(d_row[off]) * inv_a)).min(255) as u8;
+                d_row[off + 1] =
+                    (pg + div255_round(u32::from(d_row[off + 1]) * inv_a)).min(255) as u8;
+                d_row[off + 2] =
+                    (pb + div255_round(u32::from(d_row[off + 2]) * inv_a)).min(255) as u8;
+                d_row[off + 3] =
+                    (pa + div255_round(u32::from(d_row[off + 3]) * inv_a)).min(255) as u8;
+            }
+        }
+    }
 }
 
 /// Untransformed source bounds for one atomic transform layer, expressed in
@@ -4938,6 +5243,500 @@ fn canvas_background_source(tree: &DomTree, laid: &crate::DomLayout) -> Option<C
     Some(CanvasBackground { root, source })
 }
 
+#[inline]
+fn premul_from_rgba8(color: [u8; 4]) -> Option<tiny_skia::PremultipliedColorU8> {
+    let a = u32::from(color[3]);
+    if a == 255 {
+        tiny_skia::PremultipliedColorU8::from_rgba(color[0], color[1], color[2], 255)
+    } else {
+        let r = div255_round(u32::from(color[0]) * a) as u8;
+        let g = div255_round(u32::from(color[1]) * a) as u8;
+        let b = div255_round(u32::from(color[2]) * a) as u8;
+        tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, color[3])
+    }
+}
+
+/// Direct axis-aligned solid-color rectangle fill matching Skia/tiny-skia
+/// pixel-center coverage (`[floor(x + 0.5) .. floor(x + w + 0.5))`).
+fn fill_solid_rect_fast(pixmap: &mut Pixmap, rect: &crate::Rect, color: [u8; 4]) {
+    if color[3] == 0
+        || !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return;
+    }
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let x0 = (rect.x + 0.5).floor().clamp(0.0, pw as f32) as i32;
+    let y0 = (rect.y + 0.5).floor().clamp(0.0, ph as f32) as i32;
+    let x1 = (rect.x + rect.width + 0.5).floor().clamp(0.0, pw as f32) as i32;
+    let y1 = (rect.y + rect.height + 0.5).floor().clamp(0.0, ph as f32) as i32;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let pw_usize = pw as usize;
+    let x0_u = x0 as usize;
+    let x1_u = x1 as usize;
+    let pixels = pixmap.pixels_mut();
+    if color[3] == 255 {
+        let Some(premul) = premul_from_rgba8(color) else {
+            return;
+        };
+        for y in y0 as usize..y1 as usize {
+            let row_start = y * pw_usize;
+            pixels[row_start + x0_u..row_start + x1_u].fill(premul);
+        }
+        return;
+    }
+    let sa = u32::from(color[3]);
+    let sr = div255_round(u32::from(color[0]) * sa);
+    let sg = div255_round(u32::from(color[1]) * sa);
+    let sb = div255_round(u32::from(color[2]) * sa);
+    let inv_a = 255 - sa;
+    for y in y0 as usize..y1 as usize {
+        let row_start = y * pw_usize;
+        for px in &mut pixels[row_start + x0_u..row_start + x1_u] {
+            let out_r = (sr + div255_round(u32::from(px.red()) * inv_a)).min(255) as u8;
+            let out_g = (sg + div255_round(u32::from(px.green()) * inv_a)).min(255) as u8;
+            let out_b = (sb + div255_round(u32::from(px.blue()) * inv_a)).min(255) as u8;
+            let out_a = (sa + div255_round(u32::from(px.alpha()) * inv_a)).min(255) as u8;
+            if let Some(blended) =
+                tiny_skia::PremultipliedColorU8::from_rgba(out_r, out_g, out_b, out_a)
+            {
+                *px = blended;
+            }
+        }
+    }
+}
+
+#[inline]
+fn blend_pixel_coverage(
+    px: &mut tiny_skia::PremultipliedColorU8,
+    color: [u8; 4],
+    cov: u32,
+) {
+    if cov == 0 {
+        return;
+    }
+    let sa = if color[3] == 255 {
+        cov
+    } else {
+        div255_round(u32::from(color[3]) * cov)
+    };
+    if sa == 0 {
+        return;
+    }
+    if sa >= 255 {
+        if let Some(premul) =
+            tiny_skia::PremultipliedColorU8::from_rgba(color[0], color[1], color[2], 255)
+        {
+            *px = premul;
+        }
+        return;
+    }
+    let sr = div255_round(u32::from(color[0]) * sa);
+    let sg = div255_round(u32::from(color[1]) * sa);
+    let sb = div255_round(u32::from(color[2]) * sa);
+    let inv_a = 255 - sa;
+    let out_r = (sr + div255_round(u32::from(px.red()) * inv_a)).min(255) as u8;
+    let out_g = (sg + div255_round(u32::from(px.green()) * inv_a)).min(255) as u8;
+    let out_b = (sb + div255_round(u32::from(px.blue()) * inv_a)).min(255) as u8;
+    let out_a = (sa + div255_round(u32::from(px.alpha()) * inv_a)).min(255) as u8;
+    if let Some(blended) = tiny_skia::PremultipliedColorU8::from_rgba(out_r, out_g, out_b, out_a) {
+        *px = blended;
+    }
+}
+
+#[inline]
+fn circular_corner_radii(radii: crate::ResolvedBorderRadii) -> Option<[f32; 4]> {
+    let corners = [
+        radii.top_left,
+        radii.top_right,
+        radii.bottom_right,
+        radii.bottom_left,
+    ];
+    for (rx, ry) in corners {
+        if !rx.is_finite() || !ry.is_finite() || (rx - ry).abs() > 1e-3 {
+            return None;
+        }
+    }
+    Some([corners[0].0, corners[1].0, corners[2].0, corners[3].0])
+}
+
+/// Fast solid-color rounded-rectangle fill for circular corners on an unmasked
+/// 1x surface. Splits the interior into 3 axis-aligned solid strips (`memset`
+/// speed) and evaluates analytical circular SDF anti-aliasing only inside the
+/// 4 small corner squares.
+fn try_fill_rounded_rect_fast(
+    pixmap: &mut Pixmap,
+    rect: &crate::Rect,
+    radii: crate::ResolvedBorderRadii,
+    color: [u8; 4],
+) -> bool {
+    if color[3] == 0 {
+        return true;
+    }
+    let Some([tl, tr, br, bl]) = circular_corner_radii(radii) else {
+        return false;
+    };
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return true;
+    }
+    let x0_f = rect.x;
+    let y0_f = rect.y;
+    let x1_f = rect.x + rect.width;
+    let y1_f = rect.y + rect.height;
+    // Keep subpixel-positioned boxes on tiny-skia's AA path so edge AA stays exact.
+    if (x0_f - x0_f.round()).abs() > 1e-2
+        || (y0_f - y0_f.round()).abs() > 1e-2
+        || (x1_f - x1_f.round()).abs() > 1e-2
+        || (y1_f - y1_f.round()).abs() > 1e-2
+    {
+        return false;
+    }
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let rx0 = x0_f.round() as i32;
+    let ry0 = y0_f.round() as i32;
+    let rx1 = x1_f.round() as i32;
+    let ry1 = y1_f.round() as i32;
+    if rx0 >= rx1 || ry0 >= ry1 {
+        return true;
+    }
+
+    let top_band = tl.max(tr).ceil() as i32;
+    let bot_band = bl.max(br).ceil() as i32;
+    let mid_y0 = (ry0 + top_band).min(ry1);
+    let mid_y1 = (ry1 - bot_band).max(mid_y0);
+
+    // 1. Center full-width band (zero corner math).
+    if mid_y0 < mid_y1 {
+        fill_solid_rect_fast(
+            pixmap,
+            &crate::Rect {
+                x: rx0 as f32,
+                y: mid_y0 as f32,
+                width: (rx1 - rx0) as f32,
+                height: (mid_y1 - mid_y0) as f32,
+            },
+            color,
+        );
+    }
+
+    // 2. Top & bottom strips (row-by-row with exact corner x-insets, filling the
+    //    inner span solid and AA-blending only the corner edge pixels).
+    let pw_usize = pw as usize;
+    let pixels = pixmap.pixels_mut();
+    let premul_opaque = (color[3] == 255).then(|| premul_from_rgba8(color)).flatten();
+
+    let mut fill_band = |band_y0: i32, band_y1: i32, left_r: f32, right_r: f32, is_top: bool| {
+        let cy0 = band_y0.max(0);
+        let cy1 = band_y1.min(ph);
+        let left_cx = rx0 as f32 + left_r;
+        let right_cx = rx1 as f32 - right_r;
+        let left_cy = if is_top {
+            ry0 as f32 + left_r
+        } else {
+            ry1 as f32 - left_r
+        };
+        let right_cy = if is_top {
+            ry0 as f32 + right_r
+        } else {
+            ry1 as f32 - right_r
+        };
+        let left_end = (rx0 + left_r.ceil() as i32).min(rx1);
+        let right_start = (rx1 - right_r.ceil() as i32).max(left_end);
+
+        for y in cy0..cy1 {
+            let py = y as f32 + 0.5;
+            let row_start = y as usize * pw_usize;
+
+            // Left corner pixels
+            if left_r > 0.0 && ((is_top && py < left_cy) || (!is_top && py > left_cy)) {
+                let dy = py - left_cy;
+                let lx0 = rx0.max(0);
+                let lx1 = left_end.min(pw);
+                for x in lx0..lx1 {
+                    let dx = (x as f32 + 0.5) - left_cx;
+                    if dx >= 0.0 {
+                        blend_pixel_coverage(&mut pixels[row_start + x as usize], color, 255);
+                    } else {
+                        let dist = (dx * dx + dy * dy).sqrt();
+                        let cov = ((left_r - dist + 0.5).clamp(0.0, 1.0) * 255.0).round() as u32;
+                        blend_pixel_coverage(&mut pixels[row_start + x as usize], color, cov);
+                    }
+                }
+            } else {
+                let lx0 = rx0.max(0);
+                let lx1 = left_end.min(pw);
+                if lx0 < lx1 {
+                    if let Some(premul) = premul_opaque {
+                        pixels[row_start + lx0 as usize..row_start + lx1 as usize].fill(premul);
+                    } else {
+                        for px in &mut pixels[row_start + lx0 as usize..row_start + lx1 as usize] {
+                            blend_pixel_coverage(px, color, 255);
+                        }
+                    }
+                }
+            }
+
+            // Solid horizontal span between corners
+            let sx0 = left_end.max(0);
+            let sx1 = right_start.min(pw);
+            if sx0 < sx1 {
+                if let Some(premul) = premul_opaque {
+                    pixels[row_start + sx0 as usize..row_start + sx1 as usize].fill(premul);
+                } else {
+                    for px in &mut pixels[row_start + sx0 as usize..row_start + sx1 as usize] {
+                        blend_pixel_coverage(px, color, 255);
+                    }
+                }
+            }
+
+            // Right corner pixels
+            if right_r > 0.0 && ((is_top && py < right_cy) || (!is_top && py > right_cy)) {
+                let dy = py - right_cy;
+                let rx_s = right_start.max(0);
+                let rx_e = rx1.min(pw);
+                for x in rx_s..rx_e {
+                    let dx = (x as f32 + 0.5) - right_cx;
+                    if dx <= 0.0 {
+                        blend_pixel_coverage(&mut pixels[row_start + x as usize], color, 255);
+                    } else {
+                        let dist = (dx * dx + dy * dy).sqrt();
+                        let cov = ((right_r - dist + 0.5).clamp(0.0, 1.0) * 255.0).round() as u32;
+                        blend_pixel_coverage(&mut pixels[row_start + x as usize], color, cov);
+                    }
+                }
+            } else {
+                let rx_s = right_start.max(0);
+                let rx_e = rx1.min(pw);
+                if rx_s < rx_e {
+                    if let Some(premul) = premul_opaque {
+                        pixels[row_start + rx_s as usize..row_start + rx_e as usize].fill(premul);
+                    } else {
+                        for px in &mut pixels[row_start + rx_s as usize..row_start + rx_e as usize]
+                        {
+                            blend_pixel_coverage(px, color, 255);
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if ry0 < mid_y0 {
+        fill_band(ry0, mid_y0, tl, tr, true);
+    }
+    if mid_y1 < ry1 {
+        fill_band(mid_y1, ry1, bl, br, false);
+    }
+    true
+}
+
+/// Fast solid uniform border renderer for unmasked 1x integer-aligned boxes
+/// with sharp or circular corners. Draws the 4 straight sides via direct span
+/// fills and evaluates analytical circular SDF ring coverage only in the 4
+/// small corner boxes.
+fn try_paint_uniform_solid_border_fast(
+    pixmap: &mut Pixmap,
+    rect: &crate::Rect,
+    width: f32,
+    color: [u8; 4],
+    radii: crate::ResolvedBorderRadii,
+) -> bool {
+    if color[3] == 0 {
+        return true;
+    }
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || !width.is_finite()
+        || width <= 0.0
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return true;
+    }
+    if (width - width.round()).abs() > 1e-2 || width > 4.0 {
+        return false;
+    }
+    let x0_f = rect.x;
+    let y0_f = rect.y;
+    let x1_f = rect.x + rect.width;
+    let y1_f = rect.y + rect.height;
+    if (x0_f - x0_f.round()).abs() > 1e-2
+        || (y0_f - y0_f.round()).abs() > 1e-2
+        || (x1_f - x1_f.round()).abs() > 1e-2
+        || (y1_f - y1_f.round()).abs() > 1e-2
+    {
+        return false;
+    }
+    let rx0 = x0_f.round();
+    let ry0 = y0_f.round();
+    let rx1 = x1_f.round();
+    let ry1 = y1_f.round();
+    let bw = width.round();
+    if rx1 - rx0 <= 2.0 * bw || ry1 - ry0 <= 2.0 * bw {
+        return false;
+    }
+    if radii.is_zero() {
+        fill_solid_rect_fast(
+            pixmap,
+            &crate::Rect {
+                x: rx0,
+                y: ry0,
+                width: rx1 - rx0,
+                height: bw,
+            },
+            color,
+        );
+        fill_solid_rect_fast(
+            pixmap,
+            &crate::Rect {
+                x: rx0,
+                y: ry1 - bw,
+                width: rx1 - rx0,
+                height: bw,
+            },
+            color,
+        );
+        fill_solid_rect_fast(
+            pixmap,
+            &crate::Rect {
+                x: rx0,
+                y: ry0 + bw,
+                width: bw,
+                height: (ry1 - ry0 - 2.0 * bw).max(0.0),
+            },
+            color,
+        );
+        fill_solid_rect_fast(
+            pixmap,
+            &crate::Rect {
+                x: rx1 - bw,
+                y: ry0 + bw,
+                width: bw,
+                height: (ry1 - ry0 - 2.0 * bw).max(0.0),
+            },
+            color,
+        );
+        return true;
+    }
+    let Some([tl, tr, br, bl]) = circular_corner_radii(radii) else {
+        return false;
+    };
+    let tl_s = tl.max(bw).ceil();
+    let tr_s = tr.max(bw).ceil();
+    let br_s = br.max(bw).ceil();
+    let bl_s = bl.max(bw).ceil();
+    if tl_s + tr_s > rx1 - rx0
+        || bl_s + br_s > rx1 - rx0
+        || tl_s + bl_s > ry1 - ry0
+        || tr_s + br_s > ry1 - ry0
+    {
+        return false;
+    }
+
+    // 4 straight edge segments between corners
+    if rx0 + tl_s < rx1 - tr_s {
+        fill_solid_rect_fast(
+            pixmap,
+            &crate::Rect {
+                x: rx0 + tl_s,
+                y: ry0,
+                width: (rx1 - tr_s) - (rx0 + tl_s),
+                height: bw,
+            },
+            color,
+        );
+    }
+    if rx0 + bl_s < rx1 - br_s {
+        fill_solid_rect_fast(
+            pixmap,
+            &crate::Rect {
+                x: rx0 + bl_s,
+                y: ry1 - bw,
+                width: (rx1 - br_s) - (rx0 + bl_s),
+                height: bw,
+            },
+            color,
+        );
+    }
+    if ry0 + tl_s < ry1 - bl_s {
+        fill_solid_rect_fast(
+            pixmap,
+            &crate::Rect {
+                x: rx0,
+                y: ry0 + tl_s,
+                width: bw,
+                height: (ry1 - bl_s) - (ry0 + tl_s),
+            },
+            color,
+        );
+    }
+    if ry0 + tr_s < ry1 - br_s {
+        fill_solid_rect_fast(
+            pixmap,
+            &crate::Rect {
+                x: rx1 - bw,
+                y: ry0 + tr_s,
+                width: bw,
+                height: (ry1 - br_s) - (ry0 + tr_s),
+            },
+            color,
+        );
+    }
+
+    // 4 corner arc boxes using analytical outer-minus-inner SDF coverage
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let pw_usize = pw as usize;
+    let pixels = pixmap.pixels_mut();
+    let mut paint_corner = |bx0: f32, by0: f32, span: f32, r_outer: f32, cx: f32, cy: f32| {
+        let r_inner = (r_outer - bw).max(0.0);
+        let x0 = (bx0 as i32).max(0);
+        let y0 = (by0 as i32).max(0);
+        let x1 = ((bx0 + span) as i32).min(pw);
+        let y1 = ((by0 + span) as i32).min(ph);
+        for y in y0..y1 {
+            let dy = (y as f32 + 0.5) - cy;
+            let row_start = y as usize * pw_usize;
+            for x in x0..x1 {
+                let dx = (x as f32 + 0.5) - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let outer_cov = (r_outer - dist + 0.5).clamp(0.0, 1.0);
+                let inner_cov = if r_inner > 0.0 {
+                    (r_inner - dist + 0.5).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cov = ((outer_cov - inner_cov).clamp(0.0, 1.0) * 255.0).round() as u32;
+                if cov > 0 {
+                    blend_pixel_coverage(&mut pixels[row_start + x as usize], color, cov);
+                }
+            }
+        }
+    };
+
+    paint_corner(rx0, ry0, tl_s, tl, rx0 + tl, ry0 + tl);
+    paint_corner(rx1 - tr_s, ry0, tr_s, tr, rx1 - tr, ry0 + tr);
+    paint_corner(rx1 - br_s, ry1 - br_s, br_s, br, rx1 - br, ry1 - br);
+    paint_corner(rx0, ry1 - bl_s, bl_s, bl, rx0 + bl, ry1 - bl);
+    true
+}
+
 fn paint_canvas_background(
     pixmap: &mut Pixmap,
     style: &crate::LayoutStyle,
@@ -4957,53 +5756,68 @@ fn paint_canvas_background(
     ) else {
         return;
     };
-    let mut builder = PathBuilder::new();
-    builder.push_rect(surface);
-    let Some(path) = builder.finish() else {
-        return;
-    };
 
     if let Some(color) = style.background_color {
-        let mut paint = Paint::default();
-        paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
-        pixmap.fill_path(
-            &path,
-            &paint,
-            FillRule::Winding,
-            raster_transform(raster_scale),
-            None,
-        );
+        if color[3] == 255 {
+            pixmap.fill(Color::from_rgba8(color[0], color[1], color[2], color[3]));
+        } else if color[3] > 0 {
+            fill_solid_rect_fast(
+                pixmap,
+                &crate::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: pixmap.width() as f32,
+                    height: pixmap.height() as f32,
+                },
+                color,
+            );
+        }
     }
 
-    if !style.background_gradient_layers.is_empty() {
-        paint_background_gradient_layers(
-            pixmap,
-            &path,
-            origin_rect,
-            surface_rect,
-            crate::ResolvedBorderRadii::default(),
-            style,
-            root_font_size,
-            viewport,
-            None,
-            raster_scale,
-        );
+    let needs_path = !style.background_gradient_layers.is_empty()
+        || style.background_radial_gradient.is_some()
+        || style.background_gradient.is_some();
+    let path = if needs_path {
+        let mut builder = PathBuilder::new();
+        builder.push_rect(surface);
+        builder.finish()
     } else {
-        if let Some((center, stops)) = &style.background_radial_gradient {
-            paint_radial_gradient(
+        None
+    };
+
+    if !style.background_gradient_layers.is_empty() {
+        if let Some(path) = path.as_ref() {
+            paint_background_gradient_layers(
                 pixmap,
-                &path,
+                path,
                 origin_rect,
-                *center,
-                stops,
-                style.background_radial_gradient_geometry,
-                &[],
-                style.font_size.unwrap_or(16.0),
+                surface_rect,
+                crate::ResolvedBorderRadii::default(),
+                style,
                 root_font_size,
                 viewport,
                 None,
                 raster_scale,
             );
+        }
+    } else {
+        if let Some((center, stops)) = &style.background_radial_gradient {
+            if let Some(path) = path.as_ref() {
+                paint_radial_gradient(
+                    pixmap,
+                    path,
+                    origin_rect,
+                    *center,
+                    stops,
+                    style.background_radial_gradient_geometry,
+                    &[],
+                    style.font_size.unwrap_or(16.0),
+                    root_font_size,
+                    viewport,
+                    None,
+                    raster_scale,
+                );
+            }
         }
         if let Some((angle, center, stops)) = &style.background_conic_gradient {
             paint_conic_gradient_sampled(
@@ -5018,15 +5832,17 @@ fn paint_canvas_background(
             );
         }
         if let Some((angle, stops)) = &style.background_gradient {
-            paint_linear_gradient(
-                pixmap,
-                &path,
-                origin_rect,
-                *angle,
-                stops,
-                None,
-                raster_scale,
-            );
+            if let Some(path) = path.as_ref() {
+                paint_linear_gradient(
+                    pixmap,
+                    path,
+                    origin_rect,
+                    *angle,
+                    stops,
+                    None,
+                    raster_scale,
+                );
+            }
         }
     }
 
@@ -5217,7 +6033,7 @@ fn paint_laid_dom_scrolled(
         paint_root.unwrap_or_else(|| tree.document()),
     ));
     for nid in paint_nodes.iter().copied() {
-        if consumed.contains(&nid) {
+        if !consumed.is_empty() && consumed.contains(&nid) {
             continue;
         }
         let is_group_root = suppress_opacity_for != Some(nid)
@@ -5303,7 +6119,7 @@ fn paint_laid_dom_scrolled(
     }
 
     for (paint_index, (nid, band)) in paint_order.enumerate() {
-        if svg_subtree_skip.contains(&nid) {
+        if !svg_subtree_skip.is_empty() && svg_subtree_skip.contains(&nid) {
             continue;
         }
         if matches!(band, Band::Stacking) {
@@ -5632,7 +6448,15 @@ fn paint_laid_dom_scrolled(
                         let (dx, dy) = scroll_state.translation_for(laid, nid);
                         Some(crate::Rect { x: rect.x + dx, y: rect.y + dy, ..rect })
                     } else {
-                        opacity_box_bounds(tree, laid, &scroll_state, nid, &descendants)
+                        opacity_box_bounds(
+                            tree,
+                            laid,
+                            &scroll_state,
+                            resolved_scroll,
+                            scroll_tree,
+                            nid,
+                            &descendants,
+                        )
                     }
                 })
                 .flatten()
@@ -5732,16 +6556,12 @@ fn paint_laid_dom_scrolled(
             if let Some(mask) = group_mask {
                 layer.apply_mask(&mask);
             }
-            let group_paint = tiny_skia::PixmapPaint {
-                opacity: own_opacity,
-                ..tiny_skia::PixmapPaint::default()
-            };
-            pixmap.draw_pixmap(
+            composite_layer_over(
+                &mut pixmap,
+                &layer,
                 left as i32,
                 top as i32,
-                layer.as_ref(),
-                &group_paint,
-                Transform::identity(),
+                own_opacity,
                 group_clip.as_ref(),
             );
             continue;
@@ -5832,6 +6652,17 @@ fn paint_laid_dom_scrolled(
         };
         let text_on_surface = text_bounds.intersect(&surface).is_some();
         let needs_host_masks = non_text_on_surface || text_on_surface;
+        if !box_on_surface
+            && !non_text_on_surface
+            && !text_on_surface
+            && name.local.as_ref() != "svg"
+            && style.before_pseudo.is_none()
+            && style.after_pseudo.is_none()
+            && generated_before.is_empty()
+            && generated_after_at.is_empty()
+        {
+            continue;
+        }
         let ancestor_clip_mask = needs_host_masks
             .then(|| {
                 overflow_clip.as_ref().and_then(|clip| {
@@ -5897,14 +6728,14 @@ fn paint_laid_dom_scrolled(
         let radius = style.border_model.radii.resolve(rect.width, rect.height);
         let has_radius = !radius.is_zero();
         let background = background_geometry(&rect, style);
-        let background_path = background_clip_path(background);
+        let mut background_path: Option<Option<tiny_skia::Path>> = None;
         let combined_clip_mask = clip_path_mask.as_ref().and_then(|polygon| {
             intersect_clip_masks(ancestor_clip_mask.as_deref().cloned(), Some(polygon))
         });
         let element_clip_mask = combined_clip_mask
             .as_ref()
             .or_else(|| ancestor_clip_mask.as_deref());
-        if !paints_inline_fragments {
+        if non_text_on_surface && !paints_inline_fragments {
             paint_box_shadows(&mut pixmap, style, &rect, element_clip_mask, false);
         }
         let background_mask = element_clip_mask;
@@ -5927,7 +6758,25 @@ fn paint_laid_dom_scrolled(
             && !style.background_clip_text
         {
             let mut fill = |bg: [u8; 4]| {
-                if let Some(path) = background_path.as_ref() {
+                if bg[3] == 0 {
+                    return;
+                }
+                if background_mask.is_none() && raster_scale == 1.0 {
+                    if background.clip_radii.is_zero() {
+                        fill_solid_rect_fast(&mut pixmap, &background.clip_rect, bg);
+                        return;
+                    }
+                    if try_fill_rounded_rect_fast(
+                        &mut pixmap,
+                        &background.clip_rect,
+                        background.clip_radii,
+                        bg,
+                    ) {
+                        return;
+                    }
+                }
+                let path = background_path.get_or_insert_with(|| background_clip_path(background));
+                if let Some(path) = path.as_ref() {
                     let mut paint = Paint::default();
                     paint.set_color(Color::from_rgba8(bg[0], bg[1], bg[2], bg[3]));
                     paint.anti_alias = !background.clip_radii.is_zero();
@@ -5953,7 +6802,8 @@ fn paint_laid_dom_scrolled(
                 fill(bg);
             }
             if !style.background_gradient_layers.is_empty() {
-                if let Some(path) = background_path.as_ref() {
+                let path = background_path.get_or_insert_with(|| background_clip_path(background));
+                if let Some(path) = path.as_ref() {
                     paint_background_gradient_layers(
                         &mut pixmap,
                         path,
@@ -5969,7 +6819,9 @@ fn paint_laid_dom_scrolled(
                 }
             } else {
                 if let Some((center, stops)) = &style.background_radial_gradient {
-                    if let Some(path) = background_path.as_ref() {
+                    let path =
+                        background_path.get_or_insert_with(|| background_clip_path(background));
+                    if let Some(path) = path.as_ref() {
                         paint_radial_gradient(
                             &mut pixmap,
                             path,
@@ -5999,7 +6851,9 @@ fn paint_laid_dom_scrolled(
                     );
                 }
                 if let Some((angle, stops)) = &style.background_gradient {
-                    if let Some(path) = background_path.as_ref() {
+                    let path =
+                        background_path.get_or_insert_with(|| background_clip_path(background));
+                    if let Some(path) = path.as_ref() {
                         paint_linear_gradient(
                             &mut pixmap,
                             path,
@@ -6168,7 +7022,7 @@ fn paint_laid_dom_scrolled(
             }
         }
         let collapsed_row = style.table_row_display.is_some() && laid.collapsed.rows.contains(&nid);
-        if !paints_inline_fragments && !collapsed_cell && !collapsed_row {
+        if box_on_surface && !paints_inline_fragments && !collapsed_cell && !collapsed_row {
             // Save just the strip under the legend. This keeps the fieldset
             // background intact without allocating a viewport-sized mask.
             let gap = legend.and_then(|legend| {
@@ -6194,7 +7048,9 @@ fn paint_laid_dom_scrolled(
                 );
             }
         }
-        paint_css_outline(&mut pixmap, &rect, style, element_clip_mask, raster_scale);
+        if non_text_on_surface {
+            paint_css_outline(&mut pixmap, &rect, style, element_clip_mask, raster_scale);
+        }
 
         if box_on_surface && matches!(name.local.as_ref(), "img" | "video") {
             // Fit to the full content box. Ancestor overflow clips the result
@@ -6711,7 +7567,9 @@ fn paint_laid_dom_scrolled(
     // box backgrounds/borders painted in the loop above. Each item already
     // carries its final origin and clip from `TextEngine::finalize`.
     for nid in paint_nodes {
-        if svg_subtree_skip.contains(&nid) || opacity_subtree_skip.contains(&nid) {
+        if (!svg_subtree_skip.is_empty() && svg_subtree_skip.contains(&nid))
+            || (!opacity_subtree_skip.is_empty() && opacity_subtree_skip.contains(&nid))
+        {
             continue;
         }
         let whole = laid.ifc_items.get(&nid).copied();
@@ -7744,6 +8602,13 @@ fn paint_uniform_border(
     raster_scale: f32,
 ) {
     if width <= 0.0 || !line_style.is_visible() {
+        return;
+    }
+    if mask.is_none()
+        && raster_scale == 1.0
+        && line_style == crate::BorderStyle::Solid
+        && try_paint_uniform_solid_border_fast(pixmap, rect, width, color, radii)
+    {
         return;
     }
     if radii.is_zero() {
@@ -8871,6 +9736,27 @@ fn collect_font_sources(
     base_url: Option<&str>,
     dynamic_fonts: &[DynamicFontFace],
 ) -> FontSources {
+    let mut nodes = Vec::new();
+    crate::dom::for_each_rendered_descendant(tree, tree.document(), |nid| {
+        let _ = tree.with_node(nid, |node| {
+            if let Some(el) = node.as_element() {
+                if matches!(el.local.as_ref(), "style" | "link") {
+                    nodes.push(nid);
+                }
+            }
+        });
+    });
+    collect_font_sources_from_nodes(tree, &nodes, viewport, media_type, base_url, dynamic_fonts)
+}
+
+fn collect_font_sources_from_nodes(
+    tree: &DomTree,
+    candidate_nodes: &[obscura_dom::tree::NodeId],
+    viewport: (f32, f32),
+    media_type: crate::CssMediaType,
+    base_url: Option<&str>,
+    dynamic_fonts: &[DynamicFontFace],
+) -> FontSources {
     use obscura_dom::tree::ExternalStylesheet;
 
     let mut rules = Vec::new();
@@ -8894,7 +9780,7 @@ fn collect_font_sources(
         }
     };
 
-    for nid in crate::dom::rendered_descendants(tree, tree.document()) {
+    for &nid in candidate_nodes {
         let Some(node) = tree.borrow_node(nid) else { continue };
         let Some(element) = node.as_element() else { continue };
         let linked = match element.local.as_ref() {
@@ -11292,8 +12178,32 @@ fn paint_positioned_pseudo(
 /// decoded frame exists, their intrinsic dimensions and pixels are the
 /// replaced content Chromium paints for `<video>`. Keyed by the element's
 /// NodeId.
+#[cfg(test)]
 fn collect_image_intrinsics(
     tree: &DomTree,
+    viewport: (f32, f32),
+    base_url: Option<&str>,
+    cache: &mut RenderResourceCache,
+) -> (
+    HashMap<obscura_dom::tree::NodeId, crate::ReplacedIntrinsic>,
+    HashMap<obscura_dom::tree::NodeId, SelectedImage>,
+) {
+    let mut nodes = Vec::new();
+    crate::dom::for_each_rendered_descendant(tree, tree.document(), |nid| {
+        let _ = tree.with_node(nid, |node| {
+            if let Some(el) = node.as_element() {
+                if matches!(el.local.as_ref(), "img" | "video") {
+                    nodes.push(nid);
+                }
+            }
+        });
+    });
+    collect_image_intrinsics_from_nodes(tree, &nodes, viewport, base_url, cache)
+}
+
+fn collect_image_intrinsics_from_nodes(
+    tree: &DomTree,
+    candidate_nodes: &[obscura_dom::tree::NodeId],
     viewport: (f32, f32),
     base_url: Option<&str>,
     cache: &mut RenderResourceCache,
@@ -11307,7 +12217,7 @@ fn collect_image_intrinsics(
     }
     let mut out = std::collections::HashMap::new();
     let mut selected = HashMap::new();
-    for nid in crate::dom::rendered_descendants(tree, tree.document()) {
+    for &nid in candidate_nodes {
         let source = tree.with_node(nid, |node| {
             match node.as_element()?.local.as_ref() {
                 "img" => Some(Source::Image),
@@ -11380,6 +12290,15 @@ fn collect_content_image_intrinsics(
         let Some(url) = style.content_image.as_deref() else {
             continue;
         };
+        if !tree
+            .with_node(nid, |node| {
+                node.as_element()
+                    .is_some_and(|name| name.local.as_ref() == "img")
+            })
+            .unwrap_or(false)
+        {
+            continue;
+        }
         active.insert(nid);
         let resolved_url = resolve_resource_url(url, base_url).unwrap_or_else(|| url.to_string());
         let remembered_url_changed = cache
@@ -12606,16 +13525,25 @@ fn svg_font_database_with_web_fonts(
     std::sync::Arc::new(database)
 }
 
+#[cfg(test)]
 fn has_inline_svg_text(tree: &DomTree) -> bool {
-    crate::dom::rendered_descendants(tree, tree.document())
-        .into_iter()
-        .any(|nid| {
-            tree.with_node(nid, |node| {
+    let mut found = false;
+    crate::dom::for_each_rendered_descendant(tree, tree.document(), |nid| {
+        if found {
+            return;
+        }
+        if tree
+            .with_node(nid, |node| {
                 node.as_element().is_some_and(|name| {
                     matches!(name.local.as_ref(), "text" | "tspan" | "textPath")
                 })
-            }).unwrap_or(false)
-        })
+            })
+            .unwrap_or(false)
+        {
+            found = true;
+        }
+    });
+    found
 }
 
 /// Apply the used viewport to inline SVG and images with a viewBox.
@@ -23316,4 +24244,31 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn opacity_layer_crops_visible_and_skips_offscreen_subtrees() {
+        let html = r#"<!doctype html>
+            <style>
+              html, body { margin: 0; background: #ffffff; }
+              #vis { position: absolute; left: 20px; top: 30px; width: 40px; height: 40px; background: #000000; opacity: 0.5; }
+              #off { position: absolute; left: 20px; top: 2000px; width: 80px; height: 80px; background: #ff0000; opacity: 0.5; }
+            </style>
+            <div id="vis"></div>
+            <div id="off"></div>"#;
+        let tree = obscura_dom::parse_html(html);
+        let pixmap = paint_dom(&tree, (200.0, 200.0), None).expect("pixmap");
+        let px = |x: u32, y: u32| {
+            let p = pixmap.pixel(x, y).unwrap();
+            (p.red(), p.green(), p.blue(), p.alpha())
+        };
+        // Inside the visible opacity: 0.5 black box over white -> mid grey (~127-128).
+        let (r, g, b, a) = px(35, 45);
+        assert_eq!(a, 255);
+        assert!((120..=136).contains(&r), "expected blended grey, got ({r},{g},{b})");
+        assert_eq!((r, g, b), (r, r, r));
+        // Outside the box -> untouched white background.
+        assert_eq!(px(5, 5), (255, 255, 255, 255));
+        assert_eq!(px(100, 100), (255, 255, 255, 255));
+    }
+
 }
