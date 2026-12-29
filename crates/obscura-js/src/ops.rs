@@ -5672,6 +5672,94 @@ fn script_subresource_headers(
     headers
 }
 
+/// `Sec-Fetch-Mode` for script fetch()/XHR from the fetch() mode string, matching
+/// the `RequestMode` mapping used by the navigation and loader header builders.
+fn fetch_xhr_mode(mode: &str) -> &'static str {
+    match mode {
+        "navigate" => "navigate",
+        "no-cors" => "no-cors",
+        "same-origin" => "same-origin",
+        _ => "cors",
+    }
+}
+
+/// Default headers a browser sends for `fetch()` and `XMLHttpRequest`. Explicit
+/// headers from the caller take precedence at the insertion site. Keeping these
+/// on the request also prevents the stealth client's emulation profile from
+/// filling in its top-level navigation defaults (sec-fetch-mode: navigate,
+/// sec-fetch-site: none, sec-fetch-dest: document, HTML Accept) on fetch().
+fn fetch_xhr_headers(
+    document: &url::Url,
+    target: &url::Url,
+    mode: &str,
+    prior_site: &'static str,
+) -> Vec<(&'static str, String)> {
+    let mut headers = vec![
+        ("Accept", "*/*".to_string()),
+        ("Sec-Fetch-Dest", "empty".to_string()),
+        ("Sec-Fetch-Mode", fetch_xhr_mode(mode).to_string()),
+        (
+            "Sec-Fetch-Site",
+            script_fetch_site(document, target, prior_site).to_string(),
+        ),
+        ("Priority", "u=1, i".to_string()),
+    ];
+    if let Some(referer) = script_referer(document, target, prior_site) {
+        headers.push(("Referer", referer));
+    }
+    headers
+}
+
+#[cfg(test)]
+mod fetch_xhr_header_tests {
+    use super::{fetch_xhr_headers, fetch_xhr_mode};
+
+    fn get<'a>(headers: &'a [(&'static str, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn fetch_xhr_mode_maps_fetch_modes() {
+        assert_eq!(fetch_xhr_mode("cors"), "cors");
+        assert_eq!(fetch_xhr_mode("no-cors"), "no-cors");
+        assert_eq!(fetch_xhr_mode("same-origin"), "same-origin");
+        assert_eq!(fetch_xhr_mode("navigate"), "navigate");
+        assert_eq!(fetch_xhr_mode(""), "cors");
+    }
+
+    #[test]
+    fn same_origin_fetch_headers_use_cors_empty_and_document_referer() {
+        let doc = url::Url::parse("https://app.example.com/next/transactions?q=1#frag").unwrap();
+        let target = url::Url::parse("https://app.example.com/api/v4/order/list").unwrap();
+        let h = fetch_xhr_headers(&doc, &target, "cors", "same-origin");
+        assert_eq!(get(&h, "Accept"), Some("*/*"));
+        assert_eq!(get(&h, "Sec-Fetch-Dest"), Some("empty"));
+        assert_eq!(get(&h, "Sec-Fetch-Mode"), Some("cors"));
+        assert_eq!(get(&h, "Sec-Fetch-Site"), Some("same-origin"));
+        assert_eq!(get(&h, "Referer"), Some("https://app.example.com/next/transactions?q=1"));
+        assert_eq!(get(&h, "Priority"), Some("u=1, i"));
+    }
+
+    #[test]
+    fn cross_origin_and_redirected_fetch_headers_keep_least_trusted_site() {
+        let doc = url::Url::parse("https://sub.example.com/page").unwrap();
+        let same_site_target = url::Url::parse("https://api.example.com/data").unwrap();
+        let h = fetch_xhr_headers(&doc, &same_site_target, "cors", "same-origin");
+        assert_eq!(get(&h, "Sec-Fetch-Site"), Some("same-site"));
+        assert_eq!(get(&h, "Referer"), Some("https://sub.example.com/"));
+
+        let cross_target = url::Url::parse("https://other.org/api").unwrap();
+        let cross = fetch_xhr_headers(&doc, &cross_target, "cors", "same-origin");
+        assert_eq!(get(&cross, "Sec-Fetch-Site"), Some("cross-site"));
+
+        let back = fetch_xhr_headers(&doc, &same_site_target, "cors", "cross-site");
+        assert_eq!(get(&back, "Sec-Fetch-Site"), Some("cross-site"));
+    }
+}
+
 async fn fetch_url_inner(
     state: Rc<RefCell<OpState>>, url: String, method: String, headers_json: String,
     body: JsBuffer, origin: String, mode: String, credentials: String,
@@ -5753,8 +5841,7 @@ async fn fetch_url_inner(
         } else {
             None
         };
-        let document_url = (resource_type == ResourceType::Script)
-            .then(|| script_document_url(&gs.url, gs.about_base_url.as_deref())).flatten();
+        let document_url = script_document_url(&gs.url, gs.about_base_url.as_deref());
         (
             jar,
             in_flight,
@@ -6167,6 +6254,24 @@ async fn fetch_url_inner(
             }
         }
 
+        // fetch() and XHR default to browser script request headers (Sec-Fetch-*,
+        // Accept: */*, Referer); a caller-supplied header always wins.
+        if matches!(resource_type, ResourceType::Fetch | ResourceType::Xhr) {
+            if let (Some(document), Ok(target)) =
+                (document_url.as_ref(), url::Url::parse(&current_url))
+            {
+                for (name, value) in fetch_xhr_headers(document, &target, mode.as_str(), script_redirect_site)
+                {
+                    if !current_headers
+                        .keys()
+                        .any(|key| key.eq_ignore_ascii_case(name))
+                    {
+                        req = req.header(name, value);
+                    }
+                }
+            }
+        }
+
         let credentials_allowed = credentials.allows(&page_origin, &current_url);
         if credentials_allowed {
             if let Some(ref jar) = cookie_jar {
@@ -6552,6 +6657,20 @@ async fn stealth_fetch_all(
             if let Some(document) = document_url.as_ref() {
                 for (name, value) in
                     script_subresource_headers(document, &parsed_current, script_redirect_site)
+                {
+                    let key = name.to_ascii_lowercase();
+                    if !req_headers.contains_key(&key) {
+                        req_headers.insert(key, value);
+                    }
+                }
+            }
+        }
+
+        // Same fetch()/XHR defaults for the stealth wreq client: without them the
+        // emulation profile puts navigation Sec-Fetch-* and HTML Accept on fetch().
+        if matches!(resource_type, ResourceType::Fetch | ResourceType::Xhr) {
+            if let Some(document) = document_url.as_ref() {
+                for (name, value) in fetch_xhr_headers(document, &parsed_current, mode.as_str(), script_redirect_site)
                 {
                     let key = name.to_ascii_lowercase();
                     if !req_headers.contains_key(&key) {
