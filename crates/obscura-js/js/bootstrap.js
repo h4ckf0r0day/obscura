@@ -6,6 +6,9 @@
 // after deno_core finishes binding ops and before any page script runs. All
 // browser APIs below close over this reference.
 const __obscuraCore = globalThis.Deno.core;
+// V8 restores direct references to the global proxy. Page code can replace
+// the globalThis property, including while constructing and dispatching events.
+const _realmGlobal = globalThis;
 
 // Pre-declare all internal globals as non-enumerable so they are invisible
 // to Object.keys(window) / for-in enumeration. Must run before any var
@@ -140,13 +143,13 @@ globalThis.onerror = function(msg, src, line, col, error) {
   globalThis.__obscura_errors.push({msg: String(msg), src: String(src||""), line, error: String(error||"")});
 };
 globalThis.addEventListener = function(type, fn, options) {
-  _eventTargetAdd(globalThis, type, fn, options);
+  _eventTargetAdd(this, type, fn, options);
 };
 globalThis.removeEventListener = function(type, fn, options) {
-  _eventTargetRemove(globalThis, type, fn, options);
+  _eventTargetRemove(this, type, fn, options);
 };
 globalThis.dispatchEvent = function(event) {
-  return _eventTargetDispatch(globalThis, event, true);
+  return _eventTargetDispatch(this, event, true);
 };
 
 let _domMutationEpoch = 0;
@@ -1041,7 +1044,7 @@ const _performanceNow = (function() {
   var _dateNow = Date.now;
   var _last = -Infinity;
   return function() {
-    var ms = _dateNow() - (globalThis.performance.timeOrigin || 0);
+    var ms = _dateNow() - (_realmGlobal.performance.timeOrigin || 0);
     if (ms < _last) return _last;
     _last = ms;
     return _last;
@@ -1738,6 +1741,7 @@ function _messagePortValidateTransfer(prepared) {
 class MessagePort {
   constructor(key) {
     if (key !== _messagePortConstructionKey) throw new TypeError("Illegal constructor");
+    _registerEventTarget(this);
     _messagePortState.set(this, {
       entangled: null,
       pendingTarget: null,
@@ -2739,6 +2743,12 @@ function _shallowCloneNode(node) {
 // DOM node.  This is also what makes `new EventTarget()` and subclasses used by
 // framework schedulers work: those targets deliberately have no native node id.
 const _eventTargetListeners = new WeakMap();
+// Window already has a resize listener in the snapshot. Its global proxy
+// can change identity hashes on restore, so keep its listeners out of WeakMap.
+const _windowEventListeners = new Map();
+function _eventListenersByType(target) {
+  return target === _realmGlobal ? _windowEventListeners : _eventTargetListeners.get(target);
+}
 const _eventTargetListenerChanged = new WeakMap();
 const _eventComposedPaths = new WeakMap();
 function _demoteAuthorEvent(event) {
@@ -2750,7 +2760,30 @@ function _demoteAuthorEvent(event) {
 function _eventCapture(options) {
   return typeof options === "boolean" ? options : !!(options && options.capture);
 }
+// The host copies the private ops table into child realms after snapshot
+// restore. Route borrowed methods to the wrapper's own listener list and DOM.
+const _eventOwner = { window: null, add: _addListener, remove: _removeListener, dispatch: _dispatchAtTarget };
+const _domOwner = { ..._eventOwner, dispatch: _domEventDispatch };
+const _eventBrands = new WeakMap();
+__obscuraCore.ops.__obscura_eventOwners = _eventBrands;
+const _brandGet = Function.prototype.call.bind(WeakMap.prototype.get);
+const _brandSet = Function.prototype.call.bind(WeakMap.prototype.set);
+function _registerEventTarget(target, owner = _eventOwner) {
+  _brandSet(__obscuraCore.ops.__obscura_eventOwners, target, owner);
+}
+function _eventTargetOwner(target) {
+  if (target === _realmGlobal) return _eventOwner;
+  const owner = _brandGet(__obscuraCore.ops.__obscura_eventOwners, target)
+    || _brandGet(_eventBrands, target);
+  if (!owner) throw new TypeError("Illegal invocation");
+  return owner;
+}
 function _eventTargetAdd(target, type, callback, options) {
+  target ??= _realmGlobal;
+  const owner = _eventTargetOwner(target);
+  return owner.add(owner.window ?? target, type, callback, options);
+}
+function _addListener(target, type, callback, options) {
   if (callback == null) return;
   const isFunction = typeof callback === "function";
   if (!isFunction && typeof callback.handleEvent !== "function") return;
@@ -2758,7 +2791,7 @@ function _eventTargetAdd(target, type, callback, options) {
   const capture = _eventCapture(options);
   const signal = options && typeof options === "object" ? options.signal : null;
   if (signal && signal.aborted) return;
-  let byType = _eventTargetListeners.get(target);
+  let byType = _eventListenersByType(target);
   if (!byType) {
     byType = new Map();
     _eventTargetListeners.set(target, byType);
@@ -2785,7 +2818,12 @@ function _eventTargetAdd(target, type, callback, options) {
   }
 }
 function _eventTargetRemove(target, type, callback, options) {
-  const byType = _eventTargetListeners.get(target);
+  target ??= _realmGlobal;
+  const owner = _eventTargetOwner(target);
+  return owner.remove(owner.window ?? target, type, callback, options);
+}
+function _removeListener(target, type, callback, options) {
+  const byType = _eventListenersByType(target);
   if (!byType) return;
   type = String(type);
   const listeners = byType.get(type);
@@ -2801,10 +2839,15 @@ function _eventTargetRemove(target, type, callback, options) {
     break;
   }
   if (listeners.length === 0) byType.delete(type);
-  if (byType.size === 0) _eventTargetListeners.delete(target);
+  if (byType.size === 0 && target !== _realmGlobal) _eventTargetListeners.delete(target);
   _eventTargetListenerChanged.get(target)?.();
 }
 function _eventTargetDispatch(target, event, authorDispatch = false, invoke = null) {
+  target ??= _realmGlobal;
+  const owner = _eventTargetOwner(target);
+  return owner.dispatch(owner.window ?? target, event, authorDispatch, invoke);
+}
+function _dispatchAtTarget(target, event, authorDispatch, invoke) {
   if (!event || typeof event.type === "undefined") {
     throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
   }
@@ -2824,7 +2867,7 @@ function _eventTargetDispatch(target, event, authorDispatch = false, invoke = nu
   event.eventPhase = 2;
   try {
     // Other EventTargets register their IDL handlers in the listener list.
-    const eventHandler = target === globalThis ? _nativeEventHandler(target, 'on' + event.type) : null;
+    const eventHandler = target === _realmGlobal ? _nativeEventHandler(target, 'on' + event.type) : null;
     if (typeof eventHandler === 'function') {
       try {
         const result = eventHandler.call(target, event);
@@ -2838,9 +2881,9 @@ function _eventTargetDispatch(target, event, authorDispatch = false, invoke = nu
         console.error(error);
       }
     }
-    const listeners = (_eventTargetListeners.get(target)?.get(String(event.type)) || []).slice();
+    const listeners = (_eventListenersByType(target)?.get(String(event.type)) || []).slice();
     for (const entry of listeners) {
-      const current = _eventTargetListeners.get(target)?.get(String(event.type));
+      const current = _eventListenersByType(target)?.get(String(event.type));
       if (!current || !current.includes(entry)) continue;
       if (entry.once) _eventTargetRemove(target, event.type, entry.callback, entry.capture);
       const callback = entry.callback;
@@ -2866,11 +2909,11 @@ function _eventTargetDispatch(target, event, authorDispatch = false, invoke = nu
 // and code outside dispatch see the right value. Legacy handlers rely on it,
 // e.g. `onclick="go()"` with `function go() { event.preventDefault(); }`.
 let _currentWindowEvent;
-Object.defineProperty(globalThis, "event", {
+Object.defineProperty(_realmGlobal, "event", {
   get() { return _currentWindowEvent; },
   // [Replaceable]: assigning replaces the accessor with a plain data property.
   set(value) {
-    Object.defineProperty(globalThis, "event", {
+    Object.defineProperty(_realmGlobal, "event", {
       value, writable: true, enumerable: true, configurable: true,
     });
   },
@@ -2909,10 +2952,10 @@ function _domEventInvokeHandlers(target, event, capture, phase) {
     }
   }
 
-  const listeners = (_eventTargetListeners.get(target)?.get(String(event.type)) || []).slice();
+  const listeners = (_eventListenersByType(target)?.get(String(event.type)) || []).slice();
   for (const entry of listeners) {
     if (entry.capture !== capture) continue;
-    const current = _eventTargetListeners.get(target)?.get(String(event.type));
+    const current = _eventListenersByType(target)?.get(String(event.type));
     if (!current || !current.includes(entry)) continue;
     if (entry.once) _eventTargetRemove(target, event.type, entry.callback, entry.capture);
     try {
@@ -2969,7 +3012,7 @@ function _domEventDispatch(target, event, authorDispatch = false) {
   // Document, except for load, whose Document parent is null by specification.
   const reachesDocument = target === document || path[path.length - 1] === document;
   if (reachesDocument && event.type !== "load") {
-    path.push(globalThis);
+    path.push(_realmGlobal);
     if (retargets) retargets.push(retarget);
   }
   if (lastShadowIndex >= 0) _eventComposedPaths.set(event, [target, ...path]);
@@ -3863,7 +3906,11 @@ class Node {
   #detached;
   get _treeDetachedExact() { return #detached in this && this.#detached; }
   set _treeDetachedExact(value) { if (#detached in this) this.#detached = value; }
-  constructor(nid) { this._nid = nid; }
+  constructor(nid) {
+    // EventTarget aliases Node. Standalone targets have no backing DOM node.
+    _registerEventTarget(this, nid === undefined ? _eventOwner : _domOwner);
+    this._nid = nid;
+  }
   get nodeType() { return +_dom("node_type", this._nid); }
   get nodeName() { return _domParse("node_name", this._nid) || ""; }
   get ownerDocument() { return _nodeDocumentOf(this); }
@@ -4978,6 +5025,7 @@ class KeyframeEffect {
 
 class Animation {
   constructor(effect = null, timeline = globalThis.document?.timeline || null) {
+    _registerEventTarget(this);
     this.id = '';
     this.effect = effect;
     this.timeline = timeline;
@@ -5814,7 +5862,7 @@ class Element extends Node {
     _eventTargetRemove(this, type, handler, opts);
   }
   dispatchEvent(event) {
-    return _domEventDispatch(this, event, true);
+    return _eventTargetDispatch(this, event, true);
   }
   _resolveInlineHandler(name) {
     if (!_scriptingEnabled) return null;
@@ -7709,6 +7757,7 @@ function _documentPart(receiver, name, command) {
 class Document extends Node {
   constructor(nid) {
     super(nid);
+    if (nid === undefined) _registerEventTarget(this, _domOwner);
     _setDocumentRootState(_documentInstances, this, { nid:typeof nid === 'number' ? nid : -1, element:false });
   }
   get timeline() {
@@ -8068,7 +8117,7 @@ class Document extends Node {
     _eventTargetRemove(this, type, fn, opts);
   }
   dispatchEvent(event) {
-    return _domEventDispatch(this, event, true);
+    return _eventTargetDispatch(this, event, true);
   }
   createTreeWalker(root, whatToShow, filter) {
     // whatToShow is unsigned long; default SHOW_ALL only when the arg is omitted.
@@ -9498,12 +9547,12 @@ const _windowEventHandlerState = {kind: 'window', values: Object.create(null)};
 const _nativeResolveInlineHandler = Element.prototype._resolveInlineHandler;
 const _nativeElementLocalName = Object.getOwnPropertyDescriptor(Element.prototype, 'localName').get;
 function _eventHandlerState(receiver, kind) {
-  const existing = receiver === globalThis ? _windowEventHandlerState : _eventHandlerValues.get(receiver);
+  const existing = receiver === _realmGlobal ? _windowEventHandlerState : _eventHandlerValues.get(receiver);
   if (existing) {
     if (existing.kind !== kind) throw new TypeError('Illegal invocation');
     return existing.values;
   }
-  const valid = kind === 'window' ? receiver === globalThis
+  const valid = kind === 'window' ? receiver === _realmGlobal
     : kind === 'document' ? _documentRootState(_documentInstances, receiver) !== undefined
     : receiver && _nodeCacheGet(receiver._nid) === receiver && +_dom('node_type', receiver._nid) === 1;
   if (!valid) return null;
@@ -9520,10 +9569,10 @@ function _eventHandlerValue(receiver, name, kind, values) {
   return kind === 'element' ? _nativeResolveInlineHandler.call(receiver, name) : null;
 }
 function _nativeEventHandler(receiver, name) {
-  const state = receiver === globalThis ? _windowEventHandlerState : _eventHandlerValues.get(receiver);
+  const state = receiver === _realmGlobal ? _windowEventHandlerState : _eventHandlerValues.get(receiver);
   const kind = state ? state.kind
     : typeof receiver._resolveInlineHandler === 'function' ? 'element'
-    : receiver === globalThis ? 'window' : 'document';
+    : receiver === _realmGlobal ? 'window' : 'document';
   // Body load handlers belong to Window, not to a load dispatched on Body.
   if (kind === 'element' && name === 'onload' && _isWindowReflectingBodyElement(receiver)) return null;
   return _eventHandlerValue(receiver, name, kind, state?.values);
@@ -9763,7 +9812,7 @@ globalThis.MimeType = MimeType;
 globalThis.MimeTypeArray = MimeTypeArray;
 
 class NetworkInformation {
-  constructor() { this._listeners = Object.create(null); }
+  constructor() { _registerEventTarget(this); this._listeners = Object.create(null); }
   get downlink() { return 10; }
   get downlinkMax() { return Infinity; }
   get effectiveType() { return '4g'; }
@@ -9928,6 +9977,8 @@ globalThis.navigator = {
   },
 };
 
+_registerEventTarget(navigator.serviceWorker);
+
 // Put spoofed navigator props on a thin prototype above Navigator.prototype
 // so hasOwnProperty/getOwnPropertyDescriptor on the instance match Chrome.
 // Getters read __obscura_* lazily (snapshot vs per-page) and are _markNative'd.
@@ -10026,7 +10077,7 @@ globalThis.chrome = {
 globalThis.Notification = class Notification {
   static permission = "default";
   static requestPermission() { return Promise.resolve(Notification.permission); }
-  constructor() {}
+  constructor() { _registerEventTarget(this); }
 };
 
 globalThis.WebGLRenderingContext = class WebGLRenderingContext {};
@@ -10051,6 +10102,7 @@ function _updateOrientation(screen) {
 }
 let _orientationChangePending = false;
 class ScreenOrientation {
+  constructor() { _registerEventTarget(this); }
   type = 'landscape-primary';
   angle = 0;
   #change = null;
@@ -10438,6 +10490,7 @@ if (typeof Headers === "undefined") {
 // zone.js prefers to walk XMLHttpRequestEventTarget.prototype for addEventListener/
 // removeEventListener/dispatchEvent descriptors before falling back to XHR.prototype.
 class XMLHttpRequestEventTarget {
+  constructor() { _registerEventTarget(this); }
   #listeners = null;
   #handlers = null;
 
@@ -13686,7 +13739,7 @@ globalThis.__obscura_fireBeforeUnload = function() {
   _beforeUnloadValues.set(event, '');
   Object.setPrototypeOf(event, BeforeUnloadEvent.prototype);
   globalThis.__obscura_markTrusted(event);
-  const allowed = _eventTargetDispatch(globalThis, event);
+  const allowed = _eventTargetDispatch(_realmGlobal, event);
   return _hasStickyActivation && (!allowed || event.returnValue !== '');
 };
 _markNative(BeforeUnloadEvent);
@@ -13793,7 +13846,7 @@ __obscuraCore.setReportExceptionCallback(error => {
   try { message = String(error?.message ?? error); }
   catch (_) { message = "Uncaught exception"; }
   const event = new _browserErrorEvent("error", { message, error, cancelable: true });
-  if (_eventTargetDispatch(globalThis, event)) {
+  if (_eventTargetDispatch(_realmGlobal, event)) {
     __obscuraCore.ops.op_report_browser_exception(error, globalThis.__obscura_frameId || 0);
     _consoleFn("error", [error]);
   }
@@ -14235,6 +14288,7 @@ let _createDependentAbortSignal;
   }
   globalThis.AbortSignal = class AbortSignal {
     constructor(brand) {
+      _registerEventTarget(this);
       if (brand !== BRAND) {
         throw new TypeError("Failed to construct 'AbortSignal': Illegal constructor");
       }
@@ -15829,6 +15883,7 @@ globalThis.atob = globalThis.atob || ((s) => {
     const done = Promise.resolve(changed());
     return { committed: done, finished: done };
   };
+  _registerEventTarget(nav);
   globalThis.navigation = nav;
 })();
 
@@ -16735,6 +16790,7 @@ for (const [name, tags] of Object.entries({
               constructor(nid) {
                 if (typeof nid !== 'number' || (nid >>> 0) !== nid) throw new TypeError('Could not initialize native select');
                 const select = new allocate();
+                _registerEventTarget(select, _domOwner);
                 select._nid = nid;
                 return select;
               }
@@ -16779,6 +16835,7 @@ for (const [name, tags] of Object.entries({
       // Like indexed selects these have no Node private field, so childNodes
       // uses its lazy WeakMap path.
       function HTMLWrapper(nid) {
+        _registerEventTarget(this, _domOwner);
         this[_elementSlot] = _allocateElementSlot(nid);
         // Inherited setters can read the native ID or construct more
         // wrappers. Make this slot publishable before the first setter.
@@ -18815,6 +18872,7 @@ function _newIframeDocument(html, url, iframeEl) {
 const _makeIframeDocumentClass = () => class _IframeDocument {
   get _documentShim() { return true; }
   constructor(html, url, iframeEl) {
+    _registerEventTarget(this);
     this._url = url;
     this._iframeEl = iframeEl;
     this.nodeType = 9;
@@ -19182,7 +19240,7 @@ function _sendRealmMessage(targetFrameId, data, targetOrigin, transfer) {
   const clone = JSON.parse(json).v;
   setTimeout(() => {
     try {
-      _eventTargetDispatch(globalThis, globalThis.__obscura_markTrusted(
+      _eventTargetDispatch(_realmGlobal, _realmGlobal.__obscura_markTrusted(
         new MessageEvent('message', { data: clone, origin, source: globalThis })));
     } catch (error) {
       console.error('message listener failed:', error && error.message || error);
@@ -19208,7 +19266,7 @@ function _sendRealmMessageWithPorts(targetFrameId, data, originArgument, prepare
       }
       const packet = JSON.parse(json);
       _restoreFrameTransferredData(packet, ports);
-      _eventTargetDispatch(globalThis, globalThis.__obscura_markTrusted(
+      _eventTargetDispatch(_realmGlobal, _realmGlobal.__obscura_markTrusted(
         new MessageEvent('message', { data: packet.v, origin, source: globalThis, ports })));
     }, _schedulerPriorityRank['user-visible'] * 2, generation,
     () => { for (const port of ports) port.close(); });
@@ -19393,6 +19451,7 @@ function _frameWindowFor(frameId) {
       return prop === '__obscura_wrapsRealm' || Reflect.has(target, prop);
     },
   });
+  _registerEventTarget(win, { ..._eventTargetOwner(real), window: real });
   globalThis.__obscura_frameWindows[frameId] = win;
   return win;
 }
@@ -19424,7 +19483,7 @@ globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, 
     // postMessage, it did not dispatch this. Real embedders check the flag and
     // drop anything untrusted, so an untrusted event is not merely suspicious,
     // it is silently discarded and the widget waits forever.
-    _eventTargetDispatch(globalThis, globalThis.__obscura_markTrusted(
+    _eventTargetDispatch(_realmGlobal, _realmGlobal.__obscura_markTrusted(
       new MessageEvent('message', { data: packet.v, origin, source, ports })));
   } catch (error) {
     console.error('message listener failed:', error && error.message || error);
@@ -19632,6 +19691,7 @@ const _makeIframeWindowClass = () => class _IframeWindow {
     }
 
     const proxy = new Proxy(this, _iframeWindowProxyHandler);
+    _registerEventTarget(proxy);
     this.self = proxy;
     this.window = proxy;
     this.frames = proxy;
@@ -21246,6 +21306,7 @@ async function _decodeAudioData(rate, data, success, failure) {
 
 globalThis.AudioContext = class AudioContext {
   constructor() {
+    _registerEventTarget(this);
     this.sampleRate = _fp('audioSampleRate');
     this.state = 'running';
     this.currentTime = 0;
@@ -21416,6 +21477,7 @@ const _AudioParam = globalThis.AudioParam = class AudioParam {
 };
 
 class _OfflineEvents {
+  constructor() { _registerEventTarget(this); }
   addEventListener(type, callback, options) { _eventTargetAdd(this, type, callback, options); }
   removeEventListener(type, callback, options) { _eventTargetRemove(this, type, callback, options); }
   dispatchEvent(event) { return _eventTargetDispatch(this, event, true); }
@@ -22006,12 +22068,13 @@ globalThis.speechSynthesis = {
   addEventListener() {}, removeEventListener() {},
   onvoiceschanged: null,
 };
-globalThis.SpeechSynthesisUtterance = class SpeechSynthesisUtterance { constructor(t){this.text=t;this.lang='en-US';this.rate=1;this.pitch=1;this.volume=1;} };
+_registerEventTarget(globalThis.speechSynthesis);
+globalThis.SpeechSynthesisUtterance = class SpeechSynthesisUtterance { constructor(t){_registerEventTarget(this);this.text=t;this.lang='en-US';this.rate=1;this.pitch=1;this.volume=1;} };
 
-globalThis.MediaStream = class MediaStream { constructor(){this.id='';this.active=true;} getTracks(){return [];} getAudioTracks(){return [];} getVideoTracks(){return [];} addTrack(){} removeTrack(){} clone(){return new MediaStream();} };
-globalThis.MediaStreamTrack = class MediaStreamTrack { constructor(){this.kind='';this.enabled=true;this.readyState='live';} stop(){} clone(){return new MediaStreamTrack();} };
+globalThis.MediaStream = class MediaStream { constructor(){_registerEventTarget(this);this.id='';this.active=true;} getTracks(){return [];} getAudioTracks(){return [];} getVideoTracks(){return [];} addTrack(){} removeTrack(){} clone(){return new MediaStream();} };
+globalThis.MediaStreamTrack = class MediaStreamTrack { constructor(){_registerEventTarget(this);this.kind='';this.enabled=true;this.readyState='live';} stop(){} clone(){return new MediaStreamTrack();} };
 globalThis.RTCPeerConnection = class RTCPeerConnection {
-  constructor(){this.localDescription=null;this.remoteDescription=null;this.iceConnectionState='new';this.iceGatheringState='new';this.signalingState='stable';this.connectionState='new';}
+  constructor(){_registerEventTarget(this);this.localDescription=null;this.remoteDescription=null;this.iceConnectionState='new';this.iceGatheringState='new';this.signalingState='stable';this.connectionState='new';}
   createOffer(){return Promise.resolve({type:'offer',sdp:''});}
   createAnswer(){return Promise.resolve({type:'answer',sdp:''});}
   setLocalDescription(){return Promise.resolve();}
@@ -22342,6 +22405,7 @@ globalThis.Worker = class Worker {
     if (_eventTargetDispatch(this, event)) console.error('Worker error:', message);
   }
   constructor(url, options = undefined) {
+    _registerEventTarget(this);
     if (arguments.length === 0) throw new TypeError("Worker requires a script URL");
     url = `${url}`;
     // WorkerOptions is converted before fetching or scheduling the script.
@@ -22418,9 +22482,10 @@ globalThis.Worker = class Worker {
     // Adapt the worker prototype chain from PR #1612 by @lkarlslund.
     // The window aliases EventTarget to Node. Keep DOM members off workers.
     class EventTarget {
-      addEventListener(type, fn, options) { _eventTargetAdd(this, type, fn, options); }
-      removeEventListener(type, fn, options) { _eventTargetRemove(this, type, fn, options); }
-      dispatchEvent(event) { return _eventTargetDispatch(this, event, true, worker.#invokeListener); }
+      constructor() { _registerEventTarget(this); }
+      addEventListener(type, fn, options) { _eventTargetAdd(this ?? scope, type, fn, options); }
+      removeEventListener(type, fn, options) { _eventTargetRemove(this ?? scope, type, fn, options); }
+      dispatchEvent(event) { return _eventTargetDispatch(this ?? scope, event, true, worker.#invokeListener); }
     }
     class WorkerGlobalScope extends EventTarget {
       constructor() { throw new TypeError('Illegal constructor'); }
@@ -22464,9 +22529,6 @@ globalThis.Worker = class Worker {
         if (worker._terminated) return;
         _eventTargetDispatch(worker, new _workerMessageEvent('message', {data}));
       },
-      addEventListener: (type, fn, options) => _eventTargetAdd(scope, type, fn, options),
-      removeEventListener: (type, fn, options) => _eventTargetRemove(scope, type, fn, options),
-      dispatchEvent: event => _eventTargetDispatch(scope, event, true, worker.#invokeListener),
       close: () => { worker.terminate(); },
       crypto: globalThis.crypto,
       Crypto: globalThis.Crypto,
@@ -22531,6 +22593,7 @@ globalThis.Worker = class Worker {
     _markNative(scope.Worker);
     this.#bindTimers(scope);
     scope.self = scope;
+    _registerEventTarget(scope);
     // Opaque origins can start workers. Check storage access on first use.
     Object.defineProperty(scope, 'indexedDB', _workerIndexedDB);
     // A worker global carries the ECMAScript builtins and the worker-visible
@@ -23819,6 +23882,7 @@ globalThis.Audio.prototype = HTMLAudioElement.prototype;
 if (typeof FileReader === 'undefined') {
   globalThis.FileReader = class FileReader {
     constructor() {
+      _registerEventTarget(this);
       this.result = null; this.error = null; this.readyState = 0; // EMPTY
       this.onloadstart = null; this.onprogress = null; this.onload = null;
       this.onabort = null; this.onerror = null; this.onloadend = null;
@@ -23878,6 +23942,7 @@ if (typeof FileReader === 'undefined') {
 // currently aliased to `Node`, which would drag DOM-tree assumptions into a
 // `WebSocket`. Defining a private shim avoids that.
 function _makeListenerBox(self) {
+  _registerEventTarget(self);
   const map = new Map();
   self.addEventListener = function (type, fn) {
     if (typeof fn !== 'function') return;
@@ -23997,6 +24062,7 @@ if (typeof BroadcastChannel === 'undefined') {
 
   globalThis.BroadcastChannel = class BroadcastChannel {
     constructor(name) {
+      _registerEventTarget(this);
       if (arguments.length < 1) {
         throw new TypeError("Failed to construct 'BroadcastChannel': 1 argument required.");
       }
@@ -24097,6 +24163,7 @@ globalThis.MediaQueryListEvent = class MediaQueryListEvent extends Event {
 };
 globalThis.MediaQueryList = class MediaQueryList {
   constructor(token, media) {
+    _registerEventTarget(this);
     if (token !== _mediaQueryToken) throw new TypeError('Illegal constructor');
     _mediaQueryState.set(this, { media, matches: _evaluateMediaQueryList(media), onchange: null });
     _mediaQueries.add(new WeakRef(this));
@@ -24801,7 +24868,7 @@ if (typeof FontFace === 'undefined') {
 
 if (typeof SharedWorker === 'undefined') {
   globalThis.SharedWorker = class SharedWorker {
-    constructor() { this.port = { postMessage(){}, onmessage:null, start(){}, close(){}, addEventListener(){}, removeEventListener(){} }; this.onerror = null; }
+    constructor() { _registerEventTarget(this); this.port = { postMessage(){}, onmessage:null, start(){}, close(){}, addEventListener(){}, removeEventListener(){} }; this.onerror = null; }
   };
 }
 if (typeof ServiceWorkerContainer === 'undefined') {
@@ -25176,6 +25243,7 @@ globalThis.__obscura_init_frames = function() {
 
 globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   // The host sets __obscura_frameId on a frame realm before calling this.
+  _registerEventTarget(_realmGlobal);
   _realmFrameId = globalThis.__obscura_frameId >>> 0;
   _realmContextId = __obscuraCore.ops.op_frame_context(_realmFrameId);
   if (globalThis.__obscura_initialFrame) {
@@ -25239,6 +25307,7 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
     ? globalThis.__obscura_viewport_h : sh - 80;
   _applyScreenSize(sw, sh, !!globalThis.__obscura_screen_emulated);
   globalThis.visualViewport = { width:vw, height:vh, offsetLeft:0, offsetTop:0, scale:1, addEventListener(){}, removeEventListener(){} };
+  _registerEventTarget(globalThis.visualViewport);
   globalThis.innerWidth = vw; globalThis.innerHeight = vh;
   globalThis.outerWidth = Math.max(sw, vw);
   globalThis.outerHeight = Math.max(globalThis.screen.availHeight, vh);

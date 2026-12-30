@@ -569,3 +569,56 @@ async fn worker_transfers_a_raw_buffer_with_one_transfer_iterator_lookup() {
     rt.run_event_loop_bounded(300).await.unwrap();
     assert_eq!(rt.evaluate("results").unwrap(), json!([1, 0, 3, 5, 7]));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn event_target_receivers_use_the_realm_global() {
+    let mut rt = runtime();
+    rt.execute_script("event-target-receivers", r#"
+        function probeReceivers() {
+            'use strict';
+            const seen = [];
+            function listener(e) {
+                seen.push(this === globalThis && e.target === globalThis && e.currentTarget === globalThis);
+            }
+            for (const api of [globalThis, EventTarget.prototype]) {
+                const {addEventListener: add, removeEventListener: remove, dispatchEvent: dispatch} = api;
+                add('probe', listener);
+                dispatch.call(null, new Event('probe'));
+                remove.call(null, 'probe', listener);
+                dispatch(new Event('probe'));
+                add.call(null, 'probe', listener);
+                dispatch(new Event('probe'));
+                remove('probe', listener);
+                globalThis.dispatchEvent(new Event('probe'));
+
+                class Derived extends EventTarget {}
+                const target = new Derived();
+                let calls = 0;
+                add.call(target, 'probe', () => calls++);
+                dispatch.call(target, new Event('probe'));
+                if (calls !== 1) return 'subclass rejected';
+
+                for (const receiver of [0, '', false, Symbol(), 1n, Object.create(null),
+                    Object(1), () => {}, Object.create(EventTarget.prototype), new Proxy(target, {})]) {
+                    for (const method of [add, remove, dispatch]) {
+                        try {
+                            method.call(receiver, 'probe', null);
+                            return 'accepted invalid receiver';
+                        } catch (e) {
+                            if (!(e instanceof TypeError) || e.message !== 'Illegal invocation') return String(e);
+                        }
+                    }
+                }
+            }
+            return seen;
+        }
+        globalThis.pageResult = probeReceivers();
+        const source = 'postMessage((' + probeReceivers.toString() + ')())';
+        const worker = new Worker(URL.createObjectURL(new Blob([source])));
+        worker.onmessage = e => globalThis.workerResult = e.data;
+    "#).unwrap();
+    rt.run_event_loop_bounded(500).await.unwrap();
+    let expected = json!([true, true, true, true]);
+    assert_eq!(rt.evaluate("pageResult").unwrap(), expected);
+    assert_eq!(rt.evaluate("workerResult").unwrap(), expected);
+}
