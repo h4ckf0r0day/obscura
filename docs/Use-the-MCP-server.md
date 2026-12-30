@@ -12,6 +12,27 @@ OTF, and OTC files once before rendering, using the same opt-in font database as
 fail at startup, and no-render builds reject a nonempty font directory option.
 The option works with both stdio and HTTP transports.
 
+On Windows, load system fonts from PowerShell:
+
+```powershell
+obscura.exe mcp --font-dir "$env:WINDIR\Fonts"
+```
+
+This assumes `obscura.exe` is on your `PATH`. From its installation directory,
+use `.\obscura.exe` instead.
+
+If Windows is installed in `C:\Windows`, use this `args` fragment in your MCP
+client's JSON configuration for Obscura:
+
+```json
+{
+  "args": ["mcp", "--font-dir", "C:\\Windows\\Fonts"]
+}
+```
+
+Loading additional fonts can help with missing glyphs in multilingual screenshots
+and PDFs if the installed fonts cover those characters and the renderer supports them.
+
 ## Run
 
 Stdio (default, for direct client integration):
