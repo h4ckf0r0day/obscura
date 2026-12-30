@@ -1465,9 +1465,10 @@ impl ShapeLine {
     ///
     /// Reuses as much of the pre-existing internal allocations as possible.
     ///
-    /// # Panics
-    ///
-    /// Will panic if `line` contains multiple paragraphs that do not have matching direction
+    /// If `line` contains multiple Unicode Bidi paragraphs (for example via
+    /// non-CRLF `BidiClass::B` separators such as `U+0085`, `U+2029`, or
+    /// `U+001C`..=`U+001E`), each paragraph is shaped with its own direction
+    /// rather than panicking on a direction mismatch.
     pub fn build(
         &mut self,
         font_system: &mut FontSystem,
@@ -1494,9 +1495,10 @@ impl ShapeLine {
 
         for para_info in bidi.paragraphs.iter() {
             let line_rtl = para_info.level.is_rtl();
-            assert_eq!(line_rtl, rtl);
-
             let line_range = para_info.range.clone();
+            if line_range.is_empty() {
+                continue;
+            }
             let levels = Self::adjust_levels(&unicode_bidi::Paragraph::new(&bidi, para_info));
 
             // Find consecutive level runs. We use this to create Spans.
