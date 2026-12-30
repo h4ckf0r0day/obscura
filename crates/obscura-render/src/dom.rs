@@ -4473,6 +4473,522 @@ pub(crate) fn can_retain_layout_for_metadata(
         )
 }
 
+/// Returns `true` if any active document or shadow stylesheet references the
+/// `style` attribute in a selector (or the stylesheet cache missed, forcing a
+/// conservative fallback).
+pub fn stylesheet_references_style_attribute(
+    tree: &DomTree,
+    viewport: (f32, f32),
+    cache: &mut crate::css::StylesheetCache,
+) -> bool {
+    let sources = document_stylesheet_sources(tree, viewport, crate::CssMediaType::Screen);
+    let (sheet, cache_hit) =
+        cache.get_or_parse(tree, &sources, viewport, crate::CssMediaType::Screen);
+    if !cache_hit {
+        return true;
+    }
+    let map = sheet.invalidation_map();
+    if map.has_dynamic_attribute_reads() || !map.attribute_dependencies("style").is_empty() {
+        return true;
+    }
+    !shadow_stylesheets_ignore_attributes(tree, viewport, std::iter::once("style"))
+}
+
+#[cfg(feature = "paint")]
+const MAX_ZERO_LAYOUT_DIFF_DIRTY_NODES: usize = 64;
+
+#[cfg(feature = "paint")]
+fn has_size_expressions(s: &crate::LayoutStyle) -> bool {
+    s.size_expressions.iter().any(Option::is_some)
+        || s.inset_expressions.iter().any(Option::is_some)
+        || s.font_size_expression.is_some()
+        || s.letter_spacing_expression.is_some()
+        || s.line_height_expression.is_some()
+        || s.column_gap_expression.is_some()
+        || s.row_gap_expression.is_some()
+}
+
+#[cfg(feature = "paint")]
+fn has_relative_spacing(s: &crate::LayoutStyle) -> bool {
+    s.margin_percent.iter().any(Option::is_some)
+        || s.margin_relative.iter().any(Option::is_some)
+        || s.margin_expressions.iter().any(Option::is_some)
+        || s.padding_percent.iter().any(Option::is_some)
+        || s.padding_relative.iter().any(Option::is_some)
+        || s.padding_expressions.iter().any(Option::is_some)
+}
+
+#[cfg(feature = "paint")]
+fn has_cold_layout_or_effect_fields(s: &crate::LayoutStyle) -> bool {
+    has_size_expressions(s)
+        || has_relative_spacing(s)
+        || !s.grid_template_columns.is_empty()
+        || !s.grid_template_rows.is_empty()
+        || s.grid_calc_expressions.iter().any(|v| !v.is_empty())
+        || !s.grid_auto_columns.is_empty()
+        || !s.grid_auto_rows.is_empty()
+        || s.grid_template_columns_subgrid
+        || s.grid_template_rows_subgrid
+        || s.grid_auto_flow.is_some()
+        || s.grid_areas.is_some()
+        || s.grid_area_name.is_some()
+        || s.grid_column.is_some()
+        || s.grid_row.is_some()
+        || s.grid_column_raw.is_some()
+        || s.grid_row_raw.is_some()
+        || s.animation_name.is_some()
+        || s.animation_has_render_effect
+        || s.waapi_sample_state.is_some()
+        || !s.transform_ops.is_empty()
+        || s.individual_translate.is_some()
+        || s.individual_translate_expressions.iter().any(Option::is_some)
+        || s.individual_rotate.is_some()
+        || s.individual_scale.is_some()
+        || s.transform_origin.is_some()
+        || s.containing_block_triggers != 0
+        || s.before_content.is_some()
+        || s.after_content.is_some()
+        || s.generated_content.is_some()
+        || s.before_pseudo.is_some()
+        || s.after_pseudo.is_some()
+        || s.placeholder_pseudo.is_some()
+        || !s.counter_reset.is_empty()
+        || !s.counter_increment.is_empty()
+        || !s.counter_set.is_empty()
+        || s.content_image.is_some()
+        || !s.border_cascade_ops.is_empty()
+        || s.border_cascade_base.is_some()
+}
+
+#[cfg(feature = "paint")]
+fn layout_style_preserves_layout_and_geometry(
+    old: &crate::LayoutStyle,
+    new: &crate::LayoutStyle,
+) -> bool {
+    // Reject any cold layout/geometry/transform/animation/pseudo/counter box differences,
+    // or external image/mask URL changes that require resource loading.
+    if has_cold_layout_or_effect_fields(old)
+        || has_cold_layout_or_effect_fields(new)
+        || old.background_image != new.background_image
+        || old.mask_image != new.mask_image
+    {
+        return false;
+    }
+    let border_geometry_eq = old.border_model.specified_widths == new.border_model.specified_widths
+        && old.border_model.styles == new.border_model.styles
+        && old.border_model.radii == new.border_model.radii;
+    if !border_geometry_eq {
+        return false;
+    }
+    old.display == new.display
+        && old.direction == new.direction
+        && old.display_inherit == new.display_inherit
+        && old.is_mathml == new.is_mathml
+        && old.math_display == new.math_display
+        && old.static_position_inline == new.static_position_inline
+        && old.webkit_box_display == new.webkit_box_display
+        && old.webkit_box_orient_vertical == new.webkit_box_orient_vertical
+        && old.container_type == new.container_type
+        && old.containment == new.containment
+        && old.internal_flex_container == new.internal_flex_container
+        && old.is_table_box == new.is_table_box
+        && old.table_layout_fixed == new.table_layout_fixed
+        && old.is_table_cell_box == new.is_table_cell_box
+        && old.table_row_display == new.table_row_display
+        && old.legacy_center == new.legacy_center
+        && old.width == new.width
+        && old.width_fit_content == new.width_fit_content
+        && old.width_intrinsic == new.width_intrinsic
+        && old.block_stretch == new.block_stretch
+        && old.height == new.height
+        && old.box_sizing == new.box_sizing
+        && old.width_set == new.width_set
+        && old.height_set == new.height_set
+        && old.min_width == new.min_width
+        && old.min_height == new.min_height
+        && old.max_width == new.max_width
+        && old.max_height == new.max_height
+        && old.aspect_ratio == new.aspect_ratio
+        && old.is_replaced_box == new.is_replaced_box
+        && old.has_replaced_sizing == new.has_replaced_sizing
+        && old.row_flex_media == new.row_flex_media
+        && old.margin == new.margin
+        && old.margin_auto == new.margin_auto
+        && old.padding == new.padding
+        && old.border == new.border
+        && old.font_size == new.font_size
+        && old.font_size_raw == new.font_size_raw
+        && old.letter_spacing == new.letter_spacing
+        && old.letter_spacing_raw == new.letter_spacing_raw
+        && old.letter_spacing_non_normal == new.letter_spacing_non_normal
+        && old.word_spacing == new.word_spacing
+        && old.word_spacing_raw == new.word_spacing_raw
+        && old.font_weight == new.font_weight
+        && old.font_family == new.font_family
+        && old.font_optical_sizing == new.font_optical_sizing
+        && old.font_variation_settings == new.font_variation_settings
+        && old.text_align == new.text_align
+        && old.text_indent == new.text_indent
+        && old.align_items == new.align_items
+        && old.justify_items == new.justify_items
+        && old.align_self == new.align_self
+        && old.justify_self == new.justify_self
+        && old.align_content == new.align_content
+        && old.flex_direction == new.flex_direction
+        && old.flex_wrap == new.flex_wrap
+        && old.justify_content == new.justify_content
+        && old.flex_grow == new.flex_grow
+        && old.flex_shrink == new.flex_shrink
+        && old.order == new.order
+        && old.flex_basis == new.flex_basis
+        && old.flex_basis_calc.is_none()
+        && new.flex_basis_calc.is_none()
+        && old.column_gap == new.column_gap
+        && old.row_gap == new.row_gap
+        && old.column_count == new.column_count
+        && old.column_span_all == new.column_span_all
+        && old.column_fill_auto == new.column_fill_auto
+        && old.column_break_before == new.column_break_before
+        && old.column_break_after == new.column_break_after
+        && old.break_inside_avoid == new.break_inside_avoid
+        && old.border_collapse == new.border_collapse
+        && old.caption_below == new.caption_below
+        && old.vertical_writing == new.vertical_writing
+        && old.position == new.position
+        && old.position_fixed == new.position_fixed
+        && old.position_sticky == new.position_sticky
+        && old.overflow_hidden == new.overflow_hidden
+        && old.overflow_clip_x == new.overflow_clip_x
+        && old.overflow_clip_y == new.overflow_clip_y
+        && old.overflow_scroll_x == new.overflow_scroll_x
+        && old.overflow_scroll_y == new.overflow_scroll_y
+        && old.overflow_propagated_to_viewport == new.overflow_propagated_to_viewport
+        && old.overflow_scroll_container == new.overflow_scroll_container
+        && old.scrollbar_gutters == new.scrollbar_gutters
+        && old.control_scrollbar_width == new.control_scrollbar_width
+        && old.native_dropdown == new.native_dropdown
+        && old.float == new.float
+        && old.vertical_align == new.vertical_align
+        && old.clear == new.clear
+        && old.is_inline_block == new.is_inline_block
+        && old.flow_root == new.flow_root
+        && old.display_contents == new.display_contents
+        && old.list_style == new.list_style
+        && old.line_height == new.line_height
+        && old.white_space == new.white_space
+        && old.text_overflow == new.text_overflow
+        && old.webkit_line_clamp == new.webkit_line_clamp
+        && old.overflow_wrap == new.overflow_wrap
+        && old.word_break == new.word_break
+        && old.text_wrap_style == new.text_wrap_style
+        && old.text_transform == new.text_transform
+        && old.font_style_italic == new.font_style_italic
+        && old.containing_block_triggers == new.containing_block_triggers
+}
+
+/// Zero-layout-diff short-circuit for localized attribute mutations.
+///
+/// Re-cascades only the bounded dirty set (`<= 64` nodes) when all mutations
+/// are attribute edits without shadow sheets or `@container` queries. If every
+/// dirty node's layout/geometry/transform/pseudo/counter style is unchanged,
+/// updates `layout.styles` and `layout.custom_properties` in-place and returns
+/// `true` so the caller skips Taffy tree construction and `compute_layout`.
+#[cfg(feature = "paint")]
+pub(crate) fn try_update_retained_styles_without_layout(
+    tree: &DomTree,
+    viewport: (f32, f32),
+    cache: &mut crate::css::StylesheetCache,
+    layout: &mut DomLayout,
+    mutations: &[RetainedStyleMutation],
+) -> bool {
+    if mutations.is_empty()
+        || tree.has_shadow_roots()
+        || !mutations
+            .iter()
+            .all(|m| matches!(m, RetainedStyleMutation::Attribute(_)))
+    {
+        return false;
+    }
+
+    let sources = document_stylesheet_sources(tree, viewport, crate::CssMediaType::Screen);
+    let (sheet, cache_hit) =
+        cache.get_or_parse(tree, &sources, viewport, crate::CssMediaType::Screen);
+    if !cache_hit || sheet.has_container_queries() {
+        return false;
+    }
+    let RetainedStylePlan::Reuse {
+        dirty,
+        has_animation_damage: false,
+    } = retained_style_plan(tree, &sheet, mutations)
+    else {
+        return false;
+    };
+    if dirty.is_empty() || dirty.len() > MAX_ZERO_LAYOUT_DIFF_DIRTY_NODES {
+        return false;
+    }
+    let dirty_set: std::collections::HashSet<NodeId> = dirty.iter().copied().collect();
+
+    // Sort dirty nodes in ascending ancestor-depth order so parents are
+    // re-cascaded before any dirty descendant.
+    let mut ordered: Vec<(usize, NodeId, Vec<NodeId>)> = Vec::with_capacity(dirty.len());
+    for &id in &dirty {
+        if !tree.is_connected(id) || !layout.styles.contains_key(&id) {
+            return false;
+        }
+        let excluded_tag = tree
+            .with_node(id, |node| {
+                node.as_element().is_some_and(|el| {
+                    matches!(
+                        el.local.as_ref(),
+                        "html"
+                            | "body"
+                            | "img"
+                            | "video"
+                            | "audio"
+                            | "svg"
+                            | "style"
+                            | "link"
+                            | "input"
+                            | "textarea"
+                            | "select"
+                            | "button"
+                            | "iframe"
+                            | "canvas"
+                            | "table"
+                            | "thead"
+                            | "tbody"
+                            | "tfoot"
+                            | "tr"
+                            | "td"
+                            | "th"
+                    )
+                })
+            })
+            .unwrap_or(true);
+        if excluded_tag {
+            return false;
+        }
+        let mut ancestors = tree.ancestors(id);
+        ancestors.reverse();
+        ordered.push((ancestors.len(), id, ancestors));
+    }
+    ordered.sort_unstable_by_key(|(depth, id, _)| (*depth, id.index()));
+
+    let quirks = tree.is_quirks();
+    let shadow_sheets = HashMap::new();
+    let mut timeline = crate::AnimationTimelineState::default();
+    let mut updated_styles: HashMap<NodeId, crate::LayoutStyle> = HashMap::new();
+    let mut updated_props: HashMap<NodeId, std::rc::Rc<HashMap<String, String>>> =
+        HashMap::new();
+
+    for (_, id, ancestors) in ordered {
+        let parent_el = ancestors
+            .iter()
+            .rev()
+            .copied()
+            .find(|&anc| tree.with_node(anc, |n| n.is_element()).unwrap_or(false));
+        let Some(parent_id) = parent_el else {
+            return false;
+        };
+        let Some(parent_style) = updated_styles
+            .get(&parent_id)
+            .or_else(|| layout.styles.get(&parent_id))
+            .cloned()
+        else {
+            return false;
+        };
+        let parent_props = updated_props
+            .get(&parent_id)
+            .or_else(|| layout.custom_properties.get(&parent_id))
+            .cloned()
+            .unwrap_or_else(|| std::rc::Rc::new(HashMap::new()));
+        let ancestor_display_none = ancestors.iter().any(|&anc| {
+            updated_styles
+                .get(&anc)
+                .or_else(|| layout.styles.get(&anc))
+                .is_some_and(|s| s.display == crate::Display::None)
+        });
+
+        let mut matcher = tree.matcher();
+        for &anc in &ancestors {
+            if tree.with_node(anc, |n| n.is_element()).unwrap_or(false) {
+                matcher.push_ancestor(tree, anc);
+            }
+        }
+
+        let mut temp_styles = HashMap::new();
+        let mut temp_props = HashMap::new();
+        let Some((next_props, _, _, is_element)) = cascade_node_style(
+            tree,
+            id,
+            &sheet,
+            &sheet,
+            &shadow_sheets,
+            &mut matcher,
+            &mut temp_styles,
+            &mut temp_props,
+            &parent_props,
+            &mut None,
+            quirks,
+            viewport,
+            crate::AnimationSample::default(),
+            &mut timeline,
+            None,
+            parent_style.color_scheme_dark,
+            None,
+            ancestor_display_none,
+        ) else {
+            return false;
+        };
+        if !is_element {
+            continue;
+        }
+        let Some(mut new_style) = temp_styles.remove(&id) else {
+            return false;
+        };
+        if new_style.display_inherit
+            || new_style.font_size_raw.is_some()
+            || new_style.letter_spacing_raw.is_some()
+            || new_style.word_spacing_raw.is_some()
+        {
+            return false;
+        }
+
+        // Mirror post-cascade inheritance from the resolved parent style so
+        // comparison against `layout.styles[id]` is exact.
+        new_style.color = new_style.color.or(parent_style.color);
+        new_style.pointer_events_none = Some(
+            new_style
+                .pointer_events_none
+                .unwrap_or_else(|| parent_style.pointer_events_none.unwrap_or(false)),
+        );
+        new_style.computed_visibility_hidden = new_style
+            .visibility_hidden
+            .unwrap_or(parent_style.computed_visibility_hidden);
+        new_style.font_size = new_style.font_size.or(parent_style.font_size);
+        let parent_weight = parent_style
+            .font_weight
+            .as_deref()
+            .and_then(|w| w.parse::<u16>().ok())
+            .unwrap_or(400);
+        let computed_weight =
+            crate::style::computed_font_weight(new_style.font_weight.as_deref(), parent_weight);
+        new_style.font_weight = Some(computed_weight.to_string());
+        if new_style.font_family.is_none() {
+            new_style.font_family = parent_style.font_family.clone();
+        }
+        if new_style.font_optical_sizing.is_none() {
+            new_style.font_optical_sizing = parent_style.font_optical_sizing;
+        }
+        if new_style.font_variation_settings.is_none() {
+            new_style.font_variation_settings = parent_style.font_variation_settings.clone();
+        }
+        if new_style.text_align.is_none() {
+            new_style.text_align = parent_style.text_align;
+            new_style.legacy_center = parent_style.legacy_center;
+        }
+        if new_style.text_indent.is_none() {
+            new_style.text_indent = parent_style.text_indent;
+        }
+        if new_style.line_height.is_none() {
+            new_style.line_height = parent_style.line_height;
+        }
+        if new_style.letter_spacing.is_none() {
+            new_style.letter_spacing = parent_style.letter_spacing;
+        }
+        if new_style.word_spacing.is_none() {
+            new_style.word_spacing = parent_style.word_spacing;
+        }
+        if new_style.direction.is_none() {
+            new_style.direction = parent_style.direction;
+        }
+        if new_style.vertical_writing.is_none() {
+            new_style.vertical_writing = parent_style.vertical_writing;
+        }
+        if new_style.list_style.is_none() {
+            new_style.list_style = parent_style.list_style;
+        }
+
+        let parent_is_item_container = !parent_style.display_contents
+            && (parent_style.display == crate::Display::Grid
+                || (parent_style.display == crate::Display::Flex
+                    && !parent_style.internal_flex_container));
+        let is_item = parent_is_item_container
+            && !new_style.display_contents
+            && !unrendered_child_of_closed_details(tree, id);
+        if is_item
+            || new_style.position == Some(taffy::Position::Absolute)
+            || new_style.float.is_some()
+        {
+            crate::blockify_outer_display(&mut new_style);
+        }
+
+        let Some(old_style) = layout.styles.get(&id) else {
+            return false;
+        };
+        if !layout_style_preserves_layout_and_geometry(old_style, &new_style) {
+            return false;
+        }
+        // `TextEngine` bakes text color and background-clip:text into shaped
+        // glyph buffers (`ifc_items` / `run_ifc_items` / `word_ifc_items`).
+        // If text paint color changed on a node that contains or participates
+        // in shaped text, fail closed so layout re-shapes glyphs with the new
+        // color while keeping non-text paint mutations on the fast path.
+        let text_paint_changed = old_style.color != new_style.color
+            || old_style.background_clip_text != new_style.background_clip_text;
+        if text_paint_changed {
+            let participates_in_text = layout.ifc_items.contains_key(&id)
+                || layout.run_ifc_items.contains_key(&id)
+                || layout.word_ifc_items.contains_key(&id)
+                || layout.text_runs.contains_key(&id)
+                || ancestors.iter().any(|anc| {
+                    layout.ifc_items.contains_key(anc)
+                        || layout.run_ifc_items.contains_key(anc)
+                        || layout.word_ifc_items.contains_key(anc)
+                })
+                || tree.children(id).into_iter().any(|child| {
+                    layout.text_runs.contains_key(&child)
+                        || layout.word_ifc_items.contains_key(&child)
+                        || tree
+                            .with_node(child, |n| matches!(n.data, obscura_dom::NodeData::Text { .. }))
+                            .unwrap_or(false)
+                });
+            if participates_in_text {
+                return false;
+            }
+        }
+        // If any inherited paint property or custom property changed and this
+        // element has element children outside the dirty set, fail closed so
+        // descendants receive updated inherited values via full cascade.
+        let inherited_paint_changed = old_style.color != new_style.color
+            || old_style.computed_visibility_hidden != new_style.computed_visibility_hidden
+            || old_style.pointer_events_none != new_style.pointer_events_none
+            || old_style.color_scheme_dark != new_style.color_scheme_dark
+            || layout
+                .custom_properties
+                .get(&id)
+                .is_none_or(|old_props| old_props.as_ref() != next_props.as_ref());
+        if inherited_paint_changed
+            && tree.children(id).into_iter().any(|child| {
+                !dirty_set.contains(&child)
+                    && tree.with_node(child, |n| n.is_element()).unwrap_or(false)
+            })
+        {
+            return false;
+        }
+        updated_styles.insert(id, new_style);
+        updated_props.insert(id, next_props);
+    }
+
+    for (id, style) in updated_styles {
+        layout.styles.insert(id, style);
+    }
+    for (id, props) in updated_props {
+        layout.custom_properties.insert(id, props);
+    }
+    true
+}
+
 /// Shadow trees compile their own stylesheets, and `:host` or `::slotted`
 /// rules there can match light-DOM nodes. An attribute write is invisible to
 /// every shadow tree only when no shadow sheet depends on that attribute.
@@ -4938,6 +5454,193 @@ impl NonGeometricStyleCache {
         }
         if self.styles.get(&id)?.font_size == Some(0.0) { return None; }
         Some(self.styles.get(&id)?.font_family.as_deref())
+    }
+
+    /// Definite border-box CSSOM View metrics `(offsetWidth, offsetHeight,
+    /// clientWidth, clientHeight)` resolved purely from the ancestor style
+    /// cascade when all soundness preconditions hold. Returns `None` (failing
+    /// closed to full Taffy layout) if ANY precondition is not provably met.
+    pub fn resolve_definite_border_box_metrics(
+        &mut self,
+        tree: &DomTree,
+        id: NodeId,
+    ) -> Option<(f32, f32, f32, f32)> {
+        if self.quirks
+            || self.sheet.has_geometry_container_queries()
+            || self.has_container_queries
+            || !tree.is_connected(id)
+        {
+            return None;
+        }
+        // Reject document root, body, replaced elements, form controls, and tables.
+        let eligible_tag = tree.with_node(id, |node| {
+            node.as_element().is_some_and(|el| {
+                !matches!(
+                    el.local.as_ref(),
+                    "html"
+                        | "body"
+                        | "img"
+                        | "svg"
+                        | "canvas"
+                        | "video"
+                        | "audio"
+                        | "iframe"
+                        | "embed"
+                        | "object"
+                        | "input"
+                        | "textarea"
+                        | "select"
+                        | "button"
+                        | "table"
+                        | "thead"
+                        | "tbody"
+                        | "tfoot"
+                        | "tr"
+                        | "td"
+                        | "th"
+                        | "caption"
+                        | "colgroup"
+                        | "col"
+                        | "fieldset"
+                        | "legend"
+                        | "details"
+                        | "summary"
+                        | "hr"
+                )
+            })
+        })?;
+        if !eligible_tag {
+            return None;
+        }
+
+        // Resolve full ancestor cascade (bail on shadow roots / unsupported cascade).
+        self.resolve_style(tree, id, "display")?;
+
+        // Check ancestor chain: `display: none` anywhere -> 0x0; `display: contents`,
+        // animations, vertical writing mode, or closed <details> -> fail closed.
+        let ancestors = tree.ancestors(id);
+        for &anc in ancestors.iter().chain(std::iter::once(&id)) {
+            if unrendered_child_of_closed_details(tree, anc) {
+                return None;
+            }
+            if let Some(st) = self.styles.get(&anc) {
+                if st.display_contents
+                    || st.animation_name.is_some()
+                    || st.vertical_writing == Some(true)
+                {
+                    return None;
+                }
+            }
+        }
+        if self.ancestors.get(&id).is_some_and(|(_, _, hidden, _)| *hidden) {
+            return Some((0.0, 0.0, 0.0, 0.0));
+        }
+
+        let style = self.styles.get(&id)?;
+        if style.ignores_used_box_sizes()
+            || style.box_sizing != crate::BoxSizing::BorderBox
+            || !matches!(
+                style.display,
+                crate::Display::Block | crate::Display::Flex | crate::Display::Grid
+            )
+            || style.is_inline_block
+            || style.is_table_box
+            || style.is_table_cell_box
+            || style.table_row_display.is_some()
+            || style.is_replaced_box
+            || style.has_replaced_sizing
+            || style.display_contents
+            || style.internal_flex_container
+            || style.size_expressions.iter().any(Option::is_some)
+            || style.inset_expressions.iter().any(Option::is_some)
+            || style.margin_percent.iter().any(Option::is_some)
+            || style.margin_relative.iter().any(Option::is_some)
+            || style.margin_expressions.iter().any(Option::is_some)
+            || style.padding_percent.iter().any(Option::is_some)
+            || style.padding_relative.iter().any(Option::is_some)
+            || style.padding_expressions.iter().any(Option::is_some)
+            || style.width_fit_content
+            || style.width_intrinsic.is_some()
+            || style.block_stretch != [false; 3]
+            || style.aspect_ratio.is_some()
+            || style.overflow_scroll_x
+            || style.overflow_scroll_y
+            || style.scrollbar_gutters != 0
+        {
+            return None;
+        }
+
+        let (crate::Dimension::Px(mut w), crate::Dimension::Px(mut h)) =
+            (style.width, style.height)
+        else {
+            return None;
+        };
+        if !w.is_finite() || w < 0.0 || !h.is_finite() || h < 0.0 {
+            return None;
+        }
+
+        // Apply CSS min/max clamping strictly when Auto or definite finite Px.
+        match style.max_width {
+            crate::Dimension::Auto => {}
+            crate::Dimension::Px(max_w) if max_w.is_finite() && max_w >= 0.0 => w = w.min(max_w),
+            _ => return None,
+        }
+        match style.min_width {
+            crate::Dimension::Auto => {}
+            crate::Dimension::Px(min_w) if min_w.is_finite() && min_w >= 0.0 => w = w.max(min_w),
+            _ => return None,
+        }
+        match style.max_height {
+            crate::Dimension::Auto => {}
+            crate::Dimension::Px(max_h) if max_h.is_finite() && max_h >= 0.0 => h = h.min(max_h),
+            _ => return None,
+        }
+        match style.min_height {
+            crate::Dimension::Auto => {}
+            crate::Dimension::Px(min_h) if min_h.is_finite() && min_h >= 0.0 => h = h.max(min_h),
+            _ => return None,
+        }
+
+        // In-flow children of Flex, Grid, Table, or Contents containers can have
+        // explicit px sizes overridden by shrink/grow/stretch/tracks -> fail closed.
+        let out_of_flow = matches!(style.position, Some(taffy::Position::Absolute))
+            || style.position_fixed;
+        if !out_of_flow {
+            let parent_id = rendered_parent(tree, id)?;
+            let parent_style = self.styles.get(&parent_id)?;
+            if matches!(parent_style.display, crate::Display::Flex | crate::Display::Grid)
+                || parent_style.is_table_box
+                || parent_style.is_table_cell_box
+                || parent_style.table_row_display.is_some()
+                || parent_style.display_contents
+                || parent_style.internal_flex_container
+            {
+                return None;
+            }
+        }
+
+        let pl = style.padding.left;
+        let pr = style.padding.right;
+        let pt = style.padding.top;
+        let pb = style.padding.bottom;
+        let bl = style.border.left;
+        let br = style.border.right;
+        let bt = style.border.top;
+        let bb = style.border.bottom;
+        if ![pl, pr, pt, pb, bl, br, bt, bb]
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.0)
+        {
+            return None;
+        }
+        // Border-box sizing cannot shrink below padding + border; bail to Taffy
+        // when explicit width/height is smaller than the padding+border floor.
+        if w < pl + pr + bl + br || h < pt + pb + bt + bb {
+            return None;
+        }
+        let client_w = (w - bl - br).max(0.0);
+        let client_h = (h - bt - bb).max(0.0);
+        Some((w, h, client_w, client_h))
     }
 
     fn resolve_style(

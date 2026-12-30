@@ -565,15 +565,12 @@ pub(crate) fn split_declarations(css: &str) -> Vec<&str> {
     parts
 }
 
-/// Declarations that cannot change CSSOM View box metrics. `transform` is
-/// here because it moves visual rectangles only; the rest are paint-only (or
-/// stacking/blending) properties that never resize or reposition a box.
-/// `filter` and `backdrop-filter` establish containing blocks for fixed
-/// descendants; `visibility: collapse` can change table and flex layout.
-fn is_paint_only_property(name: &str) -> bool {
+/// Declarations that cannot change layout OR visual geometry rectangles
+/// (`getBoundingClientRect`). Strictly excludes `transform`/`-webkit-transform`
+/// (which move visual rectangles), `filter`/`backdrop-filter` (containing
+/// block for fixed descendants), and `visibility` (`collapse` changes tables).
+fn is_visual_geometry_preserving_property(name: &str) -> bool {
     [
-        "transform",
-        "-webkit-transform",
         "opacity",
         "color",
         "background-color",
@@ -597,15 +594,25 @@ fn is_paint_only_property(name: &str) -> bool {
     .any(|paint_only| name.eq_ignore_ascii_case(paint_only))
 }
 
-/// Whether an inline-style edit can leave CSSOM View's untransformed box
-/// metrics intact. This is deliberately narrower than "paint only": callers
-/// use it only for `client*`/`offset*`, while transformed visual rectangles
-/// still force an exact render. Comparing every other declaration in source
-/// order keeps shorthands, custom properties, priorities, and duplicate
-/// declarations conservative without maintaining a second CSS cascade.
-pub fn inline_style_change_preserves_box_metrics(old: Option<&str>, new: Option<&str>) -> bool {
-    fn next_layout_declaration<'a>(
+/// Declarations that cannot change CSSOM View box metrics. `transform` is
+/// here because it moves visual rectangles only; the rest are paint-only (or
+/// stacking/blending) properties that never resize or reposition a box.
+/// `filter` and `backdrop-filter` establish containing blocks for fixed
+/// descendants; `visibility: collapse` can change table and flex layout.
+fn is_paint_only_property(name: &str) -> bool {
+    name.eq_ignore_ascii_case("transform")
+        || name.eq_ignore_ascii_case("-webkit-transform")
+        || is_visual_geometry_preserving_property(name)
+}
+
+fn inline_style_change_preserves_with(
+    old: Option<&str>,
+    new: Option<&str>,
+    skip: fn(&str) -> bool,
+) -> bool {
+    fn next_significant_declaration<'a>(
         declarations: &mut impl Iterator<Item = &'a str>,
+        skip: fn(&str) -> bool,
     ) -> Option<(&'a str, &'a str)> {
         loop {
             let raw = declarations.next()?;
@@ -613,7 +620,7 @@ pub fn inline_style_change_preserves_box_metrics(old: Option<&str>, new: Option<
                 continue;
             };
             let name = name.trim();
-            if is_paint_only_property(name) {
+            if skip(name) {
                 continue;
             }
             return Some((name, value.trim()));
@@ -624,8 +631,8 @@ pub fn inline_style_change_preserves_box_metrics(old: Option<&str>, new: Option<
     let mut new = new.into_iter().flat_map(split_declarations);
     loop {
         match (
-            next_layout_declaration(&mut old),
-            next_layout_declaration(&mut new),
+            next_significant_declaration(&mut old, skip),
+            next_significant_declaration(&mut new, skip),
         ) {
             (Some((old_name, old_value)), Some((new_name, new_value)))
                 if old_name.eq_ignore_ascii_case(new_name) && old_value == new_value => {}
@@ -633,6 +640,23 @@ pub fn inline_style_change_preserves_box_metrics(old: Option<&str>, new: Option<
             _ => return false,
         }
     }
+}
+
+/// Whether an inline-style edit can leave CSSOM View's untransformed box
+/// metrics intact. This is deliberately narrower than "paint only": callers
+/// use it only for `client*`/`offset*`, while transformed visual rectangles
+/// still force an exact render. Comparing every other declaration in source
+/// order keeps shorthands, custom properties, priorities, and duplicate
+/// declarations conservative without maintaining a second CSS cascade.
+pub fn inline_style_change_preserves_box_metrics(old: Option<&str>, new: Option<&str>) -> bool {
+    inline_style_change_preserves_with(old, new, is_paint_only_property)
+}
+
+/// Whether an inline-style edit preserves both layout AND visual geometry
+/// (`getBoundingClientRect` / `getClientRects`), excluding `transform` and
+/// `-webkit-transform`.
+pub fn inline_style_change_preserves_visual_geometry(old: Option<&str>, new: Option<&str>) -> bool {
+    inline_style_change_preserves_with(old, new, is_visual_geometry_preserving_property)
 }
 
 fn parse_contain_intrinsic(value: &str, shorthand: bool) -> Option<[crate::ContainedSize; 2]> {

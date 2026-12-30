@@ -11284,6 +11284,7 @@ fn ensure_prepared_render_with_base_url(
     }) || !state.pending_style_mutations.is_empty();
     if needs_rebuild {
         state.table_geometry = None;
+        state.style_query_cache = None;
         state.animation_candidate_sample = None;
         if let Some(dom) = state.dom.as_ref() {
             state.animation_timeline.materialize_start_candidates(dom);
@@ -11383,13 +11384,35 @@ fn document_base_url_for_javascript_task(state: &ObscuraState) -> Option<String>
 }
 
 /// Prepare enough state for a geometry-only CSSOM consumer. A forward sample
-/// with only paint effects may read the retained layout without resampling its
-/// styles. `animation_sample` on PreparedRender remains behind intentionally,
-/// making a later paint or computed-style consumer take the exact path above.
+/// with only paint effects, or pending inline styles that preserve visual
+/// geometry (excluding `transform`/`-webkit-transform`) when no stylesheet
+/// references `[style]`, may read the retained layout without rebuilding Taffy.
+/// `pending_style_mutations` stays queued so a later paint or `getComputedStyle`
+/// still flushes cleanly.
 #[cfg(feature = "render")]
 fn ensure_prepared_geometry(state: &mut ObscuraState) -> Option<&obscura_render::PreparedRender> {
     let base_url = document_base_url_for_javascript_task(state);
-    let reusable = state.pending_style_mutations.is_empty()
+    let visual_geometry_preserving_inline_styles = !state.pending_style_mutations.is_empty()
+        && state.pending_style_mutations.iter().all(|mutation| {
+            matches!(
+                mutation,
+                obscura_render::RetainedStyleMutation::Attribute(attribute)
+                    if attribute.name.eq_ignore_ascii_case("style")
+                        && obscura_render::style::inline_style_change_preserves_visual_geometry(
+                            attribute.old_value.as_deref(),
+                            attribute.new_value.as_deref(),
+                        )
+            )
+        })
+        && state.dom.as_ref().is_some_and(|dom| {
+            !obscura_render::dom::stylesheet_references_style_attribute(
+                dom,
+                state.viewport,
+                &mut state.stylesheet_cache,
+            )
+        });
+    let reusable = (state.pending_style_mutations.is_empty()
+        || visual_geometry_preserving_inline_styles)
         && !state.animation_timeline.has_pending_start_candidates()
         && state.prepared_render.as_ref().is_some_and(|prepared| {
             prepared.viewport() == state.viewport
@@ -12210,6 +12233,38 @@ fn op_layout_box_metrics(state: &OpState, #[string] nid_str: String, frame_id: u
             "clientWidth": rect.width, "clientHeight": rect.height,
             "offsetWidth": rect.width, "offsetHeight": rect.height,
         }).to_string();
+    }
+    // Definite border-box shortcut: when `prepared_render` is dirty or cold,
+    // resolve only `nid`'s ancestor cascade via `StyleQueryCache` without
+    // rebuilding Taffy or clearing `pending_style_mutations`.
+    if gs.animation_timeline.waapi_nodes().is_empty()
+        && !gs.animation_timeline.has_pending_start_candidates()
+    {
+        let cold = gs.prepared_render.is_none();
+        let base_url = document_base_url_for_javascript_task(&gs);
+        if let Some(mut cache) = take_cascade_style_cache(&mut gs, "display", base_url.as_deref()) {
+            let dom = gs.dom.as_ref();
+            let mut resolve = || {
+                dom.and_then(|dom| cache.cascade.resolve_definite_border_box_metrics(dom, nid))
+            };
+            let shortcut = if cold {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut resolve)).ok()
+            } else {
+                Some(resolve())
+            };
+            if let Some(metrics) = shortcut {
+                gs.style_query_cache = Some(cache);
+                if let Some((offset_width, offset_height, client_width, client_height)) = metrics {
+                    return serde_json::json!({
+                        "clientWidth": client_width,
+                        "clientHeight": client_height,
+                        "offsetWidth": offset_width,
+                        "offsetHeight": offset_height,
+                    })
+                    .to_string();
+                }
+            }
+        }
     }
     let Some(prepared) = ensure_prepared_box_metrics(&mut gs, nid) else {
         return String::new();
