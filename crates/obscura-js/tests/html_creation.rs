@@ -71,3 +71,89 @@ fn html_creation_does_not_read_inherited_entries_on_an_empty_upgrade_stack() {
     })()"#).unwrap();
     assert_eq!(result, json!([0,true]));
 }
+
+#[test]
+fn constructing_a_registered_custom_element_creates_its_node() {
+    let mut runtime = runtime();
+    let result = runtime.evaluate(r#"(() => {
+        const log = [];
+        class Badge extends HTMLElement {
+            static observedAttributes = ['tone'];
+            constructor(options) {
+                super(options);
+                this.internals = this.attachInternals();
+                this.attachShadow({mode: 'open'}).innerHTML = '<slot></slot>';
+                this.label = options.label;
+            }
+            attributeChangedCallback(name, before, after) { log.push(`${name}:${before}>${after}`); }
+            connectedCallback() { log.push('connected'); }
+            disconnectedCallback() { log.push('disconnected'); }
+        }
+        customElements.define('user-badge', Badge);
+        const badge = new Badge({label: 'new'}), second = new Badge({label: 'second'});
+        const detached = badge.parentNode === null && !badge.isConnected
+            && badge.ownerDocument === document;
+        badge.setAttribute('tone', 'warm');
+        badge.appendChild(document.createElement('p'));
+        document.body.append(badge, second);
+        const found = document.querySelector('user-badge') === badge
+            && badge.nextSibling === second && badge.firstChild.parentNode === badge;
+        second.remove();
+        return [badge.localName, badge.tagName, badge instanceof Badge, badge.label,
+            badge.shadowRoot.host === badge, detached, found, log, document.body.innerHTML];
+    })()"#).unwrap();
+    assert_eq!(result, json!(["user-badge","USER-BADGE",true,"new",true,true,true,
+        ["tone:null>warm","connected","connected","disconnected"],
+        "<user-badge tone=\"warm\"><p></p></user-badge>"]));
+}
+
+#[test]
+fn constructing_a_custom_element_inside_an_upgrade_keeps_both_elements() {
+    let mut runtime = runtime();
+    let result = runtime.evaluate(r#"(() => {
+        class Item extends HTMLElement {}
+        class List extends HTMLElement {
+            constructor() { super(); this.item = new Item(); }
+        }
+        customElements.define('my-item', Item);
+        document.body.innerHTML = '<my-list></my-list>';
+        const list = document.body.firstChild;
+        customElements.define('my-list', List);
+        list.appendChild(list.item);
+        return [list instanceof List, list.item !== list, document.body.innerHTML];
+    })()"#).unwrap();
+    assert_eq!(result, json!([true,true,"<my-list><my-item></my-item></my-list>"]));
+}
+
+#[test]
+fn constructing_a_custom_element_allows_page_accessors_named_like_engine_fields() {
+    let mut runtime = runtime();
+    let result = runtime.evaluate(r#"(() => {
+        class Card extends HTMLElement {
+            #lname = 0;
+            get _tagName() { return 'mine'; }
+            get _lname() { return this.#lname; }
+            set _lname(value) { this.#lname = value; }
+        }
+        customElements.define('my-card', Card);
+        const card = new Card();
+        document.body.append(card);
+        return [card instanceof Card, card.localName, document.body.innerHTML];
+    })()"#).unwrap();
+    assert_eq!(result, json!([true,"my-card","<my-card></my-card>"]));
+}
+
+#[test]
+fn registering_a_built_in_interface_keeps_its_ordinary_elements() {
+    let mut runtime = runtime();
+    let result = runtime.evaluate(r#"(() => {
+        const markup = '<div>a</div><img alt="b"><canvas></canvas><ul><li>c</li></ul>';
+        [HTMLDivElement, HTMLImageElement, HTMLCanvasElement, HTMLLIElement]
+            .forEach((Interface, i) => customElements.define(`built-in${i}`, Interface));
+        document.body.innerHTML = markup;
+        const parsed = [...document.body.querySelectorAll('*')].map(e => e.localName);
+        const created = ['div', 'img', 'canvas', 'li'].map(n => document.createElement(n).localName);
+        return [parsed, created, document.body.innerHTML === markup];
+    })()"#).unwrap();
+    assert_eq!(result, json!([["div","img","canvas","ul","li"],["div","img","canvas","li"],true]));
+}
