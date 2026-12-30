@@ -27974,6 +27974,28 @@ mod tests {
         assert_fetch_outcomes(&mut rt, script, serde_json::json!("ok")).await;
     }
 
+    // The shim used to compute the page's origin with globals the page can
+    // replace, and an empty origin was treated as same-origin.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_page_cannot_choose_the_origin_it_fetches_as() {
+        for tamper in [
+            r#"Object.defineProperty(URL.prototype, "origin", { get: () => OTHER, configurable: true })"#,
+            r#"globalThis.URL = class { constructor() { throw new Error("no"); } }"#,
+            r#"JSON.parse = (parse => text => /^"http/.test(text) ? OTHER : parse(text))(JSON.parse)"#,
+        ] {
+            let (mut rt, other) = cross_origin_intermediate_redirect_runtime();
+            let script = format!(
+                r#"async () => {{
+                    const OTHER = "{other}";
+                    {tamper};
+                    try {{ return "read: " + await (await fetch(OTHER + "/start")).text(); }}
+                    catch (e) {{ return e.name; }}
+                }}"#
+            );
+            assert_fetch_outcomes(&mut rt, &script, serde_json::json!("TypeError")).await;
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn about_blank_frame_fetches_with_its_inherited_origin() {
         let (mut rt, origin, _requests) = raw_request_runtime(2);
