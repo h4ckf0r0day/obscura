@@ -105,13 +105,28 @@ obscura serve --workers 50 --worker-max-connections 500 --worker-max-rss 1500
 
 ## V8 heap
 
-The V8 old-generation ceiling is 4 GB on 64-bit systems. The defaults request `--max-semi-space-size=4`, but the current V8's `--optimize-for-size` implication overrides the effective semi-space cap to 1 MiB. Override the old-generation ceiling with:
+On 64-bit systems V8 has a 4 GB old-generation ceiling. By default, `serve` and single-URL browser `fetch` start with 4 MiB per young-generation semi-space. This reduces garbage collections during startup and can increase peak memory.
+
+Batch commands, 32-bit builds, raw HTTP fetches and commands with explicit `--v8-flags` start with the memory-oriented defaults. These request `--max-semi-space-size=4`, but V8's `--optimize-for-size` setting lowers the effective semi-space cap to 1 MiB. This example overrides the old-generation ceiling while retaining that setting.
 
 ```bash
 obscura --v8-flags "--max-old-space-size=2048" serve
 ```
 
-Flags you pass are appended after the defaults, so this old-generation override retains memory tuning. To change the young-generation cap, also pass `--no-optimize-for-size`; V8's flag implications otherwise override your cap. Disabling size optimization can save GC CPU but increase peak memory. Benchmark both before changing production defaults.
+Flags you pass are appended after the memory-oriented defaults. To change the young-generation cap, include `--no-optimize-for-size` with your cap. To retain the 64-bit server startup settings alongside other explicit flags, include `--no-optimize-for-size --min-semi-space-size=4`.
+
+### CPU cost per page
+
+For many short navigations on 64-bit Linux, try the following configuration with a dynamically linked browser and gperftools installed. Set `TCMALLOC_LIB` to the absolute path of the system's `libtcmalloc_minimal.so.4`. The loader setting applies to this command and its children.
+
+```bash
+test -r "$TCMALLOC_LIB" &&
+LD_PRELOAD="$TCMALLOC_LIB" obscura \
+  --v8-flags="--no-optimize-for-size --min-semi-space-size=4 --no-short-builtin-calls --invocation-count-for-feedback-allocation=8" \
+  serve
+```
+
+Compare against a plain `obscura serve` with the same URLs and concurrency. Divide total browser CPU seconds across all threads by the number of successfully processed pages. Track elapsed time and peak resident memory separately. Earlier feedback allocation can help repeated operations on short-lived pages and may increase memory use. Recheck the flags when upgrading V8.
 
 ## Parallel scrape
 

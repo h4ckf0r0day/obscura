@@ -462,7 +462,7 @@ pub async fn handle(
                                 item.description = item.className + '(' + v.length + ')';\
                             }} else {{\
                                 item.className = (v.constructor && v.constructor.name) || 'Object';\
-                                if ((item.className === 'NodeList' || item.className === 'DOMTokenList') && typeof v.length === 'number') {{\
+                                if ((item.className === 'NodeList' || item.className === 'HTMLCollection' || item.className === 'DOMTokenList') && typeof v.length === 'number') {{\
                                     item.subtype = 'array';\
                                     item.description = item.className + '(' + v.length + ')';\
                                 }} else {{ item.description = item.className; }}\
@@ -521,17 +521,20 @@ pub async fn handle(
                                     }
                                 }
                             }
-                            Ok(json!({
+                            let mut descriptor = json!({
                                 "name": name,
-                                "value": remote,
                                 "configurable": true,
                                 "enumerable": true,
                                 "writable": true,
                                 "isOwn": true,
-                            }))
+                            });
+                            descriptor["value"] = remote;
+                            Ok(descriptor)
                         })
                         .collect::<Result<_, _>>()?;
-                    Ok(json!({ "result": descriptors, "internalProperties": [] }))
+                    let mut reply = json!({ "internalProperties": [] });
+                    reply["result"] = Value::Array(descriptors);
+                    Ok(reply)
                 } else {
                     Ok(json!({ "result": [], "internalProperties": [] }))
                 }
@@ -580,12 +583,8 @@ pub async fn handle(
                 let key = format!("__obscura_binding__{}", name);
                 ctx.preload_scripts.retain(|(k, _)| k != &key);
                 ctx.preload_scripts.push((key, shim.clone()));
-                // Remember who subscribed, so the call goes back to this
-                // session rather than to whichever session of the page a
-                // HashMap happens to yield first. A client discards an event
-                // addressed to a session it does not hold, and the session
-                // Target.createTarget leaves behind is not the one a client
-                // ends up using.
+                // Multiple sessions can attach to this page. Route callbacks
+                // to the subscribers even when a different session attached first.
                 if let Some(session_id) = session_id {
                     let owners = ctx.binding_sessions.entry(name.to_string()).or_default();
                     if !owners.contains(session_id) {
@@ -705,25 +704,27 @@ pub(super) fn validate_context(
 fn evaluation_reply(info: RemoteObjectInfo) -> Value {
     let thrown = info.thrown;
     let remote = remote_object_from_info(info);
-    if !thrown {
-        return json!({ "result": remote });
-    }
-    json!({
-        "result": remote.clone(),
-        "exceptionDetails": {
+    // json! serializes interpolated Values into fresh trees. Move the owned
+    // result directly and only duplicate it for the required exception copy.
+    let mut reply = json!({});
+    if thrown {
+        reply["exceptionDetails"] = json!({
             "exceptionId": 1,
             "text": "Uncaught",
             "lineNumber": 0,
             "columnNumber": 0,
             "exception": remote,
-        }
-    })
+        });
+    }
+    reply["result"] = remote;
+    reply
 }
 
 /// Takes the info by value: a by-value result can be a large tree, and the
 /// reply is its only remaining use.
 fn remote_object_from_info(info: RemoteObjectInfo) -> Value {
-    let mut obj = json!({ "type": info.js_type });
+    let mut obj = json!({});
+    obj["type"] = Value::String(info.js_type);
 
     if let Some(ref subtype) = info.subtype {
         obj["subtype"] = json!(subtype);
@@ -734,7 +735,7 @@ fn remote_object_from_info(info: RemoteObjectInfo) -> Value {
     }
 
     if !info.description.is_empty() {
-        obj["description"] = json!(info.description);
+        obj["description"] = Value::String(info.description);
     }
 
     if let Some(ref oid) = info.object_id {

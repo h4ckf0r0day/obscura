@@ -1,0 +1,38 @@
+--- a/v8/src/snapshot/snapshot-source-sink.h
++++ b/v8/src/snapshot/snapshot-source-sink.h
+@@ -62,8 +62 @@
+-    base::AtomicWord* start = reinterpret_cast<base::AtomicWord*>(dest);
+-    base::AtomicWord* end = start + number_of_slots;
+-    for (base::AtomicWord* p = start; p < end;
+-         ++p, position_ += sizeof(base::AtomicWord)) {
+-      base::AtomicWord val;
+-      memcpy(&val, data_ + position_, sizeof(base::AtomicWord));
+-      base::Relaxed_Store(p, val);
+-    }
++    CopySlotsImpl(reinterpret_cast<base::AtomicWord*>(dest), number_of_slots);
+@@ -74,8 +67 @@
+-    AtomicTagged_t* start = reinterpret_cast<AtomicTagged_t*>(dest);
+-    AtomicTagged_t* end = start + number_of_slots;
+-    for (AtomicTagged_t* p = start; p < end;
+-         ++p, position_ += sizeof(AtomicTagged_t)) {
+-      AtomicTagged_t val;
+-      memcpy(&val, data_ + position_, sizeof(AtomicTagged_t));
+-      base::Relaxed_Store(p, val);
+-    }
++    CopySlotsImpl(reinterpret_cast<AtomicTagged_t*>(dest), number_of_slots);
+@@ -129,0 +116,15 @@
++  template <typename AtomicSlot>
++  V8_INLINE void CopySlotsImpl(AtomicSlot* dest, int number_of_slots) {
++    // Heap slots are separate from this reader. Keep its cursor local so
++    // each relaxed store need not be followed by a reload of the reader.
++    const uint8_t* const data = data_;
++    size_t cursor = position_;
++    for (int i = 0; i < number_of_slots; ++i) {
++      AtomicSlot value;
++      memcpy(&value, data + cursor, sizeof(value));
++      base::Relaxed_Store(dest + i, value);
++      cursor += sizeof(value);
++    }
++    position_ = cursor;
++  }
++

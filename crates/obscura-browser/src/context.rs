@@ -189,9 +189,11 @@ impl BrowserContext {
         let profile = crate::profiles::select_profile();
         let user_agent_override = user_agent.clone();
         let resolved_ua = user_agent.unwrap_or_else(|| profile.user_agent.to_string());
-        let platform = profile.platform.to_string();
-        let ua_platform = profile.ua_platform.to_string();
-        let ua_platform_version = profile.ua_platform_version.to_string();
+        // An explicit Android UA also works without selecting a stealth transport.
+        let (platform, ua_platform, ua_platform_version) = match user_agent_override.as_deref().map(StealthPlatform::from_user_agent) {
+            Some(p @ StealthPlatform::Android) => (p.navigator_platform(), p.ua_platform(), p.ua_platform_version()),
+            _ => (profile.platform, profile.ua_platform, profile.ua_platform_version),
+        };
         // Sync the http client's UA at construction so navigation requests pick it
         // up before any async setup runs. The lock has no other holders here, so
         // try_write always succeeds; we fall back silently if it ever fails.
@@ -212,9 +214,9 @@ impl BrowserContext {
             http_client,
             user_agent: resolved_ua,
             user_agent_override,
-            platform,
-            ua_platform,
-            ua_platform_version,
+            platform: platform.to_string(),
+            ua_platform: ua_platform.to_string(),
+            ua_platform_version: ua_platform_version.to_string(),
             stealth_platform: StealthPlatform::default(),
             proxy_url,
             robots_cache: Arc::new(RobotsCache::new()),

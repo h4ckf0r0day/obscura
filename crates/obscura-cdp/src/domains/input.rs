@@ -583,7 +583,50 @@ async fn handle_with_hit_source(
 
             Ok(json!({}))
         }
-        "dispatchTouchEvent" => Ok(json!({})),
+        "dispatchTouchEvent" => {
+            let kind = params["type"].as_str().ok_or("Missing touch event type")?;
+            let points = params["touchPoints"].as_array().ok_or("Expected touchPoints array")?;
+            match kind {
+                "touchStart" | "touchMove" if (1..=16).contains(&points.len()) => {}
+                "touchEnd" | "touchCancel" if points.is_empty() => {}
+                _ => return Err("Invalid touch event type or point count".into()),
+            }
+            let mut ids = Vec::with_capacity(points.len());
+            for (index, point) in points.iter().enumerate() {
+                if !point["x"].is_number() || !point["y"].is_number() {
+                    return Err("Expected numeric touch coordinates".into());
+                }
+                let id = match point.get("id") {
+                    Some(v) => v.as_i64().and_then(|n| i32::try_from(n).ok()).ok_or("Invalid touch id")?,
+                    None => index as i32,
+                };
+                if ids.contains(&id) { return Err("Duplicate touch id".into()); }
+                ids.push(id);
+                for key in ["radiusX","radiusY","rotationAngle","force"] {
+                    if point.get(key).is_some_and(|v| !v.is_number()) {
+                        return Err(format!("Expected numeric {key}"));
+                    }
+                }
+            }
+            let page = ctx.get_session_page_mut(session_id).ok_or("No page for session")?;
+            let modifiers = params["modifiers"].as_u64().unwrap_or(0);
+            let js = page.js.as_mut().ok_or("No JS runtime")?;
+            js.dispatch_touch(kind, points, modifiers)?;
+            if let Some((url, reason)) = js.pending_navigation_info() {
+                // Report the request before acknowledging the tap. A response may
+                // never arrive, and clients need to stop evaluating the old page.
+                let frame = page.frame_id.clone();
+                ctx.pending_events.push(crate::types::CdpEvent {
+                    method: "Page.frameRequestedNavigation".into(),
+                    params: json!({"frameId":frame, "url":url, "reason":reason, "disposition":"currentTab"}),
+                    session_id: session_id.clone(),
+                });
+            } else if kind == "touchEnd" && page.sync_virtual_url() {
+                let (id, url) = (page.frame_id.clone(), page.url_string());
+                crate::domains::page::emit_same_document_navigation(ctx, session_id, &id, &url);
+            }
+            Ok(json!({}))
+        }
         "setIgnoreInputEvents" => Ok(json!({})),
         _ => Err(format!("Unknown Input method: {}", method)),
     }
@@ -592,6 +635,116 @@ async fn handle_with_hit_source(
 #[cfg(test)]
 mod tests {
     use super::js_str;
+
+    #[cfg(feature = "render")]
+    #[tokio::test]
+    async fn touch_targets_empty_space_and_signals_link_navigation_before_commit() {
+        use serde_json::json;
+        let mut ctx = super::CdpContext::new();
+        let id = ctx.create_page();
+        let session = Some(format!("{id}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), id);
+        let page = ctx.get_session_page_mut(&session).unwrap();
+        page.set_touch_points(1);
+        page.navigate("about:blank").await.unwrap();
+        page.evaluate_script("document.addEventListener('touchstart', e=>{window.hit=e.target===document.body})").unwrap();
+        for link in [false, true] {
+            if link {
+                ctx.get_session_page_mut(&session).unwrap().evaluate_script(
+                    r#"document.body.innerHTML='<a href="https://example.org/new" style="display:block;height:100px">Go</a>'"#,
+                ).unwrap();
+            }
+            for cmd in [
+                json!({"type":"touchStart","touchPoints":[{"x":40,"y":60}]}),
+                json!({"type":"touchEnd","touchPoints":[]}),
+            ] {
+                super::handle("dispatchTouchEvent", &cmd, &mut ctx, &session).await.unwrap();
+            }
+            if !link {
+                assert_eq!(ctx.get_session_page_mut(&session).unwrap().evaluate("return hit;"), json!(true));
+                assert!(ctx.pending_events.is_empty());
+            }
+        }
+        let event = ctx.pending_events.iter().find(|e| e.method == "Page.frameRequestedNavigation").unwrap();
+        assert_eq!(event.session_id, session);
+        let page = ctx.get_session_page(&session).unwrap();
+        assert_eq!(event.params, json!({"frameId":page.frame_id, "url":"https://example.org/new",
+            "reason":"anchorClick", "disposition":"currentTab"}));
+        assert_eq!(page.url_string(), "about:blank");
+        assert!(page.has_pending_navigation());
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test]
+    async fn touch_tap_activates_once_and_honors_cancellation() {
+        use serde_json::json;
+        let mut ctx = super::CdpContext::new();
+        let id = ctx.create_page();
+        let session = Some(format!("{id}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), id);
+        let page = ctx.get_session_page_mut(&session).unwrap();
+        page.set_touch_points(1);
+        page.navigate("data:text/html,<body style='margin:0'><input type=checkbox style='margin:0;width:60px;height:60px'>").await.unwrap();
+        page.evaluate_script(r#"window.box=document.querySelector('input'); window.events=[];
+            box.onpointerdown=e=>events.push([e.type,e.pointerType,e.isPrimary]);
+            box.ontouchstart=e=>{
+              events.push([e.type,e.touches.item(0).target===box,e.changedTouches[0].clientX]);
+              if(window.block)e.preventDefault();
+            };
+            box.ontouchend=e=>events.push([e.type,e.touches.length,e.changedTouches[0].identifier]);
+            box.onclick=e=>events.push([e.type,e.pointerType,box.checked]); void 0"#).unwrap();
+        let start = json!({"type":"touchStart","touchPoints":[{"x":20,"y":20,"id":7}]});
+        for (end, prevent) in [("touchEnd", false), ("touchEnd", true), ("touchCancel", false)] {
+            ctx.get_session_page_mut(&session).unwrap().evaluate_script(
+                if prevent { "events.length=0; window.block=true" } else { "events.length=0; window.block=false" },
+            ).unwrap();
+            super::handle("dispatchTouchEvent", &start, &mut ctx, &session).await.unwrap();
+            super::handle("dispatchTouchEvent", &json!({"type":end,"touchPoints":[]}), &mut ctx, &session).await.unwrap();
+            let page = ctx.get_session_page_mut(&session).unwrap();
+            assert_eq!(page.evaluate("return box.checked;"),json!(true));
+            if end == "touchEnd" && !prevent {
+                assert_eq!(page.evaluate("return events;"),json!([
+                    ["pointerdown","touch",true],["touchstart",true,20],["touchend",0,7],["click","touch",true]
+                ]));
+            } else {
+                assert_eq!(page.evaluate("return events.some(e=>e[0]==='click');"), json!(false));
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "render")]
+    async fn touch_contacts_are_released_individually_and_pan_only_when_allowed() {
+        use serde_json::json;
+        let mut ctx = super::CdpContext::new();
+        let id = ctx.create_page();
+        let session = Some(format!("{id}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), id);
+        let page = ctx.get_session_page_mut(&session).unwrap();
+        page.set_touch_points(2);
+        page.navigate("data:text/html,<!doctype html><main style='height:3000px'></main>").await.unwrap();
+        page.evaluate_script(r#"window.counts=[];
+            document.ontouchstart=e=>counts.push(e.touches.length);
+            document.ontouchend=e=>counts.push(e.touches.length);
+            document.addEventListener('touchmove',e=>{if(window.block)e.preventDefault()},{passive:false});"#).unwrap();
+        let start = json!({"type":"touchStart","touchPoints":[{"x":30,"y":200,"id":1},{"x":50,"y":150,"id":2}]});
+        let end = json!({"type":"touchEnd","touchPoints":[]});
+        for cmd in [&start, &end] {
+            super::handle("dispatchTouchEvent", cmd, &mut ctx, &session).await.unwrap();
+        }
+        assert_eq!(ctx.get_session_page_mut(&session).unwrap().evaluate("return counts;"), json!([1,2,1,0]));
+        let one = json!({"type":"touchStart","touchPoints":[{"x":30,"y":200}]});
+        let pan = json!({"type":"touchMove","touchPoints":[{"x":30,"y":100}]});
+        for prevent in [true, false] {
+            ctx.get_session_page_mut(&session).unwrap().evaluate(
+                if prevent { "window.block=true" } else { "window.block=false" },
+            );
+            for cmd in [&one, &pan, &end] {
+                super::handle("dispatchTouchEvent", cmd, &mut ctx, &session).await.unwrap();
+            }
+            assert_eq!(ctx.get_session_page_mut(&session).unwrap().evaluate("return scrollY > 0;"), json!(!prevent));
+        }
+    }
 
     // SEC-501 / #819 — key/code are embedded via js_str; it must escape control
     // characters (newline/CR/tab/NUL/U+2028-29), not just backslash and quote,

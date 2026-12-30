@@ -1,0 +1,25 @@
+--- a/v8/src/snapshot/snapshot-source-sink.h
++++ b/v8/src/snapshot/snapshot-source-sink.h
+@@ -7,0 +8 @@
++#include <bit>
+@@ -12,0 +14 @@
++#include "src/base/memory.h"
+@@ -89,4 +91,14 @@
+-    uint32_t answer = data_[position_];
+-    answer |= data_[position_ + 1] << 8;
+-    answer |= data_[position_ + 2] << 16;
+-    answer |= data_[position_ + 3] << 24;
++    // Serializer::Pad permits a four-byte read even for the last byte.
++    // PutUint30 always writes low bytes first, including on simulators
++    // where the target and host byte orders can differ.
++    uint32_t answer;
++    if constexpr (!V8_TARGET_BIG_ENDIAN_BOOL &&
++                  std::endian::native == std::endian::little) {
++      answer = base::ReadLittleEndianValue<uint32_t>(
++          reinterpret_cast<Address>(data_ + position_));
++    } else {
++      answer = data_[position_];
++      answer |= data_[position_ + 1] << 8;
++      answer |= data_[position_ + 2] << 16;
++      answer |= data_[position_ + 3] << 24;
++    }

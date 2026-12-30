@@ -40,10 +40,9 @@ struct Args {
     #[arg(long, global = true)]
     stealth: bool,
 
-    /// The OS family the stealth identity claims: windows, macos, linux, or
-    /// host (the OS family this binary runs on). Defaults to windows, the
-    /// identity --stealth has always used. The identity is always x86_64.
-    /// Global. In builds without stealth transport support, it has no effect.
+    /// OS for --stealth. Choose windows (default), macos, linux, android
+    /// (phone with a 412 x 839 CSS viewport and touch input), or host.
+    /// Global. Requires a build with stealth transport support.
     #[arg(long, value_name = "PLATFORM", global = true)]
     platform: Option<String>,
 
@@ -567,18 +566,15 @@ fn normalize_v8_flags(raw: Option<&str>) -> Option<String> {
     }
 }
 
-/// Default V8 flags applied at startup unless the user disabled them via
-/// `--v8-flags`. The default heap matches headless Chrome (~4 GB) so pages
+/// Base V8 flags applied before command-specific or user flags.
+/// The default heap matches headless Chrome (~4 GB) so pages
 /// that ship heavy fingerprinting or analytics bundles
 /// (e.g. demo.fingerprint.com — issue #199) don't SIGTRAP out of the box.
 /// V8 parses flags left-to-right and later wins, so anything the user
 /// passes via `--v8-flags` overrides these.
 ///
-/// `--max-semi-space-size=4` caps V8's young generation (default 16 MB per
-/// semi-space) so a parse/JS allocation burst does not inflate RSS, and
-/// `--optimize-for-size` trades memory-heavy codegen choices for a smaller
-/// footprint. Together they cut RSS ~18% on heavy pages (ycombinator.com
-/// 173 MB -> 140 MB) at no measurable speed cost (V8 still JITs hot paths).
+/// `--optimize-for-size` favors a smaller footprint in long-lived workers.
+/// In the current V8 it lowers the requested 4 MiB semi-space cap to 1 MiB.
 ///
 /// `--baseline-batch-compilation-threshold=131072` raises the amount of queued
 /// code that starts a background Sparkplug batch from 4 KB to 128 KB. Every
@@ -599,6 +595,26 @@ fn effective_v8_flags(user: Option<&str>) -> String {
         Some(u) => format!("{} {}", DEFAULT_V8_FLAGS, u),
         None => DEFAULT_V8_FLAGS.to_string(),
     }
+}
+
+fn command_v8_flags(args: &Args) -> String {
+    // CDP navigations also restore a fresh isolate for each document.
+    // Starting at the existing 4 MiB cap avoids repeated young collections
+    // during construction. Preserve the compact profile for batch commands
+    // and callers supplying their own V8 configuration.
+    #[cfg(target_pointer_width = "64")]
+    if args.v8_flags.is_none()
+        && match &args.command {
+            Some(Command::Serve { .. }) => true,
+            Some(Command::Fetch { url: Some(_), file: None, dump, .. }) => {
+                !matches!(dump, Some(DumpFormat::Original))
+            }
+            _ => false,
+        }
+    {
+        return effective_v8_flags(Some("--no-optimize-for-size --min-semi-space-size=4"));
+    }
+    effective_v8_flags(args.v8_flags.as_deref())
 }
 
 const CLI_STACK_BYTES: usize = 512 * 1024 * 1024;
@@ -687,7 +703,7 @@ async fn run_cli() -> anyhow::Result<()> {
         tracing::info!("Identity: {}", name);
     }
 
-    let v8_flags = effective_v8_flags(args.v8_flags.as_deref());
+    let v8_flags = command_v8_flags(&args);
     tracing::debug!("V8 flags: {}", v8_flags);
     obscura_js::set_v8_flags(&v8_flags);
 
@@ -817,6 +833,7 @@ async fn run_cli() -> anyhow::Result<()> {
                     policy,
                     Duration::from_secs(worker_drain_timeout),
                     stealth_platform,
+                    args.v8_flags,
                 )
                 .await?;
             } else {
@@ -1181,6 +1198,7 @@ async fn run_multi_worker_serve(
     policy: pool::RecyclePolicy,
     drain_timeout: Duration,
     platform: StealthPlatform,
+    v8_flags: Option<String>,
 ) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt as _;
     use tokio::net::TcpListener;
@@ -1206,6 +1224,11 @@ async fn run_multi_worker_serve(
     let make_cmd: WorkerCommand = Arc::new(move |worker_port: u16| {
         let mut cmd = TokioCommand::new(&exe);
         cmd.kill_on_drop(true);
+        // Each worker configures V8 independently. Forward explicit overrides
+        // (including the empty string) on both initial launch and recycling.
+        if let Some(flags) = &v8_flags {
+            cmd.arg(format!("--v8-flags={flags}"));
+        }
         cmd.arg("serve").arg("--port").arg(worker_port.to_string());
         // Same limit per worker, not split: connections are not spread evenly,
         // so a split would refuse clients while other workers have room.
@@ -1530,14 +1553,16 @@ async fn run_fetch(
         let width = std::env::var("OBSCURA_SHOT_W")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(1280.0);
+            .unwrap_or(page.viewport.0);
         let height = std::env::var("OBSCURA_SHOT_H")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(720.0);
+            .unwrap_or(page.viewport.1);
         (width, height)
     });
-    if let Some(viewport) = screenshot_viewport {
+    if let Some(viewport) = screenshot_viewport.filter(|_| {
+        std::env::var_os("OBSCURA_SHOT_W").is_some() || std::env::var_os("OBSCURA_SHOT_H").is_some()
+    }) {
         page.set_viewport(viewport);
     }
 
@@ -1715,7 +1740,7 @@ async fn run_fetch(
             // Default CSS-pixel viewport, matching the engine's innerWidth/Height.
             // OBSCURA_SHOT_W / OBSCURA_SHOT_H override it (e.g. a tall viewport to
             // capture below-the-fold content in one shot).
-            let viewport = screenshot_viewport.unwrap_or((1280.0, 720.0));
+            let viewport = screenshot_viewport.unwrap_or(page.viewport);
             // Ordinary screenshots sample the live document timeline. The
             // comparison harness can request an exact instant (normally T=0)
             // so both engines paint the same animation frame.
@@ -3340,6 +3365,35 @@ mod tests {
         let merged = effective_v8_flags(Some("--expose-gc"));
         assert!(merged.contains(DEFAULT_V8_FLAGS));
         assert!(merged.contains("--expose-gc"));
+    }
+
+    #[test]
+    fn command_v8_flags_scope_the_young_heap_to_serve_and_single_page_fetch() {
+        let flags = |argv: &[&str]| {
+            let args = Args::try_parse_from(argv.iter().copied()).unwrap();
+            super::command_v8_flags(&args)
+        };
+        let fetch = flags(&["obscura", "fetch", "https://example.com"]);
+        assert_eq!(fetch, flags(&["obscura", "fetch", "https://example.com", "--screenshot", "out.png"]));
+        if cfg!(target_pointer_width = "64") {
+            assert_eq!(fetch, format!("{DEFAULT_V8_FLAGS} --no-optimize-for-size --min-semi-space-size=4"));
+        } else {
+            assert_eq!(fetch, DEFAULT_V8_FLAGS);
+        }
+        assert_eq!(flags(&["obscura", "serve"]), fetch);
+        assert_eq!(flags(&["obscura", "serve", "--workers", "2"]), fetch);
+        assert_eq!(flags(&["obscura", "--v8-flags=", "serve"]), DEFAULT_V8_FLAGS);
+        assert_eq!(flags(&["obscura", "fetch", "--file", "urls.txt"]), DEFAULT_V8_FLAGS);
+        assert_eq!(flags(&["obscura", "fetch", "https://example.com", "--dump", "original"]), DEFAULT_V8_FLAGS);
+        let custom = "--max-semi-space-size=2";
+        assert_eq!(
+            flags(&["obscura", "--v8-flags", custom, "serve"]),
+            effective_v8_flags(Some(custom))
+        );
+        assert_eq!(
+            flags(&["obscura", "--v8-flags", custom, "fetch", "https://example.com"]),
+            effective_v8_flags(Some(custom))
+        );
     }
 
     #[test]

@@ -1,8 +1,6 @@
-//! `Runtime.bindingCalled` was addressed to one arbitrary session of the page,
-//! picked by HashMap ordering. A client reaching a page the ordinary way holds
-//! two sessions — `Target.createTarget` opens one and the `Target.attachToTarget`
-//! after it opens another — and discards any event whose sessionId is not the
-//! one it attached with, so `page.exposeFunction()` never fired its callback.
+//! A page can have independent manual and automatic sessions. Each client
+//! discards events addressed to a session it does not hold. Route binding
+//! callbacks to the sessions that registered the binding.
 
 use obscura_cdp::dispatch::{dispatch, CdpContext};
 use obscura_cdp::types::CdpRequest;

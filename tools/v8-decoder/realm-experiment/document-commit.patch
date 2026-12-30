@@ -1,0 +1,299 @@
+--- a/crates/obscura-browser/src/page.rs
++++ b/crates/obscura-browser/src/page.rs
+@@ -379,7 +379,7 @@
+     /// before that document's scripts run. CDP installs it to answer
+     /// `Page.navigate` at commit time, as Chrome does, instead of after the
+     /// full load.
+-    navigation_commit_notifier: Option<Box<dyn FnOnce() + Send>>,
++    navigation_commit_notifier: Option<Box<dyn FnOnce(&Page) + Send>>,
+     #[cfg(feature = "stealth")]
+     pub stealth_client: Option<Arc<StealthHttpClient>>,
+ }
+@@ -4787,7 +4787,7 @@
+         // one-shot observer now, before parser-blocking scripts and
+         // subresources, so CDP can answer Page.navigate as Chrome does.
+         if let Some(notify) = self.navigation_commit_notifier.take() {
+-            notify();
++            notify(self);
+         }
+         // Overlap initial stylesheet fetches with initial external classic
+         // script fetches, matching browser preload scanners. Stylesheets are
+@@ -6331,6 +6331,11 @@
+     /// never commits leaves it installed until
+     /// [`Self::clear_navigation_commit_notifier`] drops it.
+     pub fn set_navigation_commit_notifier(&mut self, notifier: impl FnOnce() + Send + 'static) {
++        self.on_document_commit(move |_| notifier());
++    }
++
++    /// The borrowed Page is already installed. Do not run JS or start navigation.
++    pub fn on_document_commit(&mut self, notifier: impl FnOnce(&Page) + Send + 'static) {
+         self.navigation_commit_notifier = Some(Box::new(notifier));
+     }
+
+--- a/crates/obscura-cdp/src/domains/page.rs
++++ b/crates/obscura-cdp/src/domains/page.rs
+@@ -893,6 +893,29 @@
+     wait_until: WaitUntil,
+     reached_network_idle: bool,
+ ) {
++    emit_navigation_stage(ctx, session_id, frame_id, loader_id, page_url, page_id,
++        network_events, wait_until, reached_network_idle, CommitPhase::Complete)
++}
++
++#[derive(Clone, Copy)]
++pub(crate) enum CommitPhase<'a> {
++    Complete,
++    Installed,
++    Finish(&'a str),
++}
++
++pub(crate) fn emit_navigation_stage(
++    ctx: &mut CdpContext,
++    session_id: &Option<String>,
++    frame_id: &str,
++    loader_id: &str,
++    page_url: &str,
++    page_id: &str,
++    network_events: &[obscura_browser::NetworkEvent],
++    wait_until: WaitUntil,
++    reached_network_idle: bool,
++    phase: CommitPhase<'_>,
++) {
+     let event_start = ctx.pending_events.len();
+     ctx.current_loader_ids
+         .insert(page_id.to_string(), loader_id.to_string());
+@@ -929,61 +952,69 @@
+         }
+     }
+
+-    // Playwright needs `Network.requestWillBeSent` for the main document to
+-    // arrive BEFORE `Page.frameNavigated` (issue #190).
+-    if let Some(idx) = nav_idx {
+-        let net_event = &network_events[idx];
+-        let rid = &nav_request_ids[idx];
+-        if !net_event.intercepted {
++    if !matches!(phase, CommitPhase::Finish(_)) {
++        // Playwright needs `Network.requestWillBeSent` for the main document to
++        // arrive BEFORE `Page.frameNavigated` (issue #190).
++        if let Some(idx) = nav_idx {
++            let net_event = &network_events[idx];
++            let rid = &nav_request_ids[idx];
++            if !net_event.intercepted {
++                ctx.pending_events.push(CdpEvent {
++                    method: "Network.requestWillBeSent".into(),
++                    params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": {"url": net_event.url, "method": net_event.method, "headers": net_event.headers}, "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
++                    session_id: es.clone(),
++                });
++            }
++        }
++
++        let runtime_sessions = ctx.runtime_sessions_for_page(page_id);
+         ctx.pending_events.push(CdpEvent {
+-            method: "Network.requestWillBeSent".into(),
+-            params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": {"url": net_event.url, "method": net_event.method, "headers": net_event.headers}, "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
++            method: "Page.lifecycleEvent".into(),
++            params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "init", "timestamp": ts}),
+             session_id: es.clone(),
+         });
+-        }
+-    }
+-
+-    let runtime_sessions = ctx.runtime_sessions_for_page(page_id);
+-    ctx.pending_events.push(CdpEvent {
+-        method: "Page.lifecycleEvent".into(),
+-        params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "init", "timestamp": ts}),
+-        session_id: es.clone(),
+-    });
+-    for runtime_session in &runtime_sessions {
+-        ctx.pending_events.push(CdpEvent::with_session(
+-            "Runtime.executionContextsCleared",
+-            json!({}),
+-            runtime_session.clone(),
+-        ));
+-    }
+-    ctx.pending_events.push(CdpEvent {
+-        method: "Page.frameNavigated".into(),
+-        params: json!({"frame": frame_value(frame_id, None, loader_id, page_url, &nav_mime), "type": "Navigation"}),
+-        session_id: es.clone(),
+-    });
+-    // chromedp replaces its frame on frameNavigated and requests the root
+-    // on documentUpdated. Publish the new frame before the DOM notification.
+-    let contexts = ctx.commit_default_context(page_id, frame_id, page_url);
+-    for runtime_session in runtime_sessions {
+-        for context in &contexts {
+-            ctx.pending_events.push(super::runtime::execution_context_created_event(
+-                context,
+-                Some(runtime_session.clone()),
++        for runtime_session in &runtime_sessions {
++            ctx.pending_events.push(CdpEvent::with_session(
++                "Runtime.executionContextsCleared",
++                json!({}),
++                runtime_session.clone(),
+             ));
+         }
+-    }
+-    // Some clients process these events serially and synchronously fetch
+-    // the root on documentUpdated. Publish the frame's execution contexts
+-    // first so the root request cannot block their installation.
+-    for (session, state) in &ctx.dom_sessions {
+-        if state.page_id != page_id { continue; }
+         ctx.pending_events.push(CdpEvent {
+-            method: "DOM.documentUpdated".into(), params: json!({}), session_id: session.clone(),
++            method: "Page.frameNavigated".into(),
++            params: json!({"frame": frame_value(frame_id, None, loader_id, page_url, &nav_mime), "type": "Navigation"}),
++            session_id: es.clone(),
+         });
+-    }
+-    ctx.pending_events.push(CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "commit", "timestamp": ts}), session_id: es.clone() });
++        // chromedp replaces its frame on frameNavigated and requests the root
++        // on documentUpdated. Publish the new frame before the DOM notification.
++        let contexts = ctx.commit_default_context(page_id, frame_id, page_url);
++        for runtime_session in runtime_sessions {
++            for context in &contexts {
++                ctx.pending_events.push(super::runtime::execution_context_created_event(
++                    context,
++                    Some(runtime_session.clone()),
++                ));
++            }
++        }
++        // Some clients process these events serially and synchronously fetch
++        // the root on documentUpdated. Publish the frame's execution contexts
++        // first so the root request cannot block their installation.
++        for (session, state) in &ctx.dom_sessions {
++            if state.page_id != page_id { continue; }
++            ctx.pending_events.push(CdpEvent {
++                method: "DOM.documentUpdated".into(), params: json!({}), session_id: session.clone(),
++            });
++        }
++        ctx.pending_events.push(CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "commit", "timestamp": ts}), session_id: es.clone() });
++
++    }
+
+     for (i, net_event) in network_events.iter().enumerate() {
++        // A script can commit another document before the Page returns.
++        // Complete the installed main request now, then avoid replaying it.
++        if matches!(phase, CommitPhase::Finish(id) if net_event.request_id == id) {
++            continue;
++        }
+         let rid = &nav_request_ids[i];
+         if Some(i) != nav_idx && !net_event.intercepted {
+             ctx.pending_events.push(CdpEvent {
+@@ -1014,6 +1045,10 @@
+             });
+         }
+     }
++
++    // Only the completed main response was supplied on installation.
++    // Page access, child frames and load remain on the owner after navigation.
++    if matches!(phase, CommitPhase::Installed) { return; }
+
+     // A recorder can stop as soon as navigation completes. Give the new
+     // document a compositor opportunity before publishing that boundary,
+--- a/crates/obscura-cdp/src/server.rs
++++ b/crates/obscura-cdp/src/server.rs
+@@ -2337,6 +2337,21 @@
+     let commit_loader_id = std::sync::Arc::new(std::sync::Mutex::new(initial_loader_id.clone()));
+     let commit_reply_sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+     let commit_loader_id_for_events = commit_loader_id.clone();
++    // Adapt the document commit handoff in PR #1854 for non-intercepted pages.
++    // Send only metadata. The processor never acquires a second V8 Page.
++    let early = send_command_response && !is_reload && !ctx.fetch_intercept.enabled
++        && ctx.pending_events.is_empty() && ctx.sessions.len() == 1
++        && session_for_events.as_ref().is_some_and(|sid| {
++            ctx.sessions.get(sid) == Some(&page_id) && ctx.dom_sessions.contains_key(&session_for_events)
++                && ctx.runtime_enabled_sessions.contains(sid)
++        }) && std::env::var("OBSCURA_DOCUMENT_COMMIT").as_deref() == Ok("1");
++    let (doc_tx, mut doc_rx) = if early {
++        let (tx, rx) = tokio::sync::oneshot::channel::<obscura_browser::NetworkEvent>();
++        (Some(tx), Some(rx))
++    } else {
++        (None, None)
++    };
++    let mut installed = None;
+     if send_command_response {
+         let reply_tx = reply_tx.clone();
+         let session_id = req.session_id.clone();
+@@ -2345,7 +2360,7 @@
+         let loader_id = commit_loader_id.clone();
+         let reply_sent = commit_reply_sent.clone();
+         let retire = retire.clone();
+-        page.set_navigation_commit_notifier(move || {
++        page.on_document_commit(move |document| {
+             if let Some(tx) = retire { let _ = tx.send(owners::Transfer::Commit); }
+             let loader_id = loader_id.lock().map(|value| value.clone()).unwrap_or_default();
+             let result = if is_reload {
+@@ -2358,6 +2373,18 @@
+                 let _ = reply_tx.send(text);
+             }
+             reply_sent.store(true, std::sync::atomic::Ordering::SeqCst);
++            if let Some(doc_tx) = doc_tx {
++                if document.network_events.len() != 1 { return; }
++                let event = &document.network_events[0];
++                if !event.intercepted && event.resource_type == "Document"
++                    && event.method == "GET" && event.error_text.is_none()
++                    && (200..300).contains(&event.status)
++                    && event.url == document.url_string()
++                    && event.request_id.strip_prefix(&document.id).is_some_and(|s| s.starts_with('.'))
++                {
++                    let _ = doc_tx.send(event.clone());
++                }
++            }
+         });
+     }
+
+@@ -2418,6 +2445,20 @@
+         let has_irx = intercept_rx.is_some();
+
+         tokio::select! {
++            notice = async { doc_rx.as_mut().expect("commit receiver").await }, if doc_rx.is_some() => {
++                doc_rx = None;
++                if let Ok(event) = notice {
++                    if ctx.sessions.len() == 1 && ctx.pending_events.is_empty()
++                        && !ctx.fetch_intercept.enabled && !document_request_started
++                    {
++                        crate::domains::page::emit_navigation_stage(ctx, &session_for_events, &frame_id,
++                            &loader_id, &event.url, &page_id, std::slice::from_ref(&event), wait_until,
++                            false, crate::domains::page::CommitPhase::Installed);
++                        reply_tx.send_events(&mut ctx.pending_events, false);
++                        installed = Some(event.request_id);
++                    }
++                }
++            }
+             outcome = &mut navigation => {
+                 // The task owns the removed Page. A panic leaves no page to
+                 // restore, so unwind this owner instead of deferring forever.
+@@ -2594,6 +2635,15 @@
+             .map(|event| if event.intercepted { event.request_id.clone() } else { initial_loader_id.clone() })
+             .unwrap_or(initial_loader_id);
+     }
++    if let Some(id) = installed.as_deref() {
++        // Retain the body alias for the original command even if a script
++        // replaced the document. The replacement gets its own CDP loader.
++        page.alias_response_body(id, &loader_id);
++        if !network_events.iter().any(|event| event.request_id == id) {
++            installed = None;
++            loader_id = format!("loader-{}", uuid::Uuid::new_v4());
++        }
++    }
+     let page_id_for_events = page.id.clone();
+     let reached_network_idle = page.lifecycle.is_network_idle();
+
+@@ -2639,7 +2689,9 @@
+             crate::domains::page::emit_navigation_failure(ctx, &session_for_events, request_id,
+                 &page_id_for_events, error_text);
+         }
+-        crate::domains::page::emit_navigation_events(
++        let phase = installed.as_deref().map(crate::domains::page::CommitPhase::Finish)
++            .unwrap_or(crate::domains::page::CommitPhase::Complete);
++        crate::domains::page::emit_navigation_stage(
+             ctx,
+             &session_for_events,
+             &frame_id,
+@@ -2649,6 +2701,7 @@
+             &network_events,
+             wait_until,
+             reached_network_idle,
++            phase,
+         );
+     }
+     reply_tx.send_events(&mut ctx.pending_events, ctx.fetch_intercept.enabled);

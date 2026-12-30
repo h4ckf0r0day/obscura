@@ -17,7 +17,7 @@ subcommand.
 -p, --port <PORT>            CDP port (default 9222)
     --proxy <URL>            HTTP or SOCKS5 proxy
     --stealth                Consistent browser fingerprint + tracker blocking
-    --platform <PLATFORM>    Stealth identity OS: windows, macos, linux, or host
+    --platform <PLATFORM>    OS for --stealth (windows, macos, linux, android, host)
                              (default: windows)
     --obey-robots            Respect robots.txt
     --user-agent <UA>        Override the User-Agent
@@ -29,13 +29,16 @@ subcommand.
 -V, --version                Version
 ```
 
-`--platform` picks the OS family the `--stealth` identity claims: User-Agent,
-client hints, HTTP/2 fingerprint, and `navigator` all agree on it. It applies
-to `fetch`, `serve`, `scrape`, `mcp`, and the bare CDP command. The default is
-Windows, the identity `--stealth` has always used; `host` picks the OS family
-the binary runs on (the identity is always x86_64). A `--user-agent` override controls
-the UA and the OS exposed in client hints and `navigator`, not the transport profile.
-In non-stealth builds the flag is accepted but inert.
+`--platform` selects the OS for the HTTP transport, User-Agent, client hints
+and `navigator`. It requires both a build with the `stealth` feature and the
+`--stealth` flag. The default is `windows`. Use `host` for the OS the binary
+was built for or `android` for a phone with a 412 × 839 CSS viewport,
+412 × 915 screen, 2.625 device scale and touch input.
+
+`--user-agent` overrides the UA and its associated hints while keeping the
+selected transport. An Android UA without the `Mobile` token reports
+`mobile: false`, as on a tablet. A tablet or desktop override leaves the
+phone viewport and touch defaults off. See [Android and viewport size](Configure-stealth-and-proxies.md#android-and-viewport-size).
 
 ## `obscura fetch <URL>`
 
@@ -62,8 +65,8 @@ Load a URL and print its content or an evaluated expression.
 -v, --verbose                Enable debug logging
 ```
 
-`--screenshot` requires a render-enabled build. It uses a 1280×720 viewport by
-default and may be combined with `--eval`; the expression runs before capture,
+`--screenshot` requires a render-enabled build. It uses a 1280×720 viewport
+by default or 412×839 for the Android phone. With `--eval` the expression runs before capture,
 which is useful for scrolling or preparing page state. It is not available in
 `--file` batch mode.
 

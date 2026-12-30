@@ -1,12 +1,12 @@
 use super::*;
 use crate::ops::{
-    CanvasBackingSurface, CanvasPixels, MAX_CANVAS_SURFACE_BYTES, canvas_paint_damage,
+    CanvasBackingSurface, CanvasPixels, MAX_CANVAS_SURFACE_BYTES, TrackedGlObject, canvas_paint_damage,
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use deno_core::OpState;
 use obscura_webgl::{
     BatchResult, Session, WebGlAttributes,
-    protocol::{Batch, Command},
+    protocol::{Batch, Command, MAX_FRAMEBUFFERS, MAX_SYNCS, MAX_TEXTURES},
 };
 use std::{path::Path, time::Duration};
 
@@ -30,6 +30,9 @@ impl ObscuraJsRuntime {
             height,
             timeout,
             None,
+            false,
+            false,
+            false,
         )
     }
     pub fn execute_native_canvas(
@@ -57,6 +60,9 @@ fn create_native_canvas(
     height: u32,
     timeout: Duration,
     webgl_attributes: Option<WebGlAttributes>,
+    webgl2: bool,
+    require_hardware: bool,
+    restoring: bool,
 ) -> Result<()> {
     let bytes = Batch {
         width,
@@ -91,10 +97,26 @@ fn create_native_canvas(
             (width, height) == intrinsic,
             "native canvas dimensions differ from its element"
         );
-        ensure!(
-            !state.canvas_surfaces.contains_key(&node),
-            "canvas already has a context"
-        );
+        if restoring {
+            // Only a lost WebGL canvas is replaceable. It has no session or
+            // retained pixels, so the full creation budgets still apply.
+            ensure!(
+                matches!(
+                    state.canvas_surfaces.get(&node).map(|surface| &surface.pixels),
+                    Some(CanvasPixels::Native {
+                        session: None,
+                        presentation: Some(_),
+                        ..
+                    })
+                ),
+                "canvas does not have a lost WebGL context"
+            );
+        } else {
+            ensure!(
+                !state.canvas_surfaces.contains_key(&node),
+                "canvas already has a context"
+            );
+        }
         ensure!(
             state
                 .canvas_surfaces
@@ -116,10 +138,11 @@ fn create_native_canvas(
         );
     }
     let session = if let Some(attributes) = webgl_attributes {
-        Session::start_webgl_with_options(helper, runtime, width, height, timeout, attributes)?
+        Session::start_webgl_context(helper, runtime, [width, height], timeout, attributes, webgl2, require_hardware)?
     } else {
         Session::start(helper, runtime, width, height, timeout)?
     };
+    ensure!(!require_hardware || session.hardware_accelerated(), "software graphics backend");
     let mut pixels = vec![0; bytes];
     if webgl_attributes.is_some_and(|attributes| !attributes.alpha) {
         for pixel in pixels.chunks_exact_mut(4) {
@@ -135,6 +158,8 @@ fn create_native_canvas(
             pixels: CanvasPixels::Native {
                 bytes: pixels,
                 session: Some(session),
+                gl_handles: HashMap::new(),
+                gl_last_pressure_gc: None,
                 presentation: None,
                 resize_pending: false,
                 composited: std::cell::Cell::new(false),
@@ -360,8 +385,8 @@ impl ObscuraState {
 
 const WEBGL_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) fn declarations() -> Vec<deno_core::OpDecl> {
-    vec![
+pub(crate) const fn declarations() -> &'static [deno_core::OpDecl] {
+    const OPS: &[deno_core::OpDecl] = &[
         op_native_webgl_create(),
         op_native_webgl_execute(),
         op_native_webgl_present(),
@@ -369,12 +394,12 @@ pub(crate) fn declarations() -> Vec<deno_core::OpDecl> {
         op_native_webgl_resize(),
         op_native_webgl_destroy(),
         op_native_webgl_mark_dirty(),
-        op_native_webgl_image_pixels(),
         op_native_webgl_buffer_source(),
         op_native_webgl_release_buffer(),
         op_native_webgl_bind_function(),
         op_native_webgl_metadata(),
-    ]
+    ];
+    OPS
 }
 
 fn webgl_metadata_key<'s, 'i>(
@@ -689,7 +714,8 @@ fn native_dimensions(shared: &crate::ops::SharedState, node: NodeId) -> Result<(
 fn lose_context(shared: &crate::ops::SharedState, node: NodeId) {
     let mut state = shared.borrow_mut();
     if let Some(surface) = state.canvas_surfaces.get_mut(&node) {
-        if let CanvasPixels::Native { bytes, session, dirty, resize_pending, composited, .. } = &mut surface.pixels {
+        if let CanvasPixels::Native { bytes, session, dirty, resize_pending, composited, gl_handles, .. } = &mut surface.pixels {
+            gl_handles.clear();
             session.take();
             *bytes = Vec::new();
             *dirty = false;
@@ -806,6 +832,7 @@ fn op_native_webgl_create(
     nid: u32,
     frame_id: u32,
     #[string] attributes: &str,
+    restoring: bool,
 ) -> serde_json::Value {
     let result = guarded(|| {
         ensure!(
@@ -820,10 +847,13 @@ fn op_native_webgl_create(
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(default)
         };
-        ensure!(
-            !flag("failIfMajorPerformanceCaveat", false),
-            "software graphics backend"
-        );
+        let require_hardware = flag("failIfMajorPerformanceCaveat", false);
+        if require_hardware {
+            ensure!(
+                matches!(std::env::var("OBSCURA_WEBGL_BACKEND").as_deref(), Ok("auto" | "radv")),
+                "software graphics backend"
+            );
+        }
         let helper =
             std::env::var_os("OBSCURA_WEBGL_HELPER").context("graphics helper not configured")?;
         let runtime = std::env::var_os("OBSCURA_WEBGL_RUNTIME_DIR")
@@ -845,6 +875,9 @@ fn op_native_webgl_create(
                 depth: flag("depth", true),
                 stencil: flag("stencil", false),
             }),
+            flag("webgl2", false),
+            require_hardware,
+            restoring,
         )?;
         let properties = execute_native_canvas(
             &shared,
@@ -898,7 +931,7 @@ fn op_native_webgl_create(
             serde_json::json!({"ok":true,"width":width,"height":height,"caps":{},"attributes":{
                 "alpha":alpha,"depth":depth,"stencil":stencil,"antialias":antialias,
                 "premultipliedAlpha":premultiplied,"preserveDrawingBuffer":preserve,
-                "powerPreference":"default","failIfMajorPerformanceCaveat":false,"desynchronized":false
+                "powerPreference":"default","failIfMajorPerformanceCaveat":require_hardware,"desynchronized":false
             }}),
         )
     });
@@ -908,13 +941,98 @@ fn op_native_webgl_create(
     }
 }
 
+// No callbacks into JS or the helper during GC. A later allocation sweeps
+// weak handles that V8 has already cleared. The helper still enforces both
+// the live object cap and the byte budget, even when GC has not run.
+fn release_collected_gl_objects(
+    shared: &crate::ops::SharedState,
+    node: NodeId,
+    batch: &Batch,
+) -> Result<usize> {
+    let dead = {
+        let state = shared.borrow();
+        let CanvasPixels::Native { gl_handles, .. } = &state.canvas_surfaces[&node].pixels else {
+            bail!("canvas belongs to a different context")
+        };
+        gl_handles.iter().filter_map(|(&id, handle)| handle.is_empty().then_some(id))
+            .collect::<Vec<_>>()
+    };
+    // Protocol batches contain at most 64 commands. A transport failure
+    // discards the whole session, including the weak handle table.
+    for ids in dead.chunks(64) {
+        let cleanup = Batch {
+            width: batch.width,
+            height: batch.height,
+            commands: ids.iter().map(|object| match *object {
+                TrackedGlObject::Texture(id) => Command::DeleteTexture(id),
+                TrackedGlObject::Framebuffer(id) => Command::DeleteFramebuffer(id),
+                TrackedGlObject::Sync(id) => Command::DeleteSync(id),
+            }).collect(),
+        };
+        let result = execute_native_canvas(shared, node, &cleanup, WEBGL_TIMEOUT)?;
+        ensure!(result.errors.is_empty(), "collected graphics object cleanup failed");
+        let mut state = shared.borrow_mut();
+        if let Some(CanvasBackingSurface { pixels: CanvasPixels::Native { gl_handles, .. }, .. }) =
+            state.canvas_surfaces.get_mut(&node)
+        {
+            for id in ids {
+                gl_handles.remove(id);
+            }
+        }
+    }
+    Ok(dead.len())
+}
+
+// Small JS wrappers can exhaust the helper's object table before V8 has
+// reason to collect anything. Collect before issuing a create command because
+// the helper retains any GL error until the next getError call.
+fn reclaim_gl_slots(
+    scope: &mut v8::PinScope<'_, '_>,
+    shared: &crate::ops::SharedState,
+    node: NodeId,
+    batch: &Batch,
+) -> Result<()> {
+    {
+        let state = shared.borrow();
+        let CanvasPixels::Native { gl_handles, gl_last_pressure_gc, .. } = &state.canvas_surfaces[&node].pixels else {
+            bail!("canvas belongs to a different context")
+        };
+        let full = match batch.commands.as_slice() {
+            [Command::CreateTexture(_)] if gl_handles.len() >= MAX_TEXTURES =>
+                gl_handles.keys().filter(|id| matches!(id, TrackedGlObject::Texture(_))).count() >= MAX_TEXTURES,
+            [Command::CreateFramebuffer(_)] if gl_handles.len() >= MAX_FRAMEBUFFERS =>
+                gl_handles.keys().filter(|id| matches!(id, TrackedGlObject::Framebuffer(_))).count() >= MAX_FRAMEBUFFERS,
+            [Command::FenceSync(_)] if gl_handles.len() >= MAX_SYNCS =>
+                gl_handles.keys().filter(|id| matches!(id, TrackedGlObject::Sync(_))).count() >= MAX_SYNCS,
+            _ => false,
+        };
+        if !full || gl_last_pressure_gc.is_some_and(|last| last.elapsed() < Duration::from_millis(100)) {
+            return Ok(());
+        }
+    }
+    // Drop every page-state borrow before running V8's weak callbacks.
+    let isolate: &mut v8::Isolate = scope.as_mut();
+    isolate.low_memory_notification();
+    let released = release_collected_gl_objects(shared, node, batch)?;
+    let mut state = shared.borrow_mut();
+    if let Some(CanvasBackingSurface { pixels: CanvasPixels::Native { gl_last_pressure_gc, .. }, .. }) =
+        state.canvas_surfaces.get_mut(&node)
+    {
+        // Throttle retries under sustained pressure from mostly live objects.
+        *gl_last_pressure_gc = (released < 32).then(std::time::Instant::now);
+    }
+    Ok(())
+}
+
 #[deno_core::op2]
 #[buffer]
-fn op_native_webgl_execute(
+fn op_native_webgl_execute<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
     state: &OpState,
     nid: u32,
     frame_id: u32,
     #[buffer] payload: &[u8],
+    wrapper: v8::Local<'s, v8::Value>,
 ) -> Result<Vec<u8>, deno_error::JsErrorBox> {
     let shared = webgl_state(state, frame_id)
         .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?;
@@ -923,7 +1041,52 @@ fn op_native_webgl_execute(
         check_page_budget(state, &shared, node, false)?;
         synchronize_size(&shared, node)?;
         let batch = Batch::decode(payload)?;
+        let commands = batch.commands.as_slice();
+        // Existing wrappers can allocate new storage without a create call.
+        // Sub-image updates only replace pixels in already charged storage.
+        if matches!(
+            commands,
+            [Command::CreateTexture(_)
+                | Command::CreateFramebuffer(_)
+                | Command::FenceSync(_)
+                | Command::TextureAllocate2D { .. }
+                | Command::TextureImage2D { .. }
+                | Command::CubeAllocate { .. }
+                | Command::CubeImage { .. }
+                | Command::GenerateMipmap(_)]
+        ) {
+            release_collected_gl_objects(&shared, node, &batch)?;
+        }
+        if matches!(commands, [Command::CreateTexture(_) | Command::CreateFramebuffer(_) | Command::FenceSync(_)]) {
+            reclaim_gl_slots(scope, &shared, node, &batch)?;
+        }
         let result = execute_native_canvas(&shared, node, &batch, WEBGL_TIMEOUT)?;
+        // JS retains bound framebuffers and their attachments. Once an
+        // unbound framebuffer is collected, delete it to release any native
+        // attachments, including textures already flagged for deletion.
+        let change = match commands {
+            [Command::CreateTexture(id)] => Some((TrackedGlObject::Texture(*id), true)),
+            [Command::DeleteTexture(id)] => Some((TrackedGlObject::Texture(*id), false)),
+            [Command::CreateFramebuffer(id)] => Some((TrackedGlObject::Framebuffer(*id), true)),
+            [Command::DeleteFramebuffer(id)] => Some((TrackedGlObject::Framebuffer(*id), false)),
+            [Command::FenceSync(id)] => Some((TrackedGlObject::Sync(*id), true)),
+            [Command::DeleteSync(id)] => Some((TrackedGlObject::Sync(*id), false)),
+            _ => None,
+        };
+        if let Some((key, create)) = change.filter(|_| result.errors.is_empty()) {
+            let mut state = shared.borrow_mut();
+            let surface = state.canvas_surfaces.get_mut(&node).context("native canvas unavailable")?;
+            let CanvasPixels::Native { gl_handles, .. } = &mut surface.pixels else {
+                bail!("canvas belongs to a different context")
+            };
+            if create {
+                let object = v8::Local::<v8::Object>::try_from(wrapper)
+                    .map_err(|_| anyhow::anyhow!("missing graphics wrapper"))?;
+                gl_handles.insert(key, v8::Weak::new(scope, object));
+            } else {
+                gl_handles.remove(&key);
+            }
+        }
         let mut output = Vec::with_capacity(
             8 + result.errors.len() * 8 + result.replies.iter().map(|r| 4 + r.len()).sum::<usize>(),
         );
@@ -1190,46 +1353,4 @@ mod tests {
         assert!(retained.borrow().canvas_surfaces.is_empty());
         assert_eq!(capture(&second, 5, 5), [0, 0, 255, 255]);
     }
-}
-
-#[deno_core::op2]
-#[buffer]
-fn op_native_webgl_image_pixels(state: &OpState, nid: u32, frame_id: u32) -> Vec<u8> {
-    guarded(|| {
-        let shared = webgl_state(state, frame_id)?;
-        let gs = shared.borrow();
-        let node = NodeId::new(nid);
-        let dom = gs.dom.as_ref().context("no image document")?;
-        ensure!(dom.get_node(node).is_some_and(|node| node.as_element()
-            .is_some_and(|element| element.local.as_ref() == "img"
-                && element.ns.as_ref() == "http://www.w3.org/1999/xhtml")), "not an image");
-        let base = crate::ops::document_base_url(&gs);
-        let (src, _, known, dimensions) = gs.render_resources
-            .cached_image_element_metadata(dom, node, gs.viewport, base.as_deref())
-            .context("no selected image")?;
-        ensure!(known && dimensions.is_some(), "image has not loaded");
-        let profile = crate::ops::image_request_profile(dom, node);
-        let bytes = gs.render_resources.cached_image_bytes(&src, profile)
-            .context("image bytes are unavailable")?;
-        if !crate::ops::webgl_image_origin_clean(&gs, node, &bytes) {
-            let mut error = u32::MAX.to_le_bytes().to_vec();
-            error.extend_from_slice(&1_u32.to_le_bytes());
-            return Ok(error);
-        }
-        let (width, height) = obscura_render::image_intrinsic_dimensions(&bytes)
-            .context("image dimensions are unavailable")?;
-        ensure!(width <= 4096. && height <= 4096., "image exceeds texture dimensions");
-        if width as u64 * height as u64 * 4 > 8 * 1024 * 1024 {
-            let mut error = u32::MAX.to_le_bytes().to_vec();
-            error.extend_from_slice(&3_u32.to_le_bytes());
-            return Ok(error);
-        }
-        let (width, height, pixels) = obscura_render::image_rgba8(&bytes, 8 * 1024 * 1024)
-            .context("image cannot be decoded within texture limits")?;
-        let mut output = Vec::with_capacity(8 + pixels.len());
-        output.extend_from_slice(&width.to_le_bytes());
-        output.extend_from_slice(&height.to_le_bytes());
-        output.extend_from_slice(&pixels);
-        Ok(output)
-    }).unwrap_or_default()
 }

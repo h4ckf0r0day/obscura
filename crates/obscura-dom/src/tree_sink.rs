@@ -417,14 +417,21 @@ impl TreeSink for DomTree {
 }
 
 pub fn parse_html(html: &str) -> DomTree {
+    if html.len() >= 1024 {
+        if let Some(tree) = DomTree::try_parse_simple_document(html) {
+            return tree;
+        }
+    }
+    parse_html_standard(html)
+}
+
+pub(crate) fn parse_html_standard(html: &str) -> DomTree {
     use html5ever::tendril::TendrilSink;
     use html5ever::{parse_document, ParseOpts};
 
     let tree = DomTree::new();
     tree.set_allow_declarative_shadow_roots(true);
-    parse_document(tree, ParseOpts::default())
-        .from_utf8()
-        .one(html.as_bytes())
+    parse_document(tree, ParseOpts::default()).one(html)
 }
 
 /// Parse an iframe srcdoc with its standards-mode and scripting rules.
@@ -435,7 +442,7 @@ pub fn parse_srcdoc(html: &str, scripting_enabled: bool) -> DomTree {
     let mut opts = html5ever::ParseOpts::default();
     opts.tree_builder.iframe_srcdoc = true;
     opts.tree_builder.scripting_enabled = scripting_enabled;
-    html5ever::parse_document(tree, opts).from_utf8().one(html.as_bytes())
+    html5ever::parse_document(tree, opts).one(html)
 }
 
 pub fn parse_fragment(html: &str) -> DomTree {
@@ -458,8 +465,7 @@ pub fn parse_fragment_with_context(html: &str, context_name: QualName) -> DomTre
     // true preserves browser parsing for context-sensitive content such as
     // <noscript>.
     parse_fragment(tree, ParseOpts::default(), context_name, vec![], true)
-        .from_utf8()
-        .one(html.as_bytes())
+        .one(html)
 }
 
 #[cfg(test)]
@@ -662,6 +668,23 @@ mod tests {
         let text = tree.text_content(tree.document());
         assert!(text.contains("Unclosed paragraph"));
         assert!(text.contains("Another"));
+    }
+
+    #[test]
+    fn decoded_html_preserves_unicode_and_recovers_unclosed_paragraphs() {
+        let markup = "\u{feff}<p id=é>€\r\n🙂<p id=終>\u{fffd}\u{feff}字";
+
+        for tree in [
+            parse_html(markup),
+            parse_srcdoc(markup, false),
+            parse_fragment(markup),
+        ] {
+            let first = tree.get_element_by_id("é").unwrap();
+            let second = tree.get_element_by_id("終").unwrap();
+            assert_eq!(tree.text_content(first), "€\n🙂");
+            assert_eq!(tree.text_content(second), "\u{fffd}\u{feff}字");
+            assert_eq!(tree.text_content(tree.document()), "€\n🙂\u{fffd}\u{feff}字");
+        }
     }
 
     #[test]

@@ -12,7 +12,13 @@ impl Context {
             | 0x0b72 | 0x8dfa | 0x80ab => (3, 1),
             0x0ba2 | 0x0c10 => (1, 4),
             0x0d3a => (1, 2),
-            0x0d33
+            0x8c89 | 0x8e23 | 0x8e24 if self.feedback.is_some() => (3, 1),
+            0x8a2b | 0x8a2d..=0x8a31 | 0x8a33 | 0x8a34 | 0x8c80 | 0x8c8a | 0x8c8b | 0x8825..=0x8834 if self.feedback.is_some() => (1, 1),
+            0x8824 | 0x8cdf | 0x8d57 | 0x8b49 | 0x8b4a | 0x8b4b
+                if self.instancing.is_some() => (1, 1),
+            0x8b8b if self.instancing.is_some() => (1, 1),
+            0x8192
+            | 0x0d33
             | 0x851c
             | 0x84e8
             | 0x8869
@@ -122,7 +128,7 @@ impl Context {
         Ok(result)
     }
     pub(crate) fn program_parameter(&self, id: u32, pname: u32) -> Result<i32> {
-        if !matches!(pname, 0x8b80 | 0x8b82..=0x8b8a) {
+        if !matches!(pname, 0x8b80 | 0x8b82..=0x8b8a) && !(self.feedback.is_some() && matches!(pname, 0x8a36 | 0x8c7f | 0x8c83)) {
             return Err(GlError(0x0500).into());
         }
         let native = self
@@ -163,8 +169,24 @@ impl Context {
         if limit > 257 {
             return Err(GlError(0x0505).into());
         }
-        let (mut length, mut size, mut kind) = (0, 0, 0);
         let mut name = [0u8; 257];
+        let (size, kind, length) = self.active_variable(native, index, uniform, &mut name)?;
+        let mut reply = vec![0; 268];
+        reply[..4].copy_from_slice(&size.to_le_bytes());
+        reply[4..8].copy_from_slice(&kind.to_le_bytes());
+        reply[8..12].copy_from_slice(&(length as u32).to_le_bytes());
+        reply[12..12 + length].copy_from_slice(&name[..length]);
+        Ok(reply)
+    }
+
+    fn active_variable(
+        &self,
+        native: u32,
+        index: u32,
+        uniform: bool,
+        name: &mut [u8; 257],
+    ) -> Result<(i32, u32, usize)> {
+        let (mut length, mut size, mut kind) = (0, 0, 0);
         unsafe {
             (if uniform {
                 self.query_api.active_uniform
@@ -185,13 +207,78 @@ impl Context {
             (0..=256).contains(&length),
             "invalid native reflection length"
         );
-        let mut reply = vec![0; 268];
-        reply[..4].copy_from_slice(&size.to_le_bytes());
-        reply[4..8].copy_from_slice(&kind.to_le_bytes());
-        reply[8..12].copy_from_slice(&length.to_le_bytes());
-        reply[12..12 + length as usize].copy_from_slice(&name[..length as usize]);
-        Ok(reply)
+        Ok((size, kind, length as usize))
     }
+
+    pub(crate) fn uniform_value(&self, id: u32, name: &str) -> Result<[u8; 72]> {
+        let location = self.query_uniform_location(id, name)?;
+        if location < 0 {
+            return Err(GlError(0x0502).into());
+        }
+        let native = self.programs[&id].native;
+        let active = self.program_parameter(id, 0x8b86)?;
+        if !(0..=4096).contains(&active) || self.program_parameter(id, 0x8b87)? > 257 {
+            return Err(GlError(0x0505).into());
+        }
+        // GL validates the requested element above. Reflection names only its
+        // first element, including arrays nested in struct fields.
+        let base = name
+            .strip_suffix(']')
+            .and_then(|s| s.rsplit_once('['))
+            .map_or(name, |(prefix, _)| prefix);
+        let mut buffer = [0u8; 257];
+        for index in 0..active as u32 {
+            let (_, ty, length) = self.active_variable(native, index, true, &mut buffer)?;
+            let reflected = &buffer[..length];
+            if reflected != name.as_bytes() && reflected.strip_suffix(b"[0]") != Some(base.as_bytes()) {
+                continue;
+            }
+            let (kind, count): (u32, usize) = match ty {
+                0x1404 | 0x8b5e | 0x8b60 => (1, 1), // int and samplers
+                0x1406 => (2, 1),
+                0x8b50..=0x8b52 => (2, (ty - 0x8b50 + 2) as usize),
+                0x8b53..=0x8b55 => (1, (ty - 0x8b53 + 2) as usize),
+                0x8b56..=0x8b59 => (3, (ty - 0x8b56 + 1) as usize),
+                0x8b5a..=0x8b5c => (2, (ty - 0x8b5a + 2).pow(2) as usize),
+                0x8b65 | 0x8b67 => (2, 6),
+                0x8b66 | 0x8b69 => (2, 8),
+                0x8b68 | 0x8b6a => (2, 12),
+                0x1405 => (5, 1),
+                0x8dc6..=0x8dc8 => (5, (ty - 0x8dc6 + 2) as usize),
+                _ => return Err(GlError(0x0502).into()),
+            };
+            let mut reply = [0u8; 72];
+            reply[..4].copy_from_slice(&kind.to_le_bytes());
+            reply[4..8].copy_from_slice(&(count as u32).to_le_bytes());
+            // A single location returns at most one mat4 or one vector.
+            if kind == 2 {
+                let mut values = [0f32; 16];
+                unsafe { (self.query_api.get_uniform_fv)(native, location, values.as_mut_ptr()) };
+                self.check_error()?;
+                for (dst, value) in reply[8..].chunks_exact_mut(4).zip(values) {
+                    dst.copy_from_slice(&value.to_le_bytes());
+                }
+            } else if kind == 5 {
+                let api = self.program_api.webgl2_uniforms.as_ref().ok_or(GlError(0x0502))?;
+                let mut values = [0u32; 4];
+                unsafe { (api.get_unsigned)(native, location, values.as_mut_ptr()) };
+                self.check_error()?;
+                for (dst, value) in reply[8..].chunks_exact_mut(4).zip(values) {
+                    dst.copy_from_slice(&value.to_le_bytes());
+                }
+            } else {
+                let mut values = [0i32; 16];
+                unsafe { (self.query_api.get_uniform_iv)(native, location, values.as_mut_ptr()) };
+                self.check_error()?;
+                for (dst, value) in reply[8..].chunks_exact_mut(4).zip(values) {
+                    dst.copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            return Ok(reply);
+        }
+        Err(GlError(0x0502).into())
+    }
+
     pub(crate) fn shader_precision(&self, shader: u32, precision: u32) -> Result<Vec<u8>> {
         let mut range = [0i32; 2];
         let mut value = 0i32;
@@ -205,6 +292,44 @@ impl Context {
             .flat_map(i32::to_le_bytes)
             .collect())
     }
+    pub(crate) fn uniform_matrix_webgl2(
+        &self,
+        id: u32,
+        name: &str,
+        columns: u32,
+        rows: u32,
+        transpose: bool,
+        value: &[f32],
+    ) -> Result<()> {
+        let api = self.program_api.webgl2_uniforms.as_ref().ok_or(GlError(0x0502))?;
+        let count = obscura_webgl::protocol::matrix_count_2(columns, rows, value.len())?;
+        let location = self.uniform_location(id, name)?;
+        let upload = api.matrices[(columns - 2) as usize][(rows - 2) as usize];
+        unsafe { upload(location, count as i32, u8::from(transpose), value.as_ptr()) };
+        self.check_error()
+    }
+
+    pub(crate) fn uniform_uint(
+        &self,
+        id: u32,
+        name: &str,
+        components: u32,
+        value: &[u32],
+    ) -> Result<()> {
+        let api = self.program_api.webgl2_uniforms.as_ref().ok_or(GlError(0x0502))?;
+        ensure!(
+            (1..=4).contains(&components)
+                && !value.is_empty()
+                && value.len() <= obscura_webgl::protocol::MAX_MATRIX_COMPONENTS
+                && value.len().is_multiple_of(components as usize),
+            "invalid unsigned integer uniform payload"
+        );
+        let location = self.uniform_location(id, name)?;
+        let upload = api.unsigned[components as usize - 1];
+        unsafe { upload(location, (value.len() / components as usize) as i32, value.as_ptr()) };
+        self.check_error()
+    }
+
     pub(crate) fn uniform_float(
         &self,
         id: u32,

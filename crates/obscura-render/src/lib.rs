@@ -25,6 +25,9 @@ pub use border::{
     ResolvedBorderRadii, Sides,
 };
 
+mod collapsed;
+#[cfg(feature = "paint")]
+mod table_layers;
 pub mod dom;
 pub use dom::{
     layout_dom, layout_dom_with_images, layout_dom_with_resources, AttributeStyleMutation,
@@ -96,10 +99,18 @@ mod image_capability_tests {
 #[cfg(feature = "paint")]
 mod paint;
 #[cfg(feature = "paint")]
+mod table_viewport;
+#[cfg(feature = "paint")]
+mod block_viewport;
+#[cfg(feature = "paint")]
+pub use table_viewport::{
+    try_paint_table_viewport, try_table_document_size, try_table_geometry, TableGeometry,
+};
+#[cfg(feature = "paint")]
 pub use tiny_skia::Pixmap;
 #[cfg(feature = "paint")]
 pub use paint::{
-    FontFaceCandidate, selected_font_face_groups,
+    FontFaceCandidate, has_document_font_sources, selected_font_face_groups,
     image_intrinsic_dimensions, image_rgba8, paint_dom, paint_dom_scrolled,
     paint_dom_scrolled_at_animation_time,
     paint_dom_scrolled_at_animation_time_with_surface_color_and_resources,
@@ -107,7 +118,8 @@ pub use paint::{
     paint_prepared_region_with_scroll, paint_prepared_region_with_scroll_and_surface_color,
     paint_prepared_region_with_scroll_and_surface_color_and_canvas_surfaces,
     paint_prepared_with_scroll, paint_prepared_with_scroll_and_surface_color,
-    paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces, pixmap_into_rgba,
+    paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces,
+    pixmap_into_png, pixmap_into_rgba,
     prepare_dom,
     prepare_dom_at_animation_time,
     prepare_dom_with_dynamic_fonts, prepare_dom_with_dynamic_fonts_at_animation_time,
@@ -179,7 +191,7 @@ pub mod inline {
             Self::default()
         }
 
-        pub(crate) fn register_native_control(
+        pub(crate) fn register_independent_axes(
             &mut self, width: f32, height: f32, style: &crate::LayoutStyle,
         ) -> usize {
             let index = self.controls.len();
@@ -279,6 +291,20 @@ pub mod inline {
         }
     }
 
+    pub(crate) fn control_line_height(style: &crate::LayoutStyle) -> f32 {
+        (style.font_size.unwrap_or(13.333_333) * 1.125).round()
+    }
+
+    pub(crate) fn textarea_columns_width(style: &crate::LayoutStyle, columns: f32) -> f32 {
+        let font_size = style.font_size.unwrap_or(13.333_333).max(1.0);
+        (columns * font_size * 0.6).round() + 1.0
+    }
+
+    pub(crate) fn text_input_width(style: &crate::LayoutStyle, columns: f32) -> f32 {
+        let font_size = style.font_size.unwrap_or(13.333_333).max(1.0);
+        (font_size * (columns * 0.6 + 1.25)).round()
+    }
+
     pub(crate) fn used_line_height(style: &crate::LayoutStyle) -> f32 {
         TextEngine::new().selected_line_height(style)
     }
@@ -320,7 +346,6 @@ pub mod inline {
 
     pub(crate) fn default_replaced_intrinsic_size(
         local: &str,
-        font_size: f32,
         has_controls: bool,
         has_resource: bool,
     ) -> Option<(f32, f32)> {
@@ -328,8 +353,6 @@ pub mod inline {
             "canvas" | "video" | "iframe" | "object" => Some((300.0, 150.0)),
             "embed" if has_resource => Some((300.0, 150.0)),
             "audio" if has_controls => Some((300.0, 54.0)),
-            "progress" => Some((font_size * 10.0, font_size)),
-            "meter" => Some((font_size * 5.0, font_size)),
             _ => None,
         }
     }
@@ -707,6 +730,13 @@ pub enum ContainerType {
     Size,
 }
 
+/// The intrinsic measurement requested by a non-fitting preferred width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntrinsicWidth {
+    MinContent,
+    MaxContent,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum Dimension {
     #[default]
@@ -832,6 +862,15 @@ pub struct BackgroundPosition {
     pub y: BackgroundPositionAxis,
 }
 
+/// How a repeating axis fits the background positioning area.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BackgroundTileFit {
+    #[default]
+    Natural,
+    Space,
+    Round,
+}
+
 /// Box used to establish a background layer's positioning area.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum BackgroundOrigin {
@@ -872,7 +911,28 @@ pub enum ClipPathFillRule {
     Evenodd,
 }
 
-/// The supported CSS basic-shape clip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ClipRadius {
+    ClosestSide,
+    FarthestSide,
+    Length(Dimension),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum BasicClipShape {
+    Inset {
+        offsets: Sides<Dimension>,
+        radii: BorderRadii,
+    },
+    Oval {
+        center: (Dimension, Dimension),
+        rx: ClipRadius,
+        /// A circle has one radius, measured against the normalized diagonal.
+        ry: Option<ClipRadius>,
+    },
+}
+
+/// A CSS polygon clip.
 ///
 /// Coordinates retain their CSS length/percentage unit until paint, where
 /// percentages resolve independently against the border box width and height.
@@ -911,6 +971,22 @@ pub enum BackgroundGradientLayer {
         center: (f32, f32),
         stops: Vec<([u8; 4], Option<f32>)>,
     },
+}
+
+/// Geometry that depends on the final background tile, in layer order.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum GradientGeometry {
+    LinearCorner,
+    Radial(RadialGradientGeometry, Vec<Option<String>>),
+}
+
+impl GradientGeometry {
+    fn radial(&self) -> Option<RadialGradientGeometry> {
+        match self {
+            Self::Radial(geometry, _) => Some(*geometry),
+            Self::LinearCorner => None,
+        }
+    }
 }
 
 /// Parsed ending-shape geometry for one CSS radial gradient.
@@ -1003,6 +1079,14 @@ pub(crate) struct WaapiSampleState {
     pub opacity_fast_path: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) enum ContainedSize {
+    #[default]
+    None,
+    Inherit,
+    Fallback { length: Dimension, auto: bool },
+}
+
 /// The subset of CSS that influences box layout. Expanded in later phases.
 #[derive(Debug, Clone, Default)]
 pub struct LayoutStyle {
@@ -1016,6 +1100,9 @@ pub struct LayoutStyle {
     /// until the parent's computed outer/inner display is known. The DOM
     /// top-down pass copies that provenance and then clears this marker.
     pub(crate) display_inherit: bool,
+    /// Only MathML elements retain the math inner display type at computed-value time.
+    pub(crate) is_mathml: bool,
+    pub(crate) math_display: bool,
     /// Inline outer display before absolute-position blockification. Retained
     /// styles need this provenance to reconstruct the hypothetical static box.
     pub(crate) static_position_inline: bool,
@@ -1036,6 +1123,8 @@ pub struct LayoutStyle {
     pub(crate) container_type_inherit: bool,
     /// Explicit `contain` flags, independent of size-query eligibility.
     pub(crate) containment: u8,
+    /// Physical width and height fallbacks for size-contained content.
+    pub(crate) contain_intrinsic: Option<Box<[ContainedSize; 2]>>,
     /// Computed CSS `container-name`; empty represents `none` (not inherited).
     pub container_names: Vec<String>,
     /// The specified `container-name` value was CSS-wide `inherit`.
@@ -1074,6 +1163,10 @@ pub struct LayoutStyle {
     /// so `width` remains `Auto` while the DOM layout convergence pass applies
     /// the CSS shrink-to-fit formula from min/max-content measurements.
     pub width_fit_content: bool,
+    /// An exact intrinsic width uses a single measurement, independent of available space.
+    pub width_intrinsic: Option<IntrinsicWidth>,
+    /// Preferred, minimum and maximum block sizes that fill the margin box.
+    pub(crate) block_stretch: [bool; 3],
     pub height: Dimension,
     /// Which box edge `width`/`height` and min/max sizes describe. CSS starts
     /// at `content-box`; many modern reset sheets opt into `border-box`.
@@ -1134,6 +1227,9 @@ pub struct LayoutStyle {
     /// as buttons are atomic inline boxes but still use ordinary grid `normal`
     /// stretch behavior in Chromium and Gecko.
     pub(crate) has_replaced_sizing: bool,
+    /// Direct media items use their intrinsic contribution for the
+    /// automatic minimum in a row flex container.
+    pub(crate) row_flex_media: bool,
     pub margin: Edges,
     /// Which margin sides are `auto` (top, right, bottom, left). `margin: 0
     /// auto` / `margin-inline: auto` centering needs a real Auto margin, which
@@ -1181,10 +1277,14 @@ pub struct LayoutStyle {
     /// outlines never contribute to box geometry.
     pub outline: OutlineModel,
     /// `clip-path: polygon(...)`, resolved against the final border box at
-    /// paint time. `None` is the computed `none` value.
+    /// paint time. Other basic shapes are stored separately.
     pub clip_path: Option<ClipPathPolygon>,
+    pub(crate) basic_clip_shape: Option<Box<BasicClipShape>>,
     /// RGBA for the paint step. Parsed always (cheap), used only with `paint`.
     pub background_color: Option<[u8; 4]>,
+    /// Color syntax that cannot be recovered from quantized raster channels.
+    #[cfg(feature = "paint")]
+    pub(crate) color_syntax: Option<Box<style::ColorSyntax>>,
     /// `linear-gradient(...)` background: (angle in degrees clockwise from 12
     /// o'clock per CSS, list of (rgba, optional 0..1 stop position)). Modern
     /// hero sections use gradients heavily; without this they paint white.
@@ -1204,9 +1304,8 @@ pub struct LayoutStyle {
     /// Every parsed gradient in authored background-layer order. The legacy
     /// single-kind fields above remain populated for mask/text fast paths.
     pub background_gradient_layers: Vec<BackgroundGradientLayer>,
-    /// One entry per `background_gradient_layers` item. Radial entries carry
-    /// their authored ending shape; non-radial entries are `None`.
-    pub(crate) background_gradient_layer_radial_geometries: Vec<Option<RadialGradientGeometry>>,
+    /// One entry per `background_gradient_layers` item.
+    pub(crate) background_gradient_layer_geometry: Vec<Option<GradientGeometry>>,
     /// The first `url(...)` reference from `background`/`background-image`
     /// (gradients and repeat keywords in the same shorthand are ignored: we
     /// paint the referenced image, not the gradient layer).
@@ -1228,6 +1327,8 @@ pub struct LayoutStyle {
     /// Explicit `(repeat-x, repeat-y)` choice. `None` is the CSS initial
     /// `repeat` in both axes.
     pub background_repeat: Option<(bool, bool)>,
+    /// Horizontal and vertical fit policies for repeating tiles.
+    pub background_tile_fit: [BackgroundTileFit; 2],
     /// Geometry longhands retained independently: gradients and images are
     /// authored in `background-origin`, while `background-clip` only limits
     /// which portion becomes visible.
@@ -1246,6 +1347,8 @@ pub struct LayoutStyle {
     /// `background-color`/`color` instead of carrying its own colors). Without
     /// this, every such icon paints as a solid filled square.
     pub mask_image: Option<String>,
+    /// CSS gradient masks apply to the finished subtree via their alpha channel.
+    pub(crate) gradient_mask: Option<std::sync::Arc<style::GradientMask>>,
     /// Explicit `mask-size` / `-webkit-mask-size` in CSS px.
     pub mask_size: Option<(f32, f32)>,
     /// Explicit `(repeat-x, repeat-y)` choice. `None` retains the CSS default
@@ -1359,10 +1462,10 @@ pub struct LayoutStyle {
     /// non-inherited, so only the keyword copies the parent's computed list.
     pub(crate) grid_auto_columns_inherit: bool,
     pub(crate) grid_auto_rows_inherit: bool,
-    /// `grid-template-columns: subgrid`. Taffy has no native subgrid track
-    /// component, so `dom` resolves the safe full-span column subset after
-    /// measuring the non-subgridded ancestor's intrinsic track contributions.
+    /// Subgrid axes inherit definite tracks before layout. Intrinsic
+    /// full-span columns require a second pass after measuring descendants.
     pub grid_template_columns_subgrid: bool,
+    pub grid_template_rows_subgrid: bool,
     pub grid_auto_flow: Option<taffy::GridAutoFlow>,
     pub grid_areas: Option<Vec<Vec<String>>>,
     pub grid_area_name: Option<String>,
@@ -1396,6 +1499,13 @@ pub struct LayoutStyle {
     // bounded balancing pass then distributes them in column-major order.
     // `None` is the initial `auto` column count.
     pub column_count: Option<u16>,
+    /// A leading spanning block precedes the first row of columns.
+    pub(crate) column_span_all: bool,
+    /// Use sequential fill in a column set with a definite block size.
+    pub(crate) column_fill_auto: bool,
+    /// Forced column boundaries are not soft fragmentation opportunities.
+    pub(crate) column_break_before: bool,
+    pub(crate) column_break_after: bool,
     /// `break-inside: avoid` makes this box an atomic balancing unit. The
     /// current box-level multicol implementation cannot fragment the inside
     /// of a child yet, but retaining the computed value makes that limitation
@@ -1414,6 +1524,10 @@ pub struct LayoutStyle {
     /// is still approximate, but collapsed tables must at minimum contribute
     /// no border-spacing to their geometry.
     pub border_collapse: Option<bool>,
+    /// Inherited CSS caption-side. None inherits the ancestor's value.
+    pub(crate) caption_below: Option<bool>,
+    /// Track inherited flow orientation so horizontal-only painters can opt out.
+    pub(crate) vertical_writing: Option<bool>,
 
     // Positioning. `position: absolute|fixed` takes the box out of normal flow.
     pub position: Option<taffy::Position>,
@@ -1459,6 +1573,10 @@ pub struct LayoutStyle {
     /// gutters reduce the initial containing block even when the scrollbar
     /// itself is visually hidden in a headless screenshot.
     pub scrollbar_gutters: u8,
+    /// Classic scrollbar width override used for intrinsic control sizing.
+    pub(crate) control_scrollbar_width: Option<u8>,
+    /// Only closed selects have a dropdown. CSS appearance controls its decoration.
+    pub(crate) native_dropdown: Option<bool>,
 
     /// `float: left|right`. True CSS float needs per-line reflow around the
     /// float's shape, which taffy's block/flex/grid modes do not do; see
@@ -1479,6 +1597,7 @@ pub struct LayoutStyle {
     /// `opacity`, own (non-inherited) value in 0.0-1.0. `None` means the
     /// default of 1.0.
     pub opacity: Option<f32>,
+    pub(crate) color_filters: Option<std::sync::Arc<style::ColorFilters>>,
     /// First CSS animation name and its timing contract. The stylesheet
     /// sampler contributes animated opacity after normal declarations and
     /// before author `!important`, matching the animation cascade origin.
@@ -1663,11 +1782,9 @@ pub struct LayoutStyle {
     /// Authored `transform-origin`, unresolved so percentages use the final
     /// border-box dimensions. `None` is the CSS initial value, 50% 50%.
     pub transform_origin: Option<(Dimension, Dimension)>,
-    /// `box-shadow` (first layer only). Painted behind the element's own
-    /// background/border box: cards, buttons, menus, and modals across the
-    /// modern web rely on it for depth, and without it those elements paint
-    /// flat. See [`BoxShadow`] and `paint::paint_box_shadow`.
+    /// First authored shadow. Keep the common single-layer case inline.
     pub box_shadow: Option<BoxShadow>,
+    pub(crate) additional_box_shadows: Option<std::sync::Arc<Vec<BoxShadow>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1784,6 +1901,32 @@ pub(crate) const CB_TRIGGER_ROTATE: u16 = 1 << 8;
 pub(crate) const CB_TRIGGER_SCALE: u16 = 1 << 9;
 
 impl LayoutStyle {
+    /// The native label inset and disclosure gutter are inside the CSS content box.
+    pub(crate) fn dropdown_insets(&self) -> Edges {
+        if self.native_dropdown != Some(true) {
+            return Edges::default();
+        }
+        let (left, right) = if self.direction == Some(taffy::Direction::Rtl) {
+            (16.0, 4.0)
+        } else {
+            (4.0, 16.0)
+        };
+        Edges { left, right, top: 1.0, bottom: 1.0 }
+    }
+
+    /// Shadows in CSS declaration order, front to back within each paint phase.
+    pub fn box_shadows(&self) -> impl DoubleEndedIterator<Item = &BoxShadow> {
+        self.box_shadow.iter().chain(
+            self.additional_box_shadows.iter().flat_map(|layers| layers.iter()),
+        )
+    }
+
+    #[cfg(feature = "paint")]
+    pub(crate) fn has_clip_path(&self) -> bool {
+        self.clip_path.is_some() || self.basic_clip_shape.is_some()
+    }
+
+
     /// Whether CSS box sizes compute normally but do not apply to this box's
     /// used geometry. The display value here is post-blockification, so roots,
     /// flex/grid items, floats, and out-of-flow boxes retain applicable sizes.
@@ -1860,8 +2003,7 @@ pub enum BoxSizing {
 /// One `box-shadow` layer. Offsets, blur, and spread are in CSS px; `color` is
 /// the resolved RGBA (falling back to the element's text color, per CSS
 /// `currentColor`, when the value omits a color); `inset` distinguishes an
-/// inner shadow from the default outer (drop) shadow. Only the first layer of a
-/// comma-separated list is modeled.
+/// inner shadow from the default outer (drop) shadow.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoxShadow {
     pub offset_x: f32,
@@ -2147,13 +2289,104 @@ pub struct WaapiAnimation {
     pub play_state: WaapiPlayState,
 }
 
+// Elements and their text children can be created in separate batches.
+// Keep two short-gap runs, never extending across a large hole in arena IDs.
+#[derive(Debug, Clone, Default)]
+struct AnimationRun {
+    base: usize,
+    slots: Vec<Option<f32>>,
+}
+
+impl AnimationRun {
+    fn offset(&self, id: obscura_dom::tree::NodeId) -> usize {
+        id.index().checked_sub(self.base).unwrap_or(usize::MAX)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct AnimationStarts {
+    runs: [AnimationRun; 2],
+    live: usize,
+    sparse: std::collections::HashMap<obscura_dom::tree::NodeId, f32>,
+}
+
+impl AnimationStarts {
+    #[inline]
+    fn record(&mut self, id: obscura_dom::tree::NodeId, time: f32, overwrite: bool) {
+        // Existing slots take precedence if two runs grow into each other.
+        // A formerly distant ID also stays in the map until removed.
+        let [first, second] = &mut self.runs;
+        let run = if first.slots.is_empty() || first.slots.get(first.offset(id)).is_some_and(Option::is_some) {
+            Some(first)
+        } else if second.offset(id) < second.slots.len() {
+            Some(second)
+        } else if first.offset(id) <= first.slots.len() + 4 {
+            Some(first)
+        } else if second.slots.is_empty() || second.offset(id) <= second.slots.len() + 4 {
+            Some(second)
+        } else {
+            None
+        };
+        let Some(run) = run.filter(|_| self.sparse.is_empty() || !self.sparse.contains_key(&id)) else {
+            if overwrite {
+                self.sparse.insert(id, time);
+            } else {
+                self.sparse.entry(id).or_insert(time);
+            }
+            return;
+        };
+        if run.slots.is_empty() { run.base = id.index(); }
+        let offset = run.offset(id);
+        if offset >= run.slots.len() { run.slots.resize(offset + 1, None); }
+        let slot = &mut run.slots[offset];
+        if slot.is_none() {
+            self.live += 1;
+        } else if !overwrite {
+            return;
+        }
+        *slot = Some(time);
+    }
+
+    fn remove(&mut self, id: &obscura_dom::tree::NodeId) -> Option<f32> {
+        for run in &mut self.runs {
+            let offset = run.offset(*id);
+            if let Some(time) = run.slots.get_mut(offset).and_then(Option::take) {
+                self.live -= 1;
+                return Some(time);
+            }
+        }
+        self.sparse.remove(id)
+    }
+
+    fn retain(&mut self, keep: &mut impl FnMut(obscura_dom::tree::NodeId) -> bool) {
+        for run in &mut self.runs {
+            for (offset, slot) in run.slots.iter_mut().enumerate() {
+                if slot.is_some() && !keep(obscura_dom::tree::NodeId::new((run.base + offset) as u32)) {
+                    *slot = None;
+                    self.live -= 1;
+                }
+            }
+        }
+        self.sparse.retain(|id, _| keep(*id));
+    }
+
+    fn is_empty(&self) -> bool { self.live == 0 && self.sparse.is_empty() }
+
+    fn clear(&mut self) {
+        for run in &mut self.runs { run.slots.clear(); }
+        self.live = 0;
+        self.sparse.clear();
+    }
+}
+
 /// Page-owned CSS animation instance history retained across layout rebuilds.
 /// Node ids are document-scoped, so navigation must replace this value.
 #[derive(Debug, Clone, Default)]
 pub struct AnimationTimelineState {
     display_suppressed: std::collections::HashSet<obscura_dom::tree::NodeId>,
     instances: std::collections::HashMap<obscura_dom::tree::NodeId, AnimationInstance>,
-    start_candidates: std::collections::HashMap<obscura_dom::tree::NodeId, f32>,
+    start_candidates: AnimationStarts,
+    last_subtree_start: Option<(obscura_dom::tree::NodeId, f32)>,
     subtree_start_candidates: std::collections::HashMap<obscura_dom::tree::NodeId, f32>,
     waapi: std::collections::BTreeMap<u64, WaapiAnimation>,
 }
@@ -2165,7 +2398,7 @@ impl AnimationTimelineState {
         document_time_ms: f32,
     ) {
         if document_time_ms.is_finite() && document_time_ms >= 0.0 {
-            self.start_candidates.insert(node, document_time_ms);
+            self.start_candidates.record(node, document_time_ms, true);
         }
     }
 
@@ -2178,19 +2411,30 @@ impl AnimationTimelineState {
         document_time_ms: f32,
     ) {
         if document_time_ms.is_finite() && document_time_ms >= 0.0 {
-            self.subtree_start_candidates
-                .insert(root, document_time_ms);
+            // Repeated appends to one parent replace only its scope time.
+            // Each inserted descendant keeps its individual birth epoch.
+            if self.last_subtree_start.is_some_and(|(previous, _)| previous != root) {
+                self.flush_subtree_start();
+            }
+            self.last_subtree_start = Some((root, document_time_ms));
+        }
+    }
+
+    fn flush_subtree_start(&mut self) {
+        if let Some((root, time)) = self.last_subtree_start.take() {
+            self.subtree_start_candidates.insert(root, time);
         }
     }
 
     pub fn materialize_start_candidates(&mut self, tree: &obscura_dom::DomTree) {
+        self.flush_subtree_start();
         for (root, start_ms) in std::mem::take(&mut self.subtree_start_candidates) {
-            if tree.get_node(root).is_none() {
+            if tree.with_node(root, |_| ()).is_none() {
                 continue;
             }
-            self.start_candidates.insert(root, start_ms);
-            for node in tree.descendants(root) {
-                self.start_candidates.entry(node).or_insert(start_ms);
+            self.start_candidates.record(root, start_ms, true);
+            for node in tree.descendants_iter(root) {
+                self.start_candidates.record(node, start_ms, false);
             }
         }
     }
@@ -2199,6 +2443,7 @@ impl AnimationTimelineState {
         &mut self,
         nodes: impl IntoIterator<Item = &'a obscura_dom::tree::NodeId>,
     ) {
+        self.flush_subtree_start();
         for node in nodes {
             self.instances.remove(node);
             self.display_suppressed.remove(node);
@@ -2232,7 +2477,8 @@ impl AnimationTimelineState {
     /// mutation planning cascades the affected nodes while clean branches keep
     /// their existing instances.
     pub fn has_pending_start_candidates(&self) -> bool {
-        !self.start_candidates.is_empty() || !self.subtree_start_candidates.is_empty()
+        self.last_subtree_start.is_some() || !self.start_candidates.is_empty()
+            || !self.subtree_start_candidates.is_empty()
     }
 
     pub fn cancel_waapi(&mut self, id: u64) -> bool {
@@ -2409,13 +2655,15 @@ impl AnimationTimelineState {
     ) {
         self.display_suppressed.retain(|node| keep(*node));
         self.instances.retain(|node, _| keep(*node));
-        self.start_candidates.retain(|node, _| keep(*node));
+        self.start_candidates.retain(&mut keep);
+        self.flush_subtree_start();
         self.subtree_start_candidates.retain(|node, _| keep(*node));
         self.waapi.retain(|_, animation| keep(animation.node));
     }
 
     pub fn clear_start_candidates(&mut self) {
         self.start_candidates.clear();
+        self.last_subtree_start = None;
         self.subtree_start_candidates.clear();
     }
 }
@@ -2569,6 +2817,7 @@ fn read_node(tree: &TaffyTree, id: NodeId) -> NodeRect {
 pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
     let mut s = Style::DEFAULT;
     s.direction = style.direction.unwrap_or(taffy::Direction::Ltr);
+    s.item_is_flow_root = style.flow_root;
     s.item_is_replaced = style.has_replaced_sizing;
     s.item_aspect_ratio_is_intrinsic = style.aspect_ratio_is_intrinsic;
     s.box_sizing = match style.box_sizing {
@@ -2856,6 +3105,81 @@ fn rect_auto(e: Edges, auto: [bool; 4]) -> taffy::Rect<taffy::style::LengthPerce
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animation_starts_preserve_overlapping_runs_and_sparse_ids() {
+        use obscura_dom::tree::NodeId;
+        let mut starts = AnimationStarts::default();
+        for i in 0..128 {
+            starts.record(NodeId::new(i), 1., true);
+            starts.record(NodeId::new(i + 140), 2., true);
+        }
+        assert!(starts.sparse.is_empty());
+        starts.record(NodeId::new(135), 3., true);
+        for i in (128..280).step_by(4) {
+            starts.record(NodeId::new(i), 4., false);
+        }
+        assert_eq!(starts.remove(&NodeId::new(135)), Some(3.));
+        assert_eq!(starts.remove(&NodeId::new(140)), Some(2.));
+        starts.record(NodeId::new(140), 5., true);
+        assert_eq!(starts.remove(&NodeId::new(140)), Some(5.));
+        assert_eq!(starts.remove(&NodeId::new(140)), None);
+    }
+
+    #[test]
+    fn animation_scope_coalescing_preserves_birth_times_and_cleanup() {
+        let tree = obscura_dom::parse_html("<div id=root><b id=first></b><i id=last></i></div>");
+        let root = tree.get_element_by_id("root").unwrap();
+        let first = tree.get_element_by_id("first").unwrap();
+        let last = tree.get_element_by_id("last").unwrap();
+        let mut state = AnimationTimelineState::default();
+        state.note_subtree_start_candidate(root, 1.);
+        state.note_start_candidate(first, 1.);
+        state.note_subtree_start_candidate(root, 2.);
+        state.note_subtree_start_candidate(root, f32::NAN);
+        state.materialize_start_candidates(&tree);
+        assert_eq!(state.start_candidates.remove(&first), Some(1.));
+        assert_eq!(state.start_candidates.remove(&last), Some(2.));
+        assert_eq!(state.start_candidates.remove(&root), Some(2.));
+        assert!(!state.has_pending_start_candidates());
+        state.note_subtree_start_candidate(first, 3.);
+        state.note_subtree_start_candidate(root, 4.);
+        state.retain_nodes(|id| id == first);
+        state.remove_subtree([&first]);
+        assert!(!state.has_pending_start_candidates());
+        state.note_subtree_start_candidate(root, 5.);
+        assert!(state.has_pending_start_candidates());
+        state.clear_start_candidates();
+        assert!(!state.has_pending_start_candidates());
+    }
+
+    #[test]
+    fn animation_starts_keep_direct_epochs_across_sparse_edits_and_reuse() {
+        use obscura_dom::tree::NodeId;
+        let mut starts = AnimationStarts::default();
+        let distant = NodeId::new(u32::MAX);
+        starts.record(NodeId::new(10), 1., true);
+        starts.record(distant, 2., true);
+        starts.record(NodeId::new(18), 3., true);
+        assert_eq!(starts.runs[0].slots.len(), 1);
+        for i in 10..=20 { starts.record(NodeId::new(i), 4., false); }
+        assert_eq!(starts.remove(&NodeId::new(10)), Some(1.));
+        assert_eq!(starts.remove(&NodeId::new(18)), Some(3.));
+        assert_eq!(starts.remove(&NodeId::new(18)), None);
+        starts.record(NodeId::new(11), 5., true);
+        starts.retain(&mut |id| id == distant || id == NodeId::new(11));
+        assert_eq!(starts.remove(&distant), Some(2.));
+        assert_eq!(starts.remove(&NodeId::new(11)), Some(5.));
+        assert!(starts.is_empty());
+        starts.record(NodeId::new(2), 6., true);
+        starts.clear();
+        assert!(starts.is_empty());
+        starts.record(distant, 7., true);
+        starts.record(NodeId::new(0), 8., true);
+        assert_eq!(starts.runs[0].slots.len(), 1);
+        assert_eq!(starts.remove(&distant), Some(7.));
+        assert_eq!(starts.remove(&NodeId::new(0)), Some(8.));
+    }
 
     fn make_box(display: Display, w: f32, h: f32) -> LayoutStyle {
         LayoutStyle {

@@ -1,0 +1,109 @@
+// The inserted code is extracted directly from the patched V8 source. Spies stand
+// in for V8 helpers. Invalid operands only exercise routing, never V8 itself.
+#include <cstdint>
+#include <cstdio>
+#include <type_traits>
+
+struct Isolate {};
+struct LocalIsolate {};
+struct Map {};
+struct HeapObject {};
+template<class T> struct DirectHandle { int id = -1; };
+template<class T> DirectHandle<T> Cast(DirectHandle<HeapObject> h) {
+  return {h.id};
+}
+template<class T> struct SlotAccessorForHandle {
+  DirectHandle<HeapObject>* output;
+  SlotAccessorForHandle(DirectHandle<HeapObject>* out, T*) : output(out) {}
+};
+
+// Bytecodes from the pinned serializer-deserializer.h.
+enum { kHotObject = 0x90, kHotObjectCount = 8,
+       kRootArrayConstants = 0x40, kRootArrayConstantsCount = 32,
+       kReadOnlyHeapRef = 5, kRootArray = 7 };
+enum Route { Other, Hot, Constant, ReadOnly, Root };
+Route expected(uint8_t code) {
+  if (0x90 <= code && code <= 0x97) return Hot;
+  if (0x40 <= code && code <= 0x5f) return Constant;
+  if (code == 5) return ReadOnly;
+  if (code == 7) return Root;
+  return Other;
+}
+
+#define V8_UNLIKELY(x) (x)
+#ifdef __clang__
+#define V8_INLINE_STATEMENT [[clang::always_inline]]
+#else
+#define V8_INLINE_STATEMENT
+#endif
+#define CHECK_EQ(expr, wanted) do { \
+  ++checks; \
+  accepted = ((expr) == (wanted)); \
+} while (false)
+
+template<class IsolateT> struct Decoder {
+  using Slot = SlotAccessorForHandle<IsolateT>;
+  struct {
+    int reads = 0;
+    uint8_t code = 0;
+    uint8_t Get() { ++reads; return code; }
+  } source_;
+  struct { bool trace_deserialization = false; } v8_flags;
+  IsolateT* isolate() { return nullptr; }
+  int checks = 0, calls = 0, generic = 0, traces = 0, width = 1;
+  bool accepted = false;
+
+  int record(Route route, uint8_t code, Slot slot) {
+    ++calls;
+    slot.output->id = route * 256 + code;
+    return width;
+  }
+  int ReadHotObject(uint8_t c, Slot s) { return record(Hot, c, s); }
+  int ReadRootArrayConstants(uint8_t c, Slot s) { return record(Constant, c, s); }
+  int ReadReadOnlyHeapRef(uint8_t c, Slot s) { return record(ReadOnly, c, s); }
+  int ReadRootArray(uint8_t c, Slot s) { return record(Root, c, s); }
+  int ReadSingleBytecodeData(uint8_t c, Slot s) {
+    ++generic;
+    if (v8_flags.trace_deserialization) ++traces;
+    return record(expected(c), c, s);
+  }
+  DirectHandle<HeapObject> ReadObject() {
+    DirectHandle<HeapObject> result;
+    CHECK_EQ(ReadSingleBytecodeData(source_.Get(), Slot(&result, isolate())), 1);
+    return result;
+  }
+  int read_map() {
+@MAP_READ@
+    return map.id;
+  }
+};
+
+template<class T> bool run() {
+  constexpr bool local = std::is_same_v<T, LocalIsolate>;
+  for (unsigned code = 0; code < 256; ++code) {
+    for (int trace = 0; trace <= 1; ++trace) {
+      for (int width = 0; width <= 2; ++width) {
+        Decoder<T> d{};
+        d.source_.code = static_cast<uint8_t>(code);
+        d.v8_flags.trace_deserialization = trace != 0;
+        d.width = width;
+        const auto route = expected(d.source_.code);
+        const int want_generic = local || trace || route == Other;
+        const int want_id = route * 256 + static_cast<int>(code);
+        if (d.read_map() != want_id || d.source_.reads != 1 || d.calls != 1 ||
+            d.checks != 1 || d.accepted != (width == 1) ||
+            d.generic != want_generic || d.traces != trace) {
+          std::fprintf(stderr, "code=%02x local=%d trace=%d width=%d\n",
+                       code, int(local), trace, width);
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+int main() {
+  if (!run<Isolate>() || !run<LocalIsolate>()) return 1;
+  std::puts("Passed 3072 map routing cases");
+}
