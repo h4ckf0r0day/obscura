@@ -2291,7 +2291,10 @@ impl PreparedRender {
         let root = tree.get_node(viewport)?;
         let (width, height) = self.client_size(viewport).unwrap_or((300.0, 150.0));
         let mut svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}""#);
-        if let Some(view_box) = root.get_attribute("viewBox") {
+        if let Some(view_box) = root
+            .get_attribute("viewBox")
+            .filter(|value| parse_positive_svg_view_box(value).is_some())
+        {
             svg.push_str(" viewBox=\"");
             svg_escape_attr(view_box, &mut svg);
             svg.push('"');
@@ -5931,7 +5934,8 @@ fn paint_laid_dom_scrolled(
                     let mut paint = Paint::default();
                     paint.set_color(Color::from_rgba8(bg[0], bg[1], bg[2], bg[3]));
                     paint.anti_alias = !background.clip_radii.is_zero();
-                    pixmap.fill_path(
+                    fill_pixmap_path_if_non_degenerate(
+                        &mut pixmap,
                         path,
                         &paint,
                         FillRule::Winding,
@@ -6473,7 +6477,8 @@ fn paint_laid_dom_scrolled(
                     let color = style.color.unwrap_or([0, 0, 0, 255]);
                     arrow_paint
                         .set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
-                    pixmap.fill_path(
+                    fill_pixmap_path_if_non_degenerate(
+                        &mut pixmap,
                         &arrow,
                         &arrow_paint,
                         FillRule::Winding,
@@ -6531,7 +6536,8 @@ fn paint_laid_dom_scrolled(
                     ..Default::default()
                 };
                 if !is_radio && selected {
-                    pixmap.fill_path(
+                    fill_pixmap_path_if_non_degenerate(
+                        &mut pixmap,
                         &shape,
                         &control_paint,
                         FillRule::Winding,
@@ -6539,7 +6545,8 @@ fn paint_laid_dom_scrolled(
                         element_clip_mask,
                     );
                 } else {
-                    pixmap.stroke_path(
+                    stroke_pixmap_path_if_non_degenerate(
+                        &mut pixmap,
                         &shape,
                         &control_paint,
                         &stroke,
@@ -6552,7 +6559,8 @@ fn paint_laid_dom_scrolled(
                         if let Some(dot) =
                             PathBuilder::from_circle(x + size / 2.0, y + size / 2.0, size * 0.25)
                         {
-                            pixmap.fill_path(
+                            fill_pixmap_path_if_non_degenerate(
+                                &mut pixmap,
                                 &dot,
                                 &control_paint,
                                 FillRule::Winding,
@@ -6575,7 +6583,8 @@ fn paint_laid_dom_scrolled(
                                 width: (size * 0.14).max(1.0),
                                 ..Default::default()
                             };
-                            pixmap.stroke_path(
+                            stroke_pixmap_path_if_non_degenerate(
+                                &mut pixmap,
                                 &mark,
                                 &control_paint,
                                 &stroke,
@@ -6927,7 +6936,8 @@ fn paint_inline_fragment_decorations(
                 let mut paint = Paint::default();
                 paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
                 paint.anti_alias = !background.clip_radii.is_zero();
-                pixmap.fill_path(
+                fill_pixmap_path_if_non_degenerate(
+                    pixmap,
                     path,
                     &paint,
                     FillRule::Winding,
@@ -7751,7 +7761,8 @@ fn paint_uniform_border(
             let mut paint = Paint::default();
             paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
             paint.anti_alias = true;
-            pixmap.fill_path(
+            fill_pixmap_path_if_non_degenerate(
+                pixmap,
                 &path,
                 &paint,
                 FillRule::Winding,
@@ -7829,21 +7840,24 @@ fn stroke_rounded_border_path(
     let mut paint = Paint::default();
     paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
     paint.anti_alias = !radii.is_zero();
+    let transform = raster_transform(raster_scale);
     let mut stroke = tiny_skia::Stroke {
         width,
         ..Default::default()
     };
     match line_style {
         crate::BorderStyle::Dashed => {
-            stroke.dash = tiny_skia::StrokeDash::new(vec![width * 3.0, width * 3.0], 0.0);
+            stroke.dash =
+                validated_stroke_dash(vec![width * 3.0, width * 3.0], 0.0, path.bounds(), transform);
         }
         crate::BorderStyle::Dotted => {
-            stroke.dash = tiny_skia::StrokeDash::new(vec![0.0, width * 2.0], 0.0);
+            stroke.dash =
+                validated_stroke_dash(vec![0.0, width * 2.0], 0.0, path.bounds(), transform);
             stroke.line_cap = tiny_skia::LineCap::Round;
         }
         _ => {}
     }
-    pixmap.stroke_path(&path, &paint, &stroke, raster_transform(raster_scale), mask);
+    stroke_pixmap_path_if_non_degenerate(pixmap, &path, &paint, &stroke, transform, mask);
 }
 
 fn fill_solid_border_side(
@@ -7862,7 +7876,8 @@ fn fill_solid_border_side(
     let mut paint = Paint::default();
     paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
     paint.anti_alias = !radii.is_zero();
-    pixmap.fill_path(
+    fill_pixmap_path_if_non_degenerate(
+        pixmap,
         &path,
         &paint,
         FillRule::Winding,
@@ -8021,17 +8036,28 @@ fn paint_straight_border_side(
     let Some(path) = path.finish() else { return };
     let mut paint = Paint::default();
     paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
+    let transform = raster_transform(raster_scale);
     let mut stroke = tiny_skia::Stroke {
         width: stroke_width,
         ..Default::default()
     };
     if pattern == Some(crate::BorderStyle::Dashed) {
-        stroke.dash = tiny_skia::StrokeDash::new(vec![stroke_width * 3.0, stroke_width * 3.0], 0.0);
+        stroke.dash = validated_stroke_dash(
+            vec![stroke_width * 3.0, stroke_width * 3.0],
+            0.0,
+            path.bounds(),
+            transform,
+        );
     } else if pattern == Some(crate::BorderStyle::Dotted) {
-        stroke.dash = tiny_skia::StrokeDash::new(vec![0.0, stroke_width * 2.0], 0.0);
+        stroke.dash = validated_stroke_dash(
+            vec![0.0, stroke_width * 2.0],
+            0.0,
+            path.bounds(),
+            transform,
+        );
         stroke.line_cap = tiny_skia::LineCap::Round;
     }
-    pixmap.stroke_path(&path, &paint, &stroke, raster_transform(raster_scale), mask);
+    stroke_pixmap_path_if_non_degenerate(pixmap, &path, &paint, &stroke, transform, mask);
 }
 
 fn shade_border_color(color: [u8; 4], amount: f32) -> [u8; 4] {
@@ -9666,7 +9692,8 @@ fn paint_linear_gradient(
         let mut paint = Paint::default();
         paint.shader = shader;
         paint.anti_alias = true;
-        pixmap.fill_path(
+        fill_pixmap_path_if_non_degenerate(
+            pixmap,
             path,
             &paint,
             FillRule::Winding,
@@ -9712,7 +9739,8 @@ fn paint_linear_gradient_layer(
         let color = gradient_stop_color(stops, last_index);
         let mut paint = Paint::default();
         paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
-        pixmap.fill_path(
+        fill_pixmap_path_if_non_degenerate(
+            pixmap,
             path,
             &paint,
             FillRule::Winding,
@@ -9760,7 +9788,8 @@ fn paint_linear_gradient_layer(
         let mut paint = Paint::default();
         paint.shader = shader;
         paint.anti_alias = true;
-        pixmap.fill_path(
+        fill_pixmap_path_if_non_degenerate(
+            pixmap,
             path,
             &paint,
             FillRule::Winding,
@@ -9989,7 +10018,8 @@ fn paint_radial_gradient(
         let mut paint = Paint::default();
         paint.shader = shader;
         paint.anti_alias = true;
-        pixmap.fill_path(
+        fill_pixmap_path_if_non_degenerate(
+            pixmap,
             path,
             &paint,
             FillRule::Winding,
@@ -10200,7 +10230,14 @@ fn paint_background_gradient_layers(
                         1.0,
                         Transform::from_row(sx, 0.0, 0.0, sy, tile_x, tile_y),
                     );
-                    pixmap.fill_path(path, &paint, FillRule::Winding, Transform::identity(), clip);
+                    fill_pixmap_path_if_non_degenerate(
+                        pixmap,
+                        path,
+                        &paint,
+                        FillRule::Winding,
+                        Transform::identity(),
+                        clip,
+                    );
                     return;
                 }
 
@@ -10862,7 +10899,8 @@ fn paint_in_flow_generated_box(
             let mut paint = Paint::default();
             paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
             paint.anti_alias = !background.clip_radii.is_zero();
-            pixmap.fill_path(
+            fill_pixmap_path_if_non_degenerate(
+                pixmap,
                 path,
                 &paint,
                 FillRule::Winding,
@@ -11104,7 +11142,8 @@ fn paint_positioned_pseudo(
         if let (Some(color), Some(path)) = (style.background_color, background_path.as_ref()) {
             let mut paint = Paint::default();
             paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
-            pixmap.fill_path(
+            fill_pixmap_path_if_non_degenerate(
+                pixmap,
                 path,
                 &paint,
                 FillRule::Winding,
@@ -12053,6 +12092,9 @@ fn object_fit_dest_positioned(
 /// eventual raster re-parses in `render_svg` (only reached for a non-`fill`
 /// object-fit on an SVG image, which is rare).
 fn svg_intrinsic(bytes: &[u8]) -> Option<(f32, f32)> {
+    if svg_root_has_non_rendering_view_box(bytes) {
+        return None;
+    }
     let tree = usvg::Tree::from_data(bytes, &usvg::Options::default()).ok()?;
     let size = tree.size();
     if size.width() > 0.0 && size.height() > 0.0 {
@@ -12062,16 +12104,7 @@ fn svg_intrinsic(bytes: &[u8]) -> Option<(f32, f32)> {
     }
 }
 
-/// Read intrinsic SVG dimensions without treating `viewBox` user-space
-/// coordinates as CSS-pixel dimensions. `usvg::Tree::size()` necessarily
-/// resolves percentage/missing root dimensions to its rendering viewport, so
-/// it cannot preserve the distinction required by CSS replaced sizing.
-fn svg_image_intrinsic_metadata(bytes: &[u8]) -> Option<crate::ReplacedIntrinsic> {
-    // The lightweight attribute pass below preserves missing/percentage axes,
-    // which `Tree::size()` necessarily resolves. It must not, however, turn a
-    // malformed XML prefix that merely resembles an SVG root into successful
-    // image metadata. Use the same parser as paint as the validity gate first.
-    let _validated = usvg::Tree::from_data(bytes, &usvg::Options::default()).ok()?;
+fn svg_root_attributes(bytes: &[u8]) -> Option<&str> {
     let source = std::str::from_utf8(bytes).ok()?;
     let mut remaining = source.trim_start_matches('\u{feff}').trim_start();
     let tail = loop {
@@ -12140,67 +12173,102 @@ fn svg_image_intrinsic_metadata(bytes: &[u8]) -> Option<crate::ReplacedIntrinsic
         None if ch == '>' => Some(index),
         None => None,
     })?;
-    let attributes = &tail[..end];
-    let attribute = |name: &str| -> Option<&str> {
-        let bytes = attributes.as_bytes();
-        let mut cursor = 0;
-        while cursor < bytes.len() {
-            while cursor < bytes.len()
-                && (bytes[cursor].is_ascii_whitespace() || bytes[cursor] == b'/')
-            {
-                cursor += 1;
-            }
-            let name_start = cursor;
-            while cursor < bytes.len()
-                && !bytes[cursor].is_ascii_whitespace()
-                && bytes[cursor] != b'='
-            {
-                cursor += 1;
-            }
-            let found = &attributes[name_start..cursor];
-            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                cursor += 1;
-            }
-            if cursor >= bytes.len() || bytes[cursor] != b'=' {
-                continue;
-            }
+    Some(&tail[..end])
+}
+
+fn svg_root_attr_value<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
+    let bytes = attributes.as_bytes();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        while cursor < bytes.len()
+            && (bytes[cursor].is_ascii_whitespace() || bytes[cursor] == b'/')
+        {
             cursor += 1;
-            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                cursor += 1;
-            }
-            if cursor >= bytes.len() || !matches!(bytes[cursor], b'\'' | b'"') {
-                continue;
-            }
-            let quote = bytes[cursor];
-            cursor += 1;
-            let value_start = cursor;
-            while cursor < bytes.len() && bytes[cursor] != quote {
-                cursor += 1;
-            }
-            let value = &attributes[value_start..cursor];
-            cursor = cursor.saturating_add(1);
-            if found == name {
-                return Some(value);
-            }
         }
-        None
+        let name_start = cursor;
+        while cursor < bytes.len()
+            && !bytes[cursor].is_ascii_whitespace()
+            && bytes[cursor] != b'='
+        {
+            cursor += 1;
+        }
+        let found = &attributes[name_start..cursor];
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || bytes[cursor] != b'=' {
+            continue;
+        }
+        cursor += 1;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || !matches!(bytes[cursor], b'\'' | b'"') {
+            continue;
+        }
+        let quote = bytes[cursor];
+        cursor += 1;
+        let value_start = cursor;
+        while cursor < bytes.len() && bytes[cursor] != quote {
+            cursor += 1;
+        }
+        let value = &attributes[value_start..cursor];
+        cursor = cursor.saturating_add(1);
+        if found == name {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn parse_positive_svg_view_box(value: &str) -> Option<(f32, f32)> {
+    let mut nums = value
+        .split(|ch: char| ch.is_ascii_whitespace() || ch == ',')
+        .filter(|part| !part.is_empty());
+    let x = nums.next()?.parse::<f32>().ok()?;
+    let y = nums.next()?.parse::<f32>().ok()?;
+    let w = nums.next()?.parse::<f32>().ok()?;
+    let h = nums.next()?.parse::<f32>().ok()?;
+    if nums.next().is_some() {
+        return None;
+    }
+    (x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0)
+        .then_some((w, h))
+}
+
+/// Per SVG 2 section 7.7, a root `<svg>` with a zero-area, negative-area, or
+/// empty/incomplete `viewBox` disables rendering cleanly. Short-circuiting
+/// before `usvg` avoids wasted XML parses and noisy `usvg::parser::svgtree`
+/// warnings while leaving valid and `viewBox`-less SVGs untouched.
+fn svg_root_has_non_rendering_view_box(bytes: &[u8]) -> bool {
+    let Some(attributes) = svg_root_attributes(bytes) else {
+        return false;
     };
-    let width = attribute("width").and_then(svg_absolute_length);
-    let height = attribute("height").and_then(svg_absolute_length);
-    let view_box_ratio = attribute("viewBox").and_then(|value| {
-        let values = value
-            .split(|ch: char| ch.is_ascii_whitespace() || ch == ',')
-            .filter(|value| !value.is_empty())
-            .map(str::parse::<f32>)
-            .collect::<Result<Vec<_>, _>>()
-            .ok()?;
-        (values.len() == 4
-            && values[2].is_finite()
-            && values[3].is_finite()
-            && values[2] > 0.0
-            && values[3] > 0.0)
-            .then(|| values[2] / values[3])
-    });
+    let Some(view_box) = svg_root_attr_value(attributes, "viewBox") else {
+        return false;
+    };
+    parse_positive_svg_view_box(view_box).is_none()
+}
+
+/// Read intrinsic SVG dimensions without treating `viewBox` user-space
+/// coordinates as CSS-pixel dimensions. `usvg::Tree::size()` necessarily
+/// resolves percentage/missing root dimensions to its rendering viewport, so
+/// it cannot preserve the distinction required by CSS replaced sizing.
+fn svg_image_intrinsic_metadata(bytes: &[u8]) -> Option<crate::ReplacedIntrinsic> {
+    if svg_root_has_non_rendering_view_box(bytes) {
+        return None;
+    }
+    // The lightweight attribute pass below preserves missing/percentage axes,
+    // which `Tree::size()` necessarily resolves. It must not, however, turn a
+    // malformed XML prefix that merely resembles an SVG root into successful
+    // image metadata. Use the same parser as paint as the validity gate first.
+    let _validated = usvg::Tree::from_data(bytes, &usvg::Options::default()).ok()?;
+    let attributes = svg_root_attributes(bytes)?;
+    let width = svg_root_attr_value(attributes, "width").and_then(svg_absolute_length);
+    let height = svg_root_attr_value(attributes, "height").and_then(svg_absolute_length);
+    let view_box_ratio = svg_root_attr_value(attributes, "viewBox")
+        .and_then(parse_positive_svg_view_box)
+        .map(|(w, h)| w / h);
     let ratio = match (width, height) {
         (Some(width), Some(height)) => Some(width / height),
         _ => view_box_ratio,
@@ -12233,6 +12301,92 @@ fn svg_absolute_length(value: &str) -> Option<f32> {
     };
     let result = number * factor;
     (result.is_finite() && result > 0.0).then_some(result)
+}
+
+fn bounds_are_finite(bounds: tiny_skia::Rect) -> bool {
+    bounds.left().is_finite()
+        && bounds.top().is_finite()
+        && bounds.right().is_finite()
+        && bounds.bottom().is_finite()
+}
+
+fn fill_pixmap_path_if_non_degenerate(
+    pixmap: &mut Pixmap,
+    path: &tiny_skia::Path,
+    paint: &Paint<'_>,
+    fill_rule: FillRule,
+    transform: Transform,
+    mask: Option<&tiny_skia::Mask>,
+) {
+    let bounds = path.bounds();
+    let sx = transform.sx.abs() + transform.kx.abs();
+    let sy = transform.sy.abs() + transform.ky.abs();
+    if bounds_are_finite(bounds)
+        && bounds.width() > 0.0
+        && bounds.height() > 0.0
+        && sx.is_finite()
+        && sy.is_finite()
+        && sx > 0.0
+        && sy > 0.0
+    {
+        pixmap.fill_path(path, paint, fill_rule, transform, mask);
+    }
+}
+
+fn validated_stroke_dash(
+    intervals: Vec<f32>,
+    dash_offset: f32,
+    path_bounds: tiny_skia::Rect,
+    transform: Transform,
+) -> Option<tiny_skia::StrokeDash> {
+    if intervals.is_empty() || !dash_offset.is_finite() || !bounds_are_finite(path_bounds) {
+        return None;
+    }
+    if path_bounds.width() <= 0.0 && path_bounds.height() <= 0.0 {
+        return None;
+    }
+    let mut sum = 0.0f32;
+    for &len in &intervals {
+        if !len.is_finite() || len < 0.0 {
+            return None;
+        }
+        sum += len;
+    }
+    if !sum.is_finite() || sum <= 0.0 {
+        return None;
+    }
+    // tiny-skia caps dash segments at 1_000_000 and warns if exceeded. Guard
+    // huge-perimeter / tiny-dash paths cleanly before invoking `path.dash`.
+    let scale = transform
+        .sx
+        .hypot(transform.ky)
+        .max(transform.kx.hypot(transform.sy))
+        .max(1.0);
+    let approx_perimeter = 2.0 * (path_bounds.width() + path_bounds.height()) * scale;
+    if !approx_perimeter.is_finite() || approx_perimeter <= 0.0 || (approx_perimeter / sum) > 250_000.0
+    {
+        return None;
+    }
+    tiny_skia::StrokeDash::new(intervals, dash_offset)
+}
+
+fn stroke_pixmap_path_if_non_degenerate(
+    pixmap: &mut Pixmap,
+    path: &tiny_skia::Path,
+    paint: &Paint<'_>,
+    stroke: &tiny_skia::Stroke,
+    transform: Transform,
+    mask: Option<&tiny_skia::Mask>,
+) {
+    let bounds = path.bounds();
+    if !stroke.width.is_finite()
+        || stroke.width <= 0.0
+        || !bounds_are_finite(bounds)
+        || (bounds.width() <= 0.0 && bounds.height() <= 0.0)
+    {
+        return;
+    }
+    pixmap.stroke_path(path, paint, stroke, transform, mask);
 }
 
 /// A full-pixmap clip mask admitting only the pixels inside `rect`, used to
@@ -12523,7 +12677,7 @@ fn render_svg_with_font_database(
     fonts: &std::sync::Arc<usvg::fontdb::Database>,
     inline_viewport: bool,
 ) -> Option<Pixmap> {
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || svg_root_has_non_rendering_view_box(bytes) {
         return None;
     }
     let mut opts = usvg::Options::default();
@@ -14661,6 +14815,68 @@ mod tests {
         )
             .is_none()
         );
+    }
+
+    #[test]
+    fn svg_zero_area_and_empty_view_box_short_circuit_and_painter_guards() {
+        let fonts = svg_font_database();
+        for bad_vb in [
+            "0 0 0 0",
+            "0 0 0 24",
+            "0 0 24 0",
+            "0 0 -10 24",
+            "0 0  ",
+            "",
+        ] {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='{bad_vb}'><rect width='24' height='24' fill='#000'/></svg>"
+            );
+            assert_eq!(svg_intrinsic(svg.as_bytes()), None, "viewBox={bad_vb:?}");
+            assert_eq!(
+                svg_image_intrinsic_metadata(svg.as_bytes()),
+                None,
+                "viewBox={bad_vb:?}"
+            );
+            assert!(
+                render_svg_with_font_database(svg.as_bytes(), 24, 24, &fonts, false).is_none(),
+                "viewBox={bad_vb:?}"
+            );
+        }
+
+        let valid = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><rect width="24" height="24" fill="#111111"/></svg>"##;
+        assert_eq!(svg_intrinsic(valid), Some((24.0, 24.0)));
+        assert!(svg_image_intrinsic_metadata(valid).is_some());
+        let rendered = render_svg_with_font_database(valid, 24, 24, &fonts, false)
+            .expect("valid viewBox SVG renders");
+        assert!(rendered.pixels().iter().any(|px| px.alpha() > 0));
+
+        // Degenerate zero-width path guard on fill_pixmap_path_if_non_degenerate.
+        let mut pixmap = Pixmap::new(16, 16).expect("pixmap");
+        let mut pb = PathBuilder::new();
+        pb.move_to(4.0, 2.0);
+        pb.line_to(4.0, 14.0);
+        let vertical = pb.finish().expect("vertical line path");
+        let mut paint = Paint::default();
+        paint.set_color(Color::BLACK);
+        fill_pixmap_path_if_non_degenerate(
+            &mut pixmap,
+            &vertical,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+        assert!(pixmap.pixels().iter().all(|px| px.alpha() == 0));
+
+        // Dash interval validation rejects zero/negative/NaN/degenerate-bounds/overflow.
+        let rect_bounds = tiny_skia::Rect::from_xywh(0.0, 0.0, 40.0, 20.0).expect("rect");
+        assert!(validated_stroke_dash(vec![0.0, 0.0], 0.0, rect_bounds, Transform::identity()).is_none());
+        assert!(validated_stroke_dash(vec![-1.0, 2.0], 0.0, rect_bounds, Transform::identity()).is_none());
+        assert!(validated_stroke_dash(vec![f32::NAN, 2.0], 0.0, rect_bounds, Transform::identity()).is_none());
+        assert!(validated_stroke_dash(vec![3.0, 3.0], f32::INFINITY, rect_bounds, Transform::identity()).is_none());
+        assert!(validated_stroke_dash(vec![3.0, 3.0], 0.0, rect_bounds, Transform::identity()).is_some());
+        let huge = tiny_skia::Rect::from_xywh(0.0, 0.0, 1_000_000.0, 10.0).expect("huge");
+        assert!(validated_stroke_dash(vec![0.1, 0.1], 0.0, huge, Transform::identity()).is_none());
     }
 
     #[test]
