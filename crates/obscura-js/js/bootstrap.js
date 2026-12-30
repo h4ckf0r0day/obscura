@@ -70,7 +70,8 @@ const __obscuraCore = globalThis.Deno.core;
     // the later `globalThis.X = X` assignments only update the value.
     'Node', 'Element', 'Document', 'DocumentFragment', 'DocumentType',
     'DOMImplementation', 'Navigator', 'PluginArray', 'Plugin', 'MimeType', 'MimeTypeArray',
-    'Animation', 'KeyframeEffect', 'DocumentTimeline',
+    'Animation', 'CSSAnimation', 'CSSTransition', 'KeyframeEffect', 'DocumentTimeline',
+    'PerformanceResourceTiming', 'PerformanceNavigationTiming',
     'Text', 'Comment', 'CDATASection', 'ProcessingInstruction', 'CharacterData',
     'CSSStyleDeclaration', 'CSSRule', 'CSSStyleRule', 'CSSGroupingRule',
     'CSSRuleList', 'StyleSheet', 'StyleSheetList', 'CSSStyleSheet',
@@ -4951,10 +4952,25 @@ class KeyframeEffect {
   constructor(target, keyframes, options) {
     if (!(target instanceof Element)) throw new TypeError('KeyframeEffect target must be an Element');
     this.target = target;
-    this._keyframes = _normalizeWaapiKeyframes(keyframes);
+    this._keyframes = keyframes == null ? [] : _normalizeWaapiKeyframes(keyframes);
     this._timing = _normalizeWaapiTiming(options);
   }
   getKeyframes() { return this._keyframes.map(frame => ({ ...frame, computedOffset: frame.offset, easing: 'linear', composite: 'auto' })); }
+  setKeyframes(keyframes) {
+    this._keyframes = keyframes == null ? [] : _normalizeWaapiKeyframes(keyframes);
+    const anim = this._animation;
+    if (anim && anim._registered) {
+      const savedTime = anim.currentTime;
+      const savedState = anim._playState;
+      anim._native('cancel');
+      anim._registered = false;
+      if (savedState === 'running' || savedState === 'paused') {
+        anim._register();
+        anim._native('currentTime', savedTime);
+        anim._native(savedState === 'running' ? 'play' : 'pause');
+      }
+    }
+  }
   getTiming() {
     const timing = this._timing;
     return {
@@ -5117,6 +5133,22 @@ class Animation {
   addEventListener(type, callback, options) { _eventTargetAdd(this, type, callback, options); }
   removeEventListener(type, callback, options) { _eventTargetRemove(this, type, callback, options); }
   dispatchEvent(event) { return _eventTargetDispatch(this, event, true); }
+}
+
+class CSSAnimation extends Animation {
+  constructor(effect = null, timeline = globalThis.document?.timeline || null, animationName = '') {
+    super(effect, timeline);
+    this._animationName = String(animationName);
+  }
+  get animationName() { return this._animationName; }
+}
+
+class CSSTransition extends Animation {
+  constructor(effect = null, timeline = globalThis.document?.timeline || null, transitionProperty = '') {
+    super(effect, timeline);
+    this._transitionProperty = String(transitionProperty);
+  }
+  get transitionProperty() { return this._transitionProperty; }
 }
 
 class DocumentTimeline {
@@ -6662,6 +6694,15 @@ class Element extends Node {
     if (this.localName !== 'select') return [];
     return HTMLCollection._from(this.namespaceURI === 'http://www.w3.org/1999/xhtml'
       ? _selectOptions(this) : this.querySelectorAll('option'));
+  }
+  set options(v) {
+    if (this.localName === 'select') return;
+    Object.defineProperty(this, 'options', {
+      value: v,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   }
   add(item, before = null) {
     _selectApply(_validateSelect, this, []);
@@ -14955,6 +14996,90 @@ globalThis.performance = globalThis.performance || {
       return data.detail;
     }
   };
+  globalThis.PerformanceResourceTiming = class PerformanceResourceTiming extends PerformanceEntry {
+    constructor(key) {
+      if (key !== entryKey) throw new TypeError('Illegal constructor');
+      super(key);
+    }
+    get initiatorType() { return state(entryState, this).initiatorType || ''; }
+    get deliveryType() { return state(entryState, this).deliveryType || ''; }
+    get nextHopProtocol() { return state(entryState, this).nextHopProtocol || ''; }
+    get renderBlockingStatus() { return state(entryState, this).renderBlockingStatus || 'non-blocking'; }
+    get workerStart() { return state(entryState, this).workerStart || 0; }
+    get redirectStart() { return state(entryState, this).redirectStart || 0; }
+    get redirectEnd() { return state(entryState, this).redirectEnd || 0; }
+    get fetchStart() { return state(entryState, this).fetchStart || 0; }
+    get domainLookupStart() { return state(entryState, this).domainLookupStart || 0; }
+    get domainLookupEnd() { return state(entryState, this).domainLookupEnd || 0; }
+    get connectStart() { return state(entryState, this).connectStart || 0; }
+    get connectEnd() { return state(entryState, this).connectEnd || 0; }
+    get secureConnectionStart() { return state(entryState, this).secureConnectionStart || 0; }
+    get requestStart() { return state(entryState, this).requestStart || 0; }
+    get responseStart() { return state(entryState, this).responseStart || 0; }
+    get responseEnd() { return state(entryState, this).responseEnd || 0; }
+    get transferSize() { return state(entryState, this).transferSize || 0; }
+    get encodedBodySize() { return state(entryState, this).encodedBodySize || 0; }
+    get decodedBodySize() { return state(entryState, this).decodedBodySize || 0; }
+    get responseStatus() { return state(entryState, this).responseStatus || 0; }
+    get serverTiming() { return (state(entryState, this).serverTiming || []).slice(); }
+    toJSON() {
+      return {
+        ...super.toJSON(),
+        initiatorType: this.initiatorType,
+        deliveryType: this.deliveryType,
+        nextHopProtocol: this.nextHopProtocol,
+        renderBlockingStatus: this.renderBlockingStatus,
+        workerStart: this.workerStart,
+        redirectStart: this.redirectStart,
+        redirectEnd: this.redirectEnd,
+        fetchStart: this.fetchStart,
+        domainLookupStart: this.domainLookupStart,
+        domainLookupEnd: this.domainLookupEnd,
+        connectStart: this.connectStart,
+        connectEnd: this.connectEnd,
+        secureConnectionStart: this.secureConnectionStart,
+        requestStart: this.requestStart,
+        responseStart: this.responseStart,
+        responseEnd: this.responseEnd,
+        transferSize: this.transferSize,
+        encodedBodySize: this.encodedBodySize,
+        decodedBodySize: this.decodedBodySize,
+        responseStatus: this.responseStatus,
+        serverTiming: this.serverTiming,
+      };
+    }
+  };
+  globalThis.PerformanceNavigationTiming = class PerformanceNavigationTiming extends PerformanceResourceTiming {
+    constructor(key) {
+      if (key !== entryKey) throw new TypeError('Illegal constructor');
+      super(key);
+    }
+    get unloadEventStart() { return state(entryState, this).unloadEventStart || 0; }
+    get unloadEventEnd() { return state(entryState, this).unloadEventEnd || 0; }
+    get domInteractive() { return state(entryState, this).domInteractive || 0; }
+    get domContentLoadedEventStart() { return state(entryState, this).domContentLoadedEventStart || 0; }
+    get domContentLoadedEventEnd() { return state(entryState, this).domContentLoadedEventEnd || 0; }
+    get domComplete() { return state(entryState, this).domComplete || 0; }
+    get loadEventStart() { return state(entryState, this).loadEventStart || 0; }
+    get loadEventEnd() { return state(entryState, this).loadEventEnd || 0; }
+    get type() { return state(entryState, this).type || 'navigate'; }
+    get redirectCount() { return state(entryState, this).redirectCount || 0; }
+    toJSON() {
+      return {
+        ...super.toJSON(),
+        unloadEventStart: this.unloadEventStart,
+        unloadEventEnd: this.unloadEventEnd,
+        domInteractive: this.domInteractive,
+        domContentLoadedEventStart: this.domContentLoadedEventStart,
+        domContentLoadedEventEnd: this.domContentLoadedEventEnd,
+        domComplete: this.domComplete,
+        loadEventStart: this.loadEventStart,
+        loadEventEnd: this.loadEventEnd,
+        type: this.type,
+        redirectCount: this.redirectCount,
+      };
+    }
+  };
   function queueDelivery() {
     if (deliveryPending) return;
     deliveryPending = true;
@@ -17228,7 +17353,408 @@ class SVGGraphicsElement extends SVGElement {
     return raw ? new DOMRect(...JSON.parse(raw)) : new DOMRect();
   }
 }
-class SVGGeometryElement extends SVGGraphicsElement {}
+function _svgMakePoint(x, y) {
+  return typeof globalThis.DOMPoint === 'function'
+    ? new globalThis.DOMPoint(x, y)
+    : { x, y, z: 0, w: 1 };
+}
+
+function _svgNumAttr(el, name, fallback = 0) {
+  const raw = el.getAttribute(name);
+  if (raw == null || raw === '') return fallback;
+  const val = parseFloat(raw);
+  return Number.isFinite(val) ? val : fallback;
+}
+
+function _svgPushSeg(segs, x0, y0, x1, y1) {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const len = Math.hypot(dx, dy);
+  if (len > 0) segs.push({ x0, y0, x1, y1, len });
+}
+
+function _svgQuadToSegments(x0, y0, cx, cy, x1, y1, segs) {
+  const steps = 16;
+  let px = x0, py = y0;
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const mt = 1 - t;
+    const nx = mt * mt * x0 + 2 * mt * t * cx + t * t * x1;
+    const ny = mt * mt * y0 + 2 * mt * t * cy + t * t * y1;
+    _svgPushSeg(segs, px, py, nx, ny);
+    px = nx; py = ny;
+  }
+}
+
+function _svgCubicToSegments(x0, y0, cx1, cy1, cx2, cy2, x1, y1, segs) {
+  const steps = 24;
+  let px = x0, py = y0;
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const mt = 1 - t;
+    const mt2 = mt * mt;
+    const t2 = t * t;
+    const nx = mt2 * mt * x0 + 3 * mt2 * t * cx1 + 3 * mt * t2 * cx2 + t2 * t * x1;
+    const ny = mt2 * mt * y0 + 3 * mt2 * t * cy1 + 3 * mt * t2 * cy2 + t2 * t * y1;
+    _svgPushSeg(segs, px, py, nx, ny);
+    px = nx; py = ny;
+  }
+}
+
+function _svgArcToSegments(x0, y0, rxIn, ryIn, angleDeg, largeArc, sweep, x1, y1, segs) {
+  if (x0 === x1 && y0 === y1) return;
+  let rx = Math.abs(rxIn);
+  let ry = Math.abs(ryIn);
+  if (rx === 0 || ry === 0) {
+    _svgPushSeg(segs, x0, y0, x1, y1);
+    return;
+  }
+  const phi = (angleDeg * Math.PI) / 180;
+  const cosPhi = Math.cos(phi);
+  const sinPhi = Math.sin(phi);
+  const dx2 = (x0 - x1) / 2;
+  const dy2 = (y0 - y1) / 2;
+  const x1p = cosPhi * dx2 + sinPhi * dy2;
+  const y1p = -sinPhi * dx2 + cosPhi * dy2;
+  let rx2 = rx * rx;
+  let ry2 = ry * ry;
+  const x1p2 = x1p * x1p;
+  const y1p2 = y1p * y1p;
+  const lambda = x1p2 / rx2 + y1p2 / ry2;
+  if (lambda > 1) {
+    const s = Math.sqrt(lambda);
+    rx *= s;
+    ry *= s;
+    rx2 = rx * rx;
+    ry2 = ry * ry;
+  }
+  const num = Math.max(0, rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2);
+  const den = rx2 * y1p2 + ry2 * x1p2;
+  const coef = (largeArc === sweep ? -1 : 1) * (den > 0 ? Math.sqrt(num / den) : 0);
+  const cxp = coef * ((rx * y1p) / ry);
+  const cyp = coef * (-(ry * x1p) / rx);
+  const cx = cosPhi * cxp - sinPhi * cyp + (x0 + x1) / 2;
+  const cy = sinPhi * cxp + cosPhi * cyp + (y0 + y1) / 2;
+
+  const vecAngle = (ux, uy, vx, vy) => {
+    const dot = ux * vx + uy * vy;
+    const mag = Math.hypot(ux, uy) * Math.hypot(vx, vy);
+    const ratio = mag > 0 ? Math.max(-1, Math.min(1, dot / mag)) : 1;
+    const sign = (ux * vy - uy * vx) < 0 ? -1 : 1;
+    return sign * Math.acos(ratio);
+  };
+  const ux = (x1p - cxp) / rx;
+  const uy = (y1p - cyp) / ry;
+  const vx = (-x1p - cxp) / rx;
+  const vy = (-y1p - cyp) / ry;
+  const theta1 = vecAngle(1, 0, ux, uy);
+  let delta = vecAngle(ux, uy, vx, vy);
+  if (!sweep && delta > 0) delta -= 2 * Math.PI;
+  else if (sweep && delta < 0) delta += 2 * Math.PI;
+
+  const steps = Math.max(16, Math.ceil(Math.abs(delta) / (Math.PI / 32)));
+  let px = x0, py = y0;
+  for (let i = 1; i <= steps; i++) {
+    const theta = theta1 + (delta * i) / steps;
+    const cosT = Math.cos(theta);
+    const sinT = Math.sin(theta);
+    const nx = cx + cosPhi * rx * cosT - sinPhi * ry * sinT;
+    const ny = cy + sinPhi * rx * cosT + cosPhi * ry * sinT;
+    _svgPushSeg(segs, px, py, nx, ny);
+    px = nx; py = ny;
+  }
+}
+
+function _svgParsePathData(d) {
+  const segs = [];
+  let startPt = null;
+  let i = 0;
+  const len = d.length;
+  const skipWs = () => {
+    while (i < len) {
+      const ch = d.charCodeAt(i);
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 44) i++;
+      else break;
+    }
+  };
+  const readNum = () => {
+    skipWs();
+    if (i >= len) return null;
+    const slice = d.slice(i);
+    const m = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/.exec(slice);
+    if (!m) return null;
+    i += m[0].length;
+    const n = Number(m[0]);
+    return Number.isFinite(n) ? n : null;
+  };
+  const readFlag = () => {
+    skipWs();
+    if (i >= len) return null;
+    const ch = d[i];
+    if (ch === '0' || ch === '1') {
+      i++;
+      return ch === '1' ? 1 : 0;
+    }
+    return null;
+  };
+  const isCmd = (ch) => /[a-zA-Z]/.test(ch);
+
+  let cmd = '';
+  let cx = 0, cy = 0;
+  let sx = 0, sy = 0;
+  let lastCx = 0, lastCy = 0;
+  let lastCmd = '';
+
+  while (i < len) {
+    skipWs();
+    if (i >= len) break;
+    if (isCmd(d[i])) {
+      cmd = d[i++];
+    } else if (!cmd) {
+      break;
+    }
+    const rel = cmd === cmd.toLowerCase();
+    const uc = cmd.toUpperCase();
+    if (uc === 'Z') {
+      _svgPushSeg(segs, cx, cy, sx, sy);
+      cx = sx; cy = sy;
+      lastCmd = uc;
+      cmd = '';
+      continue;
+    }
+    if (uc === 'M') {
+      const x = readNum();
+      const y = readNum();
+      if (x === null || y === null) break;
+      cx = rel ? cx + x : x;
+      cy = rel ? cy + y : y;
+      sx = cx; sy = cy;
+      if (!startPt) startPt = { x: cx, y: cy };
+      lastCmd = uc;
+      cmd = rel ? 'l' : 'L';
+      continue;
+    }
+    if (uc === 'L') {
+      const x = readNum();
+      const y = readNum();
+      if (x === null || y === null) break;
+      const nx = rel ? cx + x : x;
+      const ny = rel ? cy + y : y;
+      _svgPushSeg(segs, cx, cy, nx, ny);
+      cx = nx; cy = ny;
+      lastCmd = uc;
+      continue;
+    }
+    if (uc === 'H') {
+      const x = readNum();
+      if (x === null) break;
+      const nx = rel ? cx + x : x;
+      _svgPushSeg(segs, cx, cy, nx, cy);
+      cx = nx;
+      lastCmd = uc;
+      continue;
+    }
+    if (uc === 'V') {
+      const y = readNum();
+      if (y === null) break;
+      const ny = rel ? cy + y : y;
+      _svgPushSeg(segs, cx, cy, cx, ny);
+      cy = ny;
+      lastCmd = uc;
+      continue;
+    }
+    if (uc === 'C') {
+      const x1 = readNum(), y1 = readNum(), x2 = readNum(), y2 = readNum(), x = readNum(), y = readNum();
+      if (x1 === null || y1 === null || x2 === null || y2 === null || x === null || y === null) break;
+      const c1x = rel ? cx + x1 : x1, c1y = rel ? cy + y1 : y1;
+      const c2x = rel ? cx + x2 : x2, c2y = rel ? cy + y2 : y2;
+      const nx = rel ? cx + x : x, ny = rel ? cy + y : y;
+      _svgCubicToSegments(cx, cy, c1x, c1y, c2x, c2y, nx, ny, segs);
+      lastCx = c2x; lastCy = c2y;
+      cx = nx; cy = ny;
+      lastCmd = uc;
+      continue;
+    }
+    if (uc === 'S') {
+      const x2 = readNum(), y2 = readNum(), x = readNum(), y = readNum();
+      if (x2 === null || y2 === null || x === null || y === null) break;
+      const c1x = (lastCmd === 'C' || lastCmd === 'S') ? 2 * cx - lastCx : cx;
+      const c1y = (lastCmd === 'C' || lastCmd === 'S') ? 2 * cy - lastCy : cy;
+      const c2x = rel ? cx + x2 : x2, c2y = rel ? cy + y2 : y2;
+      const nx = rel ? cx + x : x, ny = rel ? cy + y : y;
+      _svgCubicToSegments(cx, cy, c1x, c1y, c2x, c2y, nx, ny, segs);
+      lastCx = c2x; lastCy = c2y;
+      cx = nx; cy = ny;
+      lastCmd = uc;
+      continue;
+    }
+    if (uc === 'Q') {
+      const x1 = readNum(), y1 = readNum(), x = readNum(), y = readNum();
+      if (x1 === null || y1 === null || x === null || y === null) break;
+      const qx = rel ? cx + x1 : x1, qy = rel ? cy + y1 : y1;
+      const nx = rel ? cx + x : x, ny = rel ? cy + y : y;
+      _svgQuadToSegments(cx, cy, qx, qy, nx, ny, segs);
+      lastCx = qx; lastCy = qy;
+      cx = nx; cy = ny;
+      lastCmd = uc;
+      continue;
+    }
+    if (uc === 'T') {
+      const x = readNum(), y = readNum();
+      if (x === null || y === null) break;
+      const qx = (lastCmd === 'Q' || lastCmd === 'T') ? 2 * cx - lastCx : cx;
+      const qy = (lastCmd === 'Q' || lastCmd === 'T') ? 2 * cy - lastCy : cy;
+      const nx = rel ? cx + x : x, ny = rel ? cy + y : y;
+      _svgQuadToSegments(cx, cy, qx, qy, nx, ny, segs);
+      lastCx = qx; lastCy = qy;
+      cx = nx; cy = ny;
+      lastCmd = uc;
+      continue;
+    }
+    if (uc === 'A') {
+      const rx = readNum(), ry = readNum(), rot = readNum();
+      const large = readFlag(), sweep = readFlag();
+      const x = readNum(), y = readNum();
+      if (rx === null || ry === null || rot === null || large === null || sweep === null || x === null || y === null) break;
+      const nx = rel ? cx + x : x, ny = rel ? cy + y : y;
+      _svgArcToSegments(cx, cy, rx, ry, rot, large, sweep, nx, ny, segs);
+      cx = nx; cy = ny;
+      lastCmd = uc;
+      continue;
+    }
+    break;
+  }
+  return { segs, startPt: startPt || { x: 0, y: 0 } };
+}
+
+function _svgGeometryData(el) {
+  const tag = el.localName;
+  if (tag === 'circle') {
+    const cx = _svgNumAttr(el, 'cx', 0);
+    const cy = _svgNumAttr(el, 'cy', 0);
+    const r = _svgNumAttr(el, 'r', 0);
+    if (r <= 0) return { circle: null, segs: [], startPt: { x: cx, y: cy } };
+    return { circle: { cx, cy, r }, segs: [], startPt: { x: cx + r, y: cy } };
+  }
+  const segs = [];
+  if (tag === 'line') {
+    const x1 = _svgNumAttr(el, 'x1', 0);
+    const y1 = _svgNumAttr(el, 'y1', 0);
+    const x2 = _svgNumAttr(el, 'x2', 0);
+    const y2 = _svgNumAttr(el, 'y2', 0);
+    _svgPushSeg(segs, x1, y1, x2, y2);
+    return { circle: null, segs, startPt: { x: x1, y: y1 } };
+  }
+  if (tag === 'rect') {
+    const x = _svgNumAttr(el, 'x', 0);
+    const y = _svgNumAttr(el, 'y', 0);
+    const w = _svgNumAttr(el, 'width', 0);
+    const h = _svgNumAttr(el, 'height', 0);
+    if (w <= 0 || h <= 0) return { circle: null, segs: [], startPt: { x, y } };
+    const hasRx = el.getAttribute('rx') != null;
+    const hasRy = el.getAttribute('ry') != null;
+    let rx = hasRx ? Math.max(0, _svgNumAttr(el, 'rx', 0)) : 0;
+    let ry = hasRy ? Math.max(0, _svgNumAttr(el, 'ry', 0)) : 0;
+    if (hasRx && !hasRy) ry = rx;
+    else if (!hasRx && hasRy) rx = ry;
+    rx = Math.min(rx, w / 2);
+    ry = Math.min(ry, h / 2);
+    if (rx === 0 || ry === 0) {
+      _svgPushSeg(segs, x, y, x + w, y);
+      _svgPushSeg(segs, x + w, y, x + w, y + h);
+      _svgPushSeg(segs, x + w, y + h, x, y + h);
+      _svgPushSeg(segs, x, y + h, x, y);
+      return { circle: null, segs, startPt: { x, y } };
+    }
+    _svgPushSeg(segs, x + rx, y, x + w - rx, y);
+    _svgArcToSegments(x + w - rx, y, rx, ry, 0, 0, 1, x + w, y + ry, segs);
+    _svgPushSeg(segs, x + w, y + ry, x + w, y + h - ry);
+    _svgArcToSegments(x + w, y + h - ry, rx, ry, 0, 0, 1, x + w - rx, y + h, segs);
+    _svgPushSeg(segs, x + w - rx, y + h, x + rx, y + h);
+    _svgArcToSegments(x + rx, y + h, rx, ry, 0, 0, 1, x, y + h - ry, segs);
+    _svgPushSeg(segs, x, y + h - ry, x, y + ry);
+    _svgArcToSegments(x, y + ry, rx, ry, 0, 0, 1, x + rx, y, segs);
+    return { circle: null, segs, startPt: { x: x + rx, y } };
+  }
+  if (tag === 'ellipse') {
+    const cx = _svgNumAttr(el, 'cx', 0);
+    const cy = _svgNumAttr(el, 'cy', 0);
+    const rx = _svgNumAttr(el, 'rx', 0);
+    const ry = _svgNumAttr(el, 'ry', 0);
+    if (rx <= 0 || ry <= 0) return { circle: null, segs: [], startPt: { x: cx, y: cy } };
+    const steps = 128;
+    let px = cx + rx, py = cy;
+    for (let i = 1; i <= steps; i++) {
+      const a = (2 * Math.PI * i) / steps;
+      const nx = cx + rx * Math.cos(a);
+      const ny = cy + ry * Math.sin(a);
+      _svgPushSeg(segs, px, py, nx, ny);
+      px = nx; py = ny;
+    }
+    return { circle: null, segs, startPt: { x: cx + rx, y: cy } };
+  }
+  if (tag === 'polyline' || tag === 'polygon') {
+    const raw = el.getAttribute('points') || '';
+    const matches = raw.match(/[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/g) || [];
+    const pts = [];
+    for (let i = 0; i + 1 < matches.length; i += 2) {
+      const x = Number(matches[i]);
+      const y = Number(matches[i + 1]);
+      if (Number.isFinite(x) && Number.isFinite(y)) pts.push({ x, y });
+    }
+    if (pts.length === 0) return { circle: null, segs: [], startPt: { x: 0, y: 0 } };
+    for (let i = 1; i < pts.length; i++) {
+      _svgPushSeg(segs, pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y);
+    }
+    if (tag === 'polygon' && pts.length >= 2) {
+      _svgPushSeg(segs, pts[pts.length - 1].x, pts[pts.length - 1].y, pts[0].x, pts[0].y);
+    }
+    return { circle: null, segs, startPt: pts[0] };
+  }
+  if (tag === 'path') {
+    const parsed = _svgParsePathData(el.getAttribute('d') || '');
+    return { circle: null, segs: parsed.segs, startPt: parsed.startPt };
+  }
+  return { circle: null, segs: [], startPt: { x: 0, y: 0 } };
+}
+
+class SVGGeometryElement extends SVGGraphicsElement {
+  getTotalLength() {
+    if (!(this instanceof SVGGeometryElement)) throw new TypeError('Illegal invocation');
+    const geom = _svgGeometryData(this);
+    if (geom.circle) return 2 * Math.PI * geom.circle.r;
+    let total = 0;
+    for (let i = 0; i < geom.segs.length; i++) total += geom.segs[i].len;
+    return total;
+  }
+  getPointAtLength(distance) {
+    if (!(this instanceof SVGGeometryElement)) throw new TypeError('Illegal invocation');
+    const geom = _svgGeometryData(this);
+    const d = Number(distance);
+    if (geom.circle) {
+      const { cx, cy, r } = geom.circle;
+      const total = 2 * Math.PI * r;
+      const clamped = !Number.isFinite(d) || d <= 0 ? 0 : Math.min(d, total);
+      const theta = clamped / r;
+      return _svgMakePoint(cx + r * Math.cos(theta), cy + r * Math.sin(theta));
+    }
+    if (geom.segs.length === 0) return _svgMakePoint(geom.startPt.x, geom.startPt.y);
+    if (!Number.isFinite(d) || d <= 0) {
+      return _svgMakePoint(geom.segs[0].x0, geom.segs[0].y0);
+    }
+    let acc = 0;
+    for (let i = 0; i < geom.segs.length; i++) {
+      const seg = geom.segs[i];
+      if (d <= acc + seg.len) {
+        const t = seg.len > 0 ? (d - acc) / seg.len : 0;
+        return _svgMakePoint(seg.x0 + (seg.x1 - seg.x0) * t, seg.y0 + (seg.y1 - seg.y0) * t);
+      }
+      acc += seg.len;
+    }
+    const last = geom.segs[geom.segs.length - 1];
+    return _svgMakePoint(last.x1, last.y1);
+  }
+}
 class SVGTextContentElement extends SVGGraphicsElement {}
 class SVGTextPositioningElement extends SVGTextContentElement {}
 class SVGGradientElement extends SVGElement {}
@@ -17445,6 +17971,8 @@ globalThis.Document = Document;
 globalThis.CSSStyleDeclaration = CSSStyleDeclaration;
 globalThis.DOMStringMap = DOMStringMap;
 globalThis.Animation = Animation;
+globalThis.CSSAnimation = CSSAnimation;
+globalThis.CSSTransition = CSSTransition;
 globalThis.KeyframeEffect = KeyframeEffect;
 globalThis.DocumentTimeline = DocumentTimeline;
 globalThis.XPathResult = globalThis.XPathResult || class XPathResult {};
