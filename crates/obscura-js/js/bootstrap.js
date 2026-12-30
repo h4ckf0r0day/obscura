@@ -10339,7 +10339,7 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
     : (request ? request.body : undefined);
   const body = _serializeBody(initBody, _h, !(inheritsRequestBody && init.headers !== undefined));
   const hdrs = JSON.stringify(_h);
-  const fetchMode = init.mode || (request ? request.mode : "cors");
+  const fetchMode = _checkRequestMode(init.mode !== undefined ? String(init.mode) : (request ? request.mode : "cors"), "Failed to execute 'fetch'");
   const fetchRedirect = init.redirect || (request ? request.redirect : "follow");
   const fetchCredentials = init.credentials !== undefined
     ? String(init.credentials)
@@ -10347,7 +10347,8 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
   if (fetchCredentials !== "omit" && fetchCredentials !== "same-origin" && fetchCredentials !== "include") {
     throw new TypeError("Failed to execute 'fetch': '" + fetchCredentials + "' is not a valid RequestCredentials value");
   }
-  const pageOrigin = (function() { try { const u = new URL(_domParse("document_url") || "about:blank"); return u.origin; } catch(e) { return ""; } })();
+  // Inherited for about:blank and srcdoc, "null" for an opaque sandbox.
+  const pageOrigin = _domParse("document_origin") || "null";
   const initSignal = init.signal;
   const inputSignal = initSignal !== undefined ? initSignal : (request ? request.signal : null);
   if (inputSignal != null && !_abortSignalState(inputSignal)) {
@@ -10417,6 +10418,14 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
   }
   return response;
 });
+// RequestMode is an enum: an unknown value is a TypeError, and a page may not
+// construct a navigate-mode request.
+function _checkRequestMode(mode, prefix) {
+  if (mode === "cors" || mode === "no-cors" || mode === "same-origin") return mode;
+  throw new TypeError(mode === "navigate"
+    ? prefix + ": Cannot construct a Request with a RequestInit whose mode member is set as 'navigate'."
+    : prefix + ": The provided value '" + mode + "' is not a valid enum value of type RequestMode.");
+}
 globalThis.fetch = (input, init = {}) => _fetch(input, init);
 
 if (typeof Headers === "undefined") {
@@ -10851,7 +10860,7 @@ if (typeof Request === 'undefined') {
       this.headers = new Headers(_filterRequestHeaders(init.headers));
       _requestHeaderGuards.add(this.headers);
       this.body = init.body || null;
-      this.mode = init.mode || 'cors';
+      this.mode = _checkRequestMode(init.mode !== undefined ? String(init.mode) : (inputRequest?.mode || 'cors'), "Failed to construct 'Request'");
       this.credentials = init.credentials !== undefined
         ? String(init.credentials)
         : (inputRequest ? inputRequest.credentials : 'same-origin');

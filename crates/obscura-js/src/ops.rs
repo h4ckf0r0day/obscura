@@ -5672,6 +5672,22 @@ fn script_subresource_headers(
     headers
 }
 
+/// The network error for a same-origin-mode request that would leave the page's
+/// origin, in the shape the fetch shim reports as a CORS failure.
+fn same_origin_mode_blocked(url: &str, page_origin: &str) -> String {
+    serde_json::json!({
+        "status": 0,
+        "body": "",
+        "url": url,
+        "headers": {},
+        "corsBlocked": true,
+        "corsError": format!(
+            "Request mode is \"same-origin\" but the URL's origin is not same as the request origin {page_origin}."
+        ),
+    })
+    .to_string()
+}
+
 async fn fetch_url_inner(
     state: Rc<RefCell<OpState>>, url: String, method: String, headers_json: String,
     body: JsBuffer, origin: String, mode: String, credentials: String,
@@ -5687,6 +5703,12 @@ async fn fetch_url_inner(
     let internal_load = matches!(resource_type,
         ResourceType::Script | ResourceType::Stylesheet | ResourceType::Document);
     let body = body.to_vec();
+    // Only "no-cors" makes a cross-origin answer opaque and only "same-origin"
+    // refuses it. Every other value gets the CORS checks.
+    let mode = match mode.as_str() {
+        "no-cors" | "same-origin" => mode,
+        _ => "cors".to_string(),
+    };
     tracing::debug!(
         "op_fetch_url called: {} {} (intercept check pending)",
         method,
@@ -5808,6 +5830,14 @@ async fn fetch_url_inner(
         cancel: cancel.clone(),
     };
     let credentials = FetchCredentials::parse(&credentials);
+    // Checked before interception, here and on each redirect below. A URL the
+    // consumer itself rewrites is its own choice and is not checked.
+    if mode == "same-origin"
+        && !origin.is_empty()
+        && request_origin(&url).is_some_and(|target| target != origin)
+    {
+        return Ok(same_origin_mode_blocked(&url, &origin));
+    }
 
     // Slots the interception channel can override via Continue so a consumer
     // can rewrite url/method/headers/body before the request goes out.
@@ -6307,6 +6337,9 @@ async fn fetch_url_inner(
             })
             .to_string());
         }
+        if mode == "same-origin" && next_url.origin().ascii_serialization() != page_origin {
+            return Ok(same_origin_mode_blocked(next_url.as_str(), &page_origin));
+        }
 
         // Browser semantics: 301/302/303 downgrade to GET with no body.
         // 307/308 preserve method and body.
@@ -6638,6 +6671,9 @@ async fn stealth_fetch_all(
                 "error": format!("Too many redirects (>{})", FETCH_REDIRECT_LIMIT),
             })
             .to_string());
+        }
+        if mode == "same-origin" && next_url.origin().ascii_serialization() != page_origin {
+            return Ok(same_origin_mode_blocked(next_url.as_str(), &page_origin));
         }
         // Browser semantics: 301/302/303 downgrade to GET with no body.
         let downgraded_to_get = r.status == 301 || r.status == 302 || r.status == 303;
