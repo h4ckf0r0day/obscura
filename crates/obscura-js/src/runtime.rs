@@ -15675,6 +15675,41 @@ mod tests {
     }
 
     #[test]
+    fn attributes_named_node_map_reports_supported_properties() {
+        let mut rt = setup_runtime(r#"<div id="test" data-state="ready"></div>"#);
+        let result = rt
+            .evaluate(
+                r#"
+                const element = document.getElementById("test");
+                const attributes = element.attributes;
+                const sliced = [].slice.call(attributes).map((attr) => attr?.name);
+                const mapped = [].map.call(attributes, (attr) => attr.value);
+                const present = [0 in attributes, 1 in attributes, "id" in attributes, "length" in attributes];
+                const absent = [2 in attributes, "01" in attributes, "missing" in attributes];
+                element.removeAttribute("id");
+                return {
+                    sliced,
+                    mapped,
+                    present,
+                    absent,
+                    afterRemoval: [0 in attributes, 1 in attributes, "id" in attributes],
+                };
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "sliced": ["id", "data-state"],
+                "mapped": ["test", "ready"],
+                "present": [true, true, true, true],
+                "absent": [false, false, false],
+                "afterRemoval": [true, false, false],
+            })
+        );
+    }
+
+    #[test]
     fn script_created_attribute_reads_stay_coherent_across_mutation_apis() {
         let mut rt = setup_runtime(r#"<html><body></body></html>"#);
         let result = rt
