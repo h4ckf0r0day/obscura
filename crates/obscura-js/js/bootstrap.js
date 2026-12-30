@@ -4303,11 +4303,11 @@ class DOMTokenList {
     return out;
   }
   _write(tokens) {
-    this._el.setAttribute(this._attr, tokens.join(" "));
+    _reflectSetAttr(this._el, this._attr, tokens.join(" "));
   }
   get length() { return this._tokens().length; }
   get value() { return this._el.getAttribute(this._attr) || ""; }
-  set value(v) { this._el.setAttribute(this._attr, `${v}`); }
+  set value(v) { _reflectSetAttr(this._el, this._attr, `${v}`); }
   item(i) { const t = this._tokens(); return (i >= 0 && i < t.length) ? t[i] : null; }
   contains(token) { return this._tokens().includes(String(token)); }
   add(...tokens) {
@@ -4497,7 +4497,7 @@ function _setElemHrefPart(el, part, value) {
   const u = _elemHrefURL(el);
   if (!u) return;
   const c = _urlSetOp(u.href, part, value);
-  if (c) el.setAttribute('href', c.href);
+  if (c) _reflectSetAttr(el, 'href', c.href);
 }
 
 // Unknown input types use the text state and support selection.
@@ -5337,14 +5337,14 @@ class Element extends Node {
     return ln;
   }
   get id() { return this.getAttribute("id") || ""; }
-  set id(v) { this.setAttribute("id", v); }
+  set id(v) { _reflectSetAttr(this, "id", v); }
   get className() {
     if (this.namespaceURI === "http://www.w3.org/2000/svg") {
       return _svgAnimatedString(this, "class");
     }
     return this.getAttribute("class") || "";
   }
-  set className(v) { this.setAttribute("class", v); }
+  set className(v) { _reflectSetAttr(this, "class", v); }
   get namespaceURI() {
     // createElementNS records the requested namespace on _ns; an empty string
     // maps to the null namespace per spec.
@@ -5472,7 +5472,7 @@ class Element extends Node {
   }
   set content(v) {
     if (this.localName === 'meta') {
-      this.setAttribute('content', v == null ? '' : String(v));
+      _reflectSetAttr(this, 'content', v == null ? '' : String(v));
     }
   }
   get childElementCount() { return this.children.length; }
@@ -5518,7 +5518,7 @@ class Element extends Node {
   }
   set htmlFor(v) {
     if (this.namespaceURI === "http://www.w3.org/1999/xhtml" && this.localName === "label") {
-      this.setAttribute("for", String(v));
+      _reflectSetAttr(this, "for", String(v));
     }
   }
   get style() { return _elementStyle(this); }
@@ -5987,13 +5987,13 @@ class Element extends Node {
   }
   set popover(value) {
     if (value === null || value === undefined) { this._popoverRemoveAttr(); return; }
-    this.setAttribute("popover", String(value));
+    _reflectSetAttr(this, "popover", String(value));
   }
   _popoverRemoveAttr() {
-    if (this.getAttribute("popover") !== null) { this.removeAttribute("popover"); return; }
+    if (this.getAttribute("popover") !== null) { _reflectRemoveAttr(this, "popover"); return; }
     const names = _domParse("attribute_names", this._nid) || [];
     for (let i = 0; i < names.length; i++) {
-      if (names[i].toLowerCase() === "popover") { this.removeAttribute(names[i]); return; }
+      if (names[i].toLowerCase() === "popover") { _reflectRemoveAttr(this, names[i]); return; }
     }
   }
   // "check popover validity". expectedToBeShowing is true for hide, false for
@@ -6055,7 +6055,7 @@ class Element extends Node {
   // is layout (out of scope); the open state, returnValue, and beforetoggle/
   // toggle/close/cancel events are JS-observable and implemented here.
   get open() { return this.hasAttribute('open'); }
-  set open(v) { if (v) { if (!this.hasAttribute('open')) this.setAttribute('open', ''); } else if (this.hasAttribute('open')) { this.removeAttribute('open'); this._dialogModal = false; } }
+  set open(v) { if (v) { if (!this.hasAttribute('open')) _reflectSetAttr(this, 'open', ''); } else if (this.hasAttribute('open')) { _reflectRemoveAttr(this, 'open'); this._dialogModal = false; } }
   get returnValue() { return this._returnValue != null ? this._returnValue : ''; }
   set returnValue(v) { this._returnValue = String(v); }
   get oncancel() { return _eventHandlerGet.call(this, 'oncancel', 'element'); }
@@ -6063,7 +6063,7 @@ class Element extends Node {
   get onclose() { return _eventHandlerGet.call(this, 'onclose', 'element'); }
   set onclose(value) { _eventHandlerSet.call(this, 'onclose', 'element', value); }
   get closedBy() { const v = (this.getAttribute('closedby') || '').toLowerCase(); return (v === 'any' || v === 'closerequest' || v === 'none') ? v : 'auto'; }
-  set closedBy(v) { this.setAttribute('closedby', String(v)); }
+  set closedBy(v) { _reflectSetAttr(this, 'closedby', String(v)); }
   show() {
     if (this.hasAttribute('open')) { if (this._dialogModal) throw new DOMException("The dialog is already open as a modal dialog.", "InvalidStateError"); return; }
     const before = new ToggleEvent("beforetoggle", { cancelable: true, oldState: "closed", newState: "open" });
@@ -6156,7 +6156,7 @@ class Element extends Node {
   set value(v) {
     const tag = this.localName;
     if (tag === 'option') {
-      this.setAttribute('value', String(v));
+      _reflectSetAttr(this, 'value', String(v));
       return;
     }
     if (tag === 'select') {
@@ -6211,11 +6211,11 @@ class Element extends Node {
     }
   }
   get min() { return this.getAttribute('min') || ''; }
-  set min(v) { this.setAttribute('min', v); }
+  set min(v) { _reflectSetAttr(this, 'min', v); }
   get max() { return this.getAttribute('max') || ''; }
-  set max(v) { this.setAttribute('max', v); }
+  set max(v) { _reflectSetAttr(this, 'max', v); }
   get step() { return this.getAttribute('step') || ''; }
-  set step(v) { this.setAttribute('step', v); }
+  set step(v) { _reflectSetAttr(this, 'step', v); }
   _inputType() { return this.localName === 'input' ? (this.getAttribute('type') || 'text').toLowerCase() : ''; }
   get valueAsNumber() {
     const t = this._inputType();
@@ -6307,8 +6307,8 @@ class Element extends Node {
     // Keep the native DOM tree in sync so layout/paint observes live form
     // state after scripts construct or change an option.
     if (this.localName === 'option') {
-      if (this._selected) this.setAttribute('selected', '');
-      else this.removeAttribute('selected');
+      if (this._selected) _reflectSetAttr(this, 'selected', '');
+      else _reflectRemoveAttr(this, 'selected');
     }
   }
   get text() {
@@ -6342,7 +6342,7 @@ class Element extends Node {
   }
   set label(v) {
     if (this.localName === 'option' || this.localName === 'optgroup') {
-      this.setAttribute('label', String(v));
+      _reflectSetAttr(this, 'label', String(v));
       return;
     }
     Object.defineProperty(this, 'label', {
@@ -6353,7 +6353,7 @@ class Element extends Node {
     });
   }
   get disabled() { return this.hasAttribute("disabled"); }
-  set disabled(v) { if (v) this.setAttribute("disabled", ""); else this.removeAttribute("disabled"); }
+  set disabled(v) { if (v) _reflectSetAttr(this, "disabled", ""); else _reflectRemoveAttr(this, "disabled"); }
   get type() {
     // select and textarea report fixed IDL types, not the content attribute.
     // jQuery's select valHook branches on type === "select-one" to decide
@@ -6363,13 +6363,13 @@ class Element extends Node {
     if (this.localName === "textarea") return "textarea";
     return this.getAttribute("type") || (this.localName === "input" ? "text" : "");
   }
-  set type(v) { this.setAttribute("type", v); }
+  set type(v) { _reflectSetAttr(this, "type", v); }
   get name() { return this.getAttribute("name") || ""; }
-  set name(v) { this.setAttribute("name", v); }
+  set name(v) { _reflectSetAttr(this, "name", v); }
   get placeholder() { return this.getAttribute("placeholder") || ""; }
-  set placeholder(v) { this.setAttribute("placeholder", v); }
+  set placeholder(v) { _reflectSetAttr(this, "placeholder", v); }
   get accept() { return this.getAttribute("accept") || ""; }
-  set accept(v) { this.setAttribute("accept", v); }
+  set accept(v) { _reflectSetAttr(this, "accept", v); }
   // For <a>/<area>, href returns the resolved absolute URL (the spec behavior,
   // and what scrapers want). It uses op_url_resolve, which returns just the
   // resolved string, rather than the full-component op the decomposition
@@ -6404,24 +6404,24 @@ class Element extends Node {
     }
     return this.getAttribute("href") || "";
   }
-  set href(v) { this.setAttribute("href", v); }
+  set href(v) { _reflectSetAttr(this, "href", v); }
   // HTMLHyperlinkElementUtils / HTMLAnchorElement reflected content
   // attributes. Real-world locale, routing, and analytics code commonly
   // enumerates `[hreflang]` links and reads the IDL property rather than
   // getAttribute(); leaving it undefined aborts the entire component even
   // though the attribute is present in the DOM.
   get hreflang() { return this.getAttribute("hreflang") || ""; }
-  set hreflang(v) { this.setAttribute("hreflang", v); }
+  set hreflang(v) { _reflectSetAttr(this, "hreflang", v); }
   get rel() { return this.getAttribute("rel") || ""; }
-  set rel(v) { this.setAttribute("rel", v); }
+  set rel(v) { _reflectSetAttr(this, "rel", v); }
   get target() { return this.getAttribute("target") || ""; }
-  set target(v) { this.setAttribute("target", v); }
+  set target(v) { _reflectSetAttr(this, "target", v); }
   get download() { return this.getAttribute("download") || ""; }
-  set download(v) { this.setAttribute("download", v); }
+  set download(v) { _reflectSetAttr(this, "download", v); }
   get ping() { return this.getAttribute("ping") || ""; }
-  set ping(v) { this.setAttribute("ping", v); }
+  set ping(v) { _reflectSetAttr(this, "ping", v); }
   get referrerPolicy() { return this.getAttribute("referrerpolicy") || ""; }
-  set referrerPolicy(v) { this.setAttribute("referrerpolicy", v); }
+  set referrerPolicy(v) { _reflectSetAttr(this, "referrerpolicy", v); }
   // HTMLHyperlinkElementUtils URL-decomposition members, live on <a>/<area>.
   get protocol() { const u = (this.localName === 'a' || this.localName === 'area') ? _elemHrefURL(this) : null; return u ? u.protocol : ''; }
   set protocol(v) { if (this.localName === 'a' || this.localName === 'area') _setElemHrefPart(this, 'protocol', v); }
@@ -6453,7 +6453,7 @@ class Element extends Node {
     catch (e) { return v; }
   }
   set src(v) {
-    this.setAttribute("src", v);
+    _reflectSetAttr(this, "src", v);
   }
   _resetIframeFrame() {
     _resetIframeElement(this);
@@ -6613,9 +6613,9 @@ class Element extends Node {
     const action = this.getAttribute("action") || _domParse("document_url") || "";
     try { return new URL(action, _documentBase() || "about:blank").href; } catch(e) { return action; }
   }
-  set action(v) { this.setAttribute("action", v); }
+  set action(v) { _reflectSetAttr(this, "action", v); }
   get method() { return this.getAttribute("method") || "get"; }
-  set method(v) { this.setAttribute("method", v); }
+  set method(v) { _reflectSetAttr(this, "method", v); }
   get form() {
     return _formOwner(this);
   }
@@ -6820,7 +6820,7 @@ class Element extends Node {
       },
       set(target, k, v, receiver) {
         if (typeof k !== "string") return Reflect.set(target, k, v, receiver);
-        el.setAttribute(attrFor(k), String(v));
+        _reflectSetAttr(el, attrFor(k), String(v));
         return true;
       },
       has(target, k) {
@@ -6828,7 +6828,7 @@ class Element extends Node {
       },
       deleteProperty(target, k) {
         if (typeof k !== "string") return Reflect.deleteProperty(target, k);
-        el.removeAttribute(attrFor(k));
+        _reflectRemoveAttr(el, attrFor(k));
         return true;
       },
       ownKeys() { return dataKeys(); },
@@ -7218,21 +7218,21 @@ class Element extends Node {
   // raw aria-* attributes so Playwright's getByRole / getByLabel locators can
   // at least find elements that author them explicitly.
   get role() { return this.getAttribute('role'); }
-  set role(v) { if (v == null) this.removeAttribute('role'); else this.setAttribute('role', String(v)); }
+  set role(v) { if (v == null) _reflectRemoveAttr(this, 'role'); else _reflectSetAttr(this, 'role', String(v)); }
   get ariaLabel() { return this.getAttribute('aria-label'); }
-  set ariaLabel(v) { if (v == null) this.removeAttribute('aria-label'); else this.setAttribute('aria-label', String(v)); }
+  set ariaLabel(v) { if (v == null) _reflectRemoveAttr(this, 'aria-label'); else _reflectSetAttr(this, 'aria-label', String(v)); }
   get ariaRoleDescription() { return this.getAttribute('aria-roledescription'); }
-  set ariaRoleDescription(v) { if (v == null) this.removeAttribute('aria-roledescription'); else this.setAttribute('aria-roledescription', String(v)); }
+  set ariaRoleDescription(v) { if (v == null) _reflectRemoveAttr(this, 'aria-roledescription'); else _reflectSetAttr(this, 'aria-roledescription', String(v)); }
   get ariaChecked() { return this.getAttribute('aria-checked'); }
-  set ariaChecked(v) { if (v == null) this.removeAttribute('aria-checked'); else this.setAttribute('aria-checked', String(v)); }
+  set ariaChecked(v) { if (v == null) _reflectRemoveAttr(this, 'aria-checked'); else _reflectSetAttr(this, 'aria-checked', String(v)); }
   get ariaDisabled() { return this.getAttribute('aria-disabled'); }
-  set ariaDisabled(v) { if (v == null) this.removeAttribute('aria-disabled'); else this.setAttribute('aria-disabled', String(v)); }
+  set ariaDisabled(v) { if (v == null) _reflectRemoveAttr(this, 'aria-disabled'); else _reflectSetAttr(this, 'aria-disabled', String(v)); }
   get ariaExpanded() { return this.getAttribute('aria-expanded'); }
-  set ariaExpanded(v) { if (v == null) this.removeAttribute('aria-expanded'); else this.setAttribute('aria-expanded', String(v)); }
+  set ariaExpanded(v) { if (v == null) _reflectRemoveAttr(this, 'aria-expanded'); else _reflectSetAttr(this, 'aria-expanded', String(v)); }
   get ariaHidden() { return this.getAttribute('aria-hidden'); }
-  set ariaHidden(v) { if (v == null) this.removeAttribute('aria-hidden'); else this.setAttribute('aria-hidden', String(v)); }
+  set ariaHidden(v) { if (v == null) _reflectRemoveAttr(this, 'aria-hidden'); else _reflectSetAttr(this, 'aria-hidden', String(v)); }
   get ariaSelected() { return this.getAttribute('aria-selected'); }
-  set ariaSelected(v) { if (v == null) this.removeAttribute('aria-selected'); else this.setAttribute('aria-selected', String(v)); }
+  set ariaSelected(v) { if (v == null) _reflectRemoveAttr(this, 'aria-selected'); else _reflectSetAttr(this, 'aria-selected', String(v)); }
   scrollIntoView(arg) {
     let block = "start", inline = "nearest";
     if (arg === false) block = "end";
@@ -7405,7 +7405,56 @@ function _convertNodes(nodes) {
   return out;
 }
 
-// ---- Reflected IDL attributes (WHATWG) ---------------------------------------
+// ---- Reflected IDL attributes (WHATWG section 2.7.1) -------------------------
+// Reflected IDL setters must mutate the underlying content attribute directly
+// without dispatching through user monkey-patched Element.prototype.setAttribute
+// or removeAttribute, preventing mutual recursion when scripts/CMPs wrap
+// setAttribute and assign `this.type = ...` / `this.src = ...`.
+const _nativeElementSetAttribute = Element.prototype.setAttribute;
+const _nativeElementRemoveAttribute = Element.prototype.removeAttribute;
+let _HTMLImageElementClass = null;
+let _HTMLCanvasElementClass = null;
+
+function _reflectSetAttr(el, name, value) {
+  _nativeElementSetAttribute.call(el, name, value);
+  if (_HTMLImageElementClass && el instanceof _HTMLImageElementClass) {
+    const normalized = String(name).toLowerCase();
+    if (normalized === "src" || normalized === "srcset" || normalized === "sizes"
+        || normalized === "crossorigin") {
+      el._imageSourceChanged();
+    } else if ((normalized === "onload" || normalized === "onerror")
+        && !el._imageComplete) {
+      el._queueImageRequest();
+    }
+  } else if (_HTMLCanvasElementClass && el instanceof _HTMLCanvasElementClass) {
+    const normalized = String(name).toLowerCase();
+    if (el._ctx && (normalized === "width" || normalized === "height")) {
+      el._ctx._resizeFromCanvas();
+    }
+  }
+}
+
+function _reflectRemoveAttr(el, name) {
+  _nativeElementRemoveAttribute.call(el, name);
+  if (_HTMLImageElementClass && el instanceof _HTMLImageElementClass) {
+    const normalized = String(name).toLowerCase();
+    if (normalized === "src" || normalized === "srcset" || normalized === "sizes"
+        || normalized === "crossorigin") {
+      el._imageSourceChanged();
+    }
+  } else if (_HTMLCanvasElementClass && el instanceof _HTMLCanvasElementClass) {
+    const normalized = String(name).toLowerCase();
+    if (el._ctx && (normalized === "width" || normalized === "height")) {
+      el._ctx._resizeFromCanvas();
+    }
+  }
+}
+
+function _reflectToggleAttr(el, name, value) {
+  if (value) _reflectSetAttr(el, name, "");
+  else _reflectRemoveAttr(el, name);
+}
+
 class HTMLOListElement extends Element {
   get [Symbol.toStringTag]() { return "HTMLOListElement"; }
 }
@@ -7440,25 +7489,25 @@ class HTMLLIElement extends Element {
     else if (n < -2147483648) n += 4294967296;
     return n;
   };
-  // DOMString reflect: get -> attribute or ""; set -> setAttribute(String(v)).
+  // DOMString reflect: get -> attribute or ""; set -> _reflectSetAttr(String(v)).
   const reflectStr = (name, attr) => def(name,
     function () { const v = this.getAttribute(attr); return v === null ? "" : v; },
-    function (v) { this.setAttribute(attr, String(v)); });
+    function (v) { _reflectSetAttr(this, attr, String(v)); });
   // boolean reflect: get -> hasAttribute; set -> truthy ? add("") : remove.
   const reflectBool = (name, attr) => def(name,
     function () { return this.hasAttribute(attr); },
-    function (v) { if (v) this.setAttribute(attr, ""); else this.removeAttribute(attr); });
+    function (v) { if (v) _reflectSetAttr(this, attr, ""); else _reflectRemoveAttr(this, attr); });
   // long reflect: get -> parse else default (static value or per-element fn);
-  // set -> setAttribute(String(ToInt32(v))).
+  // set -> _reflectSetAttr(String(ToInt32(v))).
   const reflectLong = (name, attr, dflt) => def(name,
     function () {
       const r = parseIntAttr(this.getAttribute(attr));
       if (r !== null && r >= -2147483648 && r <= 2147483647) return r;
       return typeof dflt === "function" ? dflt.call(this) : dflt;
     },
-    function (v) { this.setAttribute(attr, String(toLong(v))); });
+    function (v) { _reflectSetAttr(this, attr, String(toLong(v))); });
   // enumerated reflect: get -> canonical (lowercased) keyword, else missing/
-  // invalid default; set -> setAttribute(String(v)) (canonicalization on get).
+  // invalid default; set -> _reflectSetAttr(String(v)) (canonicalization on get).
   const reflectEnum = (name, attr, keywords, missingDefault, invalidDefault) => def(name,
     function () {
       const v = this.getAttribute(attr);
@@ -7466,12 +7515,12 @@ class HTMLLIElement extends Element {
       const lc = String(v).toLowerCase();
       return keywords.indexOf(lc) !== -1 ? lc : invalidDefault;
     },
-    function (v) { this.setAttribute(attr, String(v)); });
+    function (v) { _reflectSetAttr(this, attr, String(v)); });
   // nullable DOMString reflect (ARIA): get -> attribute or null; set -> null/
-  // undefined removes, else setAttribute(String(v)).
+  // undefined removes, else _reflectSetAttr(String(v)).
   const reflectNullable = (name, attr) => def(name,
     function () { return this.getAttribute(attr); },
-    function (v) { if (v === null || v === undefined) this.removeAttribute(attr); else this.setAttribute(attr, String(v)); });
+    function (v) { if (v === null || v === undefined) _reflectRemoveAttr(this, attr); else _reflectSetAttr(this, attr, String(v)); });
 
   // Global content attributes reflected on every element (HTML "global attributes").
   reflectStr("title", "title");
@@ -8692,7 +8741,7 @@ class HTMLImageElement extends Element {
     try { return new URL(raw, this.baseURI || globalThis.location?.href || "about:blank").href; }
     catch (_error) { return raw; }
   }
-  set src(value) { this.setAttribute("src", value); }
+  set src(value) { _reflectSetAttr(this, "src", value); }
 
   get currentSrc() {
     this._refreshImageFromCache();
@@ -8733,27 +8782,27 @@ class HTMLImageElement extends Element {
     const value = Number.parseInt(this.getAttribute("width") || "", 10);
     return Number.isFinite(value) && value >= 0 ? value : this._imageNaturalWidth;
   }
-  set width(value) { this.setAttribute("width", Math.max(0, Number(value) || 0)); }
+  set width(value) { _reflectSetAttr(this, "width", Math.max(0, Number(value) || 0)); }
   get height() {
     const value = Number.parseInt(this.getAttribute("height") || "", 10);
     return Number.isFinite(value) && value >= 0 ? value : this._imageNaturalHeight;
   }
-  set height(value) { this.setAttribute("height", Math.max(0, Number(value) || 0)); }
+  set height(value) { _reflectSetAttr(this, "height", Math.max(0, Number(value) || 0)); }
 
   get srcset() { return this.getAttribute("srcset") || ""; }
-  set srcset(value) { this.setAttribute("srcset", value); }
+  set srcset(value) { _reflectSetAttr(this, "srcset", value); }
   get sizes() { return this.getAttribute("sizes") || ""; }
-  set sizes(value) { this.setAttribute("sizes", value); }
+  set sizes(value) { _reflectSetAttr(this, "sizes", value); }
   get loading() { return this.getAttribute("loading") || "eager"; }
-  set loading(value) { this.setAttribute("loading", value); }
+  set loading(value) { _reflectSetAttr(this, "loading", value); }
   get decoding() { return this.getAttribute("decoding") || "auto"; }
-  set decoding(value) { this.setAttribute("decoding", value); }
+  set decoding(value) { _reflectSetAttr(this, "decoding", value); }
   get fetchPriority() { return this.getAttribute("fetchpriority") || "auto"; }
-  set fetchPriority(value) { this.setAttribute("fetchpriority", value); }
+  set fetchPriority(value) { _reflectSetAttr(this, "fetchpriority", value); }
   get crossOrigin() { return this.getAttribute("crossorigin"); }
   set crossOrigin(value) {
-    if (value === null) this.removeAttribute("crossorigin");
-    else this.setAttribute("crossorigin", value);
+    if (value === null) _reflectRemoveAttr(this, "crossorigin");
+    else _reflectSetAttr(this, "crossorigin", value);
   }
 
   setAttribute(name, value) {
@@ -9074,26 +9123,26 @@ class HTMLMediaElement extends Element {
     if (_mediaRateAllowed(value)) _mediaChange(this, 'defaultPlaybackRate', value, 'ratechange');
   }
   get defaultMuted() { return this.hasAttribute('muted'); }
-  set defaultMuted(value) { this.toggleAttribute('muted', value); }
+  set defaultMuted(value) { _reflectToggleAttr(this, 'muted', value); }
   get controls() { return this.hasAttribute('controls'); }
-  set controls(value) { this.toggleAttribute('controls', value); }
+  set controls(value) { _reflectToggleAttr(this, 'controls', value); }
   get autoplay() { return this.hasAttribute('autoplay'); }
-  set autoplay(value) { this.toggleAttribute('autoplay', value); }
+  set autoplay(value) { _reflectToggleAttr(this, 'autoplay', value); }
   get loop() { return this.hasAttribute('loop'); }
-  set loop(value) { this.toggleAttribute('loop', value); }
+  set loop(value) { _reflectToggleAttr(this, 'loop', value); }
   get preload() {
     const value = this.getAttribute('preload')?.toLowerCase();
     return value === '' || value === 'auto' ? 'auto' : value === 'none' ? 'none' : 'metadata';
   }
-  set preload(value) { this.setAttribute('preload', `${value}`); }
+  set preload(value) { _reflectSetAttr(this, 'preload', `${value}`); }
   get crossOrigin() {
     const value = this.getAttribute('crossorigin');
     if (value === null) return null;
     return value.toLowerCase() === 'use-credentials' ? 'use-credentials' : 'anonymous';
   }
   set crossOrigin(value) {
-    if (value == null) this.removeAttribute('crossorigin');
-    else this.setAttribute('crossorigin', `${value}`);
+    if (value == null) _reflectRemoveAttr(this, 'crossorigin');
+    else _reflectSetAttr(this, 'crossorigin', `${value}`);
   }
   get src() {
     const raw = this.getAttribute("src");
@@ -9101,7 +9150,7 @@ class HTMLMediaElement extends Element {
     try { return new URL(raw, this.baseURI || globalThis.location?.href || "about:blank").href; }
     catch (_error) { return raw; }
   }
-  set src(v) { this.setAttribute('src', v); }
+  set src(v) { _reflectSetAttr(this, 'src', v); }
   get currentSrc() { return ""; }
   get textTracks() {
     return TextTrackList.from(
@@ -9118,14 +9167,14 @@ _markNative(HTMLMediaElement.prototype.load);
 _markNative(HTMLMediaElement.prototype.pause);
 class HTMLVideoElement extends HTMLMediaElement {
   get playsInline() { return this.hasAttribute('playsinline'); }
-  set playsInline(value) { this.toggleAttribute('playsinline', value); }
+  set playsInline(value) { _reflectToggleAttr(this, 'playsinline', value); }
   get poster() {
     const raw = this.getAttribute("poster");
     if (!raw) return "";
     try { return new URL(raw, this.baseURI || globalThis.location?.href || "about:blank").href; }
     catch (_error) { return raw; }
   }
-  set poster(value) { this.setAttribute("poster", value); }
+  set poster(value) { _reflectSetAttr(this, "poster", value); }
   get videoWidth() { return 0; }
   get videoHeight() { return 0; }
 }
@@ -9136,15 +9185,15 @@ class HTMLTrackElement extends Element {
   static LOADED = 2;
   static ERROR = 3;
   get kind() { return this.getAttribute("kind") || "subtitles"; }
-  set kind(value) { this.setAttribute("kind", value); }
+  set kind(value) { _reflectSetAttr(this, "kind", value); }
   get src() { return this.getAttribute("src") || ""; }
-  set src(value) { this.setAttribute("src", value); }
+  set src(value) { _reflectSetAttr(this, "src", value); }
   get srclang() { return this.getAttribute("srclang") || ""; }
-  set srclang(value) { this.setAttribute("srclang", value); }
+  set srclang(value) { _reflectSetAttr(this, "srclang", value); }
   get label() { return this.getAttribute("label") || ""; }
-  set label(value) { this.setAttribute("label", value); }
+  set label(value) { _reflectSetAttr(this, "label", value); }
   get default() { return this.hasAttribute("default"); }
-  set default(value) { value ? this.setAttribute("default", "") : this.removeAttribute("default"); }
+  set default(value) { value ? _reflectSetAttr(this, "default", "") : _reflectRemoveAttr(this, "default"); }
   get readyState() { return HTMLTrackElement.LOADED; }
   get track() {
     if (!this._textTrack) {
@@ -16441,10 +16490,11 @@ globalThis.HTMLDivElement = Element;
 globalThis.HTMLSpanElement = Element;
 globalThis.HTMLParagraphElement = Element;
 globalThis.HTMLAnchorElement = Element;
+_HTMLImageElementClass = HTMLImageElement;
 globalThis.HTMLImageElement = HTMLImageElement;
 globalThis.HTMLInputElement = class HTMLInputElement extends Element {
   get readOnly() { return this.hasAttribute('readonly'); }
-  set readOnly(v) { if (v) this.setAttribute('readonly', ''); else this.removeAttribute('readonly'); }
+  set readOnly(v) { if (v) _reflectSetAttr(this, 'readonly', ''); else _reflectRemoveAttr(this, 'readonly'); }
 };
 // Framework value trackers read own prototype descriptors, not inherited ones.
 Object.defineProperties(HTMLInputElement.prototype, {
@@ -16475,7 +16525,7 @@ globalThis.HTMLFormElement = class HTMLFormElement extends Element {
 };
 globalThis.HTMLTextAreaElement = class HTMLTextAreaElement extends Element {
   get readOnly() { return this.hasAttribute('readonly'); }
-  set readOnly(v) { if (v) this.setAttribute('readonly', ''); else this.removeAttribute('readonly'); }
+  set readOnly(v) { if (v) _reflectSetAttr(this, 'readonly', ''); else _reflectRemoveAttr(this, 'readonly'); }
   // `rows`/`cols` reflect the content attributes and drive the control's
   // intrinsic box (the renderer sizes a textarea from them). The attributes
   // are limited to positive non-zero numbers; anything else falls back to the
@@ -16485,12 +16535,12 @@ globalThis.HTMLTextAreaElement = class HTMLTextAreaElement extends Element {
     const v = parseInt(this.getAttribute('rows'), 10);
     return Number.isFinite(v) && v > 0 ? v : 2;
   }
-  set rows(v) { this.setAttribute('rows', String(v)); }
+  set rows(v) { _reflectSetAttr(this, 'rows', String(v)); }
   get cols() {
     const v = parseInt(this.getAttribute('cols'), 10);
     return Number.isFinite(v) && v > 0 ? v : 20;
   }
-  set cols(v) { this.setAttribute('cols', String(v)); }
+  set cols(v) { _reflectSetAttr(this, 'cols', String(v)); }
 };
 globalThis.HTMLLabelElement = Element;
 for (const proto of [HTMLInputElement.prototype, HTMLTextAreaElement.prototype]) {
@@ -16603,7 +16653,7 @@ Object.defineProperty(globalThis, '__obscura_webdriverElementInfo', { writable: 
 // itself and failed with "Couldn't find a style target".
 globalThis.HTMLIFrameElement = class HTMLIFrameElement extends Element {
   get srcdoc() { return this.getAttribute('srcdoc') || ''; }
-  set srcdoc(value) { this.setAttribute('srcdoc', value); }
+  set srcdoc(value) { _reflectSetAttr(this, 'srcdoc', value); }
 };
 globalThis.HTMLCanvasElement = Element;
 // HTMLVideoElement and HTMLAudioElement are defined above with canPlayType support.
@@ -16612,7 +16662,7 @@ globalThis.HTMLStyleElement = Element;
 globalThis.HTMLLinkElement = Element;
 globalThis.HTMLMetaElement = class HTMLMetaElement extends Element {
   get httpEquiv() { return this.getAttribute('http-equiv') || ''; }
-  set httpEquiv(value) { this.setAttribute('http-equiv', String(value)); }
+  set httpEquiv(value) { _reflectSetAttr(this, 'http-equiv', String(value)); }
 };
 globalThis.HTMLHeadElement = Element;
 globalThis.HTMLBodyElement = Element;
@@ -16688,7 +16738,7 @@ function _slotAssignedNodes(slot, flatten) {
 }
 globalThis.HTMLSlotElement = class HTMLSlotElement extends Element {
   get name() { return this.getAttribute('name') || ''; }
-  set name(v) { this.setAttribute('name', String(v)); }
+  set name(v) { _reflectSetAttr(this, 'name', String(v)); }
   assignedNodes(options) { return _slotAssignedNodes(this, !!(options && options.flatten)); }
   assignedElements(options) { return this.assignedNodes(options).filter(n => n.nodeType === 1); }
 };
@@ -20919,6 +20969,7 @@ class HTMLCanvasElement extends Element {
     }
   }
 }
+_HTMLCanvasElementClass = HTMLCanvasElement;
 globalThis.HTMLCanvasElement = HTMLCanvasElement;
 Object.defineProperty(HTMLCanvasElement, 'length', {value: 0, configurable: true});
 Object.defineProperty(HTMLCanvasElement.prototype, Symbol.toStringTag, {value: 'HTMLCanvasElement', configurable: true});
