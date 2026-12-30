@@ -5484,6 +5484,9 @@ class Element extends Node {
     if (!this._classList) this._classList = new DOMTokenList(this, "class");
     return this._classList;
   }
+  set classList(v) {
+    this.classList.value = v;
+  }
   get relList() {
     const ns = this.namespaceURI, ln = this.localName;
     const ok = (ns === "http://www.w3.org/2000/svg" && ln === "a") ||
@@ -5496,15 +5499,27 @@ class Element extends Node {
     if (!this._relList) this._relList = new DOMTokenList(this, "rel", ["alternate","dns-prefetch","icon","manifest","modulepreload","next","pingback","preconnect","prefetch","preload","prev","search","stylesheet"]);
     return this._relList;
   }
+  set relList(v) {
+    const list = this.relList;
+    if (list) list.value = v;
+  }
   get sandbox() {
     if (this.namespaceURI !== "http://www.w3.org/1999/xhtml" || this.localName !== "iframe") return undefined;
     if (!this._sandboxList) this._sandboxList = new DOMTokenList(this, "sandbox", ["allow-downloads","allow-forms","allow-modals","allow-orientation-lock","allow-pointer-lock","allow-popups","allow-popups-to-escape-sandbox","allow-presentation","allow-same-origin","allow-scripts","allow-top-navigation","allow-top-navigation-by-user-activation","allow-top-navigation-to-custom-protocols"]);
     return this._sandboxList;
   }
+  set sandbox(v) {
+    const list = this.sandbox;
+    if (list) list.value = v;
+  }
   get sizes() {
     if (this.namespaceURI !== "http://www.w3.org/1999/xhtml" || this.localName !== "link") return undefined;
     if (!this._sizesList) this._sizesList = new DOMTokenList(this, "sizes");
     return this._sizesList;
+  }
+  set sizes(v) {
+    const list = this.sizes;
+    if (list) list.value = v;
   }
   get htmlFor() {
     if (this.namespaceURI !== "http://www.w3.org/1999/xhtml") return undefined;
@@ -5517,8 +5532,12 @@ class Element extends Node {
     return undefined;
   }
   set htmlFor(v) {
-    if (this.namespaceURI === "http://www.w3.org/1999/xhtml" && this.localName === "label") {
+    if (this.namespaceURI !== "http://www.w3.org/1999/xhtml") return;
+    const ln = this.localName;
+    if (ln === "label") {
       this.setAttribute("for", String(v));
+    } else if (ln === "output") {
+      this.htmlFor.value = v;
     }
   }
   get style() { return _elementStyle(this); }
@@ -21247,13 +21266,14 @@ async function _decodeAudioData(rate, data, success, failure) {
 globalThis.AudioContext = class AudioContext {
   constructor() {
     this.sampleRate = _fp('audioSampleRate');
-    this.state = 'running';
+    this._state = 'running';
     this.currentTime = 0;
     this.baseLatency = _fp('audioBaseLatency');
     this.destination = new _OfflineNode(this, 1, 0);
     this.destination.maxChannelCount = this.destination.channelCount = 2;
     this._listeners = {};
   }
+  get state() { return this._state; }
   addEventListener(type, fn) { if (!this._listeners[type]) this._listeners[type]=[]; this._listeners[type].push(fn); }
   removeEventListener(type, fn) { if (this._listeners[type]) this._listeners[type]=this._listeners[type].filter(h=>h!==fn); }
   _ap(value, min, max) { return _newAudioParam(this, value, min, max); }
@@ -21270,9 +21290,9 @@ globalThis.AudioContext = class AudioContext {
     return _decodeAudioData(this.sampleRate, data, success, failure);
   }
   createScriptProcessor() { return {connect(){},disconnect(){},onaudioprocess:null}; }
-  resume() { this.state='running'; return Promise.resolve(); }
-  suspend() { this.state='suspended'; return Promise.resolve(); }
-  close() { this.state='closed'; return Promise.resolve(); }
+  resume() { this._state = 'running'; return Promise.resolve(); }
+  suspend() { this._state = 'suspended'; return Promise.resolve(); }
+  close() { this._state = 'closed'; return Promise.resolve(); }
 };
 const _audioParamKey = {};
 const _audioFloatMax = Math.fround(3.4028235e38);
