@@ -19816,6 +19816,9 @@ Object.defineProperty(globalThis, 'TextMetrics', {value: _canvasTextMetrics, con
 const _offscreenCanvases = new WeakMap();
 const _getOffscreenCanvas = WeakMap.prototype.get.bind(_offscreenCanvases);
 const _setOffscreenCanvas = WeakMap.prototype.set.bind(_offscreenCanvases);
+const _imageBitmaps = new WeakMap();
+const _getImageBitmap = WeakMap.prototype.get.bind(_imageBitmaps);
+const _setImageBitmap = WeakMap.prototype.set.bind(_imageBitmaps);
 function _canvasSurfaceNode(canvas) {
   return _getOffscreenCanvas(canvas)?.backing ?? canvas;
 }
@@ -24227,8 +24230,58 @@ if (typeof Path2D === 'undefined') {
 }
 
 if (typeof ImageBitmap === 'undefined') {
-  globalThis.ImageBitmap = class ImageBitmap { constructor(){this.width=0;this.height=0;} close(){} };
-  globalThis.createImageBitmap = function() { return Promise.resolve(new ImageBitmap()); };
+  globalThis.ImageBitmap = class ImageBitmap {
+    constructor() {
+      _setImageBitmap(this, { width: 0, height: 0, data: null, closed: false });
+    }
+    get width() {
+      const rec = _getImageBitmap(this);
+      if (!rec) throw new TypeError('Illegal invocation');
+      return rec.closed ? 0 : rec.width;
+    }
+    get height() {
+      const rec = _getImageBitmap(this);
+      if (!rec) throw new TypeError('Illegal invocation');
+      return rec.closed ? 0 : rec.height;
+    }
+    close() {
+      const rec = _getImageBitmap(this);
+      if (!rec) throw new TypeError('Illegal invocation');
+      rec.closed = true;
+      rec.width = 0;
+      rec.height = 0;
+      rec.data = null;
+    }
+  };
+  globalThis.createImageBitmap = function(source) {
+    const bmp = new ImageBitmap();
+    const rec = _getImageBitmap(bmp);
+    const imageData = _getCanvasImageData(source);
+    if (imageData && imageData.width > 0 && imageData.height > 0 && imageData.data) {
+      rec.width = imageData.width;
+      rec.height = imageData.height;
+      rec.data = new Uint8ClampedArray(imageData.data);
+    } else if (source && typeof source === 'object') {
+      const existing = _getImageBitmap(source);
+      if (existing && !existing.closed && existing.width > 0 && existing.height > 0 && existing.data) {
+        rec.width = existing.width;
+        rec.height = existing.height;
+        rec.data = new Uint8ClampedArray(existing.data);
+      } else {
+        const offscreen = _getOffscreenCanvas(source);
+        if (offscreen && offscreen.width > 0 && offscreen.height > 0 && offscreen.context?._buf) {
+          rec.width = offscreen.width;
+          rec.height = offscreen.height;
+          rec.data = new Uint8ClampedArray(offscreen.context._buf);
+        } else if (_canvasHas(source) && source._ctx?._buf && source._ctx._w > 0 && source._ctx._h > 0) {
+          rec.width = source._ctx._w;
+          rec.height = source._ctx._h;
+          rec.data = new Uint8ClampedArray(source._ctx._buf);
+        }
+      }
+    }
+    return Promise.resolve(bmp);
+  };
 }
 
 if (typeof Selection === 'undefined') {
