@@ -18,7 +18,13 @@ use tiny_skia::{
 static FONT_BYTES: &[u8] = include_bytes!("../assets/liberation-sans.ttf");
 static SYSTEM_FONT_BYTES: &[u8] = include_bytes!("../assets/dejavu-sans.ttf");
 static SERIF_FONT_BYTES: &[u8] = include_bytes!("../assets/liberation-serif.ttf");
+static SERIF_BOLD_BYTES: &[u8] = include_bytes!("../assets/liberation-serif-bold.ttf");
+static SERIF_OBLIQUE_BYTES: &[u8] = include_bytes!("../assets/liberation-serif-oblique.ttf");
+static SERIF_BOLD_OBLIQUE_BYTES: &[u8] = include_bytes!("../assets/liberation-serif-boldoblique.ttf");
 static MONO_FONT_BYTES: &[u8] = include_bytes!("../assets/liberation-mono.ttf");
+static MONO_BOLD_BYTES: &[u8] = include_bytes!("../assets/liberation-mono-bold.ttf");
+static MONO_OBLIQUE_BYTES: &[u8] = include_bytes!("../assets/liberation-mono-oblique.ttf");
+static MONO_BOLD_OBLIQUE_BYTES: &[u8] = include_bytes!("../assets/liberation-mono-boldoblique.ttf");
 static FONT_BOLD_BYTES: &[u8] = include_bytes!("../assets/liberation-sans-bold.ttf");
 static FONT_OBLIQUE_BYTES: &[u8] = include_bytes!("../assets/liberation-sans-oblique.ttf");
 static FONT_BOLD_OBLIQUE_BYTES: &[u8] = include_bytes!("../assets/liberation-sans-boldoblique.ttf");
@@ -2309,11 +2315,9 @@ impl PreparedRender {
             }
         }
         svg.push_str("/></svg>");
-        let mut options = usvg::Options::default();
-        options.image_href_resolver = usvg::ImageHrefResolver {
-            resolve_data: Box::new(|_, _, _| None),
-            resolve_string: Box::new(|_, _| None),
-        };
+        let fonts = svg_font_database();
+        let mut options = svg_parse_options(&fonts);
+        options.image_href_resolver.resolve_data = Box::new(|_, _, _| None);
         let parsed = usvg::Tree::from_str(&svg, &options).ok()?;
         let bounds = parsed.node_by_id("shape")?.bounding_box();
         Some(crate::Rect {
@@ -10206,7 +10210,7 @@ fn paint_background_gradient_layers(
 
                 let mut owner_clip = clip.cloned().or_else(|| {
                     let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height())?;
-                    mask.fill_path(path, FillRule::Winding, true, Transform::identity());
+                    fill_mask_path_if_non_degenerate(&mut mask, path, FillRule::Winding);
                     Some(mask)
                 });
                 if clip.is_some() {
@@ -12053,7 +12057,9 @@ fn object_fit_dest_positioned(
 /// eventual raster re-parses in `render_svg` (only reached for a non-`fill`
 /// object-fit on an SVG image, which is rare).
 fn svg_intrinsic(bytes: &[u8]) -> Option<(f32, f32)> {
-    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default()).ok()?;
+    let fonts = svg_font_database();
+    let opts = svg_parse_options(&fonts);
+    let tree = usvg::Tree::from_data(bytes, &opts).ok()?;
     let size = tree.size();
     if size.width() > 0.0 && size.height() > 0.0 {
         Some((size.width(), size.height()))
@@ -12071,7 +12077,9 @@ fn svg_image_intrinsic_metadata(bytes: &[u8]) -> Option<crate::ReplacedIntrinsic
     // which `Tree::size()` necessarily resolves. It must not, however, turn a
     // malformed XML prefix that merely resembles an SVG root into successful
     // image metadata. Use the same parser as paint as the validity gate first.
-    let _validated = usvg::Tree::from_data(bytes, &usvg::Options::default()).ok()?;
+    let fonts = svg_font_database();
+    let opts = svg_parse_options(&fonts);
+    let _validated = usvg::Tree::from_data(bytes, &opts).ok()?;
     let source = std::str::from_utf8(bytes).ok()?;
     let mut remaining = source.trim_start_matches('\u{feff}').trim_start();
     let tail = loop {
@@ -12235,6 +12243,17 @@ fn svg_absolute_length(value: &str) -> Option<f32> {
     (result.is_finite() && result > 0.0).then_some(result)
 }
 
+fn fill_mask_path_if_non_degenerate(
+    mask: &mut tiny_skia::Mask,
+    path: &tiny_skia::Path,
+    fill_rule: FillRule,
+) {
+    let bounds = path.bounds();
+    if bounds.width() > 0.0 && bounds.height() > 0.0 {
+        mask.fill_path(path, fill_rule, true, Transform::identity());
+    }
+}
+
 /// A full-pixmap clip mask admitting only the pixels inside `rect`, used to
 /// crop an `object-fit: cover|none` image to its element box.
 fn box_clip_mask(pw: u32, ph: u32, rect: &crate::Rect) -> Option<tiny_skia::Mask> {
@@ -12243,7 +12262,7 @@ fn box_clip_mask(pw: u32, ph: u32, rect: &crate::Rect) -> Option<tiny_skia::Mask
     let mut pb = PathBuilder::new();
     pb.push_rect(r);
     let path = pb.finish()?;
-    mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+    fill_mask_path_if_non_degenerate(&mut mask, &path, FillRule::Winding);
     Some(mask)
 }
 
@@ -12381,7 +12400,7 @@ fn rounded_box_clip_mask_radii(
     }
     let mut mask = tiny_skia::Mask::new(pw, ph)?;
     let path = rounded_rect_path_radii(rect.x, rect.y, rect.width, rect.height, radii)?;
-    mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+    fill_mask_path_if_non_degenerate(&mut mask, &path, FillRule::Winding);
     Some(mask)
 }
 
@@ -12455,7 +12474,7 @@ fn clip_path_mask_for_style(
     // Collapsed insets and zero radii clip everything away.
     let mut mask = tiny_skia::Mask::new(pw, ph)?;
     if let Some(path) = path {
-        mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+        fill_mask_path_if_non_degenerate(&mut mask, &path, FillRule::Winding);
     }
     Some(mask)
 }
@@ -12495,7 +12514,7 @@ fn polygon_clip_mask(
     // area. Keep the newly zeroed mask in that case: treating it as "no mask"
     // would incorrectly reveal the whole element.
     if let Some(path) = path {
-        mask.fill_path(&path, fill_rule, true, Transform::identity());
+        fill_mask_path_if_non_degenerate(&mut mask, &path, fill_rule);
     }
     Some(mask)
 }
@@ -12516,6 +12535,17 @@ fn render_svg(bytes: &[u8], width: u32, height: u32) -> Option<Pixmap> {
     render_svg_with_font_database(bytes, width, height, &fonts, false)
 }
 
+fn svg_parse_options(fonts: &std::sync::Arc<usvg::fontdb::Database>) -> usvg::Options<'static> {
+    let mut opts = usvg::Options::default();
+    opts.font_family = "Liberation Serif".to_string();
+    opts.fontdb = std::sync::Arc::clone(fonts);
+    // Keep safe in-memory `data:` image decoding (`resolve_data` default) while
+    // disabling filesystem path probing on `<image href="...">` (which both
+    // avoids local file access and silences empty/relative href warnings).
+    opts.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    opts
+}
+
 fn render_svg_with_font_database(
     bytes: &[u8],
     width: u32,
@@ -12526,7 +12556,7 @@ fn render_svg_with_font_database(
     if width == 0 || height == 0 {
         return None;
     }
-    let mut opts = usvg::Options::default();
+    let mut opts = svg_parse_options(fonts);
     // The outer replaced element supplies the SVG document viewport. Force
     // that used CSS size onto the root before usvg resolves `viewBox`:
     // a missing height is represented as 100%, which usvg otherwise resolves
@@ -12538,8 +12568,6 @@ fn render_svg_with_font_database(
     // override them, so provide the used viewport as actual root attributes.
     let viewport_svg = svg_with_root_viewport(bytes, width, height, inline_viewport)?;
     opts.default_size = usvg::Size::from_wh(width as f32, height as f32)?;
-    opts.font_family = "Liberation Serif".to_string();
-    opts.fontdb = std::sync::Arc::clone(fonts);
     let tree = usvg::Tree::from_data(&viewport_svg, &opts).ok()?;
     let size = tree.size();
     if size.width() <= 0.0 || size.height() <= 0.0 {
@@ -12568,7 +12596,13 @@ fn svg_font_database() -> std::sync::Arc<usvg::fontdb::Database> {
             FONT_OBLIQUE_BYTES,
             FONT_BOLD_OBLIQUE_BYTES,
             SERIF_FONT_BYTES,
+            SERIF_BOLD_BYTES,
+            SERIF_OBLIQUE_BYTES,
+            SERIF_BOLD_OBLIQUE_BYTES,
             MONO_FONT_BYTES,
+            MONO_BOLD_BYTES,
+            MONO_OBLIQUE_BYTES,
+            MONO_BOLD_OBLIQUE_BYTES,
             // The Liberation families stop at Latin/Greek/Cyrillic: an SVG
             // text run with a symbol glyph (★/U+2605 and friends) had no face
             // covering it anywhere in the database, so usvg's per-glyph
@@ -14661,6 +14695,56 @@ mod tests {
         )
             .is_none()
         );
+    }
+
+    #[test]
+    fn svg_metadata_and_render_use_bundled_fonts_and_disabled_file_image_resolver() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="48" viewBox="0 0 160 48">
+            <image href="" width="16" height="16"/>
+            <image href="/nonexistent/local/secret.png" width="16" height="16"/>
+            <text x="8" y="32" font-family='"Georgia", "Times New Roman", serif' font-weight="bold" font-size="24" fill="#111111">Bold</text>
+        </svg>"##;
+
+        assert_eq!(svg_intrinsic(svg), Some((160.0, 48.0)));
+        let meta = svg_image_intrinsic_metadata(svg).expect("metadata with serif text + empty href");
+        assert_eq!(meta.natural_size(), Some((160.0, 48.0)));
+
+        let fonts = svg_font_database();
+        assert!(fonts.len() >= 13, "all bundled sans/serif/mono styles + system fallback loaded");
+        let pixmap = render_svg_with_font_database(svg, 160, 48, &fonts, false)
+            .expect("svg renders cleanly with bundled serif bold font");
+        let ink_pixels = pixmap
+            .pixels()
+            .iter()
+            .filter(|px| px.alpha() > 0)
+            .count();
+        assert!(ink_pixels > 0, "bold serif SVG text must rasterize visible ink pixels");
+
+        // Degenerate zero-area polygon clip mask stays cleanly zeroed.
+        let degenerate = crate::ClipPathPolygon {
+            fill_rule: crate::ClipPathFillRule::Nonzero,
+            points: vec![
+                (crate::Dimension::Px(10.0), crate::Dimension::Px(0.0)),
+                (crate::Dimension::Px(10.0), crate::Dimension::Px(20.0)),
+                (crate::Dimension::Px(10.0), crate::Dimension::Px(10.0)),
+            ],
+        };
+        let mask = polygon_clip_mask(
+            32,
+            32,
+            &degenerate,
+            &crate::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 32.0,
+                height: 32.0,
+            },
+            16.0,
+            16.0,
+            (32.0, 32.0),
+        )
+        .expect("degenerate polygon returns zeroed mask");
+        assert!(mask.data().iter().all(|&a| a == 0));
     }
 
     #[test]
