@@ -2804,6 +2804,24 @@ function _eventTargetRemove(target, type, callback, options) {
   if (byType.size === 0) _eventTargetListeners.delete(target);
   _eventTargetListenerChanged.get(target)?.();
 }
+const _EMPTY_WITH_SCOPE = Object.freeze(Object.create(null));
+let _nativeCreateEventMap = null;
+let _nativeTouchEvent = null;
+
+function _setEventDispatchProp(event, prop, value) {
+  try {
+    event[prop] = value;
+    return;
+  } catch (e) {}
+  try {
+    Object.defineProperty(event, prop, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  } catch (e) {}
+}
 function _eventTargetDispatch(target, event, authorDispatch = false, invoke = null) {
   if (!event || typeof event.type === "undefined") {
     throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
@@ -2819,9 +2837,9 @@ function _eventTargetDispatch(target, event, authorDispatch = false, invoke = nu
   event._dispatching = true;
   event._propagationStopped = false;
   event._immediatePropagationStopped = false;
-  event.target = target;
-  event.currentTarget = target;
-  event.eventPhase = 2;
+  _setEventDispatchProp(event, "target", target);
+  _setEventDispatchProp(event, "currentTarget", target);
+  _setEventDispatchProp(event, "eventPhase", 2);
   try {
     // Other EventTargets register their IDL handlers in the listener list.
     const eventHandler = target === globalThis ? _nativeEventHandler(target, 'on' + event.type) : null;
@@ -2855,8 +2873,8 @@ function _eventTargetDispatch(target, event, authorDispatch = false, invoke = nu
     }
     return !event.defaultPrevented;
   } finally {
-    event.currentTarget = null;
-    event.eventPhase = 0;
+    _setEventDispatchProp(event, "currentTarget", null);
+    _setEventDispatchProp(event, "eventPhase", 0);
     event._dispatching = false;
   }
 }
@@ -2890,8 +2908,8 @@ function _domEventInvoke(target, event, capture, phase, inShadowTree) {
 }
 
 function _domEventInvokeHandlers(target, event, capture, phase) {
-  event.currentTarget = target;
-  event.eventPhase = phase;
+  _setEventDispatchProp(event, "currentTarget", target);
+  _setEventDispatchProp(event, "eventPhase", phase);
 
   // Content attributes and IDL event handlers participate in the non-capture
   // listener group. Keep their existing position ahead of listeners installed
@@ -2945,7 +2963,7 @@ function _domEventDispatch(target, event, authorDispatch = false) {
   event._dispatching = true;
   event._propagationStopped = false;
   event._immediatePropagationStopped = false;
-  event.target = target;
+  _setEventDispatchProp(event, "target", target);
   const path = [];
   let retargets = null;
   let retarget = target;
@@ -2977,13 +2995,13 @@ function _domEventDispatch(target, event, authorDispatch = false) {
 
   try {
     for (let index = path.length - 1; index >= 0; index--) {
-      if (retargets) event.target = retargets[index];
+      if (retargets) _setEventDispatchProp(event, "target", retargets[index]);
       _domEventInvoke(path[index], event, true, 1, index <= lastShadowIndex);
       if (event._propagationStopped) break;
     }
 
     if (!event._propagationStopped) {
-      event.target = target;
+      _setEventDispatchProp(event, "target", target);
       _domEventInvoke(target, event, true, 2, lastShadowIndex >= 0);
       if (!event._immediatePropagationStopped) {
         _domEventInvoke(target, event, false, 2, lastShadowIndex >= 0);
@@ -2992,16 +3010,16 @@ function _domEventDispatch(target, event, authorDispatch = false) {
 
     if (event.bubbles && !event._propagationStopped) {
       for (let index = 0; index < path.length; index++) {
-        if (retargets) event.target = retargets[index];
+        if (retargets) _setEventDispatchProp(event, "target", retargets[index]);
         _domEventInvoke(path[index], event, false, 3, index <= lastShadowIndex);
         if (event._propagationStopped) break;
       }
     }
     return !event.defaultPrevented;
   } finally {
-    event.target = retargets ? retarget : target;
-    event.currentTarget = null;
-    event.eventPhase = 0;
+    _setEventDispatchProp(event, "target", retargets ? retarget : target);
+    _setEventDispatchProp(event, "currentTarget", null);
+    _setEventDispatchProp(event, "eventPhase", 0);
     event._dispatching = false;
     _eventComposedPaths.delete(event);
   }
@@ -5825,7 +5843,23 @@ class Element extends Node {
     const src = this.getAttribute && this.getAttribute(name);
     if (src == null) { cache[name] = null; return null; }
     try {
-      cache[name] = new Function('event', src);
+      // Validate standalone body syntax before wrapping in the WHATWG HTML
+      // 8.1.7.2 inline event handler lexical scope chain (`document` ->
+      // `this.form` -> `this`).
+      new Function('event', src);
+      const compiled = new Function(
+        '__doc',
+        '__form',
+        'event',
+        `with (__doc) { with (__form) { with (this) { ${src}\n} } }`
+      );
+      cache[name] = function(event) {
+        const doc = (this && this.ownerDocument) || globalThis.document || _EMPTY_WITH_SCOPE;
+        const form = this && typeof this.form === 'object' && this.form !== null
+          ? this.form
+          : _EMPTY_WITH_SCOPE;
+        return compiled.call(this, doc, form, event);
+      };
     } catch (e) {
       cache[name] = null;
     }
@@ -8020,34 +8054,17 @@ class Document extends Node {
     return _stampNodeDocument(frag, this);
   }
   // Legacy DOM Level 2 event factory. Spec returns an event of the requested
-  // class with an empty type until init*Event() is called. We previously
-  // returned a generic Event for every type, which broke libraries that call
-  // createEvent('CustomEvent').initCustomEvent(...), see issue #41.
+  // class with an empty type until init*Event() is called. Use captured native
+  // event constructors so legacy polyfills (e.g. `window.CustomEvent` delegating
+  // to `document.createEvent('CustomEvent')`) never recurse infinitely.
   createEvent(type) {
     const eventType = String(type || '');
     const normalized = eventType.toLowerCase();
-    const map = {
-      'event': Event, 'events': Event,
-      'htmlevents': Event, 'svgevents': Event,
-      'customevent': CustomEvent, 'customevents': CustomEvent,
-      'mouseevent': MouseEvent,   'mouseevents': MouseEvent,
-      'keyboardevent': KeyboardEvent, 'keyboardevents': KeyboardEvent,
-      'focusevent': FocusEvent,
-      'hashchangeevent': HashChangeEvent,
-      'inputevent': InputEvent,
-      'messageevent': MessageEvent,
-      'uievent': UIEvent, 'uievents': UIEvent,
-      'compositionevent': CompositionEvent,
-      'wheelevent': WheelEvent,
-      'pointerevent': PointerEvent,
-      'touchevent': globalThis.TouchEvent,
-      'errorevent': ErrorEvent,
-      'popstateevent': PopStateEvent,
-      'animationevent': AnimationEvent,
-      'transitionevent': TransitionEvent,
-      'storageevent': StorageEvent,
-    };
-    const Cls = map[normalized];
+    const Cls = normalized === 'touchevent'
+      ? (_nativeTouchEvent || globalThis.TouchEvent)
+      : (_nativeCreateEventMap && Object.prototype.hasOwnProperty.call(_nativeCreateEventMap, normalized)
+          ? _nativeCreateEventMap[normalized]
+          : undefined);
     if (!Cls) {
       throw new DOMException(
         `The provided event type ('${eventType}') is invalid`,
@@ -13626,7 +13643,7 @@ globalThis.__obscura_setInputFiles = function(el, specs, validateOnly = false) {
   return true;
 };
 globalThis.Event = class Event {
-  constructor(t,o={}) { if (arguments.length < 1) throw new TypeError("Failed to construct 'Event': 1 argument required, but only 0 present."); this.type=String(t);this.bubbles=!!o.bubbles;this.cancelable=!!o.cancelable;this.composed=!!o.composed;this.defaultPrevented=false;this.target=null;this.currentTarget=null;this.eventPhase=0;this._timeStamp=performance.now();this._dispatching=false;this._propagationStopped=false;this._immediatePropagationStopped=false; }
+  constructor(t,o={}) { if (arguments.length < 1) throw new TypeError("Failed to construct 'Event': 1 argument required, but only 0 present."); this.type=String(t);this.bubbles=!!o.bubbles;this.cancelable=!!o.cancelable;this.composed=!!o.composed;this.defaultPrevented=false;_setEventDispatchProp(this,"target",null);_setEventDispatchProp(this,"currentTarget",null);_setEventDispatchProp(this,"eventPhase",0);this._timeStamp=performance.now();this._dispatching=false;this._propagationStopped=false;this._immediatePropagationStopped=false; }
   get isTrusted() { return _eventSetHas(__obscuraCore.ops.__obscura_eventTrust, this); }
   // A read-only prototype accessor, as in browsers, so a page (or Playwright's
   // page.clock) can redefine Event.prototype.timeStamp.
@@ -13863,6 +13880,7 @@ function _installTouchEvents() {
       for (const key of ['altKey','ctrlKey','metaKey','shiftKey']) this[key] = !!init[key];
     }
   }
+  _nativeTouchEvent = TouchEvent;
   Object.assign(globalThis, {Touch, TouchList, TouchEvent});
   // Enabling touch on a live document must preserve existing author properties.
   for (const [proto, kind] of [[Element.prototype, 'element'], [Document.prototype, 'document'], [globalThis, 'window']]) {
@@ -14112,6 +14130,32 @@ globalThis.StorageEvent = class StorageEvent extends Event {
   }
 };
 _markNative(globalThis.StorageEvent);
+_nativeCreateEventMap = Object.freeze({
+  'event': globalThis.Event,
+  'events': globalThis.Event,
+  'htmlevents': globalThis.Event,
+  'svgevents': globalThis.Event,
+  'customevent': globalThis.CustomEvent,
+  'customevents': globalThis.CustomEvent,
+  'mouseevent': globalThis.MouseEvent,
+  'mouseevents': globalThis.MouseEvent,
+  'keyboardevent': globalThis.KeyboardEvent,
+  'keyboardevents': globalThis.KeyboardEvent,
+  'focusevent': globalThis.FocusEvent,
+  'hashchangeevent': globalThis.HashChangeEvent,
+  'inputevent': globalThis.InputEvent,
+  'messageevent': globalThis.MessageEvent,
+  'uievent': globalThis.UIEvent,
+  'uievents': globalThis.UIEvent,
+  'compositionevent': globalThis.CompositionEvent,
+  'wheelevent': globalThis.WheelEvent,
+  'pointerevent': globalThis.PointerEvent,
+  'errorevent': globalThis.ErrorEvent,
+  'popstateevent': globalThis.PopStateEvent,
+  'animationevent': globalThis.AnimationEvent,
+  'transitionevent': globalThis.TransitionEvent,
+  'storageevent': globalThis.StorageEvent,
+});
 
 // AbortController / AbortSignal. AbortSignal is a real constructor with a
 // prototype, so feature-detection and `AbortSignal.prototype` access work. It
@@ -16804,6 +16848,20 @@ for (const [name, tags] of Object.entries({
     Object.defineProperty(Interface.prototype, 'form', descriptor);
   }
   delete Element.prototype.form;
+}
+
+// Reflect the `media` content attribute on link, style, and source elements so
+// async stylesheet loaders (`<link media="print" onload="media='all'">`) update
+// the attribute through the element's inline handler scope.
+for (const Interface of [HTMLLinkElement, HTMLStyleElement, HTMLSourceElement]) {
+  if (Interface && !Object.prototype.hasOwnProperty.call(Interface.prototype, 'media')) {
+    Object.defineProperty(Interface.prototype, 'media', {
+      get() { return this.getAttribute('media') || ''; },
+      set(v) { this.setAttribute('media', v == null ? '' : String(v)); },
+      enumerable: true,
+      configurable: true,
+    });
+  }
 }
 
 // URL members on ordinary elements make detached roots look like shadow hosts.
@@ -22177,6 +22235,10 @@ const WORKER_GLOBALS = [
   'MessageEvent', 'ErrorEvent', 'MessageChannel', 'MessagePort', 'BroadcastChannel', 'ReadableStream', 'WritableStream',
   'ByteLengthQueuingStrategy', 'CountQueuingStrategy',
   'TransformStream', 'XMLHttpRequest', 'WebSocket', 'navigator', 'DOMException',
+  'OffscreenCanvas', 'OffscreenCanvasRenderingContext2D', 'Path2D', 'ImageData',
+  'ImageBitmap', 'createImageBitmap', 'FileReader', 'CryptoKey', 'SubtleCrypto',
+  'Performance', 'DOMRect', 'DOMRectReadOnly', 'WebGLRenderingContext',
+  'WebGL2RenderingContext',
 ];
 
 // Direct eval keeps worker directives and closures while resolving bare names
@@ -24174,6 +24236,9 @@ const _canvasImageData = globalThis.ImageData;
 
 if (typeof CanvasRenderingContext2D === 'undefined') {
   globalThis.CanvasRenderingContext2D = class CanvasRenderingContext2D {};
+}
+if (typeof OffscreenCanvasRenderingContext2D === 'undefined') {
+  globalThis.OffscreenCanvasRenderingContext2D = class OffscreenCanvasRenderingContext2D {};
 }
 
 if (typeof OffscreenCanvas === 'undefined') {
