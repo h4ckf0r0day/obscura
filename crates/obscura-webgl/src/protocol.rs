@@ -1,16 +1,19 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{Cursor, Read};
 
-pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
+pub const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_SHADER_SOURCE_BYTES: usize = 64 * 1024;
-pub const MAX_BUFFER_BYTES: usize = 128 * 1024;
+pub const MAX_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 pub fn buffer_transfer_target(target: u32) -> bool {
     matches!(target, 0x8892 | 0x8893 | 0x8f36 | 0x8f37 | 0x8c8e | 0x8a11)
 }
-pub const MAX_TEXTURE_UPLOAD_BYTES: usize = 128 * 1024;
-pub const MAX_TEXTURES: usize = 128;
+pub const MAX_TEXTURE_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_BUFFERS: usize = 2048;
+pub const MAX_TEXTURES: usize = 512;
 pub const MAX_FRAMEBUFFERS: usize = 128;
 pub const MAX_SYNCS: usize = 512;
+pub const MAX_QUERIES: usize = 128;
+pub const MAX_TOTAL_GPU_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_MATRIX_COMPONENTS: usize = 4096;
 const MAX_READBACK_BYTES: usize = 64 * 1024 * 1024;
 // Status byte zero is success; 1..=5 index these recoverable GL errors.
@@ -53,6 +56,153 @@ pub fn texture_storage_bytes(width: u32, height: u32) -> Result<usize> {
         "texture dimensions exceed budget"
     );
     Ok(width as usize * height as usize * 4)
+}
+
+/// Conservative bytes-per-texel for WebGL 1/2 sized and unsized internal formats.
+pub fn sized_internalformat_bytes_per_texel(internalformat: u32) -> Option<usize> {
+    match internalformat {
+        // 1-byte formats: R8, R8_SNORM, R8I, R8UI, ALPHA, LUMINANCE
+        0x8229 | 0x8f94 | 0x8231 | 0x8232 | 0x1906 | 0x1909 => Some(1),
+        // 2-byte formats: RG8, RG8_SNORM, RG8I, RG8UI, R16F, R16I, R16UI,
+        // LUMINANCE_ALPHA, RGB565, RGBA4, RGB5_A1, DEPTH_COMPONENT16
+        0x822b | 0x8f95 | 0x8237 | 0x8238 | 0x822d | 0x8233 | 0x8234 | 0x190a | 0x8d62
+        | 0x8056 | 0x8057 | 0x81a5 => Some(2),
+        // 3-byte formats: RGB, RGB8, SRGB, SRGB8, RGB8_SNORM, RGB8I, RGB8UI
+        0x1907 | 0x8051 | 0x8c40 | 0x8c41 | 0x8f96 | 0x8d8f | 0x8d7d => Some(3),
+        // 4-byte formats: RGBA, RGBA8, SRGB8_ALPHA8, RGBA8_SNORM, RGBA8I, RGBA8UI,
+        // RGB10_A2, RGB10_A2UI, R11F_G11F_B10F, RGB9_E5, R32F, R32I, R32UI,
+        // RG16F, RG16I, RG16UI, DEPTH_COMPONENT, DEPTH_COMPONENT24,
+        // DEPTH_COMPONENT32F, DEPTH_STENCIL, DEPTH24_STENCIL8, RED, RG
+        0x1908 | 0x8058 | 0x8c43 | 0x8f97 | 0x8d8e | 0x8d7c | 0x8059 | 0x906f | 0x8c3a
+        | 0x8c3d | 0x822e | 0x8235 | 0x8236 | 0x822f | 0x8239 | 0x823a | 0x1902 | 0x81a6
+        | 0x8cac | 0x84f9 | 0x88f0 | 0x1903 | 0x8227 => Some(4),
+        // 8-byte formats: RG32F, RG32I, RG32UI, RGBA16F, RGBA16I, RGBA16UI,
+        // RGB16F, RGB16I, RGB16UI, DEPTH32F_STENCIL8
+        0x8230 | 0x823b | 0x823c | 0x881a | 0x8d88 | 0x8d76 | 0x881b | 0x8d89 | 0x8d77
+        | 0x8cad => Some(8),
+        // 12-byte formats: RGB32F, RGB32I, RGB32UI
+        0x8815 | 0x8d83 | 0x8d71 => Some(12),
+        // 16-byte formats: RGBA32F, RGBA32I, RGBA32UI
+        0x8814 | 0x8d82 | 0x8d70 => Some(16),
+        _ => None,
+    }
+}
+
+/// Validates and computes total mip-chain byte storage for `glTexStorage2D`.
+pub fn tex_storage_2d_bytes(
+    target: u32,
+    levels: u32,
+    internalformat: u32,
+    width: u32,
+    height: u32,
+) -> Result<usize> {
+    ensure!(
+        matches!(target, 0x0de1 | 0x8513),
+        "invalid texStorage2D target"
+    );
+    ensure!(
+        (1..=4096).contains(&width) && (1..=4096).contains(&height),
+        "texStorage2D dimensions exceed budget"
+    );
+    ensure!(
+        target != 0x8513 || width == height,
+        "cube map texStorage2D must be square"
+    );
+    let max_dim = width.max(height);
+    let max_levels = 32 - max_dim.leading_zeros();
+    ensure!(
+        levels >= 1 && levels <= max_levels,
+        "invalid texStorage2D level count"
+    );
+    let bpt = sized_internalformat_bytes_per_texel(internalformat)
+        .context("unsupported texStorage2D internalformat")?;
+    let faces = if target == 0x8513 { 6usize } else { 1usize };
+    let mut w = width;
+    let mut h = height;
+    let mut total = 0usize;
+    for _ in 0..levels {
+        let level_bytes = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(bpt))
+            .and_then(|n| n.checked_mul(faces))
+            .context("texStorage2D byte overflow")?;
+        total = total
+            .checked_add(level_bytes)
+            .context("texStorage2D total overflow")?;
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    ensure!(
+        total <= MAX_TOTAL_GPU_BYTES,
+        "texStorage2D exceeds budget"
+    );
+    Ok(total)
+}
+
+/// Validates and computes tight pixel-transfer payload size for typed 2D/3D uploads.
+pub fn pixel_transfer_bytes(
+    width: u32,
+    height: u32,
+    depth: u32,
+    format: u32,
+    kind: u32,
+) -> Result<usize> {
+    ensure!(
+        width <= 4096 && height <= 4096 && depth <= 2048,
+        "texture upload dimensions exceed budget"
+    );
+    let components: usize = match format {
+        0x1903 | 0x8d94 | 0x1906 | 0x1909 | 0x1902 => 1,
+        0x8227 | 0x8228 | 0x190a | 0x84f9 => 2,
+        0x1907 | 0x8d98 | 0x8c40 => 3,
+        0x1908 | 0x8d99 => 4,
+        _ => bail!("unsupported pixel format"),
+    };
+    let bytes_per_texel: usize = match kind {
+        // Packed single-element formats
+        0x8033 | 0x8034 | 0x8363 => 2,
+        0x8368 | 0x8c3b | 0x8c3e | 0x84fa => 4,
+        0x8dad => 8,
+        // Per-component scalar formats
+        0x1400 | 0x1401 => components,
+        0x1402 | 0x1403 | 0x140b => components * 2,
+        0x1404 | 0x1405 | 0x1406 => components * 4,
+        _ => bail!("unsupported pixel type"),
+    };
+    let bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(depth as usize))
+        .and_then(|n| n.checked_mul(bytes_per_texel))
+        .context("texture upload byte overflow")?;
+    ensure!(
+        bytes <= MAX_TEXTURE_UPLOAD_BYTES,
+        "texture upload exceeds budget"
+    );
+    Ok(bytes)
+}
+
+pub fn tex_image_3d_storage_bytes(
+    internalformat: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+) -> Result<usize> {
+    ensure!(
+        width <= 4096 && height <= 4096 && depth <= 2048,
+        "3D texture dimensions exceed budget"
+    );
+    let bpt = sized_internalformat_bytes_per_texel(internalformat)
+        .context("unsupported texture internalformat")?;
+    let bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(depth as usize))
+        .and_then(|n| n.checked_mul(bpt))
+        .context("3D texture byte overflow")?;
+    ensure!(
+        bytes <= MAX_TOTAL_GPU_BYTES,
+        "texture storage exceeds budget"
+    );
+    Ok(bytes)
 }
 
 pub fn texture_upload_bytes(width: u32, height: u32) -> Result<usize> {
@@ -383,6 +533,111 @@ pub enum Command {
         width: u32,
         height: u32,
     },
+    TexStorage2D {
+        unit: u32,
+        target: u32,
+        levels: u32,
+        internalformat: u32,
+        width: u32,
+        height: u32,
+    },
+    BindFramebufferTarget {
+        target: u32,
+        id: u32,
+    },
+    BlitFramebuffer {
+        src: [i32; 4],
+        dst: [i32; 4],
+        mask: u32,
+        filter: u32,
+    },
+    BindTextureTarget {
+        unit: u32,
+        target: u32,
+        id: u32,
+    },
+    TextureParameterTarget {
+        unit: u32,
+        target: u32,
+        pname: u32,
+        value: i32,
+    },
+    TexImage3D {
+        unit: u32,
+        target: u32,
+        level: u32,
+        internalformat: u32,
+        width: u32,
+        height: u32,
+        depth: u32,
+        format: u32,
+        kind: u32,
+        data: Option<Vec<u8>>,
+    },
+    TexSubImage3D {
+        unit: u32,
+        target: u32,
+        level: u32,
+        x: i32,
+        y: i32,
+        z: i32,
+        width: u32,
+        height: u32,
+        depth: u32,
+        format: u32,
+        kind: u32,
+        data: Vec<u8>,
+    },
+    VertexAttribI4i {
+        index: u32,
+        value: [i32; 4],
+    },
+    VertexAttribI4ui {
+        index: u32,
+        value: [u32; 4],
+    },
+    CreateQuery(u32),
+    DeleteQuery(u32),
+    BeginQuery {
+        target: u32,
+        id: u32,
+    },
+    EndQuery(u32),
+    GetQueryParameter {
+        id: u32,
+        pname: u32,
+    },
+    TexImage2DTyped {
+        unit: u32,
+        target: u32,
+        level: u32,
+        internalformat: u32,
+        width: u32,
+        height: u32,
+        format: u32,
+        kind: u32,
+        data: Option<Vec<u8>>,
+    },
+    TexSubImage2DTyped {
+        unit: u32,
+        target: u32,
+        level: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        format: u32,
+        kind: u32,
+        data: Vec<u8>,
+    },
+    ReadBuffer(u32),
+    FramebufferTexture2DAttachment {
+        target: u32,
+        attachment: u32,
+        textarget: u32,
+        texture: u32,
+        level: u32,
+    },
 }
 impl Command {
     pub fn reply_bytes(&self, pixel_bytes: usize) -> Option<usize> {
@@ -390,6 +645,7 @@ impl Command {
             Self::ReadPixels | Self::ReadDrawingBuffer => Some(pixel_bytes),
             Self::ClientWaitSync { .. }
             | Self::GetSyncParameter { .. }
+            | Self::GetQueryParameter { .. }
             | Self::ShaderStatus(_)
             | Self::ProgramStatus(_)
             | Self::FramebufferStatus
@@ -1031,6 +1287,210 @@ impl Batch {
                 },
                 100 => Command::Flush,
                 101 => Command::Finish,
+                143 => Command::TexStorage2D {
+                    unit: word(&mut input)?,
+                    target: word(&mut input)?,
+                    levels: word(&mut input)?,
+                    internalformat: word(&mut input)?,
+                    width: word(&mut input)?,
+                    height: word(&mut input)?,
+                },
+                144 => Command::BindFramebufferTarget {
+                    target: word(&mut input)?,
+                    id: word(&mut input)?,
+                },
+                145 => Command::BlitFramebuffer {
+                    src: [
+                        word(&mut input)? as i32,
+                        word(&mut input)? as i32,
+                        word(&mut input)? as i32,
+                        word(&mut input)? as i32,
+                    ],
+                    dst: [
+                        word(&mut input)? as i32,
+                        word(&mut input)? as i32,
+                        word(&mut input)? as i32,
+                        word(&mut input)? as i32,
+                    ],
+                    mask: word(&mut input)?,
+                    filter: word(&mut input)?,
+                },
+                146 => Command::BindTextureTarget {
+                    unit: word(&mut input)?,
+                    target: word(&mut input)?,
+                    id: word(&mut input)?,
+                },
+                147 => Command::TextureParameterTarget {
+                    unit: word(&mut input)?,
+                    target: word(&mut input)?,
+                    pname: word(&mut input)?,
+                    value: word(&mut input)? as i32,
+                },
+                148 => {
+                    let unit = word(&mut input)?;
+                    let target = word(&mut input)?;
+                    let level = word(&mut input)?;
+                    let internalformat = word(&mut input)?;
+                    let width = word(&mut input)?;
+                    let height = word(&mut input)?;
+                    let depth = word(&mut input)?;
+                    let format = word(&mut input)?;
+                    let kind = word(&mut input)?;
+                    let has_data = word(&mut input)?;
+                    ensure!(has_data <= 1, "invalid texImage3D data flag");
+                    let data = if has_data == 1 {
+                        let expected = pixel_transfer_bytes(width, height, depth, format, kind)?;
+                        let len = word(&mut input)? as usize;
+                        ensure!(len == expected, "texImage3D byte count mismatch");
+                        let mut buf = vec![0; len];
+                        input.read_exact(&mut buf)?;
+                        Some(buf)
+                    } else {
+                        None
+                    };
+                    Command::TexImage3D {
+                        unit,
+                        target,
+                        level,
+                        internalformat,
+                        width,
+                        height,
+                        depth,
+                        format,
+                        kind,
+                        data,
+                    }
+                }
+                149 => {
+                    let unit = word(&mut input)?;
+                    let target = word(&mut input)?;
+                    let level = word(&mut input)?;
+                    let x = word(&mut input)? as i32;
+                    let y = word(&mut input)? as i32;
+                    let z = word(&mut input)? as i32;
+                    let width = word(&mut input)?;
+                    let height = word(&mut input)?;
+                    let depth = word(&mut input)?;
+                    let format = word(&mut input)?;
+                    let kind = word(&mut input)?;
+                    let expected = pixel_transfer_bytes(width, height, depth, format, kind)?;
+                    let len = word(&mut input)? as usize;
+                    ensure!(len == expected, "texSubImage3D byte count mismatch");
+                    let mut data = vec![0; len];
+                    input.read_exact(&mut data)?;
+                    Command::TexSubImage3D {
+                        unit,
+                        target,
+                        level,
+                        x,
+                        y,
+                        z,
+                        width,
+                        height,
+                        depth,
+                        format,
+                        kind,
+                        data,
+                    }
+                }
+                150 => Command::VertexAttribI4i {
+                    index: word(&mut input)?,
+                    value: [
+                        word(&mut input)? as i32,
+                        word(&mut input)? as i32,
+                        word(&mut input)? as i32,
+                        word(&mut input)? as i32,
+                    ],
+                },
+                151 => Command::VertexAttribI4ui {
+                    index: word(&mut input)?,
+                    value: [
+                        word(&mut input)?,
+                        word(&mut input)?,
+                        word(&mut input)?,
+                        word(&mut input)?,
+                    ],
+                },
+                152 => Command::CreateQuery(word(&mut input)?),
+                153 => Command::DeleteQuery(word(&mut input)?),
+                154 => Command::BeginQuery {
+                    target: word(&mut input)?,
+                    id: word(&mut input)?,
+                },
+                155 => Command::EndQuery(word(&mut input)?),
+                156 => Command::GetQueryParameter {
+                    id: word(&mut input)?,
+                    pname: word(&mut input)?,
+                },
+                157 => {
+                    let unit = word(&mut input)?;
+                    let target = word(&mut input)?;
+                    let level = word(&mut input)?;
+                    let internalformat = word(&mut input)?;
+                    let width = word(&mut input)?;
+                    let height = word(&mut input)?;
+                    let format = word(&mut input)?;
+                    let kind = word(&mut input)?;
+                    let has_data = word(&mut input)?;
+                    ensure!(has_data <= 1, "invalid texImage2D data flag");
+                    let data = if has_data == 1 {
+                        let expected = pixel_transfer_bytes(width, height, 1, format, kind)?;
+                        let len = word(&mut input)? as usize;
+                        ensure!(len == expected, "texImage2D byte count mismatch");
+                        let mut buf = vec![0; len];
+                        input.read_exact(&mut buf)?;
+                        Some(buf)
+                    } else {
+                        None
+                    };
+                    Command::TexImage2DTyped {
+                        unit,
+                        target,
+                        level,
+                        internalformat,
+                        width,
+                        height,
+                        format,
+                        kind,
+                        data,
+                    }
+                }
+                158 => {
+                    let unit = word(&mut input)?;
+                    let target = word(&mut input)?;
+                    let level = word(&mut input)?;
+                    let x = word(&mut input)? as i32;
+                    let y = word(&mut input)? as i32;
+                    let width = word(&mut input)?;
+                    let height = word(&mut input)?;
+                    let format = word(&mut input)?;
+                    let kind = word(&mut input)?;
+                    let expected = pixel_transfer_bytes(width, height, 1, format, kind)?;
+                    let len = word(&mut input)? as usize;
+                    ensure!(len == expected, "texSubImage2D byte count mismatch");
+                    let mut data = vec![0; len];
+                    input.read_exact(&mut data)?;
+                    Command::TexSubImage2DTyped {
+                        unit,
+                        target,
+                        level,
+                        x,
+                        y,
+                        width,
+                        height,
+                        format,
+                        kind,
+                        data,
+                    }
+                }
+                159 => Command::ReadBuffer(word(&mut input)?),
+                160 => Command::FramebufferTexture2DAttachment {
+                    target: word(&mut input)?,
+                    attachment: word(&mut input)?,
+                    textarget: word(&mut input)?,
+                    texture: word(&mut input)?,
+                    level: word(&mut input)?,
+                },
                 _ => bail!("unknown graphics command"),
             });
         }
@@ -1401,6 +1861,162 @@ impl Batch {
                 Command::TextureAllocate2D { width, height, .. } => {
                     texture_storage_bytes(*width, *height)?;
                 }
+                Command::TexStorage2D {
+                    target,
+                    levels,
+                    internalformat,
+                    width,
+                    height,
+                    ..
+                } => {
+                    tex_storage_2d_bytes(*target, *levels, *internalformat, *width, *height)?;
+                }
+                Command::BindFramebufferTarget { target, .. } => ensure!(
+                    matches!(*target, 0x8d40 | 0x8ca8 | 0x8ca9),
+                    "invalid framebuffer target"
+                ),
+                Command::BlitFramebuffer { mask, filter, .. } => ensure!(
+                    (*mask & !(0x4000 | 0x0100 | 0x0400)) == 0
+                        && matches!(*filter, 0x2600 | 0x2601),
+                    "invalid blitFramebuffer arguments"
+                ),
+                Command::BindTextureTarget { target, .. } => ensure!(
+                    matches!(*target, 0x806f | 0x8c1a),
+                    "invalid 3D/array texture target"
+                ),
+                Command::TextureParameterTarget { target, pname, .. } => ensure!(
+                    matches!(*target, 0x0de1 | 0x8513 | 0x806f | 0x8c1a)
+                        && matches!(
+                            *pname,
+                            0x2800..=0x2803 | 0x8072 | 0x813a..=0x813d | 0x884c | 0x884d
+                        ),
+                    "invalid texture parameter target or pname"
+                ),
+                Command::TexImage3D {
+                    target,
+                    level,
+                    internalformat,
+                    width,
+                    height,
+                    depth,
+                    format,
+                    kind,
+                    data,
+                    ..
+                } => {
+                    ensure!(
+                        matches!(*target, 0x806f | 0x8c1a) && *level <= 12,
+                        "invalid texImage3D target or level"
+                    );
+                    tex_image_3d_storage_bytes(*internalformat, *width, *height, *depth)?;
+                    if let Some(bytes) = data {
+                        ensure!(
+                            bytes.len()
+                                == pixel_transfer_bytes(*width, *height, *depth, *format, *kind)?,
+                            "texImage3D byte count mismatch"
+                        );
+                    }
+                }
+                Command::TexSubImage3D {
+                    target,
+                    level,
+                    width,
+                    height,
+                    depth,
+                    format,
+                    kind,
+                    data,
+                    ..
+                } => {
+                    ensure!(
+                        matches!(*target, 0x806f | 0x8c1a) && *level <= 12,
+                        "invalid texSubImage3D target or level"
+                    );
+                    ensure!(
+                        data.len()
+                            == pixel_transfer_bytes(*width, *height, *depth, *format, *kind)?,
+                        "texSubImage3D byte count mismatch"
+                    );
+                }
+                Command::VertexAttribI4i { .. } | Command::VertexAttribI4ui { .. } => {}
+                Command::CreateQuery(id) | Command::DeleteQuery(id) => {
+                    ensure!(*id != 0, "invalid query handle");
+                }
+                Command::BeginQuery { target, id } => ensure!(
+                    *id != 0 && matches!(*target, 0x8c2f | 0x8d6a | 0x8c88),
+                    "invalid beginQuery"
+                ),
+                Command::EndQuery(target) => ensure!(
+                    matches!(*target, 0x8c2f | 0x8d6a | 0x8c88),
+                    "invalid endQuery target"
+                ),
+                Command::GetQueryParameter { id, pname } => {
+                    ensure!(
+                        *id != 0 && matches!(*pname, 0x8866 | 0x8867),
+                        "invalid query parameter"
+                    );
+                    total += 4;
+                }
+                Command::TexImage2DTyped {
+                    target,
+                    level,
+                    internalformat,
+                    width,
+                    height,
+                    format,
+                    kind,
+                    data,
+                    ..
+                } => {
+                    ensure!(
+                        matches!(*target, 0x0de1 | 0x8515..=0x851a) && *level <= 12,
+                        "invalid texImage2D target or level"
+                    );
+                    tex_image_3d_storage_bytes(*internalformat, *width, *height, 1)?;
+                    if let Some(bytes) = data {
+                        ensure!(
+                            bytes.len() == pixel_transfer_bytes(*width, *height, 1, *format, *kind)?,
+                            "texImage2D byte count mismatch"
+                        );
+                    }
+                }
+                Command::TexSubImage2DTyped {
+                    target,
+                    level,
+                    width,
+                    height,
+                    format,
+                    kind,
+                    data,
+                    ..
+                } => {
+                    ensure!(
+                        matches!(*target, 0x0de1 | 0x8515..=0x851a) && *level <= 12,
+                        "invalid texSubImage2D target or level"
+                    );
+                    ensure!(
+                        data.len() == pixel_transfer_bytes(*width, *height, 1, *format, *kind)?,
+                        "texSubImage2D byte count mismatch"
+                    );
+                }
+                Command::ReadBuffer(mode) => ensure!(
+                    *mode == 0 || *mode == 0x0405 || (0x8ce0..=0x8cef).contains(mode),
+                    "invalid readBuffer mode"
+                ),
+                Command::FramebufferTexture2DAttachment {
+                    target,
+                    attachment,
+                    textarget,
+                    level,
+                    ..
+                } => ensure!(
+                    matches!(*target, 0x8d40 | 0x8ca8 | 0x8ca9)
+                        && ((0x8ce0..=0x8cef).contains(attachment)
+                            || matches!(*attachment, 0x8d00 | 0x8d20 | 0x821a))
+                        && matches!(*textarget, 0x0de1 | 0x8515..=0x851a)
+                        && *level <= 12,
+                    "invalid framebufferTexture2D attachment"
+                ),
                 Command::TextureSubImage2D {
                     width,
                     height,
@@ -2165,6 +2781,224 @@ impl Batch {
                     bytes.extend(width.to_le_bytes());
                     bytes.extend(height.to_le_bytes());
                 }
+                Command::TexStorage2D {
+                    unit,
+                    target,
+                    levels,
+                    internalformat,
+                    width,
+                    height,
+                } => {
+                    bytes.push(143);
+                    for word in [unit, target, levels, internalformat, width, height] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                }
+                Command::BindFramebufferTarget { target, id } => {
+                    bytes.push(144);
+                    bytes.extend(target.to_le_bytes());
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::BlitFramebuffer {
+                    src,
+                    dst,
+                    mask,
+                    filter,
+                } => {
+                    bytes.push(145);
+                    for coord in src.iter().chain(dst.iter()) {
+                        bytes.extend(coord.to_le_bytes());
+                    }
+                    bytes.extend(mask.to_le_bytes());
+                    bytes.extend(filter.to_le_bytes());
+                }
+                Command::BindTextureTarget { unit, target, id } => {
+                    bytes.push(146);
+                    for word in [unit, target, id] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                }
+                Command::TextureParameterTarget {
+                    unit,
+                    target,
+                    pname,
+                    value,
+                } => {
+                    bytes.push(147);
+                    bytes.extend(unit.to_le_bytes());
+                    bytes.extend(target.to_le_bytes());
+                    bytes.extend(pname.to_le_bytes());
+                    bytes.extend(value.to_le_bytes());
+                }
+                Command::TexImage3D {
+                    unit,
+                    target,
+                    level,
+                    internalformat,
+                    width,
+                    height,
+                    depth,
+                    format,
+                    kind,
+                    data,
+                } => {
+                    bytes.push(148);
+                    for word in [
+                        unit,
+                        target,
+                        level,
+                        internalformat,
+                        width,
+                        height,
+                        depth,
+                        format,
+                        kind,
+                    ] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                    if let Some(payload) = data {
+                        bytes.extend(1u32.to_le_bytes());
+                        bytes.extend((payload.len() as u32).to_le_bytes());
+                        bytes.extend(payload);
+                    } else {
+                        bytes.extend(0u32.to_le_bytes());
+                    }
+                }
+                Command::TexSubImage3D {
+                    unit,
+                    target,
+                    level,
+                    x,
+                    y,
+                    z,
+                    width,
+                    height,
+                    depth,
+                    format,
+                    kind,
+                    data,
+                } => {
+                    bytes.push(149);
+                    bytes.extend(unit.to_le_bytes());
+                    bytes.extend(target.to_le_bytes());
+                    bytes.extend(level.to_le_bytes());
+                    bytes.extend(x.to_le_bytes());
+                    bytes.extend(y.to_le_bytes());
+                    bytes.extend(z.to_le_bytes());
+                    for word in [width, height, depth, format, kind] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                    bytes.extend((data.len() as u32).to_le_bytes());
+                    bytes.extend(data);
+                }
+                Command::VertexAttribI4i { index, value } => {
+                    bytes.push(150);
+                    bytes.extend(index.to_le_bytes());
+                    for component in value {
+                        bytes.extend(component.to_le_bytes());
+                    }
+                }
+                Command::VertexAttribI4ui { index, value } => {
+                    bytes.push(151);
+                    bytes.extend(index.to_le_bytes());
+                    for component in value {
+                        bytes.extend(component.to_le_bytes());
+                    }
+                }
+                Command::CreateQuery(id) => {
+                    bytes.push(152);
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::DeleteQuery(id) => {
+                    bytes.push(153);
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::BeginQuery { target, id } => {
+                    bytes.push(154);
+                    bytes.extend(target.to_le_bytes());
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::EndQuery(target) => {
+                    bytes.push(155);
+                    bytes.extend(target.to_le_bytes());
+                }
+                Command::GetQueryParameter { id, pname } => {
+                    bytes.push(156);
+                    bytes.extend(id.to_le_bytes());
+                    bytes.extend(pname.to_le_bytes());
+                }
+                Command::TexImage2DTyped {
+                    unit,
+                    target,
+                    level,
+                    internalformat,
+                    width,
+                    height,
+                    format,
+                    kind,
+                    data,
+                } => {
+                    bytes.push(157);
+                    for word in [
+                        unit,
+                        target,
+                        level,
+                        internalformat,
+                        width,
+                        height,
+                        format,
+                        kind,
+                    ] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                    if let Some(payload) = data {
+                        bytes.extend(1u32.to_le_bytes());
+                        bytes.extend((payload.len() as u32).to_le_bytes());
+                        bytes.extend(payload);
+                    } else {
+                        bytes.extend(0u32.to_le_bytes());
+                    }
+                }
+                Command::TexSubImage2DTyped {
+                    unit,
+                    target,
+                    level,
+                    x,
+                    y,
+                    width,
+                    height,
+                    format,
+                    kind,
+                    data,
+                } => {
+                    bytes.push(158);
+                    bytes.extend(unit.to_le_bytes());
+                    bytes.extend(target.to_le_bytes());
+                    bytes.extend(level.to_le_bytes());
+                    bytes.extend(x.to_le_bytes());
+                    bytes.extend(y.to_le_bytes());
+                    for word in [width, height, format, kind] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                    bytes.extend((data.len() as u32).to_le_bytes());
+                    bytes.extend(data);
+                }
+                Command::ReadBuffer(mode) => {
+                    bytes.push(159);
+                    bytes.extend(mode.to_le_bytes());
+                }
+                Command::FramebufferTexture2DAttachment {
+                    target,
+                    attachment,
+                    textarget,
+                    texture,
+                    level,
+                } => {
+                    bytes.push(160);
+                    for word in [target, attachment, textarget, texture, level] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                }
             }
             ensure!(
                 bytes.len() <= MAX_REQUEST_BYTES,
@@ -2482,7 +3316,7 @@ mod tests {
         let wire = batch.encode().unwrap();
         assert_eq!(Batch::decode(&wire).unwrap(), batch);
         assert_eq!(batch.readback_bytes().unwrap(), 0);
-        assert!(texture_upload_bytes(256, 256).is_err());
+        assert!(texture_upload_bytes(1025, 1024).is_err());
         assert!(texture_storage_bytes(4097, 1).is_err());
         assert_eq!(texture_storage_bytes(256, 256).unwrap(), 256 * 256 * 4);
         for length in 0..wire.len() {
@@ -2914,7 +3748,7 @@ mod tests {
             (1, 1, vec![0; 3]),
             (1, 1, vec![0; 5]),
             (u32::MAX, 0, vec![]),
-            (256, 256, vec![0; 256 * 256 * 4]),
+            (1025, 1024, vec![0; 1025 * 1024 * 4]),
         ] {
             assert!(
                 Batch {
@@ -3180,9 +4014,9 @@ mod tests {
             },
             Command::TextureImage2D {
                 unit: 0,
-                width: 256,
-                height: 256,
-                data: vec![0; 256 * 256 * 4],
+                width: 1025,
+                height: 1024,
+                data: vec![0; 1025 * 1024 * 4],
             },
             Command::TextureParameter {
                 unit: 0,
@@ -3663,6 +4497,154 @@ mod tests {
             assert!(batch.encode().is_err());
         }
         batch.commands = vec![Command::DrawBuffers(vec![0; 17])];
+        assert!(batch.encode().is_err());
+    }
+
+    #[test]
+    fn webgl2_storage_blit_3d_attrib_and_query_commands_round_trip_and_bound_inputs() {
+        let mut batch = Batch {
+            width: 4,
+            height: 4,
+            commands: vec![
+                Command::TexStorage2D {
+                    unit: 0,
+                    target: 0x0de1,
+                    levels: 3,
+                    internalformat: 0x8058, // RGBA8
+                    width: 4,
+                    height: 4,
+                },
+                Command::BindFramebufferTarget {
+                    target: 0x8ca8,
+                    id: 1,
+                },
+                Command::BlitFramebuffer {
+                    src: [0, 0, 4, 4],
+                    dst: [0, 0, 4, 4],
+                    mask: 0x4000,
+                    filter: 0x2600,
+                },
+                Command::BindTextureTarget {
+                    unit: 0,
+                    target: 0x806f,
+                    id: 2,
+                },
+                Command::TextureParameterTarget {
+                    unit: 0,
+                    target: 0x806f,
+                    pname: 0x8072,
+                    value: 0x812f,
+                },
+                Command::TexImage3D {
+                    unit: 0,
+                    target: 0x806f,
+                    level: 0,
+                    internalformat: 0x8058,
+                    width: 2,
+                    height: 2,
+                    depth: 2,
+                    format: 0x1908,
+                    kind: 0x1401,
+                    data: Some(vec![7u8; 2 * 2 * 2 * 4]),
+                },
+                Command::TexSubImage3D {
+                    unit: 0,
+                    target: 0x806f,
+                    level: 0,
+                    x: 0,
+                    y: 0,
+                    z: 1,
+                    width: 2,
+                    height: 2,
+                    depth: 1,
+                    format: 0x1908,
+                    kind: 0x1401,
+                    data: vec![9u8; 2 * 2 * 4],
+                },
+                Command::VertexAttribI4i {
+                    index: 1,
+                    value: [-1, 2, -3, 4],
+                },
+                Command::VertexAttribI4ui {
+                    index: 2,
+                    value: [1, 2, 3, 4],
+                },
+                Command::CreateQuery(1),
+                Command::BeginQuery {
+                    target: 0x8c2f,
+                    id: 1,
+                },
+                Command::EndQuery(0x8c2f),
+                Command::GetQueryParameter {
+                    id: 1,
+                    pname: 0x8867,
+                },
+                Command::DeleteQuery(1),
+                Command::TexImage2DTyped {
+                    unit: 0,
+                    target: 0x0de1,
+                    level: 0,
+                    internalformat: 0x8229, // R8
+                    width: 3,
+                    height: 2,
+                    format: 0x1903, // RED
+                    kind: 0x1401,
+                    data: Some(vec![255u8; 6]),
+                },
+                Command::TexSubImage2DTyped {
+                    unit: 0,
+                    target: 0x0de1,
+                    level: 0,
+                    x: 1,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                    format: 0x1903,
+                    kind: 0x1401,
+                    data: vec![128u8; 4],
+                },
+                Command::ReadBuffer(0x8ce0),
+                Command::FramebufferTexture2DAttachment {
+                    target: 0x8ca9,
+                    attachment: 0x8ce0,
+                    textarget: 0x0de1,
+                    texture: 2,
+                    level: 0,
+                },
+            ],
+        };
+        let encoded = batch.encode().unwrap();
+        assert_eq!(Batch::decode(&encoded).unwrap(), batch);
+        assert_eq!(batch.readback_bytes().unwrap(), 4);
+        assert!(Batch::decode(&encoded[..encoded.len() - 1]).is_err());
+
+        // Bounds & enum rejection checks:
+        assert!(tex_storage_2d_bytes(0x0de1, 0, 0x8058, 4, 4).is_err());
+        assert!(tex_storage_2d_bytes(0x0de1, 4, 0x8058, 4, 4).is_err()); // max_levels for 4x4 is 3
+        assert!(tex_storage_2d_bytes(0x0de1, 1, 0x8814, 4096, 2048).is_err()); // 128 MiB > 64 MiB
+        assert!(tex_storage_2d_bytes(0x8513, 1, 0x8058, 4, 8).is_err()); // non-square cube map
+        assert_eq!(MAX_BUFFERS, 2048);
+        assert_eq!(MAX_TEXTURES, 512);
+        assert_eq!(MAX_BUFFER_BYTES, 4 * 1024 * 1024);
+        assert_eq!(MAX_TEXTURE_UPLOAD_BYTES, 4 * 1024 * 1024);
+        assert_eq!(MAX_REQUEST_BYTES, 8 * 1024 * 1024);
+        assert_eq!(MAX_TOTAL_GPU_BYTES, 64 * 1024 * 1024);
+        batch.commands = vec![Command::BlitFramebuffer {
+            src: [0; 4],
+            dst: [0; 4],
+            mask: 0xffff,
+            filter: 0x2600,
+        }];
+        assert!(batch.encode().is_err());
+        batch.commands = vec![Command::BeginQuery {
+            target: 0xdead,
+            id: 1,
+        }];
+        assert!(batch.encode().is_err());
+        batch.commands = vec![Command::GetQueryParameter {
+            id: 0,
+            pname: 0x8867,
+        }];
         assert!(batch.encode().is_err());
     }
 }

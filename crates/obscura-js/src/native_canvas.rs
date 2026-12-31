@@ -6,9 +6,11 @@ use anyhow::{Context as _, Result, bail, ensure};
 use deno_core::OpState;
 use obscura_webgl::{
     BatchResult, Session, WebGlAttributes,
-    protocol::{Batch, Command, MAX_FRAMEBUFFERS, MAX_SYNCS, MAX_TEXTURES},
+    protocol::{Batch, Command, MAX_FRAMEBUFFERS, MAX_QUERIES, MAX_SYNCS, MAX_TEXTURES},
 };
 use std::{path::Path, time::Duration};
+
+const MAX_NATIVE_CANVAS_CONTEXTS: usize = 16;
 
 impl ObscuraJsRuntime {
     /// Rust-only native canvas qualification; JavaScript contexts use the opt-in ops.
@@ -123,7 +125,7 @@ fn create_native_canvas(
                 .values()
                 .filter(|surface| matches!(surface.pixels, CanvasPixels::Native { session: Some(_), .. }))
                 .count()
-                < 4,
+                < MAX_NATIVE_CANVAS_CONTEXTS,
             "native canvas context limit exceeded"
         );
         let retained = state
@@ -685,7 +687,7 @@ fn check_page_budget(
         bytes += usage.1;
     }
     ensure!(
-        count + usize::from(creating) <= 4,
+        count + usize::from(creating) <= MAX_NATIVE_CANVAS_CONTEXTS,
         "page graphics context limit exceeded"
     );
     ensure!(
@@ -967,6 +969,7 @@ fn release_collected_gl_objects(
                 TrackedGlObject::Texture(id) => Command::DeleteTexture(id),
                 TrackedGlObject::Framebuffer(id) => Command::DeleteFramebuffer(id),
                 TrackedGlObject::Sync(id) => Command::DeleteSync(id),
+                TrackedGlObject::Query(id) => Command::DeleteQuery(id),
             }).collect(),
         };
         let result = execute_native_canvas(shared, node, &cleanup, WEBGL_TIMEOUT)?;
@@ -1004,6 +1007,8 @@ fn reclaim_gl_slots(
                 gl_handles.keys().filter(|id| matches!(id, TrackedGlObject::Framebuffer(_))).count() >= MAX_FRAMEBUFFERS,
             [Command::FenceSync(_)] if gl_handles.len() >= MAX_SYNCS =>
                 gl_handles.keys().filter(|id| matches!(id, TrackedGlObject::Sync(_))).count() >= MAX_SYNCS,
+            [Command::CreateQuery(_)] if gl_handles.len() >= MAX_QUERIES =>
+                gl_handles.keys().filter(|id| matches!(id, TrackedGlObject::Query(_))).count() >= MAX_QUERIES,
             _ => false,
         };
         if !full || gl_last_pressure_gc.is_some_and(|last| last.elapsed() < Duration::from_millis(100)) {
@@ -1049,15 +1054,25 @@ fn op_native_webgl_execute<'s, 'i>(
             [Command::CreateTexture(_)
                 | Command::CreateFramebuffer(_)
                 | Command::FenceSync(_)
+                | Command::CreateQuery(_)
                 | Command::TextureAllocate2D { .. }
                 | Command::TextureImage2D { .. }
+                | Command::TexStorage2D { .. }
+                | Command::TexImage3D { .. }
+                | Command::TexImage2DTyped { .. }
                 | Command::CubeAllocate { .. }
                 | Command::CubeImage { .. }
                 | Command::GenerateMipmap(_)]
         ) {
             release_collected_gl_objects(&shared, node, &batch)?;
         }
-        if matches!(commands, [Command::CreateTexture(_) | Command::CreateFramebuffer(_) | Command::FenceSync(_)]) {
+        if matches!(
+            commands,
+            [Command::CreateTexture(_)
+                | Command::CreateFramebuffer(_)
+                | Command::FenceSync(_)
+                | Command::CreateQuery(_)]
+        ) {
             reclaim_gl_slots(scope, &shared, node, &batch)?;
         }
         let result = execute_native_canvas(&shared, node, &batch, WEBGL_TIMEOUT)?;
@@ -1071,6 +1086,8 @@ fn op_native_webgl_execute<'s, 'i>(
             [Command::DeleteFramebuffer(id)] => Some((TrackedGlObject::Framebuffer(*id), false)),
             [Command::FenceSync(id)] => Some((TrackedGlObject::Sync(*id), true)),
             [Command::DeleteSync(id)] => Some((TrackedGlObject::Sync(*id), false)),
+            [Command::CreateQuery(id)] => Some((TrackedGlObject::Query(*id), true)),
+            [Command::DeleteQuery(id)] => Some((TrackedGlObject::Query(*id), false)),
             _ => None,
         };
         if let Some((key, create)) = change.filter(|_| result.errors.is_empty()) {
@@ -1352,5 +1369,87 @@ mod tests {
         drop(first);
         assert!(retained.borrow().canvas_surfaces.is_empty());
         assert_eq!(capture(&second, 5, 5), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn webgl2_prototype_exposes_storage_blit_3d_attrib_and_query_surface() {
+        let mut rt = runtime();
+        let result = rt
+            .evaluate(
+                r#"(() => {
+                    const proto = WebGL2RenderingContext.prototype;
+                    const methods = [
+                        'texStorage2D', 'blitFramebuffer', 'texImage3D', 'texSubImage3D',
+                        'vertexAttribI4i', 'vertexAttribI4ui', 'vertexAttribI4iv', 'vertexAttribI4uiv',
+                        'createQuery', 'deleteQuery', 'isQuery', 'beginQuery', 'endQuery',
+                        'getQuery', 'getQueryParameter', 'readBuffer'
+                    ];
+                    const missing = methods.filter(m => typeof proto[m] !== 'function');
+                    return {
+                        missing,
+                        hasQueryCtor: typeof WebGLQuery === 'function',
+                        constantsOk: proto.ANY_SAMPLES_PASSED === 0x8c2f
+                            && proto.QUERY_RESULT === 0x8866
+                            && proto.QUERY_RESULT_AVAILABLE === 0x8867
+                            && proto.READ_FRAMEBUFFER === 0x8ca8
+                            && proto.DRAW_FRAMEBUFFER === 0x8ca9
+                            && proto.TEXTURE_3D === 0x806f
+                            && proto.TEXTURE_2D_ARRAY === 0x8c1a
+                            && proto.RGBA8 === 0x8058
+                            && proto.R8 === 0x8229
+                            && proto.DEPTH24_STENCIL8 === 0x88f0,
+                    };
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "missing": [],
+                "hasQueryCtor": true,
+                "constantsOk": true,
+            })
+        );
+    }
+
+    #[test]
+    fn page_webgl_context_budget_supports_up_to_16_and_canvas_attribute_reset_fires_on_unix() {
+        assert_eq!(MAX_NATIVE_CANVAS_CONTEXTS, 16);
+        let mut rt = runtime();
+        let canvas = node(&rt);
+        // Seed a placeholder native canvas entry (without spawning a helper) and
+        // confirm setAttribute('width', ...) marks resize_pending on all Unix
+        // platforms (including macOS ANGLE Metal).
+        {
+            let mut st = rt.state.borrow_mut();
+            st.canvas_surfaces.insert(
+                canvas,
+                CanvasBackingSurface {
+                    width: 2,
+                    height: 2,
+                    pixels: CanvasPixels::Native {
+                        bytes: vec![0; 16],
+                        session: None,
+                        gl_handles: HashMap::new(),
+                        gl_last_pressure_gc: None,
+                        presentation: Some((true, false, true)),
+                        resize_pending: false,
+                        composited: std::cell::Cell::new(false),
+                        dirty: false,
+                    },
+                },
+            );
+        }
+        rt.evaluate("document.getElementById('native').setAttribute('width', '8')")
+            .unwrap();
+        let st = rt.state.borrow();
+        let CanvasPixels::Native { resize_pending, .. } = &st.canvas_surfaces[&canvas].pixels
+        else {
+            panic!("expected native canvas surface");
+        };
+        assert!(
+            *resize_pending,
+            "canvas width attribute mutation must mark resize_pending on Unix"
+        );
     }
 }

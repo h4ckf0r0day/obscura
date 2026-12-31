@@ -188,6 +188,7 @@ pub(crate) enum TrackedGlObject {
     Texture(u32),
     Framebuffer(u32),
     Sync(u32),
+    Query(u32),
 }
 
 #[cfg(all(feature = "native-webgl", target_os = "linux"))]
