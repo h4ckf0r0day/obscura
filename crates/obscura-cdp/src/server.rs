@@ -1902,12 +1902,16 @@ fn advance_fetch_intercept(
     if let Some(session_id) = route.remaining.pop_front() {
         route.session_id = session_id;
         let request_id = format!("{}:{}:fetch:{}", route.page_id, route.network_id, route.session_id.as_deref().unwrap_or(""));
-        let _ = reply_tx.send(json!({
-            "method": "Fetch.requestPaused", "sessionId": route.session_id,
+        let mut event = json!({
+            "method": "Fetch.requestPaused",
             "params": {"requestId": request_id, "networkId": route.network_id, "request": route.request,
                 "frameId": route.frame_id, "resourceType": route.resource_type,
                 "responseErrorReason": null, "responseStatusCode": null, "responseHeaders": null},
-        }).to_string());
+        });
+        if let Some(session_id) = &route.session_id {
+            event["sessionId"] = json!(session_id);
+        }
+        let _ = reply_tx.send(event.to_string());
         intercepted_paused.insert(request_id, paused);
     } else {
         let route = paused.route.take().unwrap();
@@ -1969,8 +1973,10 @@ fn emit_intercepted_request(
         .map(|(_, frame_id, session_id)| (frame_id, session_id))
         .or_else(|| {
             let page = ctx.pages.iter().find(|page| page.id == intercepted.page_id)?;
-            let (session_id, _) = ctx.sessions.iter().find(|(_, page_id)| **page_id == page.id)?;
-            Some((page.frame_id.as_str(), Some(session_id.clone())))
+            let session_id = ctx.sessions.iter()
+                .find(|(_, page_id)| **page_id == page.id)
+                .map(|(session_id, _)| session_id.clone());
+            Some((page.frame_id.as_str(), session_id))
         });
     let observers = route.as_ref().map_or_else(Vec::new, |(_, session_id)| {
         crate::domains::page::network_observer_sessions(ctx, &intercepted.page_id, session_id)
@@ -2010,26 +2016,28 @@ fn emit_routed_intercepted_request(
         "initialPriority": "High",
         "referrerPolicy": "strict-origin-when-cross-origin",
     });
-    let request_will_be_sent = json!({
-        "method": "Network.requestWillBeSent",
-        "params": {
-            "requestId": intercepted.request_id,
-            "loaderId": loader.unwrap_or(""),
-            "documentURL": if loader.is_some() { intercepted.url.as_str() } else { "" },
-            "request": request,
-            "timestamp": now,
-            "wallTime": now,
-            "initiator": {"type": "script"},
-            "type": intercepted.resource_type,
-            "frameId": frame_id,
-        },
-        "sessionId": session_id,
-    });
-    let _ = reply_tx.send(request_will_be_sent.to_string());
-    for observer in observers {
-        let mut event = request_will_be_sent.clone();
-        event["sessionId"] = json!(observer);
-        let _ = reply_tx.send(event.to_string());
+    if let Some(session_id) = &session_id {
+        let request_will_be_sent = json!({
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": intercepted.request_id,
+                "loaderId": loader.unwrap_or(""),
+                "documentURL": if loader.is_some() { intercepted.url.as_str() } else { "" },
+                "request": request,
+                "timestamp": now,
+                "wallTime": now,
+                "initiator": {"type": "script"},
+                "type": intercepted.resource_type,
+                "frameId": frame_id,
+            },
+            "sessionId": session_id,
+        });
+        let _ = reply_tx.send(request_will_be_sent.to_string());
+        for observer in observers {
+            let mut event = request_will_be_sent.clone();
+            event["sessionId"] = json!(observer);
+            let _ = reply_tx.send(event.to_string());
+        }
     }
 
     if let Some(subscribers) = subscribers {
@@ -3488,6 +3496,31 @@ mod tests {
         assert_eq!(paused.len(), 1);
         assert!(paused.contains_key("fetch-1"));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn browser_session_fetch_enable_pauses_requests_without_a_session_id() {
+        let mut ctx = crate::dispatch::CdpContext::new();
+        let page = ctx.create_page();
+        crate::domains::fetch::handle("enable", &json!({"patterns": [{"urlPattern": "*"}]}), &mut ctx, &None)
+            .await
+            .unwrap();
+        assert_eq!(ctx.fetch_intercept.subscribers(&page, "https://example.test/data", "Fetch"), Some(vec![None]));
+        let (resolver, _resolution) = tokio::sync::oneshot::channel();
+        let intercepted = obscura_js::ops::InterceptedRequest {
+            request_id: "fetch-browser".into(), page_id: page.clone(), url: "https://example.test/data".into(),
+            method: "GET".into(), headers: Default::default(), resource_type: "Fetch".into(), resolver,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut paused = HashMap::new();
+        super::emit_intercepted_request(intercepted, &ctx, None, &tx, &mut paused);
+        let event: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(event["method"], "Fetch.requestPaused");
+        assert!(event.get("sessionId").is_none());
+        assert_eq!(paused.len(), 1);
+        assert!(rx.try_recv().is_err());
+        crate::domains::fetch::handle("disable", &json!({}), &mut ctx, &None).await.unwrap();
+        assert_eq!(ctx.fetch_intercept.subscribers(&page, "https://example.test/data", "Fetch"), Some(vec![]));
     }
 
     #[test]
