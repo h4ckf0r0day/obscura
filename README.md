@@ -138,6 +138,12 @@ WebGL.
 The scoop install pulls the default variant (rendering, no stealth). For
 stealth on Windows, download the `-stealth` archive manually.
 
+The default transport trusts root CAs from the Windows certificate store
+alongside bundled webpki roots. If you use `--stealth` (which uses a separate
+BoringSSL trust store) behind a TLS-inspecting antivirus or proxy and hit
+`CERTIFICATE_VERIFY_FAILED`, export the intercepting CA(s) to a PEM bundle and
+set `SSL_CERT_FILE` (or `SSL_CERT_DIR`) before running `obscura`.
+
 Linux release builds target Ubuntu 22.04 so the downloaded binary remains
 usable on common LTS servers with glibc 2.35+.
 

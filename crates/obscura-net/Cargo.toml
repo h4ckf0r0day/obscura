@@ -52,3 +52,9 @@ wreq = { version = "=6.0.0-rc.29", optional = true, features = ["prefix-symbols"
 
 [target.'cfg(not(any(target_os = "linux", target_os = "android")))'.dependencies]
 wreq = { version = "=6.0.0-rc.29", optional = true, features = ["socks", "stream", "gzip", "brotli", "deflate", "zstd"] }
+
+# Load root CAs from the Windows system store alongside bundled webpki roots so
+# HTTPS works behind TLS-inspecting antivirus/proxies (issue #1695). Scoped to
+# Windows so Linux/macOS dependency trees and behavior are unchanged.
+[target.'cfg(target_os = "windows")'.dependencies]
+rustls-native-certs = "0.8"

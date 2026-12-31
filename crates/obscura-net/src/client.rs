@@ -61,6 +61,28 @@ fn configured_root_certificates() -> &'static [reqwest::Certificate] {
     })
 }
 
+#[cfg(target_os = "windows")]
+fn windows_root_certificates() -> &'static [reqwest::Certificate] {
+    static ROOTS: OnceLock<Vec<reqwest::Certificate>> = OnceLock::new();
+
+    ROOTS.get_or_init(|| {
+        let loaded = rustls_native_certs::load_native_certs();
+        for error in loaded.errors {
+            tracing::warn!(%error, "failed to load some Windows system root certificates");
+        }
+        let mut certificates = Vec::with_capacity(loaded.certs.len());
+        for cert in loaded.certs {
+            match reqwest::Certificate::from_der(cert.as_ref()) {
+                Ok(certificate) => certificates.push(certificate),
+                Err(error) => {
+                    tracing::debug!(%error, "skipping unparseable Windows system root certificate");
+                }
+            }
+        }
+        certificates
+    })
+}
+
 /// Whether SSL_CERT_FILE / SSL_CERT_DIR request a custom TLS trust store. A
 /// variable that is set but empty (e.g. `SSL_CERT_FILE=""`, a common shell
 /// accident) is treated as unset, matching the `!is_empty()` filter in
@@ -1294,6 +1316,11 @@ impl ObscuraHttpClient {
                 .http1_allow_obsolete_multiline_headers_in_responses(true)
                 // SSRF guard: reject hostnames that resolve to a private/loopback IP.
                 .dns_resolver(Arc::new(SsrfGuardResolver::new(self.allow_private_network)));
+
+            #[cfg(target_os = "windows")]
+            for certificate in windows_root_certificates() {
+                builder = builder.add_root_certificate(certificate.clone());
+            }
 
             if std::env::var_os("SSL_CERT_FILE").is_some()
                 || std::env::var_os("SSL_CERT_DIR").is_some()
@@ -3820,6 +3847,19 @@ mod cert_env_tests {
             None,
             Some(OsStr::new("/etc/ssl/certs"))
         ));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_system_roots_load_and_cache() {
+        let first = super::windows_root_certificates();
+        let second = super::windows_root_certificates();
+        assert_eq!(first.len(), second.len());
+        assert!(std::ptr::eq(first.as_ptr(), second.as_ptr()));
+        assert!(
+            !first.is_empty(),
+            "expected at least one root certificate from the Windows certificate store"
+        );
     }
 }
 
