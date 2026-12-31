@@ -99,6 +99,10 @@ mod image_capability_tests {
 #[cfg(feature = "paint")]
 mod paint;
 #[cfg(feature = "paint")]
+pub(crate) mod simd_neon;
+#[cfg(all(feature = "paint", target_arch = "x86_64"))]
+pub(crate) mod simd_x86;
+#[cfg(feature = "paint")]
 mod table_viewport;
 #[cfg(feature = "paint")]
 mod block_viewport;

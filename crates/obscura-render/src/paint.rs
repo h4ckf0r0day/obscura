@@ -8084,6 +8084,9 @@ fn paint_box_shadows(
     }
 }
 
+/// Maximum single-channel (`1 B/px`) temporary blur mask pixel count (`16 MiB`).
+const MAX_SHADOW_MASK_PIXELS: usize = 16_777_216;
+
 fn paint_box_shadow(
     pixmap: &mut Pixmap,
     shadow: &crate::BoxShadow,
@@ -8091,31 +8094,55 @@ fn paint_box_shadow(
     radii: crate::ResolvedBorderRadii,
     clip: Option<&tiny_skia::Mask>,
 ) {
+    if !base.x.is_finite()
+        || !base.y.is_finite()
+        || !base.width.is_finite()
+        || !base.height.is_finite()
+        || !shadow.offset_x.is_finite()
+        || !shadow.offset_y.is_finite()
+        || !shadow.spread.is_finite()
+        || !shadow.blur.is_finite()
+    {
+        return;
+    }
     // For an inset shadow the shifted shape is the unshadowed hole.
     let spread = if shadow.inset { -shadow.spread } else { shadow.spread };
     let mut shape = inset_rect(base, crate::Sides::all(-spread));
     shape.x += shadow.offset_x;
     shape.y += shadow.offset_y;
+    if !shape.x.is_finite()
+        || !shape.y.is_finite()
+        || !shape.width.is_finite()
+        || !shape.height.is_finite()
+    {
+        return;
+    }
     let collapsed = shape.width <= 0.0 || shape.height <= 0.0;
     if collapsed && !shadow.inset {
         return;
     }
+    let blur = shadow.blur.clamp(0.0, 256.0);
     let bounds = if shadow.inset {
         *base
     } else {
-        inset_rect(&shape, crate::Sides::all(-shadow.blur))
+        inset_rect(&shape, crate::Sides::all(-blur))
     };
     if !rect_intersects_paint_surface(&bounds, pixmap, 1.0) {
         return;
     }
-    let left = bounds.x.floor().max(0.0) as i32;
-    let top = bounds.y.floor().max(0.0) as i32;
-    let right = (bounds.x + bounds.width).ceil().min(pixmap.width() as f32) as i32;
-    let bottom = (bounds.y + bounds.height).ceil().min(pixmap.height() as f32) as i32;
+    let max_w = pixmap.width() as f32;
+    let max_h = pixmap.height() as f32;
+    let left = bounds.x.floor().clamp(0.0, max_w) as i32;
+    let top = bounds.y.floor().clamp(0.0, max_h) as i32;
+    let right = (bounds.x + bounds.width).ceil().clamp(0.0, max_w) as i32;
+    let bottom = (bounds.y + bounds.height).ceil().clamp(0.0, max_h) as i32;
     if right <= left || bottom <= top {
         return;
     }
     let (width, height) = ((right - left) as u32, (bottom - top) as u32);
+    if (width as u64).saturating_mul(height as u64) > MAX_SHADOW_MASK_PIXELS as u64 {
+        return;
+    }
     let local = crate::Rect {
         x: base.x - left as f32,
         y: base.y - top as f32,
@@ -8127,6 +8154,9 @@ fn paint_box_shadow(
     if !shadow.inset {
         mask.invert();
     }
+    let Some(mut layer) = Pixmap::new(width, height) else {
+        return;
+    };
     if !collapsed {
         let shape_radii = if spread < 0.0 {
             radii.inset(crate::Sides::all(-spread))
@@ -8134,39 +8164,54 @@ fn paint_box_shadow(
             radii.outset(crate::Sides::all(spread))
         };
         // Bound scratch space independently of authored blur. Include a halo
-        // before clipping so offscreen pixels still contribute at the edges.
-        let sigma = (shadow.blur * 0.5).clamp(0.0, 128.0);
-        let halo = if sigma >= 0.5 { (3.0 * sigma).ceil() as u32 } else { 0 };
+        // equal to the full 3-pass blur support so offscreen pixels (and inset
+        // exterior coverage) contribute accurately at every viewport edge.
+        let sigma = (blur * 0.5).clamp(0.0, 128.0);
+        let pass_radius = if sigma >= 0.5 {
+            ((blur.hypot(1.0) - 1.0) * 0.5).round().clamp(1.0, 128.0) as usize
+        } else {
+            0
+        };
+        let mut halo = (pass_radius * 3) as u32;
+        let mut sw = width.saturating_add(halo.saturating_mul(2));
+        let mut sh = height.saturating_add(halo.saturating_mul(2));
+        if (sw as u64).saturating_mul(sh as u64) > MAX_SHADOW_MASK_PIXELS as u64 {
+            halo = 0;
+            sw = width;
+            sh = height;
+        }
         shape.x += halo as f32 - left as f32;
         shape.y += halo as f32 - top as f32;
-        let (sw, sh) = (width + 2 * halo, height + 2 * halo);
         let Some(mut coverage) = rounded_box_clip_mask_radii(sw, sh, &shape, shape_radii) else {
             return;
         };
         if shadow.inset {
             coverage.invert();
         }
-        let samples = if halo == 0 {
-            coverage.take()
-        } else {
-            let Some(source) = image::GrayImage::from_raw(sw, sh, coverage.take()) else {
-                return;
-            };
-            image::imageops::fast_blur(&source, sigma).into_raw()
-        };
-        for (y, row) in mask.data_mut().chunks_exact_mut(width as usize).enumerate() {
-            let start = (y + halo as usize) * sw as usize + halo as usize;
-            for (alpha, &sample) in row.iter_mut().zip(&samples[start..]) {
-                *alpha = ((u16::from(*alpha) * u16::from(sample) + 127) / 255) as u8;
-            }
+        if pass_radius > 0 {
+            crate::simd_neon::box_blur_alpha_3pass(
+                coverage.data_mut(),
+                sw as usize,
+                sh as usize,
+                pass_radius,
+            );
         }
+        crate::simd_neon::tint_shadow_alpha_to_premul_rgba(
+            coverage.data(),
+            sw as usize,
+            halo as usize,
+            halo as usize,
+            mask.data(),
+            width as usize,
+            height as usize,
+            shadow.color,
+            layer.data_mut(),
+        );
+    } else {
+        let [r, g, b, a] = shadow.color;
+        layer.fill(Color::from_rgba8(r, g, b, a));
+        layer.apply_mask(&mask);
     }
-    let Some(mut layer) = Pixmap::new(width, height) else {
-        return;
-    };
-    let [r, g, b, a] = shadow.color;
-    layer.fill(Color::from_rgba8(r, g, b, a));
-    layer.apply_mask(&mask);
     pixmap.draw_pixmap(
         left,
         top,
@@ -9609,12 +9654,7 @@ fn raster_to_pixmap(bytes: &[u8], w: u32, h: u32) -> Option<Pixmap> {
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
     let resized = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
     let mut raw = resized.into_raw();
-    for pixel in raw.chunks_exact_mut(4) {
-        let a = pixel[3] as u32;
-        pixel[0] = ((pixel[0] as u32 * a) / 255) as u8;
-        pixel[1] = ((pixel[1] as u32 * a) / 255) as u8;
-        pixel[2] = ((pixel[2] as u32 * a) / 255) as u8;
-    }
+    crate::simd_neon::premultiply_rgba8_trunc(&mut raw);
     let size = tiny_skia::IntSize::from_wh(w, h)?;
     Pixmap::from_vec(raw, size)
 }
@@ -11758,12 +11798,7 @@ fn paint_canvas_surface(
         surface.rgba
     } else {
         converted = surface.rgba.to_vec();
-        for pixel in converted.chunks_exact_mut(4) {
-            let alpha = pixel[3] as u32;
-            pixel[0] = ((pixel[0] as u32 * alpha + 127) / 255) as u8;
-            pixel[1] = ((pixel[1] as u32 * alpha + 127) / 255) as u8;
-            pixel[2] = ((pixel[2] as u32 * alpha + 127) / 255) as u8;
-        }
+        crate::simd_neon::premultiply_rgba8_round(&mut converted);
         converted.as_slice()
     };
     let Some(content) =
