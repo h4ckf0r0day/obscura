@@ -2302,10 +2302,27 @@ const __obscuraCreateWebGL = (() => {
   globalThis.WebGLRenderingContext = WebGLRenderingContext;
   globalThis.WebGLActiveInfo = WebGLActiveInfo;
   globalThis.WebGLShaderPrecisionFormat = WebGLShaderPrecisionFormat;
+  const _webgl1BindNames = Object.getOwnPropertyNames(WebGLRenderingContext.prototype)
+    .filter(name => name !== 'constructor' && !name.startsWith('_'));
+  const _webgl2BindNames = Object.getOwnPropertyNames(WebGL2RenderingContext.prototype)
+    .filter(name => name !== 'constructor' && !name.startsWith('_'));
+  const _loseContextBindNames = ['loseContext', 'restoreContext'];
+  const _canvasBindNames = ['getContext', 'toDataURL', 'toBlob', 'width', 'height'];
+  const _webglArityOverrides = { texImage2D: 6, texSubImage2D: 7 };
+  const _canvasArityOverrides = { getContext: 1, toDataURL: 0, toBlob: 1 };
+
   // Host callbacks are installed after snapshot restore, when native ops are bound.
   __obscuraInitializeWebGL = () => {
     // Native bindings use V8's intrinsic; unmigrated JavaScript retains its actual source.
     /* NATIVE_FUNCTION_INTRINSIC */
+    if (typeof ops.op_native_webgl_bind_prototype === 'function') {
+      const bindProto = ops.op_native_webgl_bind_prototype;
+      bindProto(loseContextPrototype, _loseContextBindNames, null);
+      bindProto(WebGLRenderingContext.prototype, _webgl1BindNames, _webglArityOverrides);
+      bindProto(WebGL2RenderingContext.prototype, _webgl2BindNames, _webglArityOverrides);
+      bindProto(HTMLCanvasElement.prototype, _canvasBindNames, _canvasArityOverrides);
+      return;
+    }
     const bind = ops.op_native_webgl_bind_function;
     const install = (prototype, names, arities = {}) => {
       for (const name of names) {
@@ -2321,15 +2338,10 @@ const __obscuraCreateWebGL = (() => {
         Object.defineProperty(prototype, name, descriptor);
       }
     };
-    install(loseContextPrototype, ['loseContext', 'restoreContext']);
-    install(WebGLRenderingContext.prototype,
-      Object.getOwnPropertyNames(WebGLRenderingContext.prototype).filter(name => name !== 'constructor' && !name.startsWith('_')),
-      { texImage2D: 6, texSubImage2D: 7 });
-    install(WebGL2RenderingContext.prototype,
-      Object.getOwnPropertyNames(WebGL2RenderingContext.prototype).filter(name => name !== 'constructor' && !name.startsWith('_')),
-      { texImage2D: 6, texSubImage2D: 7 });
-    install(HTMLCanvasElement.prototype, ['getContext', 'toDataURL', 'toBlob', 'width', 'height'],
-      { getContext: 1, toDataURL: 0, toBlob: 1 });
+    install(loseContextPrototype, _loseContextBindNames);
+    install(WebGLRenderingContext.prototype, _webgl1BindNames, _webglArityOverrides);
+    install(WebGL2RenderingContext.prototype, _webgl2BindNames, _webglArityOverrides);
+    install(HTMLCanvasElement.prototype, _canvasBindNames, _canvasArityOverrides);
   };
   // Returned wrappers and scheduled callbacks belong to the context's realm.
   const owner = {
