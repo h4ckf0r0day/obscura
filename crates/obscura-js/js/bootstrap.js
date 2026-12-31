@@ -4665,6 +4665,55 @@ const _FIELDSET_DISABLEABLE = 'button,input,select,textarea';
 // fieldset's legend and still be disabled by an outer fieldset. Checking the
 // first legend child, not the first legend descendant, keeps a legend wrapped
 // in a div from granting the exemption.
+// Pre-click activation steps (HTML spec): a checkbox/radio flips BEFORE the
+// click event dispatches, so listeners observe the new state, and the change
+// is reverted if the event is cancelled. This mirrors the CDP mouse path in
+// obscura-cdp/src/domains/input.rs. Shared by el.click() and dispatchEvent().
+function _dispatchCheckableClick(el, event, trusted, authorDispatch = false) {
+  const oldChecked = _inputChecked(el);
+  const oldIndeterminate = _inputIndeterminate(el);
+  let radioStates = null;
+  if (el.getAttribute('type').toLowerCase() === 'radio') {
+    const name = el.getAttribute('name') || '';
+    if (name) {
+      radioStates = [];
+      const all = (el.ownerDocument || globalThis.document).querySelectorAll('input');
+      for (let i = 0; i < all.length; i++) {
+        const r = all[i];
+        if (((r.getAttribute('type') || '').toLowerCase()) !== 'radio') continue;
+        if ((r.getAttribute('name') || '') !== name || r.form !== el.form) continue;
+        radioStates.push([r, _inputChecked(r)]);
+        if (r !== el) _setInputChecked(r, false);
+      }
+    }
+    _setInputChecked(el, true);
+  } else {
+    // Legacy-pre-activation behaviour (HTML spec): a checkbox toggles its
+    // checkedness *and* drops indeterminateness. Clearing it here, not on
+    // `change`, is what lets the cancelled-activation path put the old
+    // flag back instead of leaving it stuck off.
+    _setInputChecked(el, !oldChecked);
+    _setInputIndeterminate(el, false);
+  }
+  let ok = false;
+  try {
+    ok = _domEventDispatch(el, event, authorDispatch);
+  } finally {
+    // Also covers a dispatch that throws because the event is already in flight.
+    if (!ok) {
+      if (radioStates) { for (let i = 0; i < radioStates.length; i++) _setInputChecked(radioStates[i][0], radioStates[i][1]); }
+      else { _setInputChecked(el, oldChecked); _setInputIndeterminate(el, oldIndeterminate); }
+    }
+  }
+  if (ok && el.isConnected && _inputChecked(el) !== oldChecked) {
+    for (const type of ['input', 'change']) {
+      const e = new Event(type, {bubbles: true});
+      if (trusted) globalThis.__obscura_markTrusted(e);
+      try { _domEventDispatch(el, e); } catch (_) {}
+    }
+  }
+  return ok;
+}
 function _isActuallyDisabled(el) {
   if (!el || !el.matches || !el.matches(_DISABLEABLE)) return false;
   if (el.disabled || (el.hasAttribute && el.hasAttribute('disabled'))) return true;
@@ -5814,6 +5863,13 @@ class Element extends Node {
     _eventTargetRemove(this, type, handler, opts);
   }
   dispatchEvent(event) {
+    // Activation behaviour runs for a synthetic primary-button click too, even
+    // on a disabled control, which only ignores real input and click().
+    if (event && event.type === 'click' && this.tagName === 'INPUT'
+        && event instanceof MouseEvent && event.button === 0
+        && /^(checkbox|radio)$/i.test(this.getAttribute('type') || '')) {
+      return _dispatchCheckableClick(this, event, true, true);
+    }
     return _domEventDispatch(this, event, true);
   }
   _resolveInlineHandler(name) {
@@ -5842,11 +5898,6 @@ class Element extends Node {
       const activate = _documentRealmMember(this, 'activateElement');
       if (activate) return activate.call(this, _trusted);
     }
-    // Pre-click activation steps (HTML spec): a checkbox/radio flips BEFORE the
-    // click event dispatches, so listeners observe the new state, and the change
-    // is reverted if the event is cancelled. This mirrors the CDP mouse path in
-    // obscura-cdp/src/domains/input.rs, which already implements it; without it
-    // el.click() dispatched an event but never toggled the control.
     const _tag = this.tagName;
     const _type = ((this.getAttribute && this.getAttribute('type')) || '').toLowerCase();
     const _checkable = _tag === 'INPUT' && (_type === 'checkbox' || _type === 'radio')
@@ -5856,50 +5907,15 @@ class Element extends Node {
     if (_isActuallyDisabled(this) && _tag !== 'LABEL') {
       return;
     }
-    let _oldChecked = false, _oldIndeterminate = false, _radioStates = null;
-    if (_checkable) {
-      _oldChecked = _inputChecked(this);
-      _oldIndeterminate = _inputIndeterminate(this);
-      if (_type === 'radio') {
-        const _name = this.getAttribute('name') || '';
-        if (_name) {
-          _radioStates = [];
-          const _all = (this.ownerDocument || globalThis.document).querySelectorAll('input');
-          for (let i = 0; i < _all.length; i++) {
-            const r = _all[i];
-            if (((r.getAttribute('type') || '').toLowerCase()) !== 'radio') continue;
-            if ((r.getAttribute('name') || '') !== _name || r.form !== this.form) continue;
-            _radioStates.push([r, _inputChecked(r)]);
-            if (r !== this) _setInputChecked(r, false);
-          }
-        }
-        _setInputChecked(this, true);
-      } else {
-        // Legacy-pre-activation behaviour (HTML spec): a checkbox toggles its
-        // checkedness *and* drops indeterminateness. Clearing it here, not on
-        // `change`, is what lets the cancelled-activation path put the old
-        // flag back instead of leaving it stuck off.
-        _setInputChecked(this, !_oldChecked);
-        _setInputIndeterminate(this, false);
-      }
-    }
     const _clickEvent = (_trusted && arguments[1]) ||
       new MouseEvent("click", {bubbles: true, cancelable: true, composed: true});
     if (_trusted) globalThis.__obscura_markTrusted(_clickEvent);
-    const cancelled = !_domEventDispatch(this, _clickEvent);
-    if (cancelled) {
-      if (_radioStates) { for (let i = 0; i < _radioStates.length; i++) _setInputChecked(_radioStates[i][0], _radioStates[i][1]); }
-      else if (_checkable) { _setInputChecked(this, _oldChecked); _setInputIndeterminate(this, _oldIndeterminate); }
-      return;
-    }
-    if (_checkable && _inputChecked(this) !== _oldChecked) {
-      for (const _type of ['input', 'change']) {
-        const _e = new Event(_type, {bubbles: true});
-        if (_trusted) globalThis.__obscura_markTrusted(_e);
-        try { _domEventDispatch(this, _e); } catch (e) {}
-      }
-      return;
-    }
+    const _oldChecked = _checkable && _inputChecked(this);
+    const cancelled = !(_checkable
+      ? _dispatchCheckableClick(this, _clickEvent, _trusted)
+      : _domEventDispatch(this, _clickEvent));
+    if (cancelled) return;
+    if (_checkable && _inputChecked(this) !== _oldChecked) return;
     // Label activation behaviour (HTML spec): activating a label runs a
     // synthetic click on its labeled control. The re-entrancy guard stops a
     // control nested inside its own label from bouncing the click back.
