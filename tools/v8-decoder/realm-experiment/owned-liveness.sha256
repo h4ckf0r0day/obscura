@@ -1,0 +1,4 @@
+dc73ca131348ca78c558a8bceeaec855f34b0b563478e1628253af3fc7a027dc  v8/src/handle.rs
+cf2174554bb0600dc2093aaae680fbd6d0bbae97bfcf7652070ac7ac2691dcdb  v8/src/isolate.rs
+f9cdb14eacaef843e50d185105c60bfa93140356afe437437828162053aa2741  project/Cargo.toml
+ed0781e2c0e5410e990197cf4509494d9a93846337adb6019594dcc93fb69350  project/crates/obscura-js/tests/owned_marker.rs
