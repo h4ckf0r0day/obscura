@@ -28,6 +28,14 @@ cmp "$RUSTY_V8_ARCHIVE" "$CARGO_TARGET_DIR/release/build/gn_out/obj/librusty_v8.
 
 The CLI must link the native retirement bridge. Reusing an upstream prebuilt archive will not work with this experiment. Tests require separate nextest processes.
 
+### Optional global handle ownership
+
+Pass `--owned-liveness` to `prepare.py` to stage [reference-counted liveness markers](owned-liveness.patch) in a private copy of the pinned `v8` crate. The script checks the cached crate, the patched bindings, both Cargo files and the lifetime test. Keep the matching native archive and unset `V8_FROM_SOURCE` before building.
+
+A marker lets a late global handle observe that its isolate has been disposed. Upstream keeps the marker allocated permanently. This variant releases it when both the isolate and the last global handle are gone. Transferring a handle to raw storage must release its reference without resetting the slot. Reconstruct the handle exactly once on its original live isolate.
+
+From the staged project, run `cargo nextest run --release --locked -p obscura-js --features render --test owned_marker` and repeat with a memory checker. The test exercises 64 raw transfers and drops handles after disposal, including while another isolate is active. Check CPU time as well, since cloning and dropping a global now update a reference count.
+
 ## Run
 
 The local measurement used Linux x86-64, tcmalloc_minimal 2.17.2 and the flags below. The pair count is a limit on how many connections get a second preparation thread. It is independent of crawler concurrency.

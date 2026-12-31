@@ -1,0 +1,218 @@
+diff --git a/v8/src/isolate.rs b/v8/src/isolate.rs
+--- a/v8/src/isolate.rs
++++ b/v8/src/isolate.rs
+@@ -984,8 +984,8 @@
+   }
+
+   #[inline(always)]
+-  pub(crate) fn global_liveness(&self) -> NonNull<IsolateLiveness> {
+-    self.get_annex().global_liveness
++  pub(crate) fn global_liveness(&self) -> Arc<IsolateLiveness> {
++    Arc::clone(&self.get_annex().global_liveness)
+   }
+
+   /// See [`IsolateHandle::terminate_execution`]
+@@ -2060,28 +2060,27 @@
+   finalizer_map: FinalizerMap,
+   maybe_snapshot_creator: Option<SnapshotCreator>,
+   isolate_handle: IsolateHandle,
+-  global_liveness: NonNull<IsolateLiveness>,
++  global_liveness: Arc<IsolateLiveness>,
+ }
+
+ impl IsolateAnnex {
+   fn new(isolate: &Isolate, create_param_allocations: Box<dyn Any>) -> Self {
+-    // Globals may be dropped after their host isolate is disposed. Keep this
+-    // tiny liveness cell valid so those late drops can observe the null isolate
+-    // pointer without retaining an Arc per Global.
+-    let global_liveness = Box::leak(Box::new(IsolateLiveness::new(isolate)));
++    // Globals can outlive the annex. Share only the liveness marker so late
++    // drops observe disposal without keeping the isolate alive.
++    let global_liveness = Arc::new(IsolateLiveness::new(isolate));
+     Self {
+       create_param_allocations: Some(create_param_allocations),
+       slots: HashMap::default(),
+       finalizer_map: FinalizerMap::default(),
+       maybe_snapshot_creator: None,
+       isolate_handle: IsolateHandle::new(isolate),
+-      global_liveness: NonNull::from(global_liveness),
++      global_liveness,
+     }
+   }
+
+   #[inline(always)]
+   fn global_liveness(&self) -> &IsolateLiveness {
+-    unsafe { self.global_liveness.as_ref() }
++    self.global_liveness.as_ref()
+   }
+
+   #[inline(always)]
+@@ -2117,6 +2116,7 @@
+   }
+ }
+
++#[derive(Debug)]
+ pub(crate) struct IsolateLiveness {
+   isolate: AtomicPtr<RealIsolate>,
+ }
+diff --git a/v8/src/handle.rs b/v8/src/handle.rs
+--- a/v8/src/handle.rs
++++ b/v8/src/handle.rs
+@@ -4,10 +4,10 @@
+ use std::hash::Hash;
+ use std::hash::Hasher;
+ use std::marker::PhantomData;
+-use std::mem::forget;
+ use std::mem::transmute;
+ use std::ops::Deref;
+ use std::ptr::NonNull;
++use std::sync::Arc;
+
+ use crate::Data;
+ use crate::Isolate;
+@@ -285,7 +285,8 @@
+ #[derive(Debug)]
+ pub struct Global<T> {
+   data: NonNull<T>,
+-  isolate_liveness: NonNull<IsolateLiveness>,
++  // None only while transferring the V8 storage cell to a raw handle.
++  isolate_liveness: Option<Arc<IsolateLiveness>>,
+ }
+
+ impl<T> Global<T> {
+@@ -308,7 +309,7 @@
+       let isolate_liveness = (*isolate).global_liveness();
+       Self {
+         data,
+-        isolate_liveness,
++        isolate_liveness: Some(isolate_liveness),
+       }
+     }
+   }
+@@ -320,10 +321,11 @@
+   /// handle will be pinned on the V8 heap permanently and never get garbage
+   /// collected.
+   #[inline(always)]
+-  pub fn into_raw(self) -> NonNull<T> {
+-    let data = self.data;
+-    forget(self);
+-    data
++  pub fn into_raw(mut self) -> NonNull<T> {
++    // Transfer the V8 slot alone. The annex owns the marker while the
++    // isolate is alive, and from_raw acquires a fresh reference.
++    self.isolate_liveness = None;
++    self.data
+   }
+
+   /// Converts a raw pointer created with [`Global::into_raw()`] back to its
+@@ -333,7 +335,7 @@
+     let isolate_liveness = isolate.global_liveness();
+     Self {
+       data,
+-      isolate_liveness,
++      isolate_liveness: Some(isolate_liveness),
+     }
+   }
+
+@@ -344,8 +346,10 @@
+
+   #[inline(always)]
+   fn get_handle_host(&self) -> HandleHost {
+-    let isolate = unsafe { self.isolate_liveness.as_ref().get_isolate_ptr() };
+-    NonNull::new(isolate)
++    self
++      .isolate_liveness
++      .as_ref()
++      .and_then(|marker| NonNull::new(marker.get_isolate_ptr()))
+       .map_or(HandleHost::DisposedIsolate, HandleHost::Isolate)
+   }
+ }
+@@ -360,14 +364,9 @@
+
+ impl<T> Drop for Global<T> {
+   fn drop(&mut self) {
+-    unsafe {
+-      if self.isolate_liveness.as_ref().get_isolate_ptr().is_null() {
+-        // This `Global` handle is associated with an `Isolate` that has already
+-        // been disposed.
+-      } else {
+-        // Destroy the storage cell that contains the contents of this Global.
+-        v8__Global__Reset(self.data.cast().as_ptr());
+-      }
++    if let HandleHost::Isolate(_) = self.get_handle_host() {
++      // SAFETY: this Global owns the storage cell and its isolate is live.
++      unsafe { v8__Global__Reset(self.data.cast().as_ptr()) };
+     }
+   }
+ }
+@@ -514,12 +513,10 @@
+
+ impl<T: Hash> Hash for Global<T> {
+   fn hash<H: Hasher>(&self, state: &mut H) {
+-    unsafe {
+-      if self.isolate_liveness.as_ref().get_isolate_ptr().is_null() {
+-        panic!("can't hash Global after its host Isolate has been disposed");
+-      }
+-      self.data.as_ref().hash(state);
+-    }
++    if let HandleHost::DisposedIsolate = self.get_handle_host() {
++      panic!("can't hash Global after its host Isolate has been disposed");
++    }
++    unsafe { self.data.as_ref().hash(state) };
+   }
+ }
+
+--- a/project/Cargo.toml
++++ b/project/Cargo.toml
+@@ -76,3 +76,4 @@
+
+ [patch.crates-io]
+ deno_core = { path = "../deno/deno_core" }
++v8 = { path = "../v8" }
+--- a/project/Cargo.lock
++++ b/project/Cargo.lock
+@@ -4082,8 +4082,6 @@
+ [[package]]
+ name = "v8"
+ version = "150.4.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "42a978ff11f15b24e5c05a7123cf2b68f41e763546699781a924ef4e2cf43a49"
+ dependencies = [
+  "bindgen 0.72.1",
+  "bitflags",
+--- /dev/null
++++ b/project/crates/obscura-js/tests/owned_marker.rs
+@@ -0,0 +1,33 @@
++use deno_core::v8;
++#[test]
++fn global_handle_outlives_raw_transfers_and_isolate_disposal() {
++  let platform = v8::new_default_platform(0, false).make_shared();
++  v8::V8::initialize_platform(platform);
++  v8::V8::initialize();
++  assert_eq!(
++    std::mem::size_of::<v8::Global<v8::String>>(),
++    2 * std::mem::size_of::<usize>()
++  );
++  let (first, last) = {
++    let isolate = &mut v8::Isolate::new(Default::default());
++    v8::scope!(let scope, isolate);
++    let value = v8::String::new(scope, "marker").unwrap();
++    let first = v8::Global::new(scope, value);
++    let mut last = first.clone();
++    for _ in 0..64 {
++      let raw = last.into_raw();
++      // SAFETY: the original isolate is still entered. Each raw slot is
++      // consumed exactly once.
++      last = unsafe { v8::Global::from_raw(scope, raw) };
++      assert_eq!(last, first);
++    }
++    (first, last)
++  };
++  drop(first);
++  let isolate = &mut v8::Isolate::new(Default::default());
++  v8::scope!(let scope, isolate);
++  let value = v8::String::new(scope, "other").unwrap();
++  let other = v8::Global::new(scope, value);
++  drop(last);
++  assert_eq!(other.open(scope).to_rust_string_lossy(scope), "other");
++}

@@ -57,6 +57,34 @@ def prepare(repo, crate, root, bindings=False, document_commit=False):
         install(project)
 
 
+def verify_sources(directory, manifest):
+    for line in (KIT / manifest).read_text().splitlines():
+        expected, name = line.split("  ", 1)
+        if hashlib.sha256((directory / name).read_bytes()).hexdigest() != expected:
+            raise SystemExit(f"Unexpected ported source: {name}")
+
+
+def stage_owned_liveness(root, lock_digest):
+    cargo_home = Path(os.getenv("CARGO_HOME", Path.home() / ".cargo"))
+    archive = next(cargo_home.glob("registry/cache/*/v8-150.4.0.crate"), None)
+    expected = "42a978ff11f15b24e5c05a7123cf2b68f41e763546699781a924ef4e2cf43a49"
+    if archive is None or hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
+        raise SystemExit("Expected the cached v8 150.4.0 crate matching Cargo.lock")
+    (root / "v8").mkdir()
+    subprocess.run(
+        ["tar", "xf", archive.resolve(), "--strip-components=1"],
+        cwd=root / "v8", check=True,
+    )
+    subprocess.run(
+        ["patch", "--batch", "--forward", "--no-backup-if-mismatch",
+         "-F0", "-p1", "-i", KIT / "owned-liveness.patch"],
+        cwd=root, check=True,
+    )
+    verify_sources(root, "owned-liveness.sha256")
+    if hashlib.sha256((root / "project/Cargo.lock").read_bytes()).hexdigest() != lock_digest:
+        raise SystemExit("Unexpected Cargo.lock after patching rusty_v8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dest", type=Path, help="new directory to create")
@@ -65,6 +93,8 @@ def main():
     parser.add_argument("--bindings", action="store_true", help="prepare the opt-in static op snapshot experiment")
     parser.add_argument("--document-commit", action="store_true",
                         help="stage the optional early CDP document notification with --bindings")
+    parser.add_argument("--owned-liveness", action="store_true",
+                        help="stage reference-counted V8 handle markers and their lifetime test")
     args = parser.parse_args()
     if args.document_commit and not args.bindings:
         parser.error("--document-commit requires --bindings")
@@ -76,6 +106,8 @@ def main():
         root = Path(temporary) / "source"
         root.mkdir()
         prepare(args.repo, crate, root, args.bindings, args.document_commit)
+        if args.owned_liveness:
+            stage_owned_liveness(root, "6a2496d561a801973e1e4ae9043cf54e418f9aff37a1fce5bc067e8b792f2429")
         root.rename(target)
     print(target / "project")
     print("Build with the matching rusty_v8 archive including native.patch.")
