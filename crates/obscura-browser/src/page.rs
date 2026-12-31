@@ -5135,12 +5135,19 @@ impl Page {
         let base_url = self
             .resolve_base_url()
             .unwrap_or_else(|| document_url.clone());
-        let mut candidates = std::collections::BTreeSet::new();
+        // Preserve document-order DOM `<img>` URLs strictly ahead of CSS
+        // stylesheet `url(...)` assets so above-the-fold page images are not
+        // starved behind alphabetically earlier CSS URLs under the warmup cap.
+        let mut candidates = Vec::new();
+        let mut seen = std::collections::HashSet::new();
 
         for (raw, profile) in js.pending_render_image_urls() {
             if let Ok(mut url) = url::Url::parse(&raw) {
                 url.set_fragment(None);
-                candidates.insert((url.to_string(), Some(profile), false));
+                let entry = (url.to_string(), Some(profile), false);
+                if seen.insert(entry.clone()) {
+                    candidates.push(entry);
+                }
             }
         }
         let css_urls = js
@@ -5249,7 +5256,10 @@ impl Page {
             if let Ok(mut url) = url::Url::parse(&raw) {
                 url.set_fragment(None);
                 let is_font = render_resource_is_font(&url);
-                candidates.insert((url.to_string(), None, is_font));
+                let entry = (url.to_string(), None, is_font);
+                if seen.insert(entry.clone()) {
+                    candidates.push(entry);
+                }
             }
         }
         candidates.retain(|(url, profile, _)| match profile {
@@ -12567,6 +12577,53 @@ mod tests {
         assert_eq!(
             loadable.len() + rejected.len(),
             super::MAX_STYLESHEET_RESOURCES
+        );
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_candidates_prioritize_dom_images_ahead_of_css_urls() {
+        let context = std::sync::Arc::new(crate::BrowserContext::with_storage_and_network(
+            "warmup-dom-img-priority".to_string(),
+            None,
+            false,
+            None,
+            None,
+            true,
+        ));
+        let mut page = super::Page::new("warmup-dom-img-priority".to_string(), context);
+        let mut html = String::from("<html><head><style>");
+        for index in 1..=130 {
+            html.push_str(&format!(
+                ".c{index}{{background-image:url(\"https://assets.test/a_css_{index:03}.png\");}}"
+            ));
+        }
+        html.push_str("</style></head><body>");
+        for index in 1..=130 {
+            html.push_str(&format!("<div class=\"c{index}\"></div>"));
+        }
+        html.push_str(
+            "<img src=\"https://assets.test/z_hero.png\"><img src=\"https://assets.test/b_second.png\">",
+        );
+        html.push_str("</body></html>");
+
+        let runtime = obscura_js::runtime::ObscuraJsRuntime::new();
+        runtime.set_dom(parse_html(&html));
+        runtime.set_url("https://example.test/page");
+        page.js = Some(runtime);
+        page.url = Some(url::Url::parse("https://example.test/page").unwrap());
+
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert_eq!(
+            loadable.len() + rejected.len(),
+            super::MAX_STYLESHEET_RESOURCES
+        );
+        let urls: Vec<&str> = loadable.iter().map(|(u, _, _)| u.as_str()).collect();
+        assert_eq!(urls.first().copied(), Some("https://assets.test/z_hero.png"));
+        assert_eq!(urls.get(1).copied(), Some("https://assets.test/b_second.png"));
+        assert!(
+            urls.iter().any(|u| *u == "https://assets.test/a_css_001.png"),
+            "remaining warmup budget should still schedule CSS urls"
         );
     }
 
