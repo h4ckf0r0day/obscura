@@ -1,4 +1,5 @@
 //! Generic CSS alignment code that is shared between both the Flexbox and CSS Grid algorithms.
+use crate::geometry::{Rect, Size};
 use crate::style::{AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignmentSafety};
 
 /// Resolve the `safe`/`unsafe` overflow-position fallback for a self-level alignment value
@@ -13,6 +14,41 @@ pub(crate) fn resolve_self_alignment_safety(alignment: AlignItems, overflows: bo
         AlignItemsKeyword::Start
     } else {
         alignment.keyword
+    }
+}
+
+/// Resolve the margins of an absolutely positioned box. Auto margins absorb the space
+/// that is left between two definite insets and are zero otherwise. If the box overflows
+/// that space, two auto margins still center it in the block axis, but keep its start
+/// edge in the inline axis.
+/// <https://www.w3.org/TR/CSS21/visudet.html#abs-non-replaced-width>
+/// <https://www.w3.org/TR/CSS21/visudet.html#abs-non-replaced-height>
+pub(crate) fn resolve_absolute_margin(
+    margin: Rect<Option<f32>>,
+    inset: Rect<Option<f32>>,
+    area: Size<f32>,
+    size: Size<f32>,
+) -> Rect<f32> {
+    let auto_margin = |margins: [Option<f32>; 2], insets: [Option<f32>; 2], area: f32, size: f32| {
+        let auto_count = margins.iter().filter(|margin| margin.is_none()).count();
+        match insets {
+            [Some(start), Some(end)] if auto_count > 0 => {
+                let fixed: f32 = margins.iter().flatten().sum();
+                (area - start - end - size - fixed) / auto_count as f32
+            }
+            _ => 0.0,
+        }
+    };
+    let mut x = auto_margin([margin.left, margin.right], [inset.left, inset.right], area.width, size.width);
+    if margin.left.is_none() && margin.right.is_none() {
+        x = x.max(0.0);
+    }
+    let y = auto_margin([margin.top, margin.bottom], [inset.top, inset.bottom], area.height, size.height);
+    Rect {
+        left: margin.left.unwrap_or(x),
+        right: margin.right.unwrap_or(x),
+        top: margin.top.unwrap_or(y),
+        bottom: margin.bottom.unwrap_or(y),
     }
 }
 

@@ -5953,3 +5953,32 @@ fn stretched_flex_item_transfers_definite_cross_size_before_flexing() {
         assert_eq!((rect.width, rect.height), expected, "{container} {item}");
     }
 }
+
+#[test]
+fn auto_margins_center_absolute_boxes_between_opposing_insets() {
+    // Expected origins measured in Chromium 159.
+    let cases = [
+        ("inset:0;width:50px;height:20px", (75.0, 40.0)),
+        ("inset:0;width:150px;height:80px", (25.0, 10.0)),
+        ("inset:0;width:75%;height:76%", (25.0, 12.0)),
+        ("inset:0;max-width:150px;max-height:80px", (25.0, 10.0)),
+        ("inset:0;width:250px;height:120px", (0.0, -10.0)),
+        ("inset:0;width:150px;height:80px;margin-left:0;margin-top:0", (0.0, 0.0)),
+        ("inset:0;width:150px;height:80px;margin-right:10px;margin-bottom:5px", (40.0, 15.0)),
+        ("inset:10px 20px 4px 0;width:150px;height:70px", (15.0, 18.0)),
+        ("right:0;bottom:0;width:50px;height:20px", (150.0, 80.0)),
+        ("left:0;top:0;width:50px;height:20px", (0.0, 0.0)),
+        ("width:120px;height:60px", (0.0, 0.0)),
+    ];
+    for display in ["block", "flex", "grid"] {
+        for (style, origin) in cases {
+            let tree = parse_html(&format!(
+                "<style>body{{margin:0}}</style><div style='display:{display};position:relative;width:200px;height:100px'>\
+                 <div id=box style='position:absolute;margin:auto;{style}'></div></div>"
+            ));
+            let layout = layout_dom(&tree, (800.0, 600.0));
+            let rect = layout.rects[&tree.get_element_by_id("box").unwrap()];
+            assert_eq!((rect.x, rect.y), origin, "{display}: {style}");
+        }
+    }
+}
