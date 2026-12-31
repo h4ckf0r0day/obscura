@@ -344,6 +344,8 @@ pub struct Page {
     // Share bytes but retain a separate lifetime for each cache entry.
     response_bodies: std::collections::HashMap<String, Arc<CachedNetworkResponseBody>>,
     response_body_order: std::collections::VecDeque<String>,
+    response_body_max_entries: Option<usize>,
+    response_body_max_bytes: Option<usize>,
     network_event_counter: u32,
     pub intercept_enabled: bool,
     pub intercept_block_patterns: Vec<String>,
@@ -1520,6 +1522,8 @@ impl Page {
             network_events: Vec::new(),
             response_bodies: std::collections::HashMap::new(),
             response_body_order: std::collections::VecDeque::new(),
+            response_body_max_entries: None,
+            response_body_max_bytes: None,
             network_event_counter: 0,
             intercept_enabled: false,
             intercept_block_patterns: Vec::new(),
@@ -6124,6 +6128,40 @@ impl Page {
         request_id
     }
 
+    /// Overrides the per-page network response-body retention limits without
+    /// mutating process-wide environment variables. Passing `(0, 0)` (or either
+    /// limit `0`) disables retaining raw response bodies in `Page` memory and
+    /// immediately frees any previously buffered bodies.
+    pub fn set_response_body_limits(&mut self, max_entries: usize, max_bytes: usize) {
+        self.response_body_max_entries = Some(max_entries);
+        self.response_body_max_bytes = Some(max_bytes);
+        if max_entries == 0 || max_bytes == 0 {
+            self.response_bodies.clear();
+            self.response_bodies.shrink_to_fit();
+            self.response_body_order.clear();
+            self.response_body_order.shrink_to_fit();
+            if let Some(js) = &self.js {
+                js.clear_network_response_bodies();
+            }
+        } else {
+            while self.response_body_order.len() > max_entries {
+                if let Some(oldest) = self.response_body_order.pop_front() {
+                    self.response_bodies.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn effective_response_body_limits(&self) -> (usize, usize) {
+        (
+            self.response_body_max_entries
+                .unwrap_or_else(response_body_entry_limit),
+            self.response_body_max_bytes
+                .unwrap_or_else(response_body_byte_limit),
+        )
+    }
+
     fn store_response_body(&mut self, request_id: String, body: &[u8], base64_encoded: bool) {
         self.store_response_body_with(request_id, body.len(), || CachedNetworkResponseBody::Bytes {
             bytes: body.to_vec(), base64_encoded,
@@ -6136,8 +6174,7 @@ impl Page {
         source_len: usize,
         make_stored: impl FnOnce() -> CachedNetworkResponseBody,
     ) {
-        let max_entries = response_body_entry_limit();
-        let max_bytes = response_body_byte_limit();
+        let (max_entries, max_bytes) = self.effective_response_body_limits();
         if max_entries == 0 || max_bytes == 0 || source_len > max_bytes {
             return;
         }
@@ -6215,14 +6252,18 @@ impl Page {
         }
         // Completed module and JS requests must survive the realm's teardown.
         self.sync_js_network_events();
-        let max_entries = response_body_entry_limit();
-        for (id, body) in self.js.as_ref().unwrap().take_cached_network_response_bodies() {
-            self.response_bodies.insert(id.clone(), Arc::new(body));
-            self.response_body_order.push_back(id);
-        }
-        while self.response_body_order.len() > max_entries {
-            if let Some(oldest) = self.response_body_order.pop_front() {
-                self.response_bodies.remove(&oldest);
+        let (max_entries, max_bytes) = self.effective_response_body_limits();
+        if max_entries == 0 || max_bytes == 0 {
+            self.js.as_ref().unwrap().clear_network_response_bodies();
+        } else {
+            for (id, body) in self.js.as_ref().unwrap().take_cached_network_response_bodies() {
+                self.response_bodies.insert(id.clone(), Arc::new(body));
+                self.response_body_order.push_back(id);
+            }
+            while self.response_body_order.len() > max_entries {
+                if let Some(oldest) = self.response_body_order.pop_front() {
+                    self.response_bodies.remove(&oldest);
+                }
             }
         }
         // Suspension rebuilds the renderer cache on resume (`take_dom`), so

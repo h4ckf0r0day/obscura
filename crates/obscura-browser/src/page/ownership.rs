@@ -137,6 +137,8 @@ impl Page {
         let network_events = take(&mut self.network_events);
         let response_bodies = take(&mut self.response_bodies);
         let response_body_order = take(&mut self.response_body_order);
+        let response_body_max_entries = self.response_body_max_entries;
+        let response_body_max_bytes = self.response_body_max_bytes;
         let network_event_counter = self.network_event_counter;
         let intercept_enabled = self.intercept_enabled;
         let intercept_block_patterns = take(&mut self.intercept_block_patterns);
@@ -186,6 +188,8 @@ impl Page {
             network_events,
             response_bodies,
             response_body_order,
+            response_body_max_entries,
+            response_body_max_bytes,
             network_event_counter,
             intercept_enabled,
             intercept_block_patterns,
