@@ -434,6 +434,40 @@ pub async fn start_with_serve_options_and_platform(
     platform: StealthPlatform,
     ready_file: Option<&Path>,
 ) -> anyhow::Result<()> {
+    start_with_serve_options_and_platform_and_overlay(
+        port,
+        host,
+        proxy,
+        stealth,
+        user_agent,
+        allow_file_access,
+        storage_dir,
+        allow_private_network,
+        max_connections,
+        platform,
+        ready_file,
+        obscura_browser::perf_overlay_from_env(),
+    )
+    .await
+}
+
+/// Full serve entry point with explicit stealth OS family and default compositor
+/// performance overlay configuration.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_with_serve_options_and_platform_and_overlay(
+    port: u16,
+    host: &str,
+    proxy: Option<String>,
+    stealth: bool,
+    user_agent: Option<String>,
+    allow_file_access: bool,
+    storage_dir: Option<std::path::PathBuf>,
+    allow_private_network: bool,
+    max_connections: usize,
+    platform: StealthPlatform,
+    ready_file: Option<&Path>,
+    perf_overlay: (bool, obscura_browser::PerfOverlayPosition),
+) -> anyhow::Result<()> {
     let ip: std::net::IpAddr = host
         .parse()
         .map_err(|e| anyhow::anyhow!("invalid --host '{}': {}", host, e))?;
@@ -528,6 +562,7 @@ pub async fn start_with_serve_options_and_platform(
     );
     bctx.set_allow_file_access(allow_file_access);
     bctx.stealth_platform = platform;
+    bctx.perf_overlay = perf_overlay;
     let shared_ctx = Arc::new(bctx);
     let accept_user_agent = crate::domains::browser::user_agent(&shared_ctx).to_string();
 

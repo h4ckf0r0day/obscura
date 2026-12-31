@@ -254,6 +254,25 @@ impl NavigationTiming {
             }
         }
     }
+
+    /// Elapsed navigation duration in milliseconds from `navigationStart` to
+    /// the latest completed document milestone (`loadEventEnd`, `domComplete`,
+    /// `domInteractive`, or `responseEnd`). Returns `None` if no navigation
+    /// milestone has been recorded yet.
+    pub fn elapsed_ms(&self) -> Option<f64> {
+        let start = self.values[0];
+        if start == 0 {
+            return None;
+        }
+        // Prefer loadEventEnd (9), domComplete (7), domInteractive (4), responseEnd (2).
+        for idx in [9usize, 7, 4, 2] {
+            let end = self.values[idx];
+            if end >= start && end > 0 {
+                return Some((end - start) as f64);
+            }
+        }
+        None
+    }
 }
 
 /// Per-origin key/value store behind `localStorage` and `sessionStorage`.
@@ -666,6 +685,10 @@ pub struct ObscuraState {
     /// The browser settle policy samples this to distinguish useful deferred
     /// rendering work from unrelated long-lived timers.
     pub activity_generation: u64,
+    pub layout_count: u64,
+    pub paint_count: u64,
+    pub last_layout_us: u64,
+    pub last_paint_us: u64,
     /// Monotonic identity of the currently installed document. Async resource
     /// completions use this to discard bytes and lifecycle results belonging
     /// to a navigation that has already been replaced.
@@ -991,6 +1014,10 @@ impl ObscuraState {
             next_port_transfer_id: 0,
             page_in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             activity_generation: 0,
+            layout_count: 0,
+            paint_count: 0,
+            last_layout_us: 0,
+            last_paint_us: 0,
             document_generation: 0,
             base_url_cache: RefCell::new(None),
             #[cfg(feature = "render")]
@@ -6211,6 +6238,17 @@ async fn fetch_url_inner(
             req = req.header(reqwest::header::CONTENT_LENGTH, 0);
         }
 
+        if let Some(ref client) = http_client {
+            let header_bytes: u64 = current_headers
+                .iter()
+                .map(|(k, v)| (k.len() + v.len() + 4) as u64)
+                .sum();
+            let req_out = (current_method.as_str().len() + current_url.len() + 14) as u64
+                + header_bytes
+                + current_body.len() as u64;
+            client.record_traffic_out(req_out);
+        }
+
         let resp = {
             let _in_flight = in_flight.as_ref().map(|counter| {
                 counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6425,10 +6463,18 @@ async fn fetch_url_inner(
     });
     // A resource must not form an ownership cycle with its OpState table.
     let body_state = Rc::downgrade(&state);
+    let body_http_client = http_client.clone();
     let body = Box::pin(async move {
         let _page_in_flight = _page_in_flight;
         let mut network_guard = network_guard;
         let resp_bytes = read_body_capped(response, fetch_max_body_bytes()).await?;
+        if let Some(ref client) = body_http_client {
+            let resp_header_bytes: u64 = resp_headers
+                .iter()
+                .map(|(k, v)| (k.len() + v.len() + 4) as u64)
+                .sum();
+            client.record_traffic_in(resp_header_bytes + resp_bytes.len() as u64);
+        }
         if let Some(ref cbs) = callbacks {
             if cbs.has_response_callbacks().await {
                 let resp = fetch_response(
@@ -11292,6 +11338,7 @@ fn ensure_prepared_render_with_base_url(
             .then(|| state.prepared_render.take())
             .flatten();
         let mutations = std::mem::take(&mut state.pending_style_mutations);
+        let layout_started = std::time::Instant::now();
         // Anti-panic boundary: style and layout run inside a JS op (a geometry
         // read), and deno_core's op callbacks are `extern "C"`, so a panic in
         // the layout engine would abort the process. A page whose layout
@@ -11364,6 +11411,8 @@ fn ensure_prepared_render_with_base_url(
                 .animation_timeline
                 .retain_nodes(|node| connected.contains(&node));
         }
+        state.layout_count = state.layout_count.saturating_add(1);
+        state.last_layout_us = layout_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
         state.prepared_render = Some(prepared);
         state.resolved_scroll = None;
     }

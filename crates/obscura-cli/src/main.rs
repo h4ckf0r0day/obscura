@@ -79,6 +79,16 @@ struct Args {
     /// Applied once at startup before any isolate is created.
     #[arg(long, value_name = "FLAGS", allow_hyphen_values = true)]
     v8_flags: Option<String>,
+
+    /// Composite the real-time performance HUD directly onto rendered screenshots
+    /// and screencast frames (zero DOM injection). Also honors `OBSCURA_PERF_OVERLAY=1`.
+    #[arg(long, global = true)]
+    perf_overlay: bool,
+
+    /// Corner placement for `--perf-overlay`: top-right (default), top-left,
+    /// bottom-right, or bottom-left. Also honors `OBSCURA_PERF_OVERLAY_POS`.
+    #[arg(long, global = true, value_name = "POS")]
+    perf_overlay_pos: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -732,6 +742,15 @@ async fn run_cli() -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("invalid --platform value: {e}"))?,
         None => obscura_net::StealthPlatform::default(),
     };
+    let (env_overlay_enabled, env_overlay_pos) = obscura_browser::perf_overlay_from_env();
+    let perf_overlay_pos = match args.perf_overlay_pos.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<obscura_browser::PerfOverlayPosition>()
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+        _ => env_overlay_pos,
+    };
+    let perf_overlay = (args.perf_overlay || env_overlay_enabled, perf_overlay_pos);
 
     match args.command {
         #[cfg(feature = "webdriver")]
@@ -834,10 +853,11 @@ async fn run_cli() -> anyhow::Result<()> {
                     Duration::from_secs(worker_drain_timeout),
                     stealth_platform,
                     args.v8_flags,
+                    perf_overlay,
                 )
                 .await?;
             } else {
-                obscura_cdp::start_with_serve_options_and_platform(
+                obscura_cdp::start_with_serve_options_and_platform_and_overlay(
                     port,
                     &host,
                     proxy,
@@ -849,6 +869,7 @@ async fn run_cli() -> anyhow::Result<()> {
                     max_connections,
                     stealth_platform,
                     ready_file.as_deref(),
+                    perf_overlay,
                 )
                 .await?;
             }
@@ -926,6 +947,7 @@ async fn run_cli() -> anyhow::Result<()> {
                     args.allow_private_network,
                     obey_robots,
                     screenshot,
+                    perf_overlay,
                 )
                 .await?;
             }
@@ -989,7 +1011,7 @@ async fn run_cli() -> anyhow::Result<()> {
             if let Some(ref proxy) = args.proxy {
                 tracing::info!("Using proxy: {}", redact_proxy_url(proxy));
             }
-            obscura_cdp::start_with_serve_options_and_platform(
+            obscura_cdp::start_with_serve_options_and_platform_and_overlay(
                 args.port,
                 "127.0.0.1",
                 args.proxy,
@@ -1001,6 +1023,7 @@ async fn run_cli() -> anyhow::Result<()> {
                 obscura_cdp::DEFAULT_MAX_CONNECTIONS,
                 stealth_platform,
                 None,
+                perf_overlay,
             )
             .await?;
         }
@@ -1199,6 +1222,7 @@ async fn run_multi_worker_serve(
     drain_timeout: Duration,
     platform: StealthPlatform,
     v8_flags: Option<String>,
+    perf_overlay: (bool, obscura_browser::PerfOverlayPosition),
 ) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt as _;
     use tokio::net::TcpListener;
@@ -1253,6 +1277,11 @@ async fn run_multi_worker_serve(
         }
         if stealth {
             cmd.arg("--stealth");
+        }
+        if perf_overlay.0 {
+            cmd.arg("--perf-overlay");
+            cmd.arg("--perf-overlay-pos")
+                .arg(perf_overlay.1.as_str());
         }
         cmd.arg("--platform").arg(platform.name());
         cmd.stdout(std::process::Stdio::null());
@@ -1500,6 +1529,7 @@ async fn run_fetch(
     allow_private_network: bool,
     obey_robots: bool,
     screenshot: Option<std::path::PathBuf>,
+    perf_overlay: (bool, obscura_browser::PerfOverlayPosition),
 ) -> anyhow::Result<()> {
     // Whether the user explicitly passed --dump. With --eval also present this
     // decides whether we return the eval value or read the page after the
@@ -1539,6 +1569,7 @@ async fn run_fetch(
     // intended case; only network-facing servers (serve, mcp) keep it off.
     context.set_allow_file_access(true);
     context.stealth_platform = platform;
+    context.perf_overlay = perf_overlay;
     let context = Arc::new(context);
     let mut page = Page::new("fetch-page".to_string(), context.clone());
     // Keep the browser's end-to-end navigation ceiling aligned with the CLI
@@ -1737,6 +1768,7 @@ async fn run_fetch(
             let _ = page
                 .prepare_screenshot_resources(resource_deadline_ms)
                 .await;
+            page.refresh_perf_v8_heap_stats();
             // Default CSS-pixel viewport, matching the engine's innerWidth/Height.
             // OBSCURA_SHOT_W / OBSCURA_SHOT_H override it (e.g. a tall viewport to
             // capture below-the-fold content in one shot).

@@ -1098,6 +1098,8 @@ pub(crate) async fn dispatch_with_deferred(
         "Accessibility" => {
             domains::accessibility::handle(method, &req.params, ctx, &req.session_id).await
         }
+        "Overlay" => domains::overlay::handle(method, &req.params, ctx, &req.session_id),
+        "Performance" => domains::performance::handle(method, ctx, &req.session_id),
         "HeapProfiler" if method == "collectGarbage" => {
             match ctx.get_session_page_mut(&req.session_id).and_then(|page| page.js.as_mut()) {
                 Some(js) => {
@@ -1110,8 +1112,8 @@ pub(crate) async fn dispatch_with_deferred(
         // Accepted but no-op. Puppeteer's FrameManager.initialize calls
         // Audits.enable on connect — refusing it breaks puppeteer.connect()
         // before any user code runs.
-        "Log" | "Performance" | "Security" | "CSS" | "ServiceWorker" | "Inspector" | "Debugger"
-        | "Profiler" | "HeapProfiler" | "Overlay" | "Audits" => Ok(json!({})),
+        "Log" | "Security" | "CSS" | "ServiceWorker" | "Inspector" | "Debugger"
+        | "Profiler" | "HeapProfiler" | "Audits" => Ok(json!({})),
         _ => Err(format!("Unknown domain: {}", domain)),
     };
 

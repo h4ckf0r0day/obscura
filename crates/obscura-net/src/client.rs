@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use std::net::{IpAddr, SocketAddr};
@@ -949,6 +949,123 @@ async fn read_reqwest_body_into(
     Ok(())
 }
 
+/// Lightweight real-time network traffic counters shared by HTTP transports.
+#[derive(Debug, Default)]
+pub struct NetTrafficStats {
+    pub bytes_in: AtomicU64,
+    pub bytes_out: AtomicU64,
+    pub requests_completed: AtomicU64,
+    pub requests_blocked: AtomicU64,
+    /// Rolling 1-second bandwidth samples `(timestamp, bytes_in, bytes_out)`.
+    rate_window: Mutex<VecDeque<(Instant, u64, u64)>>,
+}
+
+/// Point-in-time snapshot of transport traffic counters and rolling 1 s rates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetTrafficSnapshot {
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub bytes_in_per_sec: u64,
+    pub bytes_out_per_sec: u64,
+    pub requests_completed: u64,
+    pub requests_in_flight: u32,
+    pub requests_blocked: u64,
+}
+
+impl NetTrafficStats {
+    const RATE_WINDOW: Duration = Duration::from_secs(1);
+    const MAX_RATE_SAMPLES: usize = 512;
+
+    pub fn record_bytes_out(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.bytes_out.fetch_add(bytes, Ordering::Relaxed);
+        self.push_rate_sample(0, bytes);
+    }
+
+    pub fn record_response_completed(&self, bytes_in: u64) {
+        self.requests_completed.fetch_add(1, Ordering::Relaxed);
+        if bytes_in > 0 {
+            self.bytes_in.fetch_add(bytes_in, Ordering::Relaxed);
+            self.push_rate_sample(bytes_in, 0);
+        }
+    }
+
+    pub fn record_blocked(&self) {
+        self.requests_blocked.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self, in_flight: u32) -> NetTrafficSnapshot {
+        let now = Instant::now();
+        let (bytes_in_per_sec, bytes_out_per_sec) = {
+            let mut window = self
+                .rate_window
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Self::prune_rate_window(&mut window, now);
+            let mut sum_in = 0u64;
+            let mut sum_out = 0u64;
+            for &(_, bi, bo) in window.iter() {
+                sum_in = sum_in.saturating_add(bi);
+                sum_out = sum_out.saturating_add(bo);
+            }
+            (sum_in, sum_out)
+        };
+        NetTrafficSnapshot {
+            bytes_in: self.bytes_in.load(Ordering::Relaxed),
+            bytes_out: self.bytes_out.load(Ordering::Relaxed),
+            bytes_in_per_sec,
+            bytes_out_per_sec,
+            requests_completed: self.requests_completed.load(Ordering::Relaxed),
+            requests_in_flight: in_flight,
+            requests_blocked: self.requests_blocked.load(Ordering::Relaxed),
+        }
+    }
+
+    fn push_rate_sample(&self, bytes_in: u64, bytes_out: u64) {
+        let now = Instant::now();
+        let mut window = self
+            .rate_window
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::prune_rate_window(&mut window, now);
+        if window.len() >= Self::MAX_RATE_SAMPLES {
+            // Coalesce into the latest sample when burst traffic exceeds sample cap.
+            if let Some(last) = window.back_mut() {
+                last.1 = last.1.saturating_add(bytes_in);
+                last.2 = last.2.saturating_add(bytes_out);
+                return;
+            }
+        }
+        window.push_back((now, bytes_in, bytes_out));
+    }
+
+    fn prune_rate_window(window: &mut VecDeque<(Instant, u64, u64)>, now: Instant) {
+        while let Some(&(ts, _, _)) = window.front() {
+            if now.saturating_duration_since(ts) > Self::RATE_WINDOW {
+                window.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+pub(crate) fn estimate_header_map_bytes(headers: &HashMap<String, String>) -> u64 {
+    headers
+        .iter()
+        .map(|(k, v)| (k.len() + v.len() + 4) as u64)
+        .sum()
+}
+
+fn estimate_reqwest_headers_bytes(headers: &HeaderMap) -> u64 {
+    headers
+        .iter()
+        .map(|(k, v)| (k.as_str().len() + v.len() + 4) as u64)
+        .sum()
+}
+
 pub struct ObscuraHttpClient {
     client: tokio::sync::OnceCell<Client>,
     transport_driver: OnceLock<tokio::runtime::Handle>,
@@ -960,6 +1077,7 @@ pub struct ObscuraHttpClient {
     pub interceptor: RwLock<Option<Box<dyn RequestInterceptor + Send + Sync>>>,
     pub timeout: Duration,
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
+    traffic: Arc<NetTrafficStats>,
     pub block_trackers: bool,
     resource_loader: Mutex<ResourceLoaderState>,
     /// When true, `validate_url` lets localhost / RFC1918 / link-local addresses
@@ -1254,6 +1372,7 @@ impl ObscuraHttpClient {
             extra_headers: RwLock::new(HashMap::new()),
             interceptor: RwLock::new(None),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            traffic: Arc::new(NetTrafficStats::default()),
             timeout: Duration::from_secs(30),
             block_trackers: false,
             resource_loader: Mutex::new(ResourceLoaderState::default()),
@@ -1652,6 +1771,7 @@ impl ObscuraHttpClient {
         if self.block_trackers {
             if let Some(host) = url.host_str() {
                 if crate::blocklist::is_blocked(host) {
+                    self.traffic.record_blocked();
                     tracing::debug!("Blocked tracker: {}", url);
                     return Ok(Response {
                         status: 0,
@@ -1689,6 +1809,7 @@ impl ObscuraHttpClient {
                 match interceptor.intercept(&request_info).await {
                     InterceptAction::Continue => {}
                     InterceptAction::Block => {
+                        self.traffic.record_blocked();
                         return Err(ObscuraNetError::Blocked(current_url.to_string()));
                     }
                     InterceptAction::Fulfill(response) => {
@@ -1828,6 +1949,9 @@ impl ObscuraHttpClient {
 
             drop(extra_headers);
             let default_form_type = method == Method::POST && !headers.contains_key(reqwest::header::CONTENT_TYPE);
+            let req_out_bytes = (method.as_str().len() + current_url.as_str().len() + 14) as u64
+                + estimate_reqwest_headers_bytes(&headers)
+                + body.as_ref().map_or(0, |b| b.len() as u64);
             let mut req_builder = self.get_client().await?.request(method.clone(), current_url.clone())
                 .headers(headers);
 
@@ -1841,6 +1965,7 @@ impl ObscuraHttpClient {
                 req_builder = req_builder.body(b.clone());
             }
 
+            self.traffic.record_bytes_out(req_out_bytes);
             let in_flight = InFlightGuard::new(&self.in_flight);
             let resp = send_request(Some(self), req_builder).await.map_err(|e| {
                 request_error(&current_url, &e)
@@ -1923,6 +2048,9 @@ impl ObscuraHttpClient {
                 return Err(failure.error);
             }
             captured.complete();
+            let resp_in_bytes = captured.get().body.len() as u64
+                + estimate_header_map_bytes(&captured.get().headers);
+            self.traffic.record_response_completed(resp_in_bytes);
             drop(in_flight);
 
             if let Some(cbs) = callbacks {
@@ -1949,6 +2077,22 @@ impl ObscuraHttpClient {
 
     pub fn active_requests(&self) -> u32 {
         self.in_flight.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn traffic_snapshot(&self) -> NetTrafficSnapshot {
+        self.traffic.snapshot(self.active_requests())
+    }
+
+    pub fn record_traffic_out(&self, bytes: u64) {
+        self.traffic.record_bytes_out(bytes);
+    }
+
+    pub fn record_traffic_in(&self, bytes: u64) {
+        self.traffic.record_response_completed(bytes);
+    }
+
+    pub fn record_traffic_blocked(&self) {
+        self.traffic.record_blocked();
     }
 
     pub fn is_network_idle(&self) -> bool {

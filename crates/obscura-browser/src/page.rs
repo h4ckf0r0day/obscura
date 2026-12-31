@@ -382,6 +382,7 @@ pub struct Page {
     /// `Page.navigate` at commit time, as Chrome does, instead of after the
     /// full load.
     navigation_commit_notifier: Option<Box<dyn FnOnce() + Send>>,
+    perf_overlay: std::sync::Mutex<crate::perf_overlay::PerfOverlayState>,
     #[cfg(feature = "stealth")]
     pub stealth_client: Option<Arc<StealthHttpClient>>,
 }
@@ -1470,6 +1471,7 @@ impl Page {
             None
         };
 
+        let perf_overlay_default = context.perf_overlay;
         // Use Playwright's Pixel 7 CSS dimensions. Explicit metrics override them.
         #[cfg(feature = "stealth")]
         let phone = stealth_client.is_some()
@@ -1534,9 +1536,217 @@ impl Page {
             suspended_console_messages: Vec::new(),
             callbacks: Arc::new(CallbackRegistry::new()),
             navigation_commit_notifier: None,
+            perf_overlay: std::sync::Mutex::new(crate::perf_overlay::PerfOverlayState::new(
+                perf_overlay_default.0,
+                perf_overlay_default.1,
+            )),
             #[cfg(feature = "stealth")]
             stealth_client,
         }
+    }
+
+    /// Enable or disable the compositor performance HUD overlay and set its corner position.
+    pub fn set_perf_overlay(
+        &mut self,
+        enabled: bool,
+        position: crate::perf_overlay::PerfOverlayPosition,
+    ) {
+        {
+            let mut state = self
+                .perf_overlay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.enabled = enabled;
+            state.position = position;
+        }
+        if enabled {
+            self.refresh_perf_v8_heap_stats();
+        }
+    }
+
+    /// Supply the latest interactive `@ref` count (e.g. from DOM extraction) for the HUD.
+    pub fn set_perf_overlay_interactive_refs(&self, count: Option<usize>) {
+        let mut state = self
+            .perf_overlay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.interactive_refs = count;
+    }
+
+    /// Return whether the compositor performance overlay HUD is currently enabled.
+    pub fn perf_overlay_enabled(&self) -> bool {
+        self.perf_overlay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .enabled
+    }
+
+    /// Return the current corner position configured for the performance overlay HUD.
+    pub fn perf_overlay_position(&self) -> crate::perf_overlay::PerfOverlayPosition {
+        self.perf_overlay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .position
+    }
+
+    /// Refresh cached V8 heap statistics when the performance overlay is enabled.
+    /// Zero-cost no-op when the overlay is disabled.
+    pub fn refresh_perf_v8_heap_stats(&mut self) {
+        if !self.perf_overlay_enabled() {
+            return;
+        }
+        self.refresh_perf_v8_heap_stats_now();
+    }
+
+    /// Unconditionally refresh cached V8 heap statistics (used by `Performance.getMetrics`).
+    pub fn refresh_perf_v8_heap_stats_now(&mut self) {
+        if let Some(js) = self.js.as_mut() {
+            let _ = js.v8_heap_stats();
+        }
+    }
+
+    /// Collect all live performance counters for this page (zero synthetic values, zero PII).
+    pub fn perf_metrics_snapshot(&self) -> crate::perf_overlay::PerfMetricsSnapshot {
+        let (fps, interactive_refs) = {
+            let mut state = self
+                .perf_overlay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (state.current_fps(), state.interactive_refs)
+        };
+        self.collect_perf_metrics_snapshot(fps, interactive_refs)
+    }
+
+    fn collect_perf_metrics_snapshot(
+        &self,
+        fps: Option<f64>,
+        interactive_refs: Option<usize>,
+    ) -> crate::perf_overlay::PerfMetricsSnapshot {
+        let js_counters = self
+            .js
+            .as_ref()
+            .map(|js| js.perf_counters())
+            .unwrap_or_default();
+
+        let (dom_mutations, dom_nodes, shadow_root_count, stylesheet_count) = self
+            .with_dom(|dom| {
+                let mut inline_styles = 0usize;
+                let mut shadow_roots = 0usize;
+                let has_shadows = dom.has_shadow_roots();
+                let mut stack = vec![dom.document()];
+                while let Some(node_id) = stack.pop() {
+                    if let Some(node) = dom.get_node(node_id) {
+                        if let obscura_dom::NodeData::Element { name, .. } = &node.data {
+                            if name.local.as_ref().eq_ignore_ascii_case("style") {
+                                inline_styles += 1;
+                            }
+                        }
+                    }
+                    if has_shadows {
+                        if let Some(sr) = dom.shadow_root(node_id) {
+                            shadow_roots += 1;
+                            stack.push(sr);
+                        }
+                    }
+                    for child in dom.children(node_id) {
+                        stack.push(child);
+                    }
+                }
+                let external_styles = dom.external_stylesheets().len();
+                (
+                    dom.mutation_generation(),
+                    dom.len(),
+                    shadow_roots,
+                    external_styles.saturating_add(inline_styles),
+                )
+            })
+            .unwrap_or((0, 0, 0, 0));
+
+        #[cfg_attr(not(feature = "stealth"), allow(unused_mut))]
+        let mut net = self.http_client.traffic_snapshot();
+        #[cfg(feature = "stealth")]
+        if let Some(ref stealth) = self.stealth_client {
+            let s = stealth.traffic_snapshot();
+            net.bytes_in = net.bytes_in.saturating_add(s.bytes_in);
+            net.bytes_out = net.bytes_out.saturating_add(s.bytes_out);
+            net.bytes_in_per_sec = net.bytes_in_per_sec.saturating_add(s.bytes_in_per_sec);
+            net.bytes_out_per_sec = net.bytes_out_per_sec.saturating_add(s.bytes_out_per_sec);
+            net.requests_completed = net.requests_completed.saturating_add(s.requests_completed);
+            net.requests_in_flight = net.requests_in_flight.saturating_add(s.requests_in_flight);
+            net.requests_blocked = net.requests_blocked.saturating_add(s.requests_blocked);
+        }
+
+        let (rss_bytes, peak_rss_bytes) = crate::perf_overlay::sample_process_rss_bytes();
+        let nav_ms = self.navigation_timing.elapsed_ms();
+        let dom_est_bytes =
+            (dom_nodes as u64).saturating_mul(crate::perf_overlay::DOM_NODE_ESTIMATED_BYTES);
+
+        crate::perf_overlay::PerfMetricsSnapshot {
+            fps,
+            paint_count: js_counters.paint_count,
+            layout_count: js_counters.layout_count,
+            last_layout_ms: js_counters.last_layout_ms,
+            last_paint_ms: js_counters.last_paint_ms,
+            frame_ms: js_counters.last_layout_ms + js_counters.last_paint_ms,
+            dom_mutations,
+            dom_nodes,
+            dom_est_bytes,
+            frame_count: 1usize.saturating_add(self.frames.len()),
+            shadow_root_count,
+            stylesheet_count,
+            interactive_refs,
+            bytes_in: net.bytes_in,
+            bytes_out: net.bytes_out,
+            bytes_in_per_sec: net.bytes_in_per_sec,
+            bytes_out_per_sec: net.bytes_out_per_sec,
+            requests_completed: net.requests_completed,
+            requests_in_flight: net.requests_in_flight,
+            requests_blocked: net.requests_blocked,
+            rss_bytes,
+            peak_rss_bytes,
+            v8_heap_used_bytes: js_counters.v8_heap_used_bytes,
+            v8_heap_total_bytes: js_counters.v8_heap_total_bytes,
+            nav_ms,
+        }
+    }
+
+    #[cfg(feature = "render")]
+    fn composite_perf_overlay_if_enabled(&self, image: &mut image::RgbaImage) {
+        let (position, fps, interactive_refs) = {
+            let mut state = self
+                .perf_overlay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !state.enabled {
+                return;
+            }
+            let fps = state.record_frame();
+            (state.position, fps, state.interactive_refs)
+        };
+        let snapshot = self.collect_perf_metrics_snapshot(fps, interactive_refs);
+        let (width, height) = image.dimensions();
+        crate::perf_overlay::composite_perf_overlay_rgba(
+            width,
+            height,
+            image.as_mut(),
+            &snapshot,
+            position,
+        );
+    }
+
+    #[cfg(feature = "render")]
+    fn encode_rgba_png(image: &image::RgbaImage) -> Option<Vec<u8>> {
+        use image::ImageEncoder as _;
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut out)
+            .write_image(
+                image.as_raw(),
+                image.width(),
+                image.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .ok()?;
+        Some(out)
     }
 
     /// Set the end-to-end navigation deadline for this page. This page-scoped
@@ -4034,6 +4244,7 @@ impl Page {
         let result = self.within_navigation_deadline(url_str, wait_until, method, body.as_bytes(), None, "", None).await;
         if result.is_ok() {
             self.push_history(self.url_string());
+            self.refresh_perf_v8_heap_stats();
         }
         result
     }
@@ -4197,6 +4408,7 @@ impl Page {
             }
             break;
         }
+        self.refresh_perf_v8_heap_stats();
     }
 
     /// Pump the event loop and retain the full requested wall-clock delay.
@@ -4216,6 +4428,7 @@ impl Page {
                 tracing::warn!("fixed settle navigation failed: {}", error);
             }
         }
+        self.refresh_perf_v8_heap_stats();
     }
 
     /// Advance one wake-driven browser task for a continuously owned page.
@@ -5431,6 +5644,7 @@ impl Page {
             elapsed_ms = started.elapsed().as_millis(),
             "prepared screenshot resources through page transport"
         );
+        self.refresh_perf_v8_heap_stats();
         loaded
     }
 
@@ -5474,6 +5688,10 @@ impl Page {
             let layout = self.layout_viewport();
             let region = obscura_js::CaptureRegion::new(scroll.0, scroll.1, layout.0, layout.1, scale);
             return self.screenshot_region_with_animation_sample(region, animation_sample).ok();
+        }
+        if self.perf_overlay_enabled() {
+            let image = self.screenshot_raster_with_animation_sample(viewport, animation_sample)?;
+            return Self::encode_rgba_png(&image);
         }
         // Needed to resolve the relative image URLs ("logo.svg") that make up
         // the overwhelming majority of real markup.
@@ -5537,6 +5755,18 @@ impl Page {
     /// callers re-encode to JPEG, WebP, or custom PNG settings.
     #[cfg(feature = "render")]
     pub fn screenshot_raster_with_animation_sample(
+        &self,
+        viewport: (f32, f32),
+        animation_sample: obscura_js::AnimationSample,
+    ) -> Option<image::RgbaImage> {
+        let mut image =
+            self.screenshot_raster_raw_with_animation_sample(viewport, animation_sample)?;
+        self.composite_perf_overlay_if_enabled(&mut image);
+        Some(image)
+    }
+
+    #[cfg(feature = "render")]
+    fn screenshot_raster_raw_with_animation_sample(
         &self,
         viewport: (f32, f32),
         animation_sample: obscura_js::AnimationSample,
@@ -5623,6 +5853,12 @@ impl Page {
         region: obscura_js::CaptureRegion,
         animation_sample: obscura_js::AnimationSample,
     ) -> Result<Vec<u8>, obscura_js::CaptureError> {
+        if self.perf_overlay_enabled() {
+            let image =
+                self.screenshot_region_raster_with_animation_sample(region, animation_sample)?;
+            return Self::encode_rgba_png(&image)
+                .ok_or(obscura_js::CaptureError::EncodeFailed);
+        }
         let js = self
             .js
             .as_ref()
@@ -5635,6 +5871,21 @@ impl Page {
 
     #[cfg(feature = "render")]
     pub fn screenshot_region_raster_with_animation_sample(
+        &self,
+        region: obscura_js::CaptureRegion,
+        animation_sample: obscura_js::AnimationSample,
+    ) -> Result<image::RgbaImage, obscura_js::CaptureError> {
+        let mut image =
+            self.screenshot_region_raster_raw_with_animation_sample(region, animation_sample)?;
+        self.composite_perf_overlay_if_enabled(&mut image);
+        Ok(image)
+    }
+
+    /// Rasterize a document-space rectangle without compositing the performance
+    /// HUD overlay (used by striped full-page PNG capture so strips do not repeat
+    /// the HUD).
+    #[cfg(feature = "render")]
+    pub fn screenshot_region_raster_raw_with_animation_sample(
         &self,
         region: obscura_js::CaptureRegion,
         animation_sample: obscura_js::AnimationSample,
