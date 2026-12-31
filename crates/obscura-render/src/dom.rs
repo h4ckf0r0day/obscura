@@ -1099,10 +1099,18 @@ impl DomLayout {
             let opacity_zero = parent_state.1 || style.opacity.is_some_and(|value| value <= 0.0);
             style.effectively_invisible = visibility_hidden || opacity_zero;
             if let Some(pseudo) = style.before_pseudo.as_deref_mut() {
-                pseudo.effectively_invisible = style.effectively_invisible;
+                pseudo.effectively_invisible = pseudo_effectively_invisible(
+                    pseudo,
+                    visibility_hidden,
+                    opacity_zero,
+                );
             }
             if let Some(pseudo) = style.after_pseudo.as_deref_mut() {
-                pseudo.effectively_invisible = style.effectively_invisible;
+                pseudo.effectively_invisible = pseudo_effectively_invisible(
+                    pseudo,
+                    visibility_hidden,
+                    opacity_zero,
+                );
             }
             inherited.insert(id, (visibility_hidden, opacity_zero));
         }
@@ -6899,7 +6907,8 @@ fn layout_dom_once(
                 let host_italic = style.font_style_italic;
                 let host_text_align = style.text_align;
                 let host_text_indent = style.text_indent;
-                let host_invisible = style.effectively_invisible;
+                let host_visibility_hidden = inh.visibility_hidden;
+                let host_opacity_zero = inh.has_zero_opacity;
                 let host_display = style.display;
                 let host_direction = style.direction.unwrap_or(taffy::Direction::Ltr);
                 let host_display_contents = style.display_contents;
@@ -7137,7 +7146,11 @@ fn layout_dom_once(
                     } else if let Some(indent) = pseudo.text_indent {
                         pseudo.text_indent = Some(indent.resolve(pseudo_em, root_fs, vw, vh));
                     }
-                    pseudo.effectively_invisible = host_invisible;
+                    pseudo.effectively_invisible = pseudo_effectively_invisible(
+                        pseudo,
+                        host_visibility_hidden,
+                        host_opacity_zero,
+                    );
                 };
                 if let Some(pseudo) = style.before_pseudo.as_deref_mut() {
                     settle_pseudo(pseudo);
@@ -11779,6 +11792,16 @@ fn build_word_leaves(
 /// node backing generated content, so its geometry is reported under the
 /// element itself in `DomLayout::text_runs`, and painted the same way a real
 /// text node's words are).
+/// `visibility` inherits from the originating element, but a declaration on the
+/// pseudo-element itself wins. Zero opacity on an ancestor always hides it.
+fn pseudo_effectively_invisible(
+    pseudo: &crate::LayoutStyle,
+    host_visibility_hidden: bool,
+    host_opacity_zero: bool,
+) -> bool {
+    pseudo.visibility_hidden.unwrap_or(host_visibility_hidden) || host_opacity_zero
+}
+
 fn build_pseudo_content(
     id: NodeId,
     content: &str,
@@ -11788,6 +11811,16 @@ fn build_pseudo_content(
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
 ) -> Vec<taffy::NodeId> {
+    // Generated text is painted under its host's node id, so the host's
+    // visibility cannot hide it. `visibility:hidden` must still reserve space:
+    // shape the text as usual, but with a fully transparent fill.
+    let hidden_style = (style.visibility_hidden == Some(true)).then(|| {
+        let mut hidden = style.clone();
+        hidden.color = Some([0, 0, 0, 0]);
+        hidden.background_clip_text = false;
+        hidden
+    });
+    let style = hidden_style.as_ref().unwrap_or(style);
     let shaped = build_shaped_word_leaves(id, content, style, taffy_tree, words, engine, ifc_items);
     if !shaped.is_empty() {
         return shaped;
@@ -24657,6 +24690,29 @@ mod tests {
             "{:?}",
             rect("second")
         );
+    }
+
+    #[test]
+    fn pseudo_visibility_overrides_the_hosts_visibility() {
+        let tree = parse_html(
+            r#"<style>
+                #a::before { content:"x"; display:block; visibility:hidden }
+                #b { visibility:hidden }
+                #b::before { content:"x"; display:block; visibility:visible }
+                #c { visibility:hidden }
+                #c::before { content:"x"; display:block }
+                #d::before { content:"x"; display:block }
+            </style><p id=a>a</p><p id=b>b</p><p id=c>c</p><p id=d>d</p>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 300.0));
+        let invisible = |id: &str| {
+            laid.styles[&tree.get_element_by_id(id).unwrap()]
+                .before_pseudo
+                .as_deref()
+                .unwrap()
+                .effectively_invisible
+        };
+        assert_eq!(["a", "b", "c", "d"].map(invisible), [true, false, true, false]);
     }
 
     #[test]

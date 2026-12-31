@@ -11017,7 +11017,7 @@ fn paint_positioned_pseudo(
     image_cache: &mut RenderResourceCache,
     raster_scale: f32,
 ) {
-    if style.position != Some(taffy::Position::Absolute) {
+    if style.position != Some(taffy::Position::Absolute) || style.effectively_invisible {
         return;
     }
     let em = style.font_size.unwrap_or(16.0);
@@ -18460,6 +18460,32 @@ mod tests {
             following.green() > 120 && following.red() < 30 && following.blue() < 30,
             "the following block must paint below the generated geometry: {following:?}"
         );
+    }
+
+    #[test]
+    fn hidden_pseudos_reserve_space_without_painting() {
+        let tree = parse_html(
+            r#"<html><head><style>
+               html, body { margin:0 }
+               div { position:relative; font-size:20px; line-height:20px; height:40px }
+               div::before { content:"MMMM"; color:#ff0000; visibility:hidden }
+               #block::before { display:block; background:#ff0000 }
+               #positioned::before { position:absolute; left:0; top:0; background:#ff0000 }
+               #inline span { display:inline-block; width:10px; height:20px; background:#00aa00 }
+               </style></head><body><div id="block"></div><div id="positioned"></div>
+               <div id="inline"><span></span></div></body></html>"#,
+        );
+        let pixmap = paint_dom(&tree, (200.0, 130.0), None).expect("pixmap");
+        let red = pixmap
+            .pixels()
+            .iter()
+            .filter(|pixel| pixel.red() > pixel.green().saturating_add(20))
+            .count();
+        assert_eq!(red, 0, "hidden generated boxes and text must not paint");
+        let green_starts_at = (0..200)
+            .find(|&x| pixmap.pixel(x, 90).is_some_and(|p| p.green() > 120 && p.red() < 60))
+            .expect("inline sibling paints");
+        assert!(green_starts_at > 30, "hidden text keeps its advance: {green_starts_at}");
     }
 
     #[test]
