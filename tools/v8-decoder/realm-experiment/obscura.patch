@@ -451,11 +451,11 @@ diff -ruN a/crates/obscura-cdp/src/server/owners.rs b/crates/obscura-cdp/src/ser
 +                            eprintln!("OBSCURA_ROLLOVER discarded");
 +                        }
 +                        debug_assert!(retired.is_none());
-+                        // Future retirement is forbidden, but the original
-+                        // live document and every rollback handle stay intact.
-+                        if let Some(previous) = parked.as_ref() {
-+                            previous.exclude_rolled_back_isolate();
-+                        }
++                    }
++                    // A restored document stays live, but its isolate cannot
++                    // be used for a replacement in any handoff mode.
++                    if let Some(previous) = parked.as_ref() {
++                        previous.exclude_rolled_back_isolate();
 +                    }
                      drop(spare.take());
                      active = Some(packet.map(|seed| {
