@@ -14,6 +14,7 @@
 use taffy::prelude::*;
 
 pub mod css;
+pub mod custom_properties;
 pub use css::{CssMediaType, Stylesheet, StylesheetCache};
 
 pub mod style;
