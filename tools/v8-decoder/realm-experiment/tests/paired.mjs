@@ -13,15 +13,20 @@ const limit=Number(process.env.OBSCURA_TEST_REALM_LIMIT ?? 8);
 assert([8,12,16].includes(limit),'Unsupported document limit');
 const controlOnly=args.includes('--control-only');
 const binaries=args.filter(a=>!a.startsWith('--'));
-assert(args.every(a=>!a.startsWith('--')||a==='--control-only'));
+assert(args.every(a=>!a.startsWith('--')||a==='--control-only'||a==='--check-rollback'));
 assert(controlOnly?binaries.length<=1:binaries.length>=1&&binaries.length<=2,
-  'Expected paired.mjs candidate [control] or paired.mjs --control-only [control]');
+  'Expected paired.mjs [--check-rollback] candidate [control] or paired.mjs [--check-rollback] --control-only [control]');
 const candidate=controlOnly?null:resolve(binaries[0]);
 const control=resolve((controlOnly?binaries[0]:binaries[1])||'./control');
 if(candidate)assert.notEqual(realpathSync(candidate),realpathSync(control),'use a distinct control');
 const mode='paired',count=60,rotations=52,timeout=5000;
 const siteAt=n=>n>=52&&n<=55?'B':'A';
 const rollbackAt=new Map([[54,'reject'],[57,'stop']]);
+const checkRollback=args.includes('--check-rollback');
+if(checkRollback){
+  rollbackAt.set(18,'reject');
+  rollbackAt.set(27,'stop');
+}
 
 async function poll(fn,label,limit=timeout){
   const end=Date.now()+limit;
@@ -59,7 +64,7 @@ async function exercise(binary,role){
   const requests=[],hits=[],held=new Map(),pending=new Map(),errors=[];
   const rows=[],rollbacks=[],seenContexts=new Set(),seenRoots=new Set(),seenLoaders=new Set();
   const past=[],lastStorage={},servers={},bases={};
-  let firstFrame;
+  let firstFrame,initialTransfers=0;
   for(const site of ['A','B']){
     const server=await listen((q,r)=>{
       r.setHeader('Cache-Control','no-store');
@@ -161,7 +166,7 @@ async function exercise(binary,role){
         'unexpected '+event.method+' on '+type);
     }
     assert.equal(lines().length,before,'bound an uncommitted replacement');
-    assert.equal(accepts(),i,'unexpected owner switch after rollback');
+    assert.equal(accepts(),initialTransfers+i,'unexpected owner switch after rollback');
     rollbacks.push({visit:i,type,site,context:p.id,root:p.root,anchor:p.anchor,preserved:true});
   }
   try{
@@ -226,7 +231,7 @@ async function exercise(binary,role){
       assert(chain.slice(1).every((m,j)=>idx(m)>idx(chain[j])),'context and document event order');
       phase='visit '+i+' clean state';
 
-      await poll(()=>accepts()===i,'successful owner handoff '+i);
+      if(i>0)await poll(()=>accepts()===initialTransfers+i,'successful owner handoff '+i);
       const previousValue=lastStorage[site]??null;
       lastStorage[site]=String(i);
       const state=await ev('globalThis.visit',{contextId:ctx.id});
@@ -253,6 +258,8 @@ async function exercise(binary,role){
       past.push(current);
       const bound=lines().slice(before);
       assert(bound.length<=1,'more than one replacement bound to a single visit');
+      // On the next turn of this owner, its rolled-back isolate must be gone.
+      if(checkRollback&&rollbackAt.has(i-2))assert.deepEqual(bound,[],'recycled after rollback at '+(i-2));
       if(bound.length){
         assert(i>=2&&rows[i-2].site===site,'bound a different origin on the returning owner at '+i);
         assert.equal(bound[0],(rows[i-2].bound??1)+1,'owner generation mismatch at '+i);
@@ -277,6 +284,11 @@ async function exercise(binary,role){
       })()`));
 
       assert.deepEqual(errors,[]);assert.deepEqual(hits,[]);
+      if(i===0){
+        // A prepared spare can take the first navigation from about:blank.
+        initialTransfers=accepts();
+        assert(initialTransfers<=1,'multiple transfers from the blank target');
+      }
       rows.push({visit:i,owner:i%2,site,jump,context:ctx.id,root,anchor:current.anchor,bound:bound[0]??null});
     }
     phase='late callback observation';
@@ -288,7 +300,7 @@ async function exercise(binary,role){
     for(const r of rows){
       if(r.jump)expected.push(siteAt(r.visit-1)+'/jump/'+r.visit);
       expected.push(r.site+'/doc/'+r.visit);
-      if(rollbackAt.has(r.visit))expected.push(r.site+(r.visit===54?'/reject':'/hold'));
+      if(rollbackAt.has(r.visit))expected.push(r.site+(rollbackAt.get(r.visit)==='reject'?'/reject':'/hold'));
     }
     expected.push('A/signal/live/59');
     assert.deepEqual(requests,expected,'fixture traffic order');
@@ -301,14 +313,14 @@ async function exercise(binary,role){
     phase='binding evidence';
     const eligible=rows.slice(0,rotations).filter(r=>r.bound!==null);
     const perOwner=[0,1].map(owner=>eligible.filter(r=>r.owner===owner).length);
-    assert.equal(accepts(),count-1);assert.equal(restores(),2);
+    assert.equal(accepts(),initialTransfers+count-1);assert.equal(restores(),rollbackAt.size);
     assert.deepEqual(lines(),rows.flatMap(r=>r.bound?[r.bound]:[]),'unexpected late binding marker');
     if(role==='candidate'){
       assert(eligible.length>=20,'expected at least 20 confirmed same-origin replacements, saw '+eligible.length);
       assert(perOwner.every(n=>n>0),'replacement confirmed on only one owner');
     }else assert.deepEqual(lines(),[]);
     return {ok:true,role,binary,mode,rows,rollbacks,requests,hits,bindings:lines(),sameOriginPerOwner:perOwner,
-      accepted:accepts(),restores:restores(),prepared:(stderr.match(/OBSCURA_REALM_RESTORED generation=/g)||[]).length,
+      initialTransfers,accepted:accepts(),restores:restores(),prepared:(stderr.match(/OBSCURA_REALM_RESTORED generation=/g)||[]).length,
       discarded:(stderr.match(/OBSCURA_DISCARDED_REPLACEMENT/g)||[]).length,trace:recorded()};
   }catch(e){
     throw Object.assign(e,{evidence:{role,binary,mode,phase,rows,rollbacks,requests,hits,errors,trace:recorded(),events:events.map(e=>e.method).slice(-40),stderr:stderr.slice(-3500)}});
@@ -327,8 +339,8 @@ const runs=[];
 try{
   runs.push(await exercise(control,'control'));
   if(candidate)runs.push(await exercise(candidate,'candidate'));
-  console.log(JSON.stringify({ok:true,mode,limit,runs},null,2));
+  console.log(JSON.stringify({ok:true,mode,limit,runs,...(checkRollback?{checkRollback}:{})},null,2));
 }catch(e){
-  console.log(JSON.stringify({ok:false,mode,limit,runs,error:e.stack,...e.evidence},null,2));
+  console.log(JSON.stringify({ok:false,mode,limit,runs,...(checkRollback?{checkRollback}:{}),error:e.stack,...e.evidence},null,2));
   process.exitCode=1;
 }

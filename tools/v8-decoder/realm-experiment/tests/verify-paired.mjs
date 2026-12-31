@@ -1,20 +1,29 @@
 // Offline only. Verify binding vs preparation from instrumented stderr order.
-// Usage: node tests/verify-paired.mjs report.json [--control-only]
+// Usage: node tests/verify-paired.mjs report.json [--control-only] [--check-rollback]
 import {readFileSync} from 'node:fs';
 import assert from 'node:assert/strict';
-const [file,flag]=process.argv.slice(2);
-assert(file&&(!flag||flag==='--control-only'),'Expected report.json [--control-only]');
+const [file,...flags]=process.argv.slice(2);
+assert(file&&flags.every(f=>f==='--control-only'||f==='--check-rollback'),'Expected report.json [--control-only] [--check-rollback]');
 const report=JSON.parse(readFileSync(file,'utf8'));
 assert.equal(report.ok,true,report.error);
+if('checkRollback' in report)assert.equal(typeof report.checkRollback,'boolean');
+if(flags.includes('--check-rollback'))assert.equal(report.checkRollback,true,'Missing same-origin rollbacks');
 const limit=Number(process.env.OBSCURA_TEST_REALM_LIMIT ?? 8);
 assert([8,12,16].includes(limit),'Unsupported document limit');
 assert.equal(report.limit ?? 8,limit,'Report used a different document limit');
 assert.equal(report.mode,'paired');
-assert.deepEqual(report.runs.map(r=>r.role),flag?['control']:['control','candidate']);
+assert.deepEqual(report.runs.map(r=>r.role),flags.includes('--control-only')?['control']:['control','candidate']);
 const site=i=>i>=52&&i<=55?'B':'A';
+const rollbackAt=new Map([[54,'reject'],[57,'stop']]);
+if(report.checkRollback===true){
+  rollbackAt.set(18,'reject');
+  rollbackAt.set(27,'stop');
+}
 for(const run of report.runs){
   assert(run.binary);assert.equal(run.ok,true);assert.equal(run.mode,'paired');
-  assert.equal(run.rows.length,60);assert.equal(run.accepted,59);assert.equal(run.restores,2);
+  const initialTransfers='initialTransfers' in run?run.initialTransfers:0;
+  assert(initialTransfers===0||initialTransfers===1);
+  assert.equal(run.rows.length,60);assert.equal(run.accepted,59+initialTransfers);assert.equal(run.restores,rollbackAt.size);
   assert.deepEqual(run.hits,['A/signal/live/59']);
   const expected=[],requests=[],ids=new Set(),nodes=new Set(),bound=[];
   const perOwner=[0,0],rollbacks=[];
@@ -27,6 +36,7 @@ for(const run of report.runs){
     }
     if(r.jump)requests.push(site(i-1)+'/jump/'+i);
     requests.push(site(i)+'/doc/'+i);
+    if(report.checkRollback&&rollbackAt.has(i-2))assert.equal(r.bound,null,'recycled after rollback');
     if(r.bound!==null){
       assert(i>=2&&site(i)===site(i-2),'Owner origin mismatch');
       assert(Number.isInteger(r.bound)&&r.bound>=2&&r.bound<=limit,'Invalid generation');
@@ -34,11 +44,11 @@ for(const run of report.runs){
       expected.push('B'+r.bound);bound.push(r.bound);
       if(i<52)perOwner[i%2]++;
     }
-    if(i>0)expected.push('H');
-    if(i===54||i===57){
-      requests.push(i===54?'B/reject':'A/hold');
+    if(i>0||initialTransfers)expected.push('H');
+    if(rollbackAt.has(i)){
+      requests.push(site(i)+(rollbackAt.get(i)==='reject'?'/reject':'/hold'));
       expected.push('R');
-      rollbacks.push({visit:i,type:i===54?'reject':'stop',site:site(i),context:r.context,root:r.root,anchor:r.anchor,preserved:true});
+      rollbacks.push({visit:i,type:rollbackAt.get(i),site:site(i),context:r.context,root:r.root,anchor:r.anchor,preserved:true});
     }
   }
   requests.push('A/signal/live/59');
