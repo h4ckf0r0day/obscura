@@ -4,29 +4,47 @@ use html5ever::{LocalName, Namespace, Prefix, QualName};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::num::NonZeroU32;
 use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct NodeId(pub(crate) u32);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NodeId(pub(crate) NonZeroU32);
 
 impl NodeId {
-    pub fn new(val: u32) -> Self {
-        NodeId(val)
+    #[inline]
+    pub const fn new(val: u32) -> Self {
+        // Encode `0..=u32::MAX - 1` as `1..=u32::MAX` so `Option<NodeId>` uses
+        // the zero niche (4 bytes instead of 8). Saturating at `u32::MAX` keeps
+        // out-of-bounds sentinels like `NodeId::new(u32::MAX)` non-panicking
+        // and strictly out of range for any arena slice.
+        let encoded = val.saturating_add(1);
+        match NonZeroU32::new(encoded) {
+            Some(nz) => NodeId(nz),
+            None => unreachable!(),
+        }
     }
 
-    pub fn index(self) -> usize {
-        self.0 as usize
+    #[inline]
+    pub const fn index(self) -> usize {
+        (self.0.get() - 1) as usize
     }
 
-    pub fn raw(self) -> u32 {
-        self.0
+    #[inline]
+    pub const fn raw(self) -> u32 {
+        self.0.get() - 1
+    }
+}
+
+impl fmt::Debug for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("NodeId").field(&self.raw()).finish()
     }
 }
 
 impl fmt::Display for NodeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "NodeId({})", self.0)
+        write!(f, "NodeId({})", self.raw())
     }
 }
 
@@ -96,14 +114,19 @@ impl Attribute {
     }
 }
 
+/// Boxed payload for `NodeData::Doctype` so three rarely-used `String`s (72 B)
+/// do not inflate every Element and Text node in the arena.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DoctypeData {
+    pub name: String,
+    pub public_id: String,
+    pub system_id: String,
+}
+
 #[derive(Clone, Debug)]
 pub enum NodeData {
     Document,
-    Doctype {
-        name: String,
-        public_id: String,
-        system_id: String,
-    },
+    Doctype(Box<DoctypeData>),
     Element {
         name: QualName,
         attrs: Vec<Attribute>,
@@ -120,6 +143,17 @@ pub enum NodeData {
         target: String,
         data: String,
     },
+}
+
+impl NodeData {
+    /// Construct a boxed `Doctype` node payload.
+    pub fn doctype(name: String, public_id: String, system_id: String) -> Self {
+        Self::Doctype(Box::new(DoctypeData {
+            name,
+            public_id,
+            system_id,
+        }))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -364,7 +398,7 @@ pub(crate) struct DomTreeInner {
 impl DomTree {
     pub fn new() -> Self {
         let doc_node = Node {
-            id: NodeId(0),
+            id: NodeId::new(0),
             connected: true,
             parent: None,
             first_child: None,
@@ -386,7 +420,7 @@ impl DomTree {
                 nodes: vec![Some(doc_node)],
                 free_list: Vec::new(),
                 node_generations: None,
-                document: NodeId(0),
+                document: NodeId::new(0),
                 id_index: HashMap::new(),
                 element_names: HashSet::new(),
                 form_controls: HashMap::new(),
@@ -1050,12 +1084,12 @@ impl DomTree {
                 .get_or_insert_with(|| Box::new(NodeAllocationGenerations::default()));
             generations.next = generations.next.wrapping_add(1).max(1);
             let generation = generations.next;
-            generations.reused.insert(NodeId(slot), generation);
-            NodeId(slot)
+            generations.reused.insert(NodeId::new(slot), generation);
+            NodeId::new(slot)
         } else {
             let idx = inner.nodes.len() as u32;
             inner.nodes.push(None);
-            NodeId(idx)
+            NodeId::new(idx)
         };
 
         if let NodeData::Element { ref name, ref attrs, .. } = data {
@@ -1594,7 +1628,7 @@ impl DomTree {
                     metadata.parser_started_scripts.remove(&id);
                 }
                 inner.nodes[id.index()] = None;
-                inner.free_list.push(id.0);
+                inner.free_list.push(id.raw());
             }
         }
     }

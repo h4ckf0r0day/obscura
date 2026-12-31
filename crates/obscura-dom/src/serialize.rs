@@ -94,9 +94,9 @@ impl DomTree {
                         stack.push(w);
                     }
                 }
-                NodeData::Doctype { name, .. } => {
+                NodeData::Doctype(dt) => {
                     buf.push_str("<!DOCTYPE ");
-                    buf.push_str(name);
+                    buf.push_str(&dt.name);
                     buf.push('>');
                 }
                 NodeData::Element { name, attrs, template_contents, .. } => {

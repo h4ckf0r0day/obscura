@@ -161,8 +161,8 @@ fn build_capture_snapshot(dom: &DomTree, url: &str, title: &str) -> Value {
         let (ntype, nname, nval, attrs, tag): (i64, String, String, Vec<(String, String)>, String) =
             match &node.data {
                 NodeData::Document => (9, "#document".into(), String::new(), vec![], String::new()),
-                NodeData::Doctype { name, .. } => {
-                    (10, name.to_string(), String::new(), vec![], String::new())
+                NodeData::Doctype(dt) => {
+                    (10, dt.name.clone(), String::new(), vec![], String::new())
                 }
                 NodeData::Element { name, attrs, .. } => {
                     let tag = name.local.as_ref().to_string();

@@ -203,7 +203,7 @@ impl Prefix<'_> {
                 continue;
             }
             match &node.data {
-                NodeData::Doctype { .. } | NodeData::Comment { .. } | NodeData::Text { .. } => {}
+                NodeData::Doctype(_) | NodeData::Comment { .. } | NodeData::Text { .. } => {}
                 NodeData::Element { name, attrs, .. } => {
                     let tag = name.local.as_ref();
                     if name.ns.as_ref() != "http://www.w3.org/1999/xhtml"
