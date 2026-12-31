@@ -212,6 +212,59 @@ async fn terminate_execution_interrupts_a_busy_timer_task() {
         .await;
 }
 
+/// V8 termination skips `finally`, so an interrupted rendering callback must not
+/// leave the page's rendering scheduler marked as running.
+async fn rendering_survives_a_terminated_callback(schedule_busy_callback: &str) {
+    let port = start_server().await;
+    let (mut ws, session) = open_page(port).await;
+
+    // The interval keeps the page's event loop active: an interrupted timer task
+    // can otherwise leave it parked until the next command.
+    let scheduled = evaluate(&mut ws, &session, 10, &format!(
+        "setInterval(() => {{}}, 20); globalThis.fired = []; globalThis.busy = () => {{ fired.push('busy'); while (true) {{}} }}; \
+         {schedule_busy_callback}; 'scheduled'")).await;
+    assert_eq!(scheduled["result"]["result"]["value"], json!("scheduled"), "{scheduled}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    send(&mut ws, json!({"id": 11, "sessionId": session, "method": "Runtime.terminateExecution"})).await;
+    response(&mut ws, 11, Duration::from_secs(2)).await;
+
+    // The scheduler must recover without any further page activity.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let recovered = evaluate(&mut ws, &session, 12, "fired.join()").await;
+    assert_eq!(recovered["result"]["result"]["value"], json!("busy,queued"), "{recovered}");
+
+    let observed = evaluate(&mut ws, &session, 13,
+        "fired = []; requestAnimationFrame(() => fired.push('raf')); \
+         new ResizeObserver(() => fired.push('resize')).observe(document.body); \
+         new IntersectionObserver(() => fired.push('intersection')).observe(document.body); 'observing'").await;
+    assert_eq!(observed["result"]["result"]["value"], json!("observing"), "{observed}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let fired = evaluate(&mut ws, &session, 14, "fired.sort().join()").await;
+    assert_eq!(fired["result"]["result"]["value"], json!("intersection,raf,resize"), "{fired}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn terminated_animation_frame_does_not_stop_rendering() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(rendering_survives_a_terminated_callback(
+            "requestAnimationFrame(busy); requestAnimationFrame(() => fired.push('queued'))",
+        ))
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn terminated_resize_observer_does_not_stop_rendering() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(rendering_survives_a_terminated_callback(
+            "new ResizeObserver((_, observer) => { \
+               observer.disconnect(); requestAnimationFrame(() => fired.push('queued')); busy(); \
+             }).observe(document.body)",
+        ))
+        .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn terminate_execution_interrupts_a_busy_parser_script_during_navigation() {
     let local = tokio::task::LocalSet::new();
