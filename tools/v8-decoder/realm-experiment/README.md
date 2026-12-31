@@ -60,6 +60,8 @@ node "$kit/tests/verify.mjs" isolation.json --guarded
 node "$kit/tests/smoke.mjs" "$candidate" "$baseline" > smoke.json
 node "$kit/tests/paired.mjs" "$candidate" "$baseline" > paired.json
 node "$kit/tests/verify-paired.mjs" paired.json
+node "$kit/tests/paired.mjs" --check-rollback "$candidate" "$baseline" > rollback.json
+node "$kit/tests/verify-paired.mjs" rollback.json --check-rollback
 node "$kit/tests/frames.mjs" "$candidate" "$baseline" > frames.json
 ```
 
