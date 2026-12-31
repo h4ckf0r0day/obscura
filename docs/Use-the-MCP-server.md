@@ -26,7 +26,33 @@ close, plus screenshot in render builds. Other tools can still be called by
 name, so this flag reduces tool-schema context rather than restricting access.
 It works with both stdio and HTTP; the default tool list is unchanged.
 
-HTTP (for remote or shared use):
+### Keep a separate profile for a local client
+
+To keep site preferences across restarts, put `--storage-dir` **before**
+`mcp`. Use a private directory outside the project. For example, on Windows
+with PowerShell:
+
+```powershell
+obscura --storage-dir "$env:LOCALAPPDATA\Obscura\profiles\research" mcp --slim
+```
+
+In an MCP client, use `obscura` as the command and pass `--storage-dir`,
+the absolute directory path, `mcp` and `--slim` as four separate arguments.
+Expand the path first if the client starts the executable without a shell.
+
+After Obscura exits, reuse the directory to restore cookies and
+`localStorage`. An empty directory starts a fresh profile.
+
+Use a separate directory for each Obscura process that runs at the same
+time. If two processes share a directory, one can overwrite cookies and
+`localStorage` that the other saved.
+
+An Obscura profile does not import passwords or sign-ins from Chrome or
+Brave. Only give a trusted client a profile whose signed-in sites it may
+access. Keep passwords and verification codes out of tool calls.
+See [Persist cookies and storage](Persist-cookies-and-storage.md#keep-the-profile-private).
+
+### HTTP transport
 
 ```bash
 obscura mcp --http --port 3000
