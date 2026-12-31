@@ -43,6 +43,7 @@ integration_tests!(
     dom_node_queries,
     dynamic_script_onload_fires,
     dynamic_stylesheet_onload_fires,
+    event_source_stream,
     execution_context_ownership,
     execution_context_pruned_on_navigation,
     file_navigation_gate,
