@@ -1192,6 +1192,25 @@ fn heuristic_cache_lifetime(response: &Response, now: u64, response_delay: Durat
     (!lifetime.is_zero()).then_some(lifetime)
 }
 
+/// Returns `false` for non-Chromium browsers (Firefox/Gecko and WebKit/Safari)
+/// that do not send `Sec-CH-UA*` Client Hints headers.
+pub(crate) fn ua_supports_client_hints(ua: &str) -> bool {
+    let lower = ua.to_ascii_lowercase();
+    if lower.contains("firefox/") && !lower.contains("chrome/") && !lower.contains("chromium/") {
+        return false;
+    }
+    if lower.contains("safari/")
+        && !lower.contains("chrome/")
+        && !lower.contains("chromium/")
+        && !lower.contains("crios/")
+        && !lower.contains("edg/")
+        && !lower.contains("headlesschrome/")
+    {
+        return false;
+    }
+    true
+}
+
 /// Derive the brand, platform and mobile hints for both HTTP clients.
 pub(crate) fn chrome_client_hints(ua: &str) -> (String, String, &'static str) {
     let major: usize = ua
@@ -1709,22 +1728,24 @@ impl ObscuraHttpClient {
             }
 
             let ua = self.user_agent.read().await.clone();
-            let (sec_ch_ua, sec_ch_ua_platform, mobile) = chrome_client_hints(&ua);
             let mut headers = HeaderMap::new();
             // Chrome's top-level navigation header order. (reqwest appends
             // accept-encoding/host after these, so accept-encoding lands after
             // accept-language rather than before it; the rest matches Chrome.)
-            headers.insert(
-                HeaderName::from_static("sec-ch-ua"),
-                HeaderValue::from_str(&sec_ch_ua)
-                    .unwrap_or_else(|_| HeaderValue::from_static("\"Not:A-Brand\";v=\"99\", \"Google Chrome\";v=\"145\", \"Chromium\";v=\"145\"")),
-            );
-            headers.insert(HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static(mobile));
-            headers.insert(
-                HeaderName::from_static("sec-ch-ua-platform"),
-                HeaderValue::from_str(&sec_ch_ua_platform)
-                    .unwrap_or_else(|_| HeaderValue::from_static("\"Windows\"")),
-            );
+            if ua_supports_client_hints(&ua) {
+                let (sec_ch_ua, sec_ch_ua_platform, mobile) = chrome_client_hints(&ua);
+                headers.insert(
+                    HeaderName::from_static("sec-ch-ua"),
+                    HeaderValue::from_str(&sec_ch_ua)
+                        .unwrap_or_else(|_| HeaderValue::from_static("\"Not:A-Brand\";v=\"99\", \"Google Chrome\";v=\"145\", \"Chromium\";v=\"145\"")),
+                );
+                headers.insert(HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static(mobile));
+                headers.insert(
+                    HeaderName::from_static("sec-ch-ua-platform"),
+                    HeaderValue::from_str(&sec_ch_ua_platform)
+                        .unwrap_or_else(|_| HeaderValue::from_static("\"Windows\"")),
+                );
+            }
             if request.mode == RequestMode::Navigate {
                 headers.insert(HeaderName::from_static("upgrade-insecure-requests"), HeaderValue::from_static("1"));
             }
