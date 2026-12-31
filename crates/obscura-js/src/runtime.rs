@@ -56,6 +56,24 @@ impl obscura_render::CanvasSurfaceSource for RuntimeCanvasSurfaceSource<'_> {
 
 static SNAPSHOT: &[u8] = include_bytes!(env!("OBSCURA_SNAPSHOT_PATH"));
 
+#[cfg(feature = "render")]
+const MAX_IFRAME_COMPOSITE_DEPTH: u8 = 2;
+
+#[cfg(feature = "render")]
+struct RuntimeIframeSurfaceSource(HashMap<NodeId, obscura_render::Pixmap>);
+
+#[cfg(feature = "render")]
+impl obscura_render::IframeSurfaceSource for RuntimeIframeSurfaceSource {
+    fn surface(&self, node: NodeId) -> Option<obscura_render::CanvasSurface<'_>> {
+        let pixmap = self.0.get(&node)?;
+        obscura_render::CanvasSurface::from_premultiplied_rgba8(
+            pixmap.width(),
+            pixmap.height(),
+            pixmap.data(),
+        )
+    }
+}
+
 /// Serialize first initialization (#430), then allow a bounded number of
 /// snapshot restorations at a time. Unbounded construction increases CPU and
 /// peak memory contention; a bound that ignores the host leaves most of a
@@ -2411,6 +2429,169 @@ impl ObscuraJsRuntime {
     /// repeated capture paid the network cost per frame. Reusing the cache the
     /// runtime already holds for this document keeps the fallback correct while
     /// fetching each resource once.
+    /// Pre-rasterizes visible, active child `<iframe>`/`<frame>` documents owned
+    /// by `parent_state` up to [`MAX_IFRAME_COMPOSITE_DEPTH`] nested levels so
+    /// `obscura-render` can composite them in true CSS stacking order.
+    #[cfg(feature = "render")]
+    fn collect_iframe_surfaces(
+        &self,
+        parent_state: &crate::ops::SharedState,
+        max_viewport: (f32, f32),
+        region: Option<obscura_render::CaptureRegion>,
+        depth: u8,
+    ) -> RuntimeIframeSurfaceSource {
+        if depth >= MAX_IFRAME_COMPOSITE_DEPTH
+            || !max_viewport.0.is_finite()
+            || !max_viewport.1.is_finite()
+            || max_viewport.0 < 1.0
+            || max_viewport.1 < 1.0
+        {
+            return RuntimeIframeSurfaceSource(HashMap::new());
+        }
+        let realms_rc = self.realm_states();
+        if realms_rc.borrow().live_count() == 0 {
+            return RuntimeIframeSurfaceSource(HashMap::new());
+        }
+        let frame_rects: Vec<(NodeId, (f32, f32))> = {
+            let Ok(mut state) = parent_state.try_borrow_mut() else {
+                return RuntimeIframeSurfaceSource(HashMap::new());
+            };
+            with_sync_render_loading_disabled(&mut state, |state| {
+                if ensure_resolved_scroll(state).is_none() {
+                    return Vec::new();
+                }
+                let Some(dom) = state.dom.as_ref() else {
+                    return Vec::new();
+                };
+                let Some(prepared) = state.prepared_render.as_ref() else {
+                    return Vec::new();
+                };
+                let Some((_, scroll)) = state.resolved_scroll.as_ref() else {
+                    return Vec::new();
+                };
+                let mut found = Vec::new();
+                for node in dom.descendants(dom.document()) {
+                    let is_frame = dom
+                        .with_node(node, |n| {
+                            n.as_element().is_some_and(|tag| {
+                                matches!(tag.local.as_ref(), "iframe" | "frame")
+                            })
+                        })
+                        .unwrap_or(false);
+                    if !is_frame {
+                        continue;
+                    }
+                    let rect = if let Some(capture) = region {
+                        let Some(doc_rect) = prepared.document_rect(node) else {
+                            continue;
+                        };
+                        if doc_rect.x + doc_rect.width <= capture.x
+                            || doc_rect.y + doc_rect.height <= capture.y
+                            || doc_rect.x >= capture.x + capture.width
+                            || doc_rect.y >= capture.y + capture.height
+                        {
+                            continue;
+                        }
+                        doc_rect
+                    } else {
+                        let Some(vp_rect) = prepared.viewport_rect_with_scroll(node, scroll) else {
+                            continue;
+                        };
+                        if vp_rect.x + vp_rect.width <= 0.0
+                            || vp_rect.y + vp_rect.height <= 0.0
+                            || vp_rect.x >= max_viewport.0
+                            || vp_rect.y >= max_viewport.1
+                        {
+                            continue;
+                        }
+                        vp_rect
+                    };
+                    if !rect.width.is_finite()
+                        || !rect.height.is_finite()
+                        || rect.width < 1.0
+                        || rect.height < 1.0
+                    {
+                        continue;
+                    }
+                    let cw = rect.width.round().clamp(1.0, max_viewport.0.max(1.0));
+                    let ch = rect.height.round().clamp(1.0, max_viewport.1.max(1.0));
+                    found.push((node, (cw, ch)));
+                }
+                found
+            })
+        };
+        let children: Vec<(NodeId, crate::ops::SharedState, (f32, f32))> = {
+            let realms = realms_rc.borrow();
+            let mut resolved = Vec::with_capacity(frame_rects.len());
+            for (node, dims) in frame_rects {
+                let Some(child_id) = realms.child_frame_for_node(parent_state, node) else {
+                    continue;
+                };
+                if realms.frame_timers_active(child_id) != Some(true) {
+                    continue;
+                }
+                let Some(child_state) = realms.by_frame_id(child_id) else {
+                    continue;
+                };
+                if std::rc::Rc::ptr_eq(&child_state, parent_state) {
+                    continue;
+                }
+                resolved.push((node, child_state, dims));
+            }
+            resolved
+        };
+        let mut surfaces = HashMap::with_capacity(children.len());
+        for (iframe_node, child_state, child_viewport) in children {
+            let nested_iframes =
+                self.collect_iframe_surfaces(&child_state, child_viewport, None, depth + 1);
+            if let Some(pixmap) =
+                Self::paint_child_frame_state(&child_state, child_viewport, &nested_iframes)
+            {
+                surfaces.insert(iframe_node, pixmap);
+            }
+        }
+        RuntimeIframeSurfaceSource(surfaces)
+    }
+
+    #[cfg(feature = "render")]
+    fn paint_child_frame_state(
+        child_state: &crate::ops::SharedState,
+        child_viewport: (f32, f32),
+        nested_iframes: &RuntimeIframeSurfaceSource,
+    ) -> Option<obscura_render::Pixmap> {
+        let mut state = child_state.try_borrow_mut().ok()?;
+        if state.dom.is_none() {
+            return None;
+        }
+        if (state.viewport.0 - child_viewport.0).abs() > 0.5
+            || (state.viewport.1 - child_viewport.1).abs() > 0.5
+        {
+            state.set_viewport(f64::from(child_viewport.0), f64::from(child_viewport.1));
+        }
+        with_sync_render_loading_disabled(&mut state, |state| {
+            ensure_resolved_scroll(state)?;
+            let ObscuraState {
+                dom,
+                prepared_render,
+                render_resources,
+                resolved_scroll,
+                canvas_surfaces,
+                ..
+            } = state;
+            let (_, scroll) = resolved_scroll.as_ref()?;
+            let canvas_surfaces = RuntimeCanvasSurfaceSource(canvas_surfaces);
+            obscura_render::paint_prepared_with_scroll_and_surface_color_and_canvas_and_iframe_surfaces(
+                dom.as_ref()?,
+                prepared_render.as_mut()?,
+                render_resources,
+                scroll,
+                [0, 0, 0, 0],
+                &canvas_surfaces,
+                nested_iframes,
+            )
+        })
+    }
+
     #[cfg(feature = "render")]
     fn paint_unprepared_with_retained_resources(
         &self,
@@ -2420,12 +2601,14 @@ impl ObscuraJsRuntime {
         animation_sample_time: obscura_render::AnimationSampleTime,
         surface_color: [u8; 4],
     ) -> Option<obscura_render::Pixmap> {
+        let iframe_surfaces = self.collect_iframe_surfaces(&self.state, viewport, None, 0);
         let mut state = self.state.borrow_mut();
         let ObscuraState {
             dom,
             render_resources,
             render_media,
             dynamic_fonts,
+            canvas_surfaces,
             ..
         } = &mut *state;
         // An ad-hoc capture must select the same preference rules as CSSOM.
@@ -2441,11 +2624,18 @@ impl ObscuraJsRuntime {
                 &mut timeline,
             )?;
             let resolved = prepared.resolve_scroll_state(tree, scroll, &Default::default());
-            return obscura_render::paint_prepared_with_scroll_and_surface_color(
-                tree, &mut prepared, render_resources, &resolved, surface_color,
+            let canvas_surfaces = RuntimeCanvasSurfaceSource(canvas_surfaces);
+            return obscura_render::paint_prepared_with_scroll_and_surface_color_and_canvas_and_iframe_surfaces(
+                tree,
+                &mut prepared,
+                render_resources,
+                &resolved,
+                surface_color,
+                &canvas_surfaces,
+                &iframe_surfaces,
             );
         }
-        obscura_render::paint_dom_scrolled_at_animation_time_with_surface_color_and_resources(
+        obscura_render::paint_dom_scrolled_at_animation_time_with_surface_color_and_resources_and_iframes(
             dom.as_ref()?,
             viewport,
             base_url,
@@ -2453,6 +2643,7 @@ impl ObscuraJsRuntime {
             animation_sample_time,
             surface_color,
             render_resources,
+            &iframe_surfaces,
         )
     }
 
@@ -2507,11 +2698,15 @@ impl ObscuraJsRuntime {
     ) -> Option<obscura_render::Pixmap> {
         #[cfg(all(feature = "native-webgl", target_os = "linux"))]
         native_canvas::flush_for_capture(&self.state);
-        let mut state = self.state.borrow_mut();
-        let effective_base = document_base_url(&state);
-        if viewport != state.viewport || base_url != effective_base.as_deref() {
-            return None;
+        {
+            let state = self.state.borrow();
+            let effective_base = document_base_url(&state);
+            if viewport != state.viewport || base_url != effective_base.as_deref() {
+                return None;
+            }
         }
+        let iframe_surfaces = self.collect_iframe_surfaces(&self.state, viewport, None, 0);
+        let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
             if let Some(pixels) = state.paint_cold_table(surface_color) {
                 return Some(pixels);
@@ -2527,13 +2722,14 @@ impl ObscuraJsRuntime {
             } = state;
             let (_, scroll) = resolved_scroll.as_ref()?;
             let canvas_surfaces = RuntimeCanvasSurfaceSource(canvas_surfaces);
-            obscura_render::paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
+            obscura_render::paint_prepared_with_scroll_and_surface_color_and_canvas_and_iframe_surfaces(
                 dom.as_ref()?,
                 prepared_render.as_mut()?,
                 render_resources,
                 scroll,
                 surface_color,
                 &canvas_surfaces,
+                &iframe_surfaces,
             )
         })
     }
@@ -2599,6 +2795,12 @@ impl ObscuraJsRuntime {
     ) -> Result<obscura_render::Pixmap, obscura_render::CaptureError> {
         #[cfg(all(feature = "native-webgl", target_os = "linux"))]
         native_canvas::flush_for_capture(&self.state);
+        let iframe_surfaces = self.collect_iframe_surfaces(
+            &self.state,
+            (region.width, region.height),
+            Some(region),
+            0,
+        );
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
             // Only a clip at the live scroll position can use viewport pixels.
@@ -2628,7 +2830,7 @@ impl ObscuraJsRuntime {
                 .as_ref()
                 .ok_or(obscura_render::CaptureError::PaintFailed)?;
             let canvas_surfaces = RuntimeCanvasSurfaceSource(canvas_surfaces);
-            obscura_render::paint_prepared_region_with_scroll_and_surface_color_and_canvas_surfaces(
+            obscura_render::paint_prepared_region_with_scroll_and_surface_color_and_canvas_and_iframe_surfaces(
                 dom.as_ref()
                     .ok_or(obscura_render::CaptureError::PaintFailed)?,
                 prepared_render
@@ -2639,6 +2841,7 @@ impl ObscuraJsRuntime {
                 region,
                 surface_color,
                 &canvas_surfaces,
+                &iframe_surfaces,
             )
         })
     }
@@ -2876,6 +3079,57 @@ impl ObscuraJsRuntime {
     #[cfg(feature = "render")]
     pub fn render_resource_is_known(&self, url: &str) -> bool {
         self.state.borrow().render_resources.has_live_outcome(url)
+    }
+
+    #[cfg(feature = "render")]
+    pub fn frame_pending_image_urls(&self, frame_id: u32) -> Vec<String> {
+        let realms = self.realm_states();
+        let Some(state) = realms.borrow().by_frame_id(frame_id) else {
+            return Vec::new();
+        };
+        let Ok(borrowed) = state.try_borrow() else {
+            return Vec::new();
+        };
+        let Some(dom) = borrowed.dom.as_ref() else {
+            return Vec::new();
+        };
+        let mut urls = Vec::new();
+        for node in dom.descendants(dom.document()) {
+            if let Some(src) = dom
+                .with_node(node, |n| {
+                    n.as_element()
+                        .filter(|e| e.local.as_ref() == "img")
+                        .and_then(|_| n.get_attribute("src"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.starts_with("data:"))
+                        .map(ToOwned::to_owned)
+                })
+                .flatten()
+            {
+                urls.push(src);
+            }
+        }
+        urls
+    }
+
+    #[cfg(feature = "render")]
+    pub fn frame_render_resource_is_known(&self, frame_id: u32, url: &str) -> bool {
+        let realms = self.realm_states();
+        let realms = realms.borrow();
+        realms
+            .by_frame_id(frame_id)
+            .is_some_and(|state| state.borrow().render_resources.has_live_outcome(url))
+    }
+
+    #[cfg(feature = "render")]
+    pub fn seed_frame_render_resource(&self, frame_id: u32, url: String, bytes: Option<Vec<u8>>) {
+        let realms = self.realm_states();
+        let Some(state) = realms.borrow().by_frame_id(frame_id) else {
+            return;
+        };
+        if let Ok(mut borrowed) = state.try_borrow_mut() {
+            Self::seed_shared_render_resource(&mut borrowed, url, bytes.map(std::sync::Arc::from));
+        };
     }
 
     /// Whether layout and paint may still open synchronous compatibility

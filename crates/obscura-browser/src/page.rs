@@ -5426,11 +5426,91 @@ impl Page {
                 break;
             }
         }
+        if !self.frames.is_empty() && tokio::time::Instant::now() < deadline {
+            loaded += self.warm_child_frame_images(deadline).await;
+        }
         tracing::debug!(
             loaded,
             elapsed_ms = started.elapsed().as_millis(),
             "prepared screenshot resources through page transport"
         );
+        loaded
+    }
+
+    /// Warms unloaded `<img src>` resources inside live child `<iframe>` realms
+    /// through the owning page's transport within `deadline` (capped at 16
+    /// images per pass so nested frames cannot stall screenshots).
+    #[cfg(feature = "render")]
+    async fn warm_child_frame_images(&mut self, deadline: tokio::time::Instant) -> usize {
+        const MAX_CHILD_FRAME_IMAGE_WARMUP: usize = 16;
+        let candidates: Vec<(u32, String, Option<Url>)> = {
+            let Some(js) = &self.js else {
+                return 0;
+            };
+            let mut out = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for frame in &self.frames {
+                if out.len() >= MAX_CHILD_FRAME_IMAGE_WARMUP {
+                    break;
+                }
+                let frame_id = frame.frame_id();
+                let frame_base = Url::parse(frame.url()).ok().or_else(|| self.url.clone());
+                let raw_urls = js.frame_pending_image_urls(frame_id);
+                for raw in raw_urls {
+                    if out.len() >= MAX_CHILD_FRAME_IMAGE_WARMUP {
+                        break;
+                    }
+                    let resolved = match frame_base.as_ref() {
+                        Some(base) => base.join(&raw).ok(),
+                        None => Url::parse(&raw).ok(),
+                    };
+                    let Some(mut parsed) = resolved else {
+                        continue;
+                    };
+                    parsed.set_fragment(None);
+                    let url_str = parsed.to_string();
+                    if js.frame_render_resource_is_known(frame_id, &url_str)
+                        || !seen.insert((frame_id, url_str.clone()))
+                    {
+                        continue;
+                    }
+                    out.push((frame_id, url_str, frame_base.clone()));
+                }
+            }
+            out
+        };
+
+        let mut loaded = 0;
+        for (frame_id, url_str, frame_base) in candidates {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            if !subresource_allowed(frame_base.as_ref(), &url_str)
+                || self.should_block_url(&url_str)
+            {
+                if let Some(js) = &self.js {
+                    js.seed_frame_render_resource(frame_id, url_str, None);
+                }
+                continue;
+            }
+            let Ok(parsed) = Url::parse(&url_str) else {
+                continue;
+            };
+            match tokio::time::timeout_at(deadline, self.do_fetch(&parsed)).await {
+                Ok(Ok(response)) if (200..300).contains(&response.status) => {
+                    if let Some(js) = &self.js {
+                        js.seed_frame_render_resource(frame_id, url_str, Some(response.body));
+                    }
+                    loaded += 1;
+                }
+                Ok(_) => {
+                    if let Some(js) = &self.js {
+                        js.seed_frame_render_resource(frame_id, url_str, None);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
         loaded
     }
 
