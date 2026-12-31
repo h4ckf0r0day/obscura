@@ -5656,11 +5656,13 @@ fn script_subresource_headers(
     document: &url::Url,
     target: &url::Url,
     prior_site: &'static str,
+    mode: &str,
 ) -> Vec<(&'static str, String)> {
+    let fetch_mode = if mode == "cors" { "cors" } else { "no-cors" };
     let mut headers = vec![
         ("Accept", "*/*".to_string()),
         ("Sec-Fetch-Dest", "script".to_string()),
-        ("Sec-Fetch-Mode", "no-cors".to_string()),
+        ("Sec-Fetch-Mode", fetch_mode.to_string()),
         (
             "Sec-Fetch-Site",
             script_fetch_site(document, target, prior_site).to_string(),
@@ -6155,7 +6157,7 @@ async fn fetch_url_inner(
                 (document_url.as_ref(), url::Url::parse(&current_url))
             {
                 for (name, value) in
-                    script_subresource_headers(document, &target, script_redirect_site)
+                    script_subresource_headers(document, &target, script_redirect_site, &mode)
                 {
                     if !current_headers
                         .keys()
@@ -6551,7 +6553,7 @@ async fn stealth_fetch_all(
         if resource_type == ResourceType::Script {
             if let Some(document) = document_url.as_ref() {
                 for (name, value) in
-                    script_subresource_headers(document, &parsed_current, script_redirect_site)
+                    script_subresource_headers(document, &parsed_current, script_redirect_site, &mode)
                 {
                     let key = name.to_ascii_lowercase();
                     if !req_headers.contains_key(&key) {
