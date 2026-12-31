@@ -1200,6 +1200,71 @@ async fn tool_type(args: &Value, state: &mut BrowserState) -> Result<String, Str
     }
 }
 
+/// US-layout `code` and legacy `keyCode` for a DOM `key` value. Unknown keys keep
+/// the empty defaults rather than guessing a physical key.
+fn key_code_fields(key: &str) -> (String, u32) {
+    let mut chars = key.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        if c.is_ascii_alphabetic() {
+            let upper = c.to_ascii_uppercase();
+            return (format!("Key{upper}"), upper as u32);
+        }
+        if c.is_ascii_digit() {
+            return (format!("Digit{c}"), c as u32);
+        }
+    }
+    if let Some(n) = key.strip_prefix('F').and_then(|n| n.parse::<u32>().ok()) {
+        if (1..=24).contains(&n) {
+            return (format!("F{n}"), 111 + n);
+        }
+    }
+    let (code, key_code) = match key {
+        "Enter" => ("Enter", 13),
+        "Tab" => ("Tab", 9),
+        "Escape" => ("Escape", 27),
+        "Backspace" => ("Backspace", 8),
+        "Delete" => ("Delete", 46),
+        "Insert" => ("Insert", 45),
+        " " => ("Space", 32),
+        "PageUp" => ("PageUp", 33),
+        "PageDown" => ("PageDown", 34),
+        "End" => ("End", 35),
+        "Home" => ("Home", 36),
+        "ArrowLeft" => ("ArrowLeft", 37),
+        "ArrowUp" => ("ArrowUp", 38),
+        "ArrowRight" => ("ArrowRight", 39),
+        "ArrowDown" => ("ArrowDown", 40),
+        "Shift" => ("ShiftLeft", 16),
+        "Control" => ("ControlLeft", 17),
+        "Alt" => ("AltLeft", 18),
+        "Meta" => ("MetaLeft", 91),
+        "CapsLock" => ("CapsLock", 20),
+        ")" => ("Digit0", 48),
+        "!" => ("Digit1", 49),
+        "@" => ("Digit2", 50),
+        "#" => ("Digit3", 51),
+        "$" => ("Digit4", 52),
+        "%" => ("Digit5", 53),
+        "^" => ("Digit6", 54),
+        "&" => ("Digit7", 55),
+        "*" => ("Digit8", 56),
+        "(" => ("Digit9", 57),
+        ";" | ":" => ("Semicolon", 186),
+        "=" | "+" => ("Equal", 187),
+        "," | "<" => ("Comma", 188),
+        "-" | "_" => ("Minus", 189),
+        "." | ">" => ("Period", 190),
+        "/" | "?" => ("Slash", 191),
+        "`" | "~" => ("Backquote", 192),
+        "[" | "{" => ("BracketLeft", 219),
+        "\\" | "|" => ("Backslash", 220),
+        "]" | "}" => ("BracketRight", 221),
+        "'" | "\"" => ("Quote", 222),
+        _ => ("", 0),
+    };
+    (code.to_string(), key_code)
+}
+
 async fn tool_press_key(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let key = args.get("key").and_then(Value::as_str)
         .ok_or("Missing key parameter")?;
@@ -1210,16 +1275,19 @@ async fn tool_press_key(args: &Value, state: &mut BrowserState) -> Result<String
         None => "document".to_string(),
     };
 
+    let (code, key_code) = key_code_fields(key);
+    let init = json!({
+        "key": key, "code": code, "keyCode": key_code, "which": key_code,
+        "bubbles": true, "cancelable": true
+    });
     let js = format!(
         r#"(function(){{
             var t = {target};
             if (!t) return "error:element not found";
-            t.dispatchEvent(new KeyboardEvent("keydown", {{key:{key},bubbles:true}}));
-            t.dispatchEvent(new KeyboardEvent("keyup", {{key:{key},bubbles:true}}));
+            t.dispatchEvent(new KeyboardEvent("keydown", {init}));
+            t.dispatchEvent(new KeyboardEvent("keyup", {init}));
             return "ok";
-        }})()"#,
-        target = target,
-        key = serde_json::to_string(key).unwrap()
+        }})()"#
     );
 
     let result = evaluate_tool_script(state.page_mut(), &js)?;
@@ -2716,6 +2784,46 @@ mod tests {
         }
         for (tool, result) in results {
             assert_eq!(result["isError"], json!(true), "throwing action must not report success: {tool}: {result}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn press_key_sends_legacy_codes_and_cancelable_events() {
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate("data:text/html,<input id=q>").await.unwrap();
+        state.page_mut().evaluate(
+            r#"(function(){
+                window.seen = [];
+                ["keydown", "keyup"].forEach(function(type){
+                    document.addEventListener(type, function(e){
+                        e.preventDefault();
+                        window.seen.push([e.type, e.key, e.code, e.keyCode, e.which, e.defaultPrevented]);
+                    });
+                });
+            })()"#,
+        );
+        for (key, code, key_code) in [
+            ("Enter", "Enter", 13),
+            ("ArrowDown", "ArrowDown", 40),
+            (" ", "Space", 32),
+            ("a", "KeyA", 65),
+            ("A", "KeyA", 65),
+            ("7", "Digit7", 55),
+            ("F5", "F5", 116),
+            ("\\", "Backslash", 220),
+            ("\"", "Quote", 222),
+            ("Unidentified", "", 0),
+        ] {
+            for arguments in [json!({"key": key}), json!({"key": key, "selector": "#q"})] {
+                state.page_mut().evaluate("window.seen.length = 0");
+                tool_press_key(&arguments, &mut state).await.unwrap();
+                let seen = state.page_mut().evaluate("JSON.stringify(window.seen)");
+                let seen: Value = serde_json::from_str(seen.as_str().unwrap()).unwrap();
+                assert_eq!(seen, json!([
+                    ["keydown", key, code, key_code, key_code, true],
+                    ["keyup", key, code, key_code, key_code, true],
+                ]), "{arguments}");
+            }
         }
     }
 
