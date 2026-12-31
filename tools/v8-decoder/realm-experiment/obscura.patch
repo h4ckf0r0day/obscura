@@ -494,18 +494,105 @@ diff -ruN a/crates/obscura-js/Cargo.toml b/crates/obscura-js/Cargo.toml
 diff -ruN a/crates/obscura-js/src/cdp_watchdog.rs b/crates/obscura-js/src/cdp_watchdog.rs
 --- a/crates/obscura-js/src/cdp_watchdog.rs
 +++ b/crates/obscura-js/src/cdp_watchdog.rs
-@@ -38,6 +38,11 @@
-         Self { owner, page: Arc::from(page), activity: Arc::new(AtomicU8::new(IDLE)) }
-     }
+@@ -30,18 +30,37 @@
+ pub struct ExecutionScope {
+     owner: std::thread::ThreadId,
+     page: Arc<str>,
+-    activity: Arc<AtomicU8>,
++    activity: Arc<ExecutionState>,
++}
++
++struct ExecutionState {
++    entry: AtomicU8,
++    expired: AtomicBool,
+ }
 
-+    pub(crate) fn can_retire(&self) -> bool {
-+        self.owner == std::thread::current().id() && self.activity.load(Ordering::SeqCst) == IDLE
-+            && Arc::strong_count(&self.activity) == 1
+ impl ExecutionScope {
+     pub fn new(owner: std::thread::ThreadId, page: &str) -> Self {
+-        Self { owner, page: Arc::from(page), activity: Arc::new(AtomicU8::new(IDLE)) }
++        Self { owner, page: Arc::from(page), activity: Arc::new(ExecutionState {
++            entry: AtomicU8::new(IDLE), expired: AtomicBool::new(false),
++        }) }
 +    }
 +
++    #[cfg(test)]
++    pub(crate) fn deadline_expired(&self) -> bool {
++        self.activity.expired.load(Ordering::SeqCst)
++    }
++
++    pub(crate) fn can_retire(&mut self) -> bool {
++        // An outstanding watchdog or interrupt still owns the old isolate.
++        let Some(state) = Arc::get_mut(&mut self.activity) else { return false };
++        self.owner == std::thread::current().id()
++            && *state.entry.get_mut() == IDLE && !*state.expired.get_mut()
+     }
+
      pub(crate) fn enter(&self) {
          // The central runtime guards hold an exclusive JsRuntime borrow, so
          // entries of this runtime cannot overlap or span an await.
+-        let previous = self.activity.swap(ENTERED, Ordering::SeqCst);
++        let previous = self.activity.entry.swap(ENTERED, Ordering::SeqCst);
+         debug_assert_eq!(previous, IDLE);
+     }
+
+@@ -49,14 +68,14 @@
+     /// exit, then its pending V8 flag is cleared before another task can start.
+     pub(crate) fn leave(&self) -> bool {
+         loop {
+-            match self.activity.load(Ordering::SeqCst) {
++            match self.activity.entry.load(Ordering::SeqCst) {
+                 ENTERED => {
+-                    if self.activity.compare_exchange(ENTERED, IDLE, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
++                    if self.activity.entry.compare_exchange(ENTERED, IDLE, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                         return false;
+                     }
+                 }
+                 INTERRUPTING => std::hint::spin_loop(),
+-                REQUESTED => { self.activity.store(IDLE, Ordering::SeqCst); return true; }
++                REQUESTED => { self.activity.entry.store(IDLE, Ordering::SeqCst); return true; }
+                 _ => unreachable!("leaving an inactive runtime"),
+             }
+         }
+@@ -64,15 +83,15 @@
+
+     fn reserve_interrupt(&self) -> Option<InterruptReservation> {
+         let activity = self.activity.clone();
+-        activity.compare_exchange(ENTERED, INTERRUPTING, Ordering::SeqCst, Ordering::SeqCst).ok()?;
++        activity.entry.compare_exchange(ENTERED, INTERRUPTING, Ordering::SeqCst, Ordering::SeqCst).ok()?;
+         Some(InterruptReservation(activity))
+     }
+ }
+
+ // Always release the entry guard, including if interrupt delivery unwinds.
+-struct InterruptReservation(Arc<AtomicU8>);
++struct InterruptReservation(Arc<ExecutionState>);
+ impl Drop for InterruptReservation {
+-    fn drop(&mut self) { self.0.store(REQUESTED, Ordering::SeqCst); }
++    fn drop(&mut self) { self.0.entry.store(REQUESTED, Ordering::SeqCst); }
+ }
+
+ struct Slot {
+@@ -122,6 +141,11 @@
+             .collect();
+         for gen in expired {
+             if let Some(slot) = guard.0.remove(&gen) {
++                // A dropped token can leave a pending V8 termination request
++                // even when the isolate has yet to observe the exception.
++                if let Some(scope) = &slot.scope {
++                    scope.activity.expired.store(true, Ordering::SeqCst);
++                }
+                 slot.fired.store(true, Ordering::SeqCst);
+                 slot.handle.terminate_execution();
+             }
+@@ -248,7 +272,7 @@
+             finished_tx.send(exit_scope.leave()).unwrap();
+         });
+         exiting_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+-        assert_eq!(scope.activity.load(super::Ordering::SeqCst), super::INTERRUPTING);
++        assert_eq!(scope.activity.entry.load(super::Ordering::SeqCst), super::INTERRUPTING);
+         assert!(matches!(finished_rx.try_recv(), Err(TryRecvError::Empty)));
+         release_tx.send(()).unwrap();
+         assert!(finished_rx.recv_timeout(Duration::from_secs(2)).unwrap());
 diff -ruN a/crates/obscura-js/src/ops.rs b/crates/obscura-js/src/ops.rs
 --- a/crates/obscura-js/src/ops.rs
 +++ b/crates/obscura-js/src/ops.rs
@@ -714,7 +801,7 @@ diff -ruN a/crates/obscura-js/src/runtime.rs b/crates/obscura-js/src/runtime.rs
 +            return denied("lifetime");
 +        }
 +        if self.retire_blocked.get() || self.heap_limit_state.tripped.load(std::sync::atomic::Ordering::Acquire)
-+            || !self.watchdog_scope.as_ref().is_some_and(|scope| scope.can_retire()) {
++            || !self.watchdog_scope.as_mut().is_some_and(|scope| scope.can_retire()) {
 +            return denied("watchdog");
 +        }
 +        if !self.can_park_for_navigation() || self.has_pending_frame_tasks()
@@ -1007,16 +1094,18 @@ diff -ruN a/crates/obscura-js/src/runtime.rs b/crates/obscura-js/src/runtime.rs
          self.watchdog_scope = Some(crate::cdp_watchdog::ExecutionScope::new(
              std::thread::current().id(), page_id,
          ));
-@@ -4521,7 +4729,7 @@
+@@ -4521,7 +4729,9 @@
      /// explicit interruption (and no automatic deadline) is requested.
      pub fn arm_execution_watchdog(&self, budget: Option<std::time::Duration>) -> WatchdogToken {
++        // A token issued before the first page scope cannot be tracked by it.
++        if self.watchdog_scope.is_none() { self.retire_blocked.set(true); }
          WatchdogToken { armed: Some(crate::cdp_watchdog::arm_scoped(
 -            self.isolate_handle(), budget, self.watchdog_scope.clone(),
 +            self.isolate_handle.clone(), budget, self.watchdog_scope.clone(),
          )) }
      }
 
-@@ -4529,6 +4737,7 @@
+@@ -4529,6 +4739,7 @@
      /// the isolate's life). Lets the CDP dispatcher arm a per-command watchdog
      /// from `&self`.
      pub fn isolate_handle(&self) -> IsolateHandle {
@@ -1024,7 +1113,7 @@ diff -ruN a/crates/obscura-js/src/runtime.rs b/crates/obscura-js/src/runtime.rs
          self.isolate_handle.clone()
      }
 
-@@ -4536,6 +4745,7 @@
+@@ -4536,6 +4747,7 @@
      /// isolate handle) fired, so the isolate is usable for the next command.
      /// No-op when the isolate is not terminating.
      pub fn cancel_termination(&mut self) {
@@ -1032,7 +1121,7 @@ diff -ruN a/crates/obscura-js/src/runtime.rs b/crates/obscura-js/src/runtime.rs
          self.runtime().v8_isolate().cancel_terminate_execution();
      }
 
-@@ -4584,7 +4794,7 @@
+@@ -4584,7 +4796,7 @@
                      // queued from them belongs to a subsequent cooperative
                      // turn. The cooperative helper yields to Tokio even when
                      // every turn immediately schedules another one.
@@ -1041,7 +1130,7 @@ diff -ruN a/crates/obscura-js/src/runtime.rs b/crates/obscura-js/src/runtime.rs
                  }
                  Ok(Err(error)) => {
                      if is_fatal_event_loop_error(&error) {
-@@ -4639,7 +4849,7 @@
+@@ -4639,7 +4851,7 @@
      /// adaptive settle loop does not poll at a fixed frequency.
      async fn run_cooperative_event_loop_tick(&mut self) -> Result<bool, String> {
          self.begin_javascript_task();
@@ -1050,7 +1139,7 @@ diff -ruN a/crates/obscura-js/src/runtime.rs b/crates/obscura-js/src/runtime.rs
          let mut waiting_for_wake = false;
          let result = std::future::poll_fn(|cx| {
              let task_generation = self.state.borrow().animation_task_generation;
-@@ -4692,7 +4902,7 @@
+@@ -4692,7 +4904,7 @@
          let checkpoint_watchdog = self.arm_execution_watchdog(Some(
              std::time::Duration::from_millis(AUTONOMOUS_TASK_WATCHDOG_MS),
          ));
@@ -1059,7 +1148,7 @@ diff -ruN a/crates/obscura-js/src/runtime.rs b/crates/obscura-js/src/runtime.rs
          if checkpoint_watchdog.stop() {
              self.cancel_termination();
              return Err("autonomous microtask checkpoint was terminated".into());
-@@ -4875,7 +5085,7 @@
+@@ -4875,7 +5087,7 @@
              if tick_fired {
                  break Ok(());
              }
@@ -1068,7 +1157,7 @@ diff -ruN a/crates/obscura-js/src/runtime.rs b/crates/obscura-js/src/runtime.rs
              match tick {
                  Ok(Ok(true)) => break Ok(()),
                  Ok(Ok(false)) | Err(_) => {}
-@@ -4931,7 +5141,7 @@
+@@ -4931,7 +5143,7 @@
      pub async fn resolve_promises(&mut self) {
          self.begin_javascript_task();
          // Default settle: just pump until idle or 5s.
@@ -1077,7 +1166,7 @@ diff -ruN a/crates/obscura-js/src/runtime.rs b/crates/obscura-js/src/runtime.rs
              runtime.run_event_loop(deno_core::PollEventLoopOptions::default())
          });
          let _ = tokio::time::timeout(tokio::time::Duration::from_secs(5), event_loop).await;
-@@ -4965,7 +5175,7 @@
+@@ -4965,7 +5177,7 @@
              // Polling the whole event loop first also executes unrelated ready
              // timers/rendering callbacks, which can delay a trivial CDP read by
              // seconds. Keep those tasks for the autonomous browser pump.
@@ -1086,3 +1175,39 @@ diff -ruN a/crates/obscura-js/src/runtime.rs b/crates/obscura-js/src/runtime.rs
              if self.recover_heap_limit() {
                  return false;
              }
+@@ -5769,6 +5981,35 @@
+ #[cfg(test)]
+ mod tests {
+     #[test]
++    fn replacement_excludes_unscoped_and_expired_watchdogs() {
++        let url = url::Url::parse("https://example.test/page").unwrap();
++        for scoped in [false, true] {
++            let mut first = ObscuraJsRuntime::for_document(&url, None, None);
++            if scoped { first.set_watchdog_scope("expired"); }
++            first.set_url(url.as_str());
++            first.set_dom(parse_html("<p>first</p>"));
++            first.run_page_init();
++            let token = first.arm_execution_watchdog(scoped.then_some(std::time::Duration::ZERO));
++            if scoped {
++                let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
++                while !first.watchdog_scope.as_ref().unwrap().deadline_expired() {
++                    assert!(std::time::Instant::now() < until, "deadline did not fire");
++                    std::thread::sleep(std::time::Duration::from_millis(1));
++                }
++                drop(token);
++                assert!(!first.watchdog_scope.as_mut().unwrap().can_retire());
++            } else {
++                first.set_watchdog_scope("late");
++                assert!(first.retire_blocked.get());
++                drop(token);
++            }
++            let mut next = ObscuraJsRuntime::for_document(&url, None, Some(first));
++            assert!(next.generation <= 1);
++            assert_eq!(next.evaluate("40+2").unwrap().as_f64(), Some(42.0));
++        }
++    }
++
++    #[test]
+     fn custom_elements_can_store_form_references_without_changing_native_control_ownership() {
+         let mut rt = setup_runtime(r#"<html><body>
+             <form id="first"><input id="inside"></form><form id="second"></form>
