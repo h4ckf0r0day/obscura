@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Out-of-flow pseudos do not widen an auto-width button</title>
+<style>
+body { margin:20px; font:14px Arial; }
+.row { height:40px; }
+button { margin:0; padding:0; border:0; border-radius:0; vertical-align:top; }
+button span { display:inline-block; width:60px; height:20px; vertical-align:top; }
+.touch { position:relative; }
+#px { background:#087f5b; }
+#px::after { content:""; position:absolute; top:0; left:0; width:44px; height:44px; }
+#percent { background:#1971c2; }
+#percent::after { content:""; position:absolute; top:50%; left:50%;
+  width:max(100%, 44px); height:max(100%, 44px); translate:-50% -50%; }
+#fixed { background:#e8590c; }
+#fixed::before { content:""; position:fixed; top:0; left:0; width:100px; height:10px; }
+#plain { background:#c2255c; }
+</style>
+<div class="row"><button id="px" class="touch"><span></span></button></div>
+<div class="row"><button id="percent" class="touch"><span></span></button></div>
+<div class="row"><button id="fixed"><span></span></button></div>
+<div class="row"><button id="plain"><span></span></button></div>
