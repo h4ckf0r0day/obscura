@@ -1733,7 +1733,7 @@ fn declaration_stream_flags(css: &str) -> DeclarationStreamFlags {
         };
         let name = name.trim();
         flags.has_custom_properties |= name.starts_with("--") && name.len() > 2;
-        flags.has_var |= value.contains("var(");
+        flags.has_var |= contains_var_fn(value);
         if name.eq_ignore_ascii_case("color-scheme") {
             flags.has_color_scheme = true;
         }
@@ -4209,7 +4209,9 @@ impl Stylesheet {
             // inherited `--b:var(--a)` after a child overrides `--a` is observably
             // wrong: browsers keep the parent's already-computed `--b`.
             if own_names.iter().any(|name| {
-                resolved_props.get(name).is_some_and(|value| value.contains("var("))
+                resolved_props
+                    .get(name)
+                    .is_some_and(|value| contains_var_fn(value))
             }) {
                 let resolution_environment = resolved_props.clone();
                 for name in own_names {
@@ -4703,7 +4705,7 @@ fn compile_keyframe_body(css: &str) -> Keyframes {
             let name = name.trim().to_ascii_lowercase();
             let value = value.trim();
             if value.is_empty()
-                || (!value.contains("var(") && !supports_animation_declaration(&name, value))
+                || (!contains_var_fn(value) && !supports_animation_declaration(&name, value))
             {
                 continue;
             }
@@ -5763,6 +5765,34 @@ fn substitute_declarations<'a>(
 /// represents CSS's guaranteed-invalid value. Crucially, invalidity propagates
 /// through an intermediate custom property so an outer var() can use its own
 /// fallback (`--toggle:var(--missing) dark; color:var(--toggle,light)`).
+/// Locate the byte offset of the first ASCII case-insensitive CSS `var(`
+/// function token, ignoring suffixes of longer identifiers such as `myvar(`.
+fn find_var_fn(input: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if bytes[i..i + 4].eq_ignore_ascii_case(b"var(") {
+            let preceded_by_ident = i > 0 && {
+                let prev = bytes[i - 1];
+                prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-' || !prev.is_ascii()
+            };
+            if !preceded_by_ident {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn contains_var_fn(input: &str) -> bool {
+    find_var_fn(input).is_some()
+}
+
 pub(crate) fn substitute_var_value(
     input: &str,
     props: &HashMap<String, String>,
@@ -5771,12 +5801,12 @@ pub(crate) fn substitute_var_value(
     if depth > 16 {
         return None;
     }
-    if !input.contains("var(") {
+    if !contains_var_fn(input) {
         return Some(input.to_string());
     }
     let mut out = String::new();
     let mut rest = input;
-    while let Some(pos) = rest.find("var(") {
+    while let Some(pos) = find_var_fn(rest) {
         out.push_str(&rest[..pos]);
         let after = &rest[pos + 4..];
         // Matching close paren, respecting nesting.
@@ -9927,6 +9957,49 @@ mod tests {
         );
         assert_eq!(style.border_color, Some([0x12, 0x34, 0x56, 0xff]));
         assert_eq!(style.height, crate::Dimension::Px(6.0));
+    }
+
+    #[test]
+    fn var_substitution_is_ascii_case_insensitive_for_function_name() {
+        let props = HashMap::from([
+            ("--size".to_string(), "18px".to_string()),
+            ("--accent".to_string(), "#224466".to_string()),
+        ]);
+        assert_eq!(
+            substitute_var_value("VAR(--size)", &props, 0).as_deref(),
+            Some("18px")
+        );
+        assert_eq!(
+            substitute_var_value("calc(Var(--size) * 2)", &props, 0).as_deref(),
+            Some("calc(18px * 2)")
+        );
+        assert_eq!(
+            substitute_var_value("vAr(--missing, VAR(--accent))", &props, 0).as_deref(),
+            Some("#224466")
+        );
+        // Custom property names remain strictly case-sensitive.
+        assert_eq!(substitute_var_value("VAR(--Size)", &props, 0), None);
+        // Identifiers ending in "var(" are not CSS var() calls.
+        assert_eq!(
+            substitute_var_value("myvar(--size)", &props, 0).as_deref(),
+            Some("myvar(--size)")
+        );
+
+        let tree = obscura_dom::parse_html(r#"<div id="target"></div>"#);
+        let css = r#"
+            #target {
+                --base: 24px;
+                --chained: VAR(--base);
+                width: Var(--chained);
+                height: vAr(--missing, 14px);
+            }
+        "#;
+        let sheet = Stylesheet::parse(&tree, &[css.to_string()]);
+        let target = tree.get_element_by_id("target").unwrap();
+        let (style, _) =
+            apply_registered_property_test_style(&sheet, &tree, target, &HashMap::new());
+        assert_eq!(style.width, crate::Dimension::Px(24.0));
+        assert_eq!(style.height, crate::Dimension::Px(14.0));
     }
 
     #[test]
