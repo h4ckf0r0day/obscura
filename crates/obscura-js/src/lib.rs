@@ -1,5 +1,6 @@
 pub mod cdp_watchdog;
 pub mod frame;
+pub(crate) mod frame_modules;
 mod import_map;
 pub mod indexed_db;
 pub mod markdown;
@@ -9,6 +10,8 @@ pub mod runtime;
 pub mod v8_flags;
 mod write_stream;
 
+#[cfg(test)]
+mod frame_modules_tests;
 #[cfg(test)]
 mod indexed_db_tests;
 #[cfg(all(test, feature = "render"))]

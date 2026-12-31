@@ -463,13 +463,89 @@ function __startDynClassicFetch(task) {
     error => ({ error }),
   );
 }
+const _frameDateNow = Date.now;
+const _frameJsonParse = JSON.parse;
+const _frameSet = Set;
+const _frameSetHas = Set.prototype.has;
+const _frameSetAdd = Set.prototype.add;
+const _frameTypeError = TypeError;
+const _frameString = String;
 function _executeClassicScript(source) {
-  __obscuraCore.ops.op_execute_classic_script(_executeClassicScript, source);
+  __obscuraCore.ops.op_execute_classic_script(_executeClassicScript, source, _realmFrameId);
+}
+async function _frameDynamicImport(referrerUrl, specifier, useImportMap = true) {
+  const deadline = _frameDateNow() + 10000;
+  const maxModules = 256;
+  const maxDepth = 32;
+  const checkDeadline = () => {
+    if (_frameDateNow() > deadline) {
+      throw new _frameTypeError('Frame module import timed out');
+    }
+  };
+  const fetchOne = async (refUrl, spec, useMap) => {
+    checkDeadline();
+    const raw = await __obscuraCore.ops.op_frame_fetch_module(
+      _realmFrameId,
+      _frameString(refUrl || ''),
+      _frameString(spec),
+      !!useMap,
+    );
+    return _frameJsonParse(raw);
+  };
+
+  const root = await fetchOne(referrerUrl, specifier, useImportMap);
+  const visited = new _frameSet();
+  _frameSetAdd.call(visited, root.canonicalUrl);
+  const queue = [];
+  let queueLen = 0;
+  let queueHead = 0;
+  if (!root.cached) {
+    const missing = _frameJsonParse(
+      __obscuraCore.ops.op_frame_compile_module(_realmFrameId, root.canonicalUrl, 0),
+    );
+    for (let i = 0; i < missing.length; i++) {
+      queue[queueLen++] = [missing[i][0], missing[i][1], 1];
+    }
+  }
+  while (queueHead < queueLen) {
+    checkDeadline();
+    if (visited.size > maxModules) {
+      throw new _frameTypeError('Frame module limit exceeded (256)');
+    }
+    const item = queue[queueHead++];
+    const depRef = item[0];
+    const depSpec = item[1];
+    const depth = item[2];
+    if (depth > maxDepth) {
+      throw new _frameTypeError('Frame module import depth exceeded (32)');
+    }
+    const dep = await fetchOne(depRef, depSpec, true);
+    if (_frameSetHas.call(visited, dep.canonicalUrl)) continue;
+    _frameSetAdd.call(visited, dep.canonicalUrl);
+    if (!dep.cached) {
+      const missing = _frameJsonParse(
+        __obscuraCore.ops.op_frame_compile_module(_realmFrameId, dep.canonicalUrl, depth),
+      );
+      for (let i = 0; i < missing.length; i++) {
+        queue[queueLen++] = [missing[i][0], missing[i][1], depth + 1];
+      }
+    }
+  }
+  const evaluated = __obscuraCore.ops.op_frame_eval_module(_realmFrameId, root.canonicalUrl);
+  if (evaluated && evaluated[0] && typeof evaluated[0].then === 'function') {
+    await evaluated[0];
+  }
+  return evaluated ? evaluated[1] : undefined;
 }
 async function __runDynScriptTask(task) {
   try {
     if (task.isModule) {
-      await import(task.url);
+      if (_realmFrameId !== 0) {
+        const base = globalThis.document?.baseURI || globalThis.location?.href || 'about:blank';
+        await _frameDynamicImport(base, task.url, false);
+      } else {
+        await import(task.url);
+      }
     } else {
       let body = task.inlineCode;
       if (body === undefined) {
@@ -3040,7 +3116,7 @@ function __prepareInsertedScript(script) {
         || globalThis.location?.href
         || 'about:blank';
       try {
-        error = __obscuraCore.ops.op_add_import_map(script.textContent || '', base) || '';
+        error = __obscuraCore.ops.op_add_import_map(script.textContent || '', base, _realmFrameId) || '';
       } catch (e) {
         error = e && e.message ? e.message : String(e);
       }
@@ -9882,9 +9958,11 @@ globalThis.navigator = {
     var n = params && params.name;
     // Chrome defaults privacy-sensitive permissions to "prompt", not "granted";
     // returning "granted" for camera/microphone is a bot tell.
-    if (n === 'notifications') return Promise.resolve({state: (globalThis.Notification && Notification.permission === 'granted') ? 'granted' : 'prompt', onchange: null});
-    if (n === 'geolocation' || n === 'camera' || n === 'microphone' || n === 'midi') return Promise.resolve({state: 'prompt', onchange: null});
-    return Promise.resolve({state: 'granted', onchange: null});
+    var state;
+    if (n === 'notifications') state = (globalThis.Notification && Notification.permission === 'granted') ? 'granted' : 'prompt';
+    else if (n === 'geolocation' || n === 'camera' || n === 'microphone' || n === 'midi') state = 'prompt';
+    else state = 'granted';
+    return Promise.resolve(new PermissionStatus(_permissionStatusToken, n, state));
   } },
   getBattery() { return Promise.resolve({ charging: _fp('batteryCharging'), chargingTime: _fp('batteryCharging') ? 0 : Infinity, dischargingTime: _fp('batteryCharging') ? Infinity : Math.floor(3600 + _fpRand(250) * 7200), level: _fp('batteryLevel'), addEventListener(){} }); },
   getGamepads() { return []; },
@@ -19457,6 +19535,8 @@ class _RemoteWindow {
   get self() { return this.closed ? null : this; }
   get window() { return this.closed ? null : this; }
   get frames() { return this.closed ? null : this; }
+  get location() { return _remoteContextLocation(_remoteContextId(this)); }
+  set location(_value) {}
   get parent() {
     const id = __obscuraCore.ops.op_frame_relation(_remoteContextId(this), 1, 0, '');
     return id < 0 ? null : _windowForContext(id);
@@ -19491,26 +19571,84 @@ function _remoteAllowed(property) {
   return property !== 'constructor' && Object.prototype.hasOwnProperty.call(_RemoteWindow.prototype, property);
 }
 const _remoteFallbacks = ['then', Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable];
+function _isRemoteFallback(prop) {
+  return prop === 'then' || prop === Symbol.toStringTag
+    || prop === Symbol.hasInstance || prop === Symbol.isConcatSpreadable;
+}
 function _remoteAccessError() {
   return new DOMException('Blocked cross-origin Window access', 'SecurityError');
+}
+function _remoteLocationAccessError() {
+  return new DOMException('Blocked cross-origin Location access', 'SecurityError');
+}
+const _remoteLocationHrefSetter = function(_value) {};
+_markNative(_remoteLocationHrefSetter);
+const _remoteLocationReplace = function(_url) {};
+_markNative(_remoteLocationReplace);
+const _remoteLocationProxyHandler = {
+  getPrototypeOf() { return null; },
+  setPrototypeOf() { throw _remoteLocationAccessError(); },
+  defineProperty() { throw _remoteLocationAccessError(); },
+  deleteProperty() { throw _remoteLocationAccessError(); },
+  preventExtensions() { throw _remoteLocationAccessError(); },
+  get(_target, prop) {
+    if (prop === 'replace') return _remoteLocationReplace;
+    if (_isRemoteFallback(prop)) return undefined;
+    throw _remoteLocationAccessError();
+  },
+  set(_target, prop, _value) {
+    if (prop === 'href') return true;
+    throw _remoteLocationAccessError();
+  },
+  has(_target, prop) {
+    if (prop === 'href' || prop === 'replace' || (typeof prop === 'symbol' && _isRemoteFallback(prop))) return true;
+    throw _remoteLocationAccessError();
+  },
+  ownKeys() {
+    return ['href', 'replace', ..._remoteFallbacks];
+  },
+  getOwnPropertyDescriptor(_target, prop) {
+    if (prop === 'replace') return {value:_remoteLocationReplace, writable:false, enumerable:false, configurable:true};
+    if (prop === 'href') return {get:undefined, set:_remoteLocationHrefSetter, enumerable:false, configurable:true};
+    if (_isRemoteFallback(prop)) return {value:undefined, writable:false, enumerable:false, configurable:true};
+    throw _remoteLocationAccessError();
+  },
+};
+const _remoteLocations = new Map();
+const _remoteLocationFinalizer = new FinalizationRegistry(({id, reference}) => {
+  if (_remoteLocations.get(id) === reference) _remoteLocations.delete(id);
+});
+function _remoteContextLocation(contextId) {
+  if (contextId === _realmContextId) return location;
+  let loc = _remoteLocations.get(contextId)?.deref();
+  if (!loc) {
+    loc = new Proxy(Object.create(null), _remoteLocationProxyHandler);
+    const reference = new WeakRef(loc);
+    _remoteLocations.set(contextId, reference);
+    _remoteLocationFinalizer.register(loc, {id:contextId, reference});
+  }
+  return loc;
 }
 const _remoteWindowProxyHandler = {
   getPrototypeOf() { return null; },
   setPrototypeOf() { throw _remoteAccessError(); },
   defineProperty() { throw _remoteAccessError(); },
   deleteProperty() { throw _remoteAccessError(); },
-  set() { throw _remoteAccessError(); },
+  set(_target, prop, _value) {
+    if (prop === 'location') return true;
+    throw _remoteAccessError();
+  },
   preventExtensions() { throw _remoteAccessError(); },
   get(target, prop, receiver) {
     if (_remoteAllowed(prop)) return Reflect.get(target, prop, receiver);
     if (prop === '__obscura_wrapsRealm') return false;
     const child = _remoteChild(_remoteContextId(target), prop);
     if (child >= 0) return _windowForContext(child);
-    if (_remoteFallbacks.includes(prop)) return undefined;
+    if (_isRemoteFallback(prop)) return undefined;
     throw _remoteAccessError();
   },
   has(target, prop) {
-    if (_remoteAllowed(prop) || (typeof prop === 'symbol' && _remoteFallbacks.includes(prop))) return true;
+    if (_remoteAllowed(prop) || (typeof prop === 'symbol' && _isRemoteFallback(prop))) return true;
     if (_remoteIndex(prop) && _remoteChild(_remoteContextId(target), prop) >= 0) return true;
     throw _remoteAccessError();
   },
@@ -22177,6 +22315,7 @@ const WORKER_GLOBALS = [
   'MessageEvent', 'ErrorEvent', 'MessageChannel', 'MessagePort', 'BroadcastChannel', 'ReadableStream', 'WritableStream',
   'ByteLengthQueuingStrategy', 'CountQueuingStrategy',
   'TransformStream', 'XMLHttpRequest', 'WebSocket', 'navigator', 'DOMException',
+  'OffscreenCanvas', 'Path2D', 'ImageBitmap', 'createImageBitmap',
 ];
 
 // Direct eval keeps worker directives and closures while resolving bare names
@@ -24130,6 +24269,39 @@ globalThis.MediaQueryList = class MediaQueryList {
 };
 Object.setPrototypeOf(MediaQueryList.prototype, EventTarget.prototype);
 
+const _permissionStatusToken = {};
+const _permissionStatusState = new WeakMap();
+globalThis.PermissionStatus = class PermissionStatus {
+  constructor(token, name, state) {
+    if (token !== _permissionStatusToken) throw new TypeError('Illegal constructor');
+    _permissionStatusState.set(this, {
+      name: String(name ?? ''),
+      state: String(state ?? 'prompt'),
+      onchange: null,
+      onchangeListener: null,
+    });
+  }
+  get name() { return _permissionStatusState.get(this).name; }
+  get state() { return _permissionStatusState.get(this).state; }
+  get onchange() { return _permissionStatusState.get(this).onchange; }
+  set onchange(value) {
+    const entry = _permissionStatusState.get(this);
+    entry.onchange = typeof value === 'function' ? value : null;
+    if (entry.onchange && !entry.onchangeListener) {
+      entry.onchangeListener = event => entry.onchange?.call(this, event);
+      this.addEventListener('change', entry.onchangeListener);
+    } else if (!entry.onchange && entry.onchangeListener) {
+      this.removeEventListener('change', entry.onchangeListener);
+      entry.onchangeListener = null;
+    }
+  }
+  addEventListener(type, callback, options) { _eventTargetAdd(this, type, callback, options); }
+  removeEventListener(type, callback, options) { _eventTargetRemove(this, type, callback, options); }
+  dispatchEvent(event) { return _eventTargetDispatch(this, event, true); }
+  get [Symbol.toStringTag]() { return 'PermissionStatus'; }
+};
+Object.setPrototypeOf(PermissionStatus.prototype, EventTarget.prototype);
+
 const _canvasImageDataRecords = new WeakMap();
 const _getCanvasImageData = WeakMap.prototype.get.bind(_canvasImageDataRecords);
 const _setCanvasImageData = WeakMap.prototype.set.bind(_canvasImageDataRecords);
@@ -24223,7 +24395,20 @@ if (typeof OffscreenCanvas === 'undefined') {
 }
 
 if (typeof Path2D === 'undefined') {
-  globalThis.Path2D = class Path2D { constructor(){} moveTo(){} lineTo(){} arc(){} rect(){} closePath(){} addPath(){} };
+  globalThis.Path2D = class Path2D {
+    constructor(){}
+    moveTo(){}
+    lineTo(){}
+    bezierCurveTo(){}
+    quadraticCurveTo(){}
+    arc(){}
+    arcTo(){}
+    ellipse(){}
+    rect(){}
+    roundRect(){}
+    closePath(){}
+    addPath(){}
+  };
 }
 
 if (typeof ImageBitmap === 'undefined') {
@@ -25198,6 +25383,9 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   __obscuraCore.ops.op_register_document_realm(
     Object.keys(caretMembers).length ? Object.freeze({ ..._documentMembers, ...caretMembers }) : _documentMembers,
     _realmFrameId);
+  if (_realmFrameId !== 0) {
+    __obscuraCore.ops.op_frame_register_dynamic_importer(_realmFrameId, _frameDynamicImport);
+  }
   _browserPostedTaskWakePending = false;
   for (const queue of _browserPostedTaskQueues) _browserPostedTaskDiscardQueue(queue);
   const seed = __obscuraCore.ops.op_fingerprint_seed();

@@ -115,9 +115,9 @@ pub struct ObscuraModuleLoader {
 
 /// A fetched module body, cheap to clone into each waiting graph load.
 #[derive(Clone)]
-struct FetchedModule {
-    found: ModuleSpecifier,
-    code: Arc<str>,
+pub(crate) struct FetchedModule {
+    pub(crate) found: ModuleSpecifier,
+    pub(crate) code: Arc<str>,
 }
 
 type ModuleFetch = LocalBoxFuture<'static, Result<FetchedModule, String>>;
@@ -370,6 +370,51 @@ type PageNetwork = Result<
     ),
     String,
 >;
+
+/// Fetches an ES module on behalf of a child frame realm using that frame's
+/// inherited HTTP/stealth transport, callbacks, SSRF scheme rules, and `data:`
+/// JavaScript MIME checks.
+pub(crate) async fn fetch_module_for_frame(
+    requested_url: &str,
+    document_url: &str,
+    referrer_url: &str,
+    frame_state: &Rc<RefCell<ObscuraState>>,
+    network_state: Option<Weak<RefCell<ObscuraState>>>,
+) -> Result<FetchedModule, String> {
+    let doc = ModuleSpecifier::parse(document_url)
+        .map_err(|e| format!("Invalid frame document URL {document_url}: {e}"))?;
+    let referrer = ModuleSpecifier::parse(referrer_url).unwrap_or_else(|_| doc.clone());
+    let (page_network, proxy_configured): (PageNetwork, bool) = {
+        let state = frame_state
+            .try_borrow()
+            .map_err(|_| "Frame state is already borrowed".to_string())?;
+        let (net, has_proxy) = match state.http_client.clone() {
+            Some(client) => {
+                let has_proxy = client.proxy_url().is_some();
+                #[cfg(feature = "stealth")]
+                let stealth = state.stealth_client.clone();
+                #[cfg(not(feature = "stealth"))]
+                let stealth: Option<Arc<()>> = None;
+                (Ok((client, stealth, state.callbacks.clone())), has_proxy)
+            }
+            None => (
+                Err("No http_client wired to frame module loader".to_string()),
+                false,
+            ),
+        };
+        (net, has_proxy)
+    };
+    fetch_module(
+        requested_url.to_string(),
+        proxy_configured,
+        doc,
+        referrer,
+        network_state,
+        page_network,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
 
 async fn fetch_module(
     url: String,

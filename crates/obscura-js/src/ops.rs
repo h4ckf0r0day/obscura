@@ -792,6 +792,8 @@ pub struct ObscuraState {
     /// Window-global import-map state shared by parser-discovered scripts,
     /// dynamically inserted import maps, and the module loader.
     pub(crate) import_map: Rc<RefCell<ImportMap>>,
+    /// Strictly per-frame compiled ES module registry and dynamic-import state.
+    pub(crate) frame_modules: RefCell<crate::frame_modules::FrameModuleState>,
     /// HTML's per-script "already started" flag.  This is native page state,
     /// rather than wrapper state, because it must survive moves and clones and
     /// because fragment parsing can create nodes before a JS wrapper exists.
@@ -1059,6 +1061,7 @@ impl ObscuraState {
             #[cfg(feature = "render")]
             resolved_scroll: None,
             import_map: Rc::new(RefCell::new(ImportMap::default())),
+            frame_modules: RefCell::new(crate::frame_modules::FrameModuleState::default()),
             already_started_scripts: RefCell::new(HashSet::new()),
             write_stream: RefCell::new(None),
             document_write_inserted_script: Cell::new(false),
@@ -1822,6 +1825,45 @@ impl RealmStates {
             .iter()
             .find(|(_, id, _)| *id == frame_id)
             .map(|(_, _, state)| state.clone())
+    }
+
+    pub(crate) fn live_frame(
+        &self,
+        frame_id: u32,
+    ) -> Option<(v8::Global<v8::Context>, SharedState)> {
+        if self.frame_timers_active(frame_id) != Some(true) {
+            return None;
+        }
+        Some((self.context(frame_id)?, self.by_frame_id(frame_id)?))
+    }
+
+    pub(crate) fn state_for_context(
+        &self,
+        context: &v8::Global<v8::Context>,
+    ) -> Option<SharedState> {
+        self.entries
+            .iter()
+            .find(|(known, _, _)| known == context)
+            .map(|(_, _, state)| state.clone())
+    }
+
+    pub(crate) fn lookup_external_module_url<'s, 'm>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        module: v8::Local<'m, v8::Module>,
+    ) -> Option<String> {
+        for (_, _, state) in &self.entries {
+            let Ok(borrowed) = state.try_borrow() else {
+                continue;
+            };
+            let Ok(fm) = borrowed.frame_modules.try_borrow() else {
+                continue;
+            };
+            if let Some(url) = fm.lookup_module_url(scope, module) {
+                return Some(url);
+            }
+        }
+        None
     }
 
     pub(crate) fn child_frame_for_node(&self, parent: &SharedState, node: NodeId) -> Option<u32> {
@@ -2669,17 +2711,47 @@ fn op_script_mark_started(state: &OpState, nid: u32, frame_id: u32) -> bool {
 #[op2(nofast, reentrant)]
 fn op_execute_classic_script<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: Rc<RefCell<OpState>>,
     realm: v8::Local<'s, v8::Object>,
     source: v8::Local<'s, v8::String>,
+    frame_id: u32,
 ) -> Result<(), deno_error::JsErrorBox> {
     // Bound ops live in main; use the private caller's creation realm for frames.
+    // Drop the OpState borrow before entering V8 script.run() so author scripts
+    // calling `&mut OpState` ops (such as `fetch()` -> `op_fetch_cancel_handle`)
+    // never trip a non-unwinding `RefCell already borrowed` abort.
     let context = realm.get_creation_context(scope)
         .ok_or_else(|| deno_error::JsErrorBox::type_error("Invalid script realm"))?;
+    let referrer = if frame_id != 0 {
+        let live = {
+            let op_state = state.borrow();
+            let found = op_state
+                .borrow::<Rc<RefCell<RealmStates>>>()
+                .borrow()
+                .live_frame(frame_id);
+            found
+        };
+        let Some((_, shared)) = live else {
+            return Ok(());
+        };
+        let borrowed = shared.borrow();
+        document_base_url(&borrowed).unwrap_or_else(|| borrowed.url.clone())
+    } else {
+        String::new()
+    };
     let scope = &mut v8::ContextScope::new(scope, context);
-    // shortcut: preserve document-based imports until per-script bases are tracked.
-    let name = v8::String::empty(scope);
+    let host_options = if frame_id != 0 {
+        crate::frame_modules::host_defined_options_for_frame(scope, frame_id, &referrer)
+    } else {
+        None
+    };
+    let name = if referrer.is_empty() {
+        v8::String::empty(scope)
+    } else {
+        v8::String::new(scope, &referrer).unwrap_or_else(|| v8::String::empty(scope))
+    };
     let origin = v8::ScriptOrigin::new(scope, name.into(), 0, 0, false, 0, None,
-        false, false, false, None);
+        false, false, false, host_options);
     if let Some(script) = v8::Script::compile(scope, source, Some(&origin)) {
         let _ = script.run(scope);
     }
@@ -6776,6 +6848,12 @@ async fn stealth_fetch_all(
     fetch_body_result(&state, metadata, body, internal_load, cancel).await
 }
 
+pub(crate) fn is_url_blocked(blocked_urls: &[String], url: &str) -> bool {
+    blocked_urls
+        .iter()
+        .any(|pattern| pattern == "*" || url.contains(pattern) || glob_match(pattern, url))
+}
+
 pub(crate) fn glob_match(pattern: &str, url: &str) -> bool {
     if pattern == "*" {
         return true;
@@ -9152,16 +9230,21 @@ pub fn max_live_frames() -> usize {
 #[op2(reentrant)]
 fn op_initial_frame(
     scope: &mut v8::PinScope,
-    state: &OpState,
+    state: Rc<RefCell<OpState>>,
     parent_frame_id: u32,
     initialize: v8::Local<v8::Function>,
     owner_node: u32,
     #[string] srcdoc: Option<String>,
 ) -> u32 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let registry = state.borrow::<Rc<RefCell<RealmStates>>>().clone();
-        let page = state.borrow::<SharedState>().clone();
-        let parent_state = frame_state(state, parent_frame_id);
+        let (registry, page, parent_state) = {
+            let op_state = state.borrow();
+            (
+                op_state.borrow::<Rc<RefCell<RealmStates>>>().clone(),
+                op_state.borrow::<SharedState>().clone(),
+                frame_state(&op_state, parent_frame_id),
+            )
+        };
         let frame_url = if srcdoc.is_some() { "about:srcdoc" } else { "about:blank" };
         let bytes = frame_url.len().saturating_add(srcdoc.as_ref().map_or(0, String::len));
         if registry.borrow().live_count() >= max_live_frames()
@@ -10120,8 +10203,20 @@ fn op_add_import_map(
     state: &OpState,
     #[string] source: String,
     #[string] base_url: String,
+    frame_id: u32,
 ) -> String {
-    let shared = state.borrow::<SharedState>().clone();
+    let shared = if frame_id == 0 {
+        state.borrow::<SharedState>().clone()
+    } else {
+        let Some((_, shared)) = state
+            .borrow::<Rc<RefCell<RealmStates>>>()
+            .borrow()
+            .live_frame(frame_id)
+        else {
+            return "Frame was retired".to_string();
+        };
+        shared
+    };
     let import_map = shared.borrow().import_map.clone();
     let parsed = match ImportMap::parse(&source, &base_url) {
         Ok(map) => map,
@@ -10922,6 +11017,10 @@ pub fn build_extension() -> Extension {
         op_url_resolve(),
         op_document_domain_candidate(),
         op_add_import_map(),
+        crate::frame_modules::op_frame_register_dynamic_importer(),
+        crate::frame_modules::op_frame_fetch_module(),
+        crate::frame_modules::op_frame_compile_module(),
+        crate::frame_modules::op_frame_eval_module(),
         op_encoding_for_label(),
         op_text_decode(),
         op_url_encode_query(),
