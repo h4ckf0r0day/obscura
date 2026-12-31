@@ -25,3 +25,10 @@
 +  context->SetAbortScriptExecution([](v8::Isolate*, v8::Local<v8::Context>) {});
 +  context->DetachGlobal();
 +}
+--- a/src/binding.cc
++++ b/src/binding.cc
+@@ -2254,3 +2254,3 @@
+ void v8__MicrotaskQueue__DESTRUCT(v8::MicrotaskQueue* self) {
+-  self->~MicrotaskQueue();
++  delete self;
+ }
