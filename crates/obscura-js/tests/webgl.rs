@@ -930,6 +930,79 @@ async fn webgl_image_uploads_and_subimages_use_decoded_pixels_and_unpack_flags()
     );
 }
 
+#[tokio::test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+async fn webgl_texture_upload_accepts_image_bitmap_and_detached_cross_document_images() {
+    let mut runtime = runtime();
+    let result = runtime.evaluate_for_cdp(r#"(async () => {
+        const gl = document.getElementById('canvas').getContext('webgl');
+        const t = gl.TEXTURE_2D, rgba = gl.RGBA, ub = gl.UNSIGNED_BYTE;
+        const texture = gl.createTexture();
+        gl.bindTexture(t, texture);
+
+        const srcData = new ImageData(1, 1);
+        srcData.data.set([12, 34, 56, 255]);
+        const bitmap = await createImageBitmap(srcData);
+        gl.texImage2D(t, 0, rgba, rgba, ub, bitmap);
+        const uploadErr = gl.getError();
+
+        const fb = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, t, texture, 0);
+        const out = new Uint8Array(4);
+        gl.readPixels(0, 0, 1, 1, rgba, ub, out);
+
+        const subData = new ImageData(1, 1);
+        subData.data.set([90, 80, 70, 255]);
+        const subBitmap = await createImageBitmap(subData);
+        gl.texSubImage2D(t, 0, 0, 0, rgba, ub, subBitmap);
+        const subErr = gl.getError();
+        const out2 = new Uint8Array(4);
+        gl.readPixels(0, 0, 1, 1, rgba, ub, out2);
+
+        bitmap.close();
+        gl.texImage2D(t, 0, rgba, rgba, ub, bitmap);
+        const closedErr = gl.getError();
+
+        let forgedBitmapThrows = false;
+        try { gl.texImage2D(t, 0, rgba, rgba, ub, Object.create(ImageBitmap.prototype)); }
+        catch (e) { forgedBitmapThrows = e instanceof TypeError; }
+
+        const otherDoc = document.implementation.createHTMLDocument('other');
+        const crossImg = otherDoc.createElement('img');
+        gl.texImage2D(t, 0, rgba, rgba, ub, crossImg);
+        const crossDocErr = gl.getError();
+
+        let forgedImgThrows = false;
+        try { gl.texImage2D(t, 0, rgba, rgba, ub, Object.create(new Image())); }
+        catch (e) { forgedImgThrows = e instanceof TypeError; }
+
+        return {
+            uploadErr,
+            first: Array.from(out),
+            subErr,
+            second: Array.from(out2),
+            closedErr,
+            forgedBitmapThrows,
+            crossDocErr,
+            forgedImgThrows,
+        };
+    })()"#, true, true).await.unwrap().value.unwrap();
+    assert_eq!(
+        result,
+        json!({
+            "uploadErr": 0,
+            "first": [12, 34, 56, 255],
+            "subErr": 0,
+            "second": [90, 80, 70, 255],
+            "closedErr": 0x0501,
+            "forgedBitmapThrows": true,
+            "crossDocErr": 0x0502,
+            "forgedImgThrows": true,
+        })
+    );
+}
+
 struct ImageServer {
     port: u16,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
