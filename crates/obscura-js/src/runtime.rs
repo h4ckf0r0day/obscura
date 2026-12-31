@@ -27505,8 +27505,9 @@ mod tests {
                             },
                             body: new Uint8Array(sentinel),
                         });
+                        const secondRequest = request.clone();
                         await fetch(request);
-                        await fetch(request, {
+                        await fetch(secondRequest, {
                             headers: { "x-init-override": "yes" },
                         });
 
