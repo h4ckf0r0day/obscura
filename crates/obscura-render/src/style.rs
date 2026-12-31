@@ -1653,34 +1653,37 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         }
         "flex-basis" => set_flex_basis(style, value),
         "flex" => parse_flex_shorthand(style, value),
-        "position" => match value {
-            "absolute" => {
-                style.position = Some(taffy::Position::Absolute);
-                style.position_fixed = false;
-                style.position_sticky = false;
+        "position" => {
+            let lower = value.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "absolute" => {
+                    style.position = Some(taffy::Position::Absolute);
+                    style.position_fixed = false;
+                    style.position_sticky = false;
+                }
+                "fixed" => {
+                    style.position = Some(taffy::Position::Absolute);
+                    style.position_fixed = true;
+                    style.position_sticky = false;
+                }
+                "relative" => {
+                    style.position = Some(taffy::Position::Relative);
+                    style.position_fixed = false;
+                    style.position_sticky = false;
+                }
+                "sticky" => {
+                    style.position = Some(taffy::Position::Relative);
+                    style.position_fixed = false;
+                    style.position_sticky = true;
+                }
+                "static" | "initial" | "unset" | "revert" | "revert-layer" => {
+                    style.position = None;
+                    style.position_fixed = false;
+                    style.position_sticky = false;
+                }
+                _ => {}
             }
-            "fixed" => {
-                style.position = Some(taffy::Position::Absolute);
-                style.position_fixed = true;
-                style.position_sticky = false;
-            }
-            "relative" => {
-                style.position = Some(taffy::Position::Relative);
-                style.position_fixed = false;
-                style.position_sticky = false;
-            }
-            "sticky" => {
-                style.position = Some(taffy::Position::Relative);
-                style.position_fixed = false;
-                style.position_sticky = true;
-            }
-            "static" => {
-                style.position = None;
-                style.position_fixed = false;
-                style.position_sticky = false;
-            }
-            _ => {}
-        },
+        }
         "float" => match value {
             "left" => style.float = Some(crate::Float::Left),
             "right" => style.float = Some(crate::Float::Right),
@@ -1802,9 +1805,15 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 0
             };
         }
-        "visibility" => style.visibility_hidden = Some(value.eq_ignore_ascii_case("hidden")),
+        "visibility" => {
+            if let Some(parsed) = parse_visibility_hidden(value) {
+                style.visibility_hidden = parsed;
+            }
+        }
         "pointer-events" => {
-            style.pointer_events_none = Some(value.eq_ignore_ascii_case("none"));
+            if let Some(parsed) = parse_pointer_events_none(value) {
+                style.pointer_events_none = parsed;
+            }
         }
         "opacity" => {
             if let Some(opacity) = parse_opacity(value) {
@@ -4414,6 +4423,36 @@ fn transform_functions(value: &str) -> Vec<(String, String)> {
         cursor = end + 1;
     }
     out
+}
+
+/// Parse CSS `visibility` into an authored override (`Some(Some(true))` for
+/// `hidden`/`collapse`, `Some(Some(false))` for `visible`/`initial`/`revert*`,
+/// `Some(None)` for `inherit`/`unset` to clear any prior override and inherit
+/// from the parent, or `None` for invalid tokens).
+fn parse_visibility_hidden(value: &str) -> Option<Option<bool>> {
+    let lower = value.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "hidden" | "collapse" => Some(Some(true)),
+        "visible" | "initial" | "revert" | "revert-layer" => Some(Some(false)),
+        "inherit" | "unset" => Some(None),
+        _ => None,
+    }
+}
+
+/// Parse CSS `pointer-events` into an authored override (`Some(Some(true))` for
+/// `none`, `Some(None)` for `inherit`/`unset`, `Some(Some(false))` for active
+/// hit-test keywords and `initial`/`revert*`, or `None` for invalid tokens).
+fn parse_pointer_events_none(value: &str) -> Option<Option<bool>> {
+    let lower = value.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "none" => Some(Some(true)),
+        "inherit" | "unset" => Some(None),
+        "auto" | "initial" | "revert" | "revert-layer" | "all" | "visible" | "visiblepainted"
+        | "visiblefill" | "visiblestroke" | "painted" | "fill" | "stroke" | "bounding-box" => {
+            Some(Some(false))
+        }
+        _ => None,
+    }
 }
 
 fn parse_opacity(value: &str) -> Option<f32> {
