@@ -14134,13 +14134,29 @@ fn defer_cyclic_flex_inline_sizes(
             && matches!(source, DeferredCyclicInlineSource::Percent(_)))
         .then(|| definite_row_flex_intrinsic_width(tree, id, styles))
         .flatten();
+        // `is_replaced_box` covers every form control, but a <button> lays out
+        // real children: its cyclic percentage width contributes its content.
+        let is_button = tree
+            .with_node(id, |node| {
+                node.as_element().is_some_and(|name| name.local.as_ref() == "button")
+            })
+            .unwrap_or(false);
         if let Some(style) = styles.get_mut(&id) {
             // A cyclic percentage preferred size uses the container's
             // max-content contribution. Preserve that contribution for a
             // definite no-wrap row; a zero width would erase all of its fixed
             // cells. Other non-replaced preferred widths behave as auto,
             // preserving text and native control intrinsic contributions.
-            let intrinsic = crate::Dimension::Px(definite_row_width.unwrap_or(intrinsic).max(0.0));
+            // The row contribution is a content width, so a border-box
+            // declaration also has to cover the row's own padding and border.
+            let row_edges = if style.box_sizing == crate::BoxSizing::BorderBox {
+                style.padding.left + style.padding.right + style.border.left + style.border.right
+            } else {
+                0.0
+            };
+            let intrinsic = crate::Dimension::Px(
+                definite_row_width.map_or(intrinsic, |width| width + row_edges).max(0.0),
+            );
             match slot {
                 // A viewBox gives an inline SVG a ratio without a natural
                 // width. Let its measured leaf contribute the default object
@@ -14165,7 +14181,7 @@ fn defer_cyclic_flex_inline_sizes(
                 0 => style.width = if definite_row_width.is_some()
                     || (style.is_table_box && style.table_layout_fixed)
                     || style.replaced_intrinsic.is_some() || style.has_replaced_sizing
-                    || (style.is_replaced_box && !(style.intrinsic_size.is_some()
+                    || (style.is_replaced_box && !is_button && !(style.intrinsic_size.is_some()
                         && tree.with_node(id, native_control_percentage_uses_intrinsic).unwrap_or(false)))
                 {
                     intrinsic
@@ -24657,6 +24673,33 @@ mod tests {
             "{:?}",
             rect("second")
         );
+    }
+
+    #[test]
+    fn percentage_width_button_contributes_its_content_to_a_flex_item() {
+        let tree = parse_html(
+            r#"<style>
+                html,body { margin:0 }
+                .row { display:flex; width:900px }
+                button { box-sizing:border-box; width:100%; min-width:0; padding:0 12px; border:1px solid }
+                .flex { display:flex }
+                i { display:inline-block; width:60px; height:10px }
+            </style>
+            <div class=row><div id=a><button id=ab><span><i></i></span></button></div><p id=an>next</p></div>
+            <div class=row><div id=b><button id=bb class=flex><span><i></i></span></button></div></div>
+            <div class=row><div id=c style="width:300px"><button id=cb>Text</button></div></div>
+            <div class=row><div id=d><button id=db>Some label</button></div></div>
+            <div class=row><div id=e><button id=eb class=flex><i></i></button></div></div>"#,
+        );
+        let laid = layout_dom(&tree, (900.0, 300.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        for id in ["a", "ab", "b", "bb", "e", "eb"] {
+            assert!((rect(id).width - 86.0).abs() <= 1.0, "{id}: {}", rect(id).width);
+        }
+        assert!(rect("an").x >= rect("ab").x + rect("ab").width);
+        assert!((rect("cb").width - 300.0).abs() <= 0.5, "{}", rect("cb").width);
+        assert!(rect("db").width > 60.0, "{}", rect("db").width);
+        assert!((rect("d").width - rect("db").width).abs() <= 0.5);
     }
 
     #[test]
