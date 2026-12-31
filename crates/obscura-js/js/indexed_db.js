@@ -54,6 +54,7 @@ function _idbDispatch(target, type, init = {}) {
 }
 function _idbInitialize(target, token, state) {
   if (token !== _idbToken) throw new TypeError('Illegal constructor');
+  _registerEventTarget(target);
   _idbSlots.set(target, {handlers:{},handlerListeners:{}, ...state});
 }
 class IDBVersionChangeEvent extends Event {
