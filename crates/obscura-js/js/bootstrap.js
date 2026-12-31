@@ -1027,21 +1027,25 @@ globalThis.console = {
   assert: (c, ...a) => { if (!c) _consoleFn("error", ["Assertion failed:", ...a]); },
 };
 
-// performance.now. Monotonically non-decreasing: return the wall-clock offset,
-// but never a value below the last one. Equal readings are allowed, and
-// avoiding a synthetic per-call increment keeps tight loops from advancing the
-// clock faster than real elapsed time.
+// performance.now. Monotonically non-decreasing: backed by the host's
+// monotonic clock coarsened to 100 us (0.1 ms) ticks per W3C High Resolution
+// Time Level 3. Equal readings are allowed, and avoiding a synthetic per-call
+// increment keeps tight loops from advancing the clock faster than real
+// elapsed time.
 //
-// Fake-timer libraries (Playwright's page.clock, @sinonjs/fake-timers) keep
-// this function and the native timers, then install a Date.now and a
-// performance.now that call them. So this reads the Date.now captured here,
-// and timer bookkeeping calls _performanceNow directly, never the globals a
-// page can replace; either would recurse.
+// Fake-timer libraries keep this function and the native timers, then install
+// a Date.now and a performance.now that call them. Because this reads the host
+// monotonic op directly (falling back to the captured Date.now only if the op
+// is absent), replacing Date.now or globalThis.performance cannot freeze or
+// recurse through _performanceNow.
 const _performanceNow = (function() {
   var _dateNow = Date.now;
   var _last = -Infinity;
   return function() {
-    var ms = _dateNow() - (globalThis.performance.timeOrigin || 0);
+    var op = __obscuraCore && __obscuraCore.ops && __obscuraCore.ops.op_perf_now_ms;
+    var ms = typeof op === 'function'
+      ? op(_realmFrameId)
+      : _dateNow() - (globalThis.performance.timeOrigin || 0);
     if (ms < _last) return _last;
     _last = ms;
     return _last;

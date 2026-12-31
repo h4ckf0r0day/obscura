@@ -235,9 +235,9 @@ pub struct NavigationTiming {
 
 impl Default for NavigationTiming {
     fn default() -> Self {
-        let origin = std::time::Instant::now();
         let time_origin = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1_000.0;
+        let origin = std::time::Instant::now();
         let mut values = [0; 10];
         values[0] = time_origin as u64;
         Self { time_origin, origin, values }
@@ -9258,6 +9258,26 @@ fn op_async_runtime_available() -> bool {
     tokio::runtime::Handle::try_current().is_ok()
 }
 
+/// Monotonic elapsed milliseconds since this realm's `NavigationTiming`
+/// origin, coarsened to 100 us (0.1 ms) ticks per W3C High Resolution Time
+/// Level 3.
+#[op2(fast)]
+fn op_perf_now_ms(state: &OpState, frame_id: u32) -> f64 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = if frame_id == 0 {
+            match state.try_borrow::<SharedState>() {
+                Some(s) => s.clone(),
+                None => return 0.0,
+            }
+        } else {
+            frame_state(state, frame_id)
+        };
+        let elapsed_us = shared.borrow().navigation_timing.origin.elapsed().as_micros();
+        ((elapsed_us / 100) as f64) / 10.0
+    }))
+    .unwrap_or(0.0)
+}
+
 /// Queue one browser posted-task delivery on deno_core's engine-local V8 task
 /// spawner. It is safe to call from an async-op reaction and wakes the event
 /// loop without Tokio's timer-wheel floor or another async-op registration.
@@ -10903,6 +10923,7 @@ pub fn build_extension() -> Extension {
         op_frame_port_transfer_pending(),
         op_sleep(),
         op_async_runtime_available(),
+        op_perf_now_ms(),
         op_posted_task(),
         op_posted_task_generation(),
         op_binding_called(),

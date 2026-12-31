@@ -10290,6 +10290,45 @@ mod tests {
         assert_eq!(result, serde_json::json!(["number", true]));
     }
 
+    #[test]
+    fn performance_now_uses_monotonic_sub_millisecond_clock_independent_of_date_now() {
+        let mut rt = setup_runtime("<html><body><iframe id=\"f\"></iframe></body></html>");
+        let result = rt
+            .evaluate(
+                r#"(function() {
+                    function probe(perf, win) {
+                        win.Date.now = () => 0;
+                        let prev = perf.now();
+                        let minPosDelta = Infinity;
+                        let monotonic = true;
+                        let ticks = 0;
+                        const start = prev;
+                        for (let i = 0; i < 5_000_000 && ticks < 5; i++) {
+                            const cur = perf.now();
+                            if (cur < prev) monotonic = false;
+                            const d = cur - prev;
+                            if (d > 0) {
+                                if (d < minPosDelta) minPosDelta = d;
+                                ticks++;
+                                prev = cur;
+                            }
+                            if (cur - start > 50) break;
+                        }
+                        return [monotonic, ticks >= 2, minPosDelta >= 0.099, minPosDelta < 1.0];
+                    }
+                    const main = probe(performance, window);
+                    const cw = document.getElementById('f').contentWindow;
+                    const child = probe(cw.performance, cw);
+                    return [main, child];
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([[true, true, true, true], [true, true, true, true]])
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn timers_survive_a_performance_now_built_on_them() {
         // Playwright's page.clock keeps the native setTimeout and replaces
