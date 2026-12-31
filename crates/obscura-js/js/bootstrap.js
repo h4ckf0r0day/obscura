@@ -434,13 +434,38 @@ function _decodeDataScriptUrl(url, encoding) {
 globalThis.__markParserScripts = function(nids) {
   for (const nid of nids || []) __obscuraCore.ops.op_script_mark_started(+nid, _realmFrameId);
 };
+// WHATWG HTML CORS settings attribute mapping for classic <script> / <link>
+// subresources. Without `crossorigin`, classic subresources fetch with
+// mode "no-cors" and credentials "include" (filtered by SameSite in ops.rs),
+// matching ResourceRequest::subresource in obscura-net.
+function _corsSettingsFetchProfile(el) {
+  let raw = el?.getAttribute?.('crossorigin');
+  if (raw === null && el && Object.prototype.hasOwnProperty.call(el, 'crossOrigin')) {
+    raw = el.crossOrigin === null || el.crossOrigin === undefined ? null : String(el.crossOrigin);
+  }
+  if (raw === null || raw === undefined) {
+    return { mode: 'no-cors', credentials: 'include' };
+  }
+  const normalized = String(raw).trim().toLowerCase();
+  if (normalized === 'use-credentials') {
+    return { mode: 'cors', credentials: 'include' };
+  }
+  return { mode: 'cors', credentials: 'same-origin' };
+}
 async function __fetchDynClassicScript(task) {
   let body;
   if (task.url.startsWith('data:')) {
     body = _decodeDataScriptUrl(task.url);
   } else {
     const raw = await __obscuraCore.ops.op_fetch_url(
-      task.url, "GET", "{}", new Uint8Array(0), task.pageOrigin, "no-cors", "same-origin", "Script"
+      task.url,
+      "GET",
+      "{}",
+      new Uint8Array(0),
+      task.pageOrigin,
+      task.fetchMode || "no-cors",
+      task.fetchCredentials || "include",
+      "Script"
     );
     const parsed = JSON.parse(raw);
     // The HTML script-fetch algorithm treats an unsuccessful HTTP response
@@ -668,13 +693,26 @@ function _cssImportApplies(media) {
   return true;
 }
 
-async function _fetchLinkedCss(url, pageOrigin, depth = 0, seen = new Set()) {
+async function _fetchLinkedCss(
+  url,
+  pageOrigin,
+  depth = 0,
+  seen = new Set(),
+  fetchProfile = { mode: "no-cors", credentials: "include" }
+) {
   if (depth > 4 || seen.has(url)) {
     return { css: "", responseUrl: url, originClean: true };
   }
   seen.add(url);
   const raw = await __obscuraCore.ops.op_fetch_url(
-    url, "GET", "{}", new Uint8Array(0), pageOrigin, "no-cors", "same-origin", "Stylesheet"
+    url,
+    "GET",
+    "{}",
+    new Uint8Array(0),
+    pageOrigin,
+    fetchProfile.mode || "no-cors",
+    fetchProfile.credentials || "include",
+    "Stylesheet"
   );
   const parsed = JSON.parse(raw);
   if (parsed.blocked || parsed.status >= 400 || parsed.status === 0) {
@@ -697,7 +735,7 @@ async function _fetchLinkedCss(url, pageOrigin, depth = 0, seen = new Set()) {
     }
   );
   const imported = await Promise.all(imports.map(importUrl =>
-    _fetchLinkedCss(importUrl, pageOrigin, depth + 1, new Set(seen))
+    _fetchLinkedCss(importUrl, pageOrigin, depth + 1, new Set(seen), fetchProfile)
   ));
   const responseUrl = parsed.url || url;
   const parts = imported.map(result => result.css).filter(Boolean);
@@ -736,8 +774,9 @@ async function _loadLinkedStylesheet(c) {
   const fullUrl = _resolveResourceUrl(href);
   let pageOrigin = "";
   try { pageOrigin = new URL(_domParse("document_url") || "about:blank").origin; } catch(e) {}
+  const fetchProfile = _corsSettingsFetchProfile(c);
   try {
-    const loaded = await _fetchLinkedCss(fullUrl, pageOrigin);
+    const loaded = await _fetchLinkedCss(fullUrl, pageOrigin, 0, new Set(), fetchProfile);
     __obscuraCore.ops.op_external_stylesheet_set(
       c._nid, loaded.css, loaded.responseUrl, loaded.originClean,
       globalThis.__obscura_frameId || 0
@@ -3084,11 +3123,14 @@ function __prepareInsertedScript(script) {
       fullUrl = src;
     }
     const pageOrigin = (function() { try { return new URL(baseUrl).origin; } catch(e) { return ""; } })();
+    const fetchProfile = _corsSettingsFetchProfile(script);
     const task = {
       url: fullUrl,
       isModule,
       nid: script._nid,
       pageOrigin,
+      fetchMode: fetchProfile.mode,
+      fetchCredentials: fetchProfile.credentials,
       fireEvent: (type) => _fireResourceEvent(script, type),
     };
     // Non-parser-inserted external scripts are async by default, but scripts
@@ -6491,7 +6533,7 @@ class Element extends Node {
         })
       : __obscuraCore.ops.op_fetch_url(
       fullUrl, method, headers, body, pageOrigin,
-      'no-cors', submission ? 'include' : 'same-origin', 'Document'
+      'no-cors', 'include', 'Document'
     );
     load.then(raw => {
       if (el._iframeRequest !== request) return;

@@ -395,3 +395,164 @@ async fn a_plain_fetch_does_not_gain_script_headers() {
         "a non-script destination must not change the transport `Accept`: {request}"
     );
 }
+
+async fn runtime_with_jar(document_url: &str, jar: Arc<CookieJar>) -> ObscuraJsRuntime {
+    let mut runtime = ObscuraJsRuntime::new();
+    runtime.set_dom(obscura_dom::parse_html(
+        "<!doctype html><html><head></head><body></body></html>",
+    ));
+    runtime.set_url(document_url);
+    runtime.set_cookie_jar(Arc::clone(&jar));
+    let client = ObscuraHttpClient::with_full_options(jar, None, true);
+    client.set_user_agent(NAVIGATION_USER_AGENT).await;
+    runtime.set_http_client(Arc::new(client));
+    runtime.run_page_init();
+    runtime
+}
+
+/// Cross-origin, same-site classic dynamic scripts (e.g. JSONP against an API
+/// subdomain) must include same-site cookies and persist Set-Cookie headers
+/// into the shared jar per HTML/Fetch specs.
+#[tokio::test(flavor = "current_thread")]
+async fn a_same_site_dynamic_script_sends_and_stores_cookies() {
+    let (document_origin, _document_requests) = spawn_recording_server(script_response);
+    let (api_origin, api_requests) = spawn_recording_server(|| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nSet-Cookie: jsonp_tk=fresh_token; Path=/; Max-Age=3600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            SCRIPT_BODY.len(),
+            SCRIPT_BODY
+        )
+    });
+    let document_url = format!("{document_origin}/page");
+    let jar = Arc::new(CookieJar::new());
+    jar.set_cookie(
+        "sid=existing_session; Path=/; SameSite=Lax",
+        &url::Url::parse(&document_url).expect("parse document url"),
+    );
+    let mut runtime = runtime_with_jar(&document_url, Arc::clone(&jar)).await;
+
+    inject_script(&mut runtime, &format!("{api_origin}/jsonp.js?v=1")).await;
+    let doc_cookie = runtime
+        .evaluate_for_cdp("document.cookie", true, true)
+        .await
+        .expect("document.cookie eval")
+        .value
+        .expect("document.cookie value");
+    let doc_cookie_str = doc_cookie.as_str().expect("document.cookie string");
+    assert!(
+        doc_cookie_str.contains("jsonp_tk=fresh_token"),
+        "Set-Cookie from cross-origin same-site dynamic script must be persisted to document.cookie: {doc_cookie_str}"
+    );
+
+    inject_script(&mut runtime, &format!("{api_origin}/jsonp.js?v=2")).await;
+    let logged = api_requests.lock().expect("request log").clone();
+    assert_eq!(logged.len(), 2, "expected two JSONP script requests");
+    let first_cookie = header_value(&logged[0], "cookie").unwrap_or_default();
+    assert!(
+        first_cookie.contains("sid=existing_session"),
+        "first same-site dynamic script request must carry existing same-site cookie: {}",
+        logged[0]
+    );
+    let second_cookie = header_value(&logged[1], "cookie").unwrap_or_default();
+    assert!(
+        second_cookie.contains("jsonp_tk=fresh_token") && second_cookie.contains("sid=existing_session"),
+        "second same-site dynamic script request must carry cookie persisted from first response: {}",
+        logged[1]
+    );
+}
+
+/// Cross-site classic dynamic scripts remain bound by SameSite filtering and
+/// must not leak SameSite=Lax cookies across sites.
+#[tokio::test(flavor = "current_thread")]
+async fn a_cross_site_dynamic_script_respects_samesite_lax() {
+    let (document_origin, _document_requests) = spawn_recording_server(script_response);
+    let (third_party_origin, third_party_requests) = spawn_recording_server(script_response);
+    let cross_site_origin = third_party_origin.replace("127.0.0.1", "localhost");
+    let document_url = format!("{document_origin}/page");
+    let jar = Arc::new(CookieJar::new());
+    jar.set_cookie(
+        "third_lax=must_not_send; Path=/; SameSite=Lax",
+        &url::Url::parse(&format!("{cross_site_origin}/")).expect("parse cross-site url"),
+    );
+    let mut runtime = runtime_with_jar(&document_url, jar).await;
+
+    inject_script(&mut runtime, &format!("{cross_site_origin}/third.js")).await;
+    let request = only_request(&third_party_requests);
+    let cookie_header = header_value(&request, "cookie").unwrap_or_default();
+    assert!(
+        !cookie_header.contains("third_lax=must_not_send"),
+        "cross-site dynamic script must not leak SameSite=Lax cookie: {request}"
+    );
+}
+
+/// Dynamic classic scripts honor the `crossorigin` attribute per HTML spec:
+/// `anonymous` uses CORS + same-origin credentials (omitting cross-origin cookies),
+/// while `use-credentials` uses CORS + include credentials.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dynamic_script_honors_crossorigin_attribute_credentials_and_mode() {
+    let (document_origin, _document_requests) = spawn_recording_server(script_response);
+    let doc_origin_for_anon = document_origin.clone();
+    let (anon_origin, anon_requests) = spawn_recording_server(move || {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nAccess-Control-Allow-Origin: {doc_origin_for_anon}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            SCRIPT_BODY.len(),
+            SCRIPT_BODY
+        )
+    });
+    let doc_origin_for_cred = document_origin.clone();
+    let (cred_origin, cred_requests) = spawn_recording_server(move || {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nAccess-Control-Allow-Origin: {doc_origin_for_cred}\r\nAccess-Control-Allow-Credentials: true\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            SCRIPT_BODY.len(),
+            SCRIPT_BODY
+        )
+    });
+
+    let document_url = format!("{document_origin}/page");
+    let jar = Arc::new(CookieJar::new());
+    jar.set_cookie(
+        "sid=cors_session; Path=/; SameSite=Lax",
+        &url::Url::parse(&document_url).expect("parse document url"),
+    );
+    let mut runtime = runtime_with_jar(&document_url, jar).await;
+
+    let anon_url = format!("{anon_origin}/anon.js");
+    let cred_url = format!("{cred_origin}/cred.js");
+    let source = format!(
+        r#"(async () => {{
+            const load = (src, co) => new Promise((resolve, reject) => {{
+                const s = document.createElement('script');
+                s.crossOrigin = co;
+                s.src = src;
+                s.onload = () => resolve(true);
+                s.onerror = () => reject(new Error('failed: ' + src));
+                document.head.appendChild(s);
+            }});
+            await load({anon_url:?}, 'anonymous');
+            await load({cred_url:?}, 'use-credentials');
+            return true;
+        }})()"#
+    );
+    let value = runtime
+        .evaluate_for_cdp(&source, true, true)
+        .await
+        .expect("crossorigin script eval")
+        .value
+        .expect("crossorigin script value");
+    assert_eq!(value, serde_json::json!(true));
+
+    let anon_req = only_request(&anon_requests);
+    assert_eq!(header_value(&anon_req, "sec-fetch-mode").as_deref(), Some("cors"));
+    assert!(
+        header_value(&anon_req, "cookie").is_none(),
+        "crossorigin=anonymous must not send cookies to a different origin: {anon_req}"
+    );
+
+    let cred_req = only_request(&cred_requests);
+    assert_eq!(header_value(&cred_req, "sec-fetch-mode").as_deref(), Some("cors"));
+    let cred_cookie = header_value(&cred_req, "cookie").unwrap_or_default();
+    assert!(
+        cred_cookie.contains("sid=cors_session"),
+        "crossorigin=use-credentials must send same-site cookies: {cred_req}"
+    );
+}
