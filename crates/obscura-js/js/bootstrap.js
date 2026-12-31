@@ -22650,6 +22650,8 @@ URL.createObjectURL = function(blob) {
       let text = '';
       try { text = new TextDecoder().decode(blob._bytes); } catch (e) {}
       globalThis.__blobStore[id] = text;
+      // The native module loader cannot read this realm's store.
+      try { __obscuraCore.ops.op_blob_module_register(id, String(blob.type || ''), blob._bytes); } catch (e) {}
     } else if (typeof blob.text === 'function') {
       blob.text().then(text => { globalThis.__blobStore[id] = text; });
     } else {
@@ -22660,6 +22662,7 @@ URL.createObjectURL = function(blob) {
 };
 URL.revokeObjectURL = function(url) {
   delete globalThis.__blobStore[url];
+  try { __obscuraCore.ops.op_blob_module_revoke(String(url)); } catch (e) {}
 };
 
 // Window-level scrolling (issue #468). #431 gave elements functional

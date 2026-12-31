@@ -574,6 +574,8 @@ pub struct ObscuraState {
     pub referrer: String,
     pub navigation_timing: NavigationTiming,
     pub blocked_urls: Vec<String>,
+    /// JavaScript-typed `blob:` object URLs, readable by the module loader.
+    pub(crate) blob_modules: HashMap<String, BlobModule>,
     pub cookie_jar: Option<Arc<CookieJar>>,
     /// BrowserContext-scoped `localStorage`. Shared by every page of one
     /// context and keyed by origin, so a realm rebuild cannot lose it.
@@ -952,6 +954,7 @@ impl ObscuraState {
             referrer: String::new(),
             navigation_timing: NavigationTiming::default(),
             blocked_urls: Vec::new(),
+            blob_modules: HashMap::new(),
             cookie_jar: None,
             local_storage: Some(Arc::new(OriginStorage::default())),
             session_storage: Some(Arc::new(OriginStorage::default())),
@@ -2648,6 +2651,38 @@ fn fragment_context_and_html(arg: &str) -> (html5ever::QualName, &str) {
         ),
         html,
     )
+}
+
+/// The bytes and MIME type behind a `blob:` URL that can be a module script.
+#[derive(Clone)]
+pub(crate) struct BlobModule {
+    pub(crate) content_type: String,
+    pub(crate) body: Arc<[u8]>,
+}
+
+// Object URLs are registered on the page state, not the calling frame's,
+// because every realm in the isolate shares the page's module loader.
+#[op2(fast)]
+fn op_blob_module_register(
+    state: &OpState,
+    #[string] url: String,
+    #[string] content_type: String,
+    #[buffer] body: &[u8],
+) {
+    // Other types can never load as modules, so do not copy images or media.
+    if !crate::module_loader::is_javascript_mime(&content_type) {
+        return;
+    }
+    if let Ok(mut state) = state.borrow::<SharedState>().try_borrow_mut() {
+        state.blob_modules.insert(url, BlobModule { content_type, body: Arc::from(body) });
+    }
+}
+
+#[op2(fast)]
+fn op_blob_module_revoke(state: &OpState, #[string] url: &str) {
+    if let Ok(mut state) = state.borrow::<SharedState>().try_borrow_mut() {
+        state.blob_modules.remove(url);
+    }
 }
 
 #[op2(fast)]
@@ -10855,6 +10890,8 @@ pub fn build_extension() -> Extension {
         op_form_cache_buffer(),
         op_create_select_allocator(),
         op_script_mark_started(),
+        op_blob_module_register(),
+        op_blob_module_revoke(),
         op_execute_classic_script(),
         op_worker_can_transfer(),
         op_worker_invoke(),
