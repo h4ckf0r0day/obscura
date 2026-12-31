@@ -547,6 +547,32 @@ struct CachedTableGeometry {
     geometry: obscura_render::TableGeometry,
 }
 
+struct StyleGenerationTracker {
+    generation: u64,
+    dom_mutation_gen: u64,
+    ext_stylesheet_gen: u64,
+    activity_gen: u64,
+    document_gen: u64,
+    viewport_bits: (u32, u32),
+    #[cfg(feature = "render")]
+    render_media: obscura_render::CssMediaType,
+}
+
+impl Default for StyleGenerationTracker {
+    fn default() -> Self {
+        Self {
+            generation: 1,
+            dom_mutation_gen: u64::MAX,
+            ext_stylesheet_gen: u64::MAX,
+            activity_gen: u64::MAX,
+            document_gen: u64::MAX,
+            viewport_bits: (u32::MAX, u32::MAX),
+            #[cfg(feature = "render")]
+            render_media: obscura_render::CssMediaType::Screen,
+        }
+    }
+}
+
 pub struct ObscuraState {
     pub dom: Option<DomTree>,
     pub(crate) current_script: Option<NodeId>,
@@ -666,6 +692,7 @@ pub struct ObscuraState {
     /// The browser settle policy samples this to distinguish useful deferred
     /// rendering work from unrelated long-lived timers.
     pub activity_generation: u64,
+    style_generation_tracker: StyleGenerationTracker,
     /// Monotonic identity of the currently installed document. Async resource
     /// completions use this to discard bytes and lifecycle results belonging
     /// to a navigation that has already been replaced.
@@ -991,6 +1018,7 @@ impl ObscuraState {
             next_port_transfer_id: 0,
             page_in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             activity_generation: 0,
+            style_generation_tracker: StyleGenerationTracker::default(),
             document_generation: 0,
             base_url_cache: RefCell::new(None),
             #[cfg(feature = "render")]
@@ -3503,6 +3531,113 @@ fn op_dom_contains(state: &OpState, nid: u32, other: u32, frame_id: u32) -> bool
     let shared = frame_state(state, frame_id);
     let gs = shared.borrow();
     gs.dom.as_ref().is_some_and(|dom| dom.is_descendant(NodeId::new(nid), NodeId::new(other)))
+}
+
+/// Monotonic generation counter for `getComputedStyle` snapshot invalidation,
+/// combining `dom.mutation_generation()`, `dom.external_stylesheet_generation()`,
+/// `activity_generation`, `document_generation`, `viewport`, and `render_media`.
+#[op2(fast)]
+fn op_dom_style_generation(state: &OpState, frame_id: u32) -> f64 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let mut gs = shared.borrow_mut();
+        let (dom_mut_gen, ext_sheet_gen) = gs.dom.as_ref().map_or((0, 0), |dom| {
+            (dom.mutation_generation(), dom.external_stylesheet_generation())
+        });
+        let activity_gen = gs.activity_generation;
+        let document_gen = gs.document_generation;
+        #[cfg(feature = "render")]
+        let viewport_bits = (gs.viewport.0.to_bits(), gs.viewport.1.to_bits());
+        #[cfg(not(feature = "render"))]
+        let viewport_bits = (0u32, 0u32);
+        #[cfg(feature = "render")]
+        let render_media = gs.render_media;
+
+        let tracker = &mut gs.style_generation_tracker;
+        #[cfg(feature = "render")]
+        let media_changed = if tracker.render_media != render_media {
+            tracker.render_media = render_media;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(feature = "render"))]
+        let media_changed = false;
+        let changed = media_changed
+            || tracker.dom_mutation_gen != dom_mut_gen
+            || tracker.ext_stylesheet_gen != ext_sheet_gen
+            || tracker.activity_gen != activity_gen
+            || tracker.document_gen != document_gen
+            || tracker.viewport_bits != viewport_bits;
+        if changed {
+            tracker.dom_mutation_gen = dom_mut_gen;
+            tracker.ext_stylesheet_gen = ext_sheet_gen;
+            tracker.activity_gen = activity_gen;
+            tracker.document_gen = document_gen;
+            tracker.viewport_bits = viewport_bits;
+            tracker.generation = tracker.generation.wrapping_add(1);
+        }
+        (tracker.generation & 0x001f_ffff_ffff_ffff) as f64
+    }))
+    .unwrap_or(0.0)
+}
+
+/// Fast-path connected light-tree `document.getElementById(id)` returning `NodeId` or `-1`.
+#[op2(fast)]
+fn op_dom_get_element_by_id(state: &OpState, #[string] id: &str, frame_id: u32) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let gs = shared.borrow();
+        let Some(dom) = gs.dom.as_ref() else {
+            return -1;
+        };
+        dom.document_element_by_id(id)
+            .map_or(-1, |nid| nid.index() as i32)
+    }))
+    .unwrap_or(-1)
+}
+
+/// Fast-path `document.querySelector(selector)` returning the numeric `NodeId`,
+/// `-1` on valid miss, or `-2` on selector parse error (so callers never cache errors).
+#[op2(fast)]
+fn op_dom_query_selector(state: &OpState, #[string] selector: &str, frame_id: u32) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let gs = shared.borrow();
+        let Some(dom) = gs.dom.as_ref() else {
+            return -1;
+        };
+        match dom.query_selector(selector) {
+            Ok(Some(id)) => id.index() as i32,
+            Ok(None) => -1,
+            Err(_) => -2,
+        }
+    }))
+    .unwrap_or(-2)
+}
+
+/// Fast-path scoped `root.querySelector(selector)` returning the numeric `NodeId`,
+/// `-1` on valid miss, or `-2` on selector parse error.
+#[op2(fast)]
+fn op_dom_query_selector_scoped(
+    state: &OpState,
+    root_nid: u32,
+    #[string] selector: &str,
+    frame_id: u32,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let shared = frame_state(state, frame_id);
+        let gs = shared.borrow();
+        let Some(dom) = gs.dom.as_ref() else {
+            return -1;
+        };
+        match dom.query_selector_from(NodeId::new(root_nid), selector) {
+            Ok(Some(id)) => id.index() as i32,
+            Ok(None) => -1,
+            Err(_) => -2,
+        }
+    }))
+    .unwrap_or(-2)
 }
 
 #[op2]
@@ -10851,6 +10986,10 @@ pub fn build_extension() -> Extension {
         op_dom_plain_subtree(),
         op_dom_text_content(),
         op_dom_contains(),
+        op_dom_style_generation(),
+        op_dom_get_element_by_id(),
+        op_dom_query_selector(),
+        op_dom_query_selector_scoped(),
         op_form_owner(),
         op_form_cache_buffer(),
         op_create_select_allocator(),
