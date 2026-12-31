@@ -3170,10 +3170,26 @@ mod ssrf_tests {
         let first = runtime();
         let second = runtime();
         let client = ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
-        client.client.set(reqwest::Client::builder().no_proxy().build().unwrap()).unwrap();
-        client.set_transport_driver(io.handle().clone());
+        // Hyper can race checkout against a new connection while its I/O task
+        // returns the first socket to the pool. A second dial could succeed
+        // in the listener backlog even though the fixture accepts only once.
+        struct SingleDial(std::sync::Mutex<Option<std::net::SocketAddr>>);
+        impl Resolve for SingleDial {
+            fn resolve(&self, _: Name) -> reqwest::dns::Resolving {
+                let Some(addr) = self.0.lock().unwrap().take() else {
+                    return Box::pin(std::future::pending());
+                };
+                let addrs: reqwest::dns::Addrs = Box::new(std::iter::once(addr));
+                Box::pin(std::future::ready(Ok(addrs)))
+            }
+        }
         let listener = io.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
-        let target = Url::parse(&format!("http://{}/doc", listener.local_addr().unwrap())).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target = Url::parse(&format!("http://pool.test:{}/doc", addr.port())).unwrap();
+        let resolver = SingleDial(std::sync::Mutex::new(Some(addr)));
+        client.client.set(reqwest::Client::builder().no_proxy()
+            .dns_resolver(Arc::new(resolver)).build().unwrap()).unwrap();
+        client.set_transport_driver(io.handle().clone());
         let (stalled, started) = tokio::sync::oneshot::channel();
         let (stop, cancelled) = tokio::sync::oneshot::channel();
         let wait = Duration::from_secs(5);
