@@ -1243,8 +1243,15 @@ globalThis.setInterval = (fn, delay = 0, ...args) => {
 
 globalThis.clearInterval = (id) => {
   _intervals.delete(id);
-  globalThis.clearTimeout(id);
+  _clearTimeout(id);
 };
+
+// Engine-scheduled work and worker scopes use these. A page may replace the
+// window timers, and calling its version from Worker can re-enter page code.
+const _setTimeout = globalThis.setTimeout;
+const _setInterval = globalThis.setInterval;
+const _clearTimeout = globalThis.clearTimeout;
+const _clearInterval = globalThis.clearInterval;
 
 // Animation callbacks are a rendering-phase batch, not zero-delay
 // microtasks.  In particular, a callback which queues itself must yield to
@@ -22374,7 +22381,7 @@ globalThis.Worker = class Worker {
     if (blob !== undefined) {
       worker._code = blob;
       // Auto-start on next tick so caller can set onmessage first.
-      setTimeout(() => worker._autoRun(), 0);
+      _setTimeout(() => worker._autoRun(), 0);
       return;
     }
     (async () => {
@@ -22474,10 +22481,10 @@ globalThis.Worker = class Worker {
       TextDecoder: globalThis.TextDecoder,
       atob: globalThis.atob,
       btoa: globalThis.btoa,
-      setTimeout: globalThis.setTimeout,
-      setInterval: globalThis.setInterval,
-      clearTimeout: globalThis.clearTimeout,
-      clearInterval: globalThis.clearInterval,
+      setTimeout: _setTimeout,
+      setInterval: _setInterval,
+      clearTimeout: _clearTimeout,
+      clearInterval: _clearInterval,
       scheduler: globalThis.scheduler,
       Scheduler: globalThis.Scheduler,
       // Resolve every argument first. Classic imports run synchronously, in
@@ -22582,7 +22589,7 @@ globalThis.Worker = class Worker {
   }
   #deliver(data) {
     const worker = this;
-    setTimeout(() => {
+    _setTimeout(() => {
       if (worker._terminated || !worker._scope) return;
       const scope = worker._scope;
       const event = new _workerMessageEvent('message', {data});
