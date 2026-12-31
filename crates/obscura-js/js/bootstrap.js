@@ -3306,6 +3306,18 @@ function _seedDetachedTreeState(node) {
   node._treeConnectedEpoch = _treeMutationEpoch;
 }
 
+// The node was just created from values already known to JS. Seed its
+// immutable metadata instead of rediscovering it through native calls in
+// hydration's tag/local-name checks.
+function _seedCreatedHtmlElement(el, nid, localName) {
+  el._tagName = localName.toUpperCase();
+  el._lname = localName;
+  el._ns = "http://www.w3.org/1999/xhtml";
+  el._trackAttributes = true;
+  _seedDetachedTreeState(el);
+  _cache.set(nid, el);
+}
+
 function _seedInsertedTreeState(node, parent, connected) {
   node._treeDetachedExact = false;
   if (!Object.isExtensible(node)) return;
@@ -5282,14 +5294,27 @@ class Element extends Node {
     if ((page[index] >= 0) !== detached) page[index] = -page[index];
   }
   get assignedSlot() { return _assignedSlot(this, 'element', 'elementAssignedSlot'); }
-  constructor(nid) {
+  // The default keeps `HTMLElement.length` unchanged.
+  constructor(nid, token = undefined) {
     const depth = _customElementConstructionStack.length;
+    const entry = depth ? _customElementConstructionStack[depth - 1] : null;
+    const matchesUpgrade = entry !== null && new.target === entry.constructor;
+    // Engine-made wrappers pass the interface token and already have a node.
+    // `new MyElement()` has neither, and its own arguments may land in `nid`.
+    const name = matchesUpgrade || token === _htmlInterfaceToken
+      ? undefined : globalThis.customElements?._byCtor?.get(new.target);
+    if (name !== undefined) {
+      const created = __obscuraCore.ops.op_dom_create_node(name, false, _realmFrameId);
+      // Seed before the page's prototype applies: its accessors may share these names.
+      const el = new Element(created, _htmlInterfaceToken);
+      _seedCreatedHtmlElement(el, created, name);
+      el.__customUpgraded = true;
+      return Object.setPrototypeOf(el, new.target.prototype);
+    }
     if (!depth) {
       super(nid);
       return;
     }
-    const entry = _customElementConstructionStack[depth - 1];
-    const matchesUpgrade = new.target === entry.constructor;
     const upgrading = matchesUpgrade && !entry.constructed ? entry.element : null;
     super(upgrading ? upgrading._nid : nid);
     if (matchesUpgrade && entry.constructed) {
@@ -7922,15 +7947,7 @@ class Document extends Node {
       localName,
     );
     const el = new C(nid, _htmlInterfaceToken);
-    // This node was just created from values already known to JS. Seed its
-    // immutable metadata instead of rediscovering it through native calls in
-    // hydration's tag/local-name checks.
-    el._tagName = localName.toUpperCase();
-    el._lname = localName;
-    el._ns = "http://www.w3.org/1999/xhtml";
-    el._trackAttributes = true;
-    _seedDetachedTreeState(el);
-    _cache.set(nid, el);
+    _seedCreatedHtmlElement(el, nid, localName);
     if (this !== _document) _stampNodeDocument(el, this);
     if (el && localName === 'template') {
       el._templateContent = this.createDocumentFragment();
@@ -8662,8 +8679,8 @@ function _imageEncodingError() {
 // fetching, and metadata sniffing; bootstrap owns only the observable request
 // state and event timing.
 class HTMLImageElement extends Element {
-  constructor(nid) {
-    super(nid);
+  constructor(nid, token = undefined) {
+    super(nid, token);
     this._imageRequest = 0;
     this._imageQueued = false;
     this._imageInitialized = false;
@@ -16757,7 +16774,7 @@ for (const [name, tags] of Object.entries({
           const entry = _customElementConstructionStack[_customElementConstructionStack.length - 1];
           if (!entry || new.target !== entry.constructor || entry.constructed) throw new TypeError('Illegal constructor');
         }
-        super(nid);
+        super(nid, token);
       }
     };
   }
@@ -20885,7 +20902,7 @@ class HTMLCanvasElement extends Element {
       const entry = _customElementConstructionStack[_customElementConstructionStack.length - 1];
       if (!entry || new.target !== entry.constructor || entry.constructed) throw new TypeError('Illegal constructor');
     }
-    super(nid);
+    super(nid, token);
     _canvasAdd(this);
   }
   get width() {
