@@ -38,7 +38,6 @@ const BROTLI: &[u8] = &[
     199, 167, 231, 151, 215, 183, 247, 143, 207, 175, 239, 159, 223, 191, 127, 64, 3,
 ];
 
-#[cfg(feature = "stealth")]
 const ZSTD: &[u8] = &[
     40, 181, 47, 253, 96, 0, 3, 85, 8, 0, 4, 16, 0, 1, 2, 3, 4, 5, 6, 7,
     8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
@@ -60,10 +59,7 @@ const ZSTD: &[u8] = &[
 async fn compressed_responses(stealth: bool) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-    #[allow(unused_mut)]
-    let mut cases = vec![("gzip", GZIP), ("br", BROTLI)];
-    #[cfg(feature = "stealth")]
-    if stealth { cases.push(("zstd", ZSTD)); }
+    let cases = vec![("gzip", GZIP), ("br", BROTLI), ("zstd", ZSTD)];
     #[cfg(not(feature = "stealth"))]
     { assert!(!stealth); }
     let requests = cases.iter().flat_map(|(encoding, bytes)| {
