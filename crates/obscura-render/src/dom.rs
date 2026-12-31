@@ -8299,6 +8299,21 @@ fn layout_dom_once(
                         }
                     },
                 );
+                resettle_deferred_fixed_tables(
+                    tree,
+                    &mut taffy_tree,
+                    &id_map,
+                    &styles,
+                    &ifc_items.fixed_table_cols,
+                    &deferred_cyclic_inline_sizes,
+                    |tree| {
+                        let _ = tree.compute_layout_with_measure_context(
+                            taffy_root,
+                            available,
+                            &mut measure,
+                        );
+                    },
+                );
                 if apply_multicol_balance(&mut taffy_tree, &ifc_items.multicol) {
                     let _ =
                         taffy_tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
@@ -14017,6 +14032,36 @@ fn definite_row_flex_intrinsic_width(
     (count > 0).then(|| width + style.column_gap.unwrap_or(0.0) * (count - 1) as f32)
 }
 
+/// Whether `id` is a cell or `<col>` whose width feeds the column tracks of a
+/// table that `build_table` lays out with the fixed algorithm.
+fn sizes_fixed_table_column(
+    tree: &DomTree,
+    id: NodeId,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+) -> bool {
+    let native_part = tree.borrow_node(id).is_some_and(|node| {
+        node.as_element()
+            .is_some_and(|name| matches!(name.local.as_ref(), "td" | "th" | "col"))
+    });
+    if !native_part && !styles.get(&id).is_some_and(|style| style.is_table_cell_box) {
+        return false;
+    }
+    let mut ancestor = rendered_parent(tree, id);
+    while let Some(candidate) = ancestor {
+        if let Some(style) = styles.get(&candidate).filter(|style| style.is_table_box) {
+            return style.table_layout_fixed
+                && (matches!(
+                    style.width,
+                    crate::Dimension::Px(_) | crate::Dimension::Percent(_)
+                ) || style.size_expressions[0]
+                    .as_deref()
+                    .is_some_and(|expression| expression.contains('%')));
+        }
+        ancestor = rendered_parent(tree, candidate);
+    }
+    false
+}
+
 /// During a flex item's intrinsic-size calculation, percentages in descendant
 /// inline sizes are cyclic: their containing block does not have its used
 /// width yet. Resolving those percentages against the width inherited from a
@@ -14068,6 +14113,14 @@ fn defer_cyclic_flex_inline_sizes(
     let mut deferred = Vec::new();
 
     for (id, slot, source) in candidates {
+        // The fixed table algorithm owns these percentages: they size a
+        // column track, not the cell box, and need no intrinsic measurement.
+        if slot == 0
+            && matches!(source, DeferredCyclicInlineSource::Percent(_))
+            && sizes_fixed_table_column(tree, id, styles)
+        {
+            continue;
+        }
         // Start at the expression's containing-box chain, not the sized
         // node itself. A percentage-sized direct child of a nested flex
         // container makes that container's contribution cyclic when the
@@ -14189,6 +14242,95 @@ fn defer_cyclic_flex_inline_sizes(
     }
 
     deferred
+}
+
+/// Redistribute the columns of `table-layout:fixed` tables whose percentage
+/// width was neutralized to zero for a flex item's intrinsic measurement.
+///
+/// The table used-width pass runs while that provisional zero is in effect, so
+/// it pins percentage and auto columns to 0px tracks. Restoring the authored
+/// percentage widens the table box but not those tracks. Outer tables settle
+/// first because they provide the containing width of nested ones.
+#[cfg(feature = "paint")]
+fn resettle_deferred_fixed_tables<F>(
+    tree: &DomTree,
+    taffy_tree: &mut TaffyTree<usize>,
+    id_map: &HashMap<taffy::NodeId, NodeId>,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    fixed_table_cols: &HashMap<taffy::NodeId, Vec<FixedTableColumn>>,
+    deferred: &[DeferredCyclicInlineSize],
+    mut relayout: F,
+) where
+    F: FnMut(&mut TaffyTree<usize>),
+{
+    if deferred.is_empty() || fixed_table_cols.is_empty() {
+        return;
+    }
+    let deferred_widths: HashSet<NodeId> = deferred
+        .iter()
+        .filter(|entry| entry.slot == 0)
+        .map(|entry| entry.node)
+        .collect();
+    let mut tables: Vec<(usize, taffy::NodeId, NodeId)> = fixed_table_cols
+        .keys()
+        .filter_map(|&node| {
+            let dom = *id_map.get(&node)?;
+            deferred_widths
+                .contains(&dom)
+                .then(|| (table_ancestor_depth(tree, dom, styles), node, dom))
+        })
+        .collect();
+    tables.sort_by_key(|(depth, _, _)| *depth);
+
+    let mut start = 0usize;
+    while start < tables.len() {
+        let depth = tables[start].0;
+        let mut end = start + 1;
+        while end < tables.len() && tables[end].0 == depth {
+            end += 1;
+        }
+        let mut changed = false;
+        for &(_, node, dom) in &tables[start..end] {
+            let (Some(style), Some(columns)) = (styles.get(&dom), fixed_table_cols.get(&node))
+            else {
+                continue;
+            };
+            let Ok(used_outer) = taffy_tree.layout(node).map(|layout| layout.size.width) else {
+                continue;
+            };
+            let outer_edges = table_inline_outer_edges(style);
+            let (spacing, _) = table_spacing(style);
+            let non_track = outer_edges + spacing * columns.len().saturating_sub(1) as f32;
+            let widths = distribute_fixed_table_columns((used_outer - non_track).max(0.0), columns);
+            let required_outer = widths.iter().sum::<f32>() + non_track;
+            let Ok(current) = taffy_tree.style(node) else {
+                continue;
+            };
+            let mut settled = current.clone();
+            settled.grid_template_columns = widths
+                .iter()
+                .map(|width| {
+                    taffy::GridTemplateComponent::Single(taffy::MinMax {
+                        min: taffy::MinTrackSizingFunction::length(*width),
+                        max: taffy::MaxTrackSizingFunction::length(*width),
+                    })
+                })
+                .collect();
+            // Absolute columns wider than the table make the table grow.
+            if required_outer > used_outer + 0.5 {
+                settled.size.width = length(if style.box_sizing == crate::BoxSizing::ContentBox {
+                    (required_outer - outer_edges).max(0.0)
+                } else {
+                    required_outer
+                });
+            }
+            changed |= taffy_tree.set_style(node, settled).is_ok();
+        }
+        if changed {
+            relayout(taffy_tree);
+        }
+        start = end;
+    }
 }
 
 fn resolve_deferred_flex_inline_sizes<F>(
@@ -24657,6 +24799,40 @@ mod tests {
             "{:?}",
             rect("second")
         );
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn fixed_percentage_table_in_flex_item_redistributes_columns() {
+        let tree = parse_html(
+            r#"<style>
+                html,body { margin:0 }
+                #row { display:flex; width:1000px }
+                #main { flex:1 1 0; min-width:0 }
+                #side { width:200px; flex:none }
+                table { table-layout:fixed; width:100%; border-spacing:0 }
+                td { height:30px; padding:0; border:0 }
+                #first { width:40% }
+                #last { width:100px }
+            </style>
+            <div id="row"><div id="main"><table id="table"><tr>
+                <td id="first">name</td><td id="second">message</td><td id="last">date</td>
+            </tr></table><table style="width:500px"><tr>
+                <td id="px-first" style="width:40%">name</td><td id="px-second">message</td>
+            </tr></table></div><div id="side"></div></div>"#,
+        );
+        let laid = layout_dom(&tree, (1000.0, 300.0));
+        let width = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()].width;
+        for (id, expected) in [
+            ("table", 800.0),
+            ("first", 320.0),
+            ("second", 380.0),
+            ("last", 100.0),
+            ("px-first", 200.0),
+            ("px-second", 300.0),
+        ] {
+            assert!((width(id) - expected).abs() <= 0.5, "{id}: {}", width(id));
+        }
     }
 
     #[test]

@@ -1,4 +1,11 @@
 {
+  "fixed-table-flex-item": [
+    {"name": "percentage column uses the final table width", "color": "#e03131", "x": 0, "y": 0, "width": 240, "height": 30},
+    {"name": "auto column receives the remainder", "color": "#1971c2", "x": 240, "y": 0, "width": 260, "height": 30},
+    {"name": "length column keeps its width", "color": "#2f9e44", "x": 500, "y": 0, "width": 100, "height": 30},
+    {"name": "percentage column of a definite table", "color": "#862e9c", "x": 0, "y": 40, "width": 120, "height": 30},
+    {"name": "auto column of a definite table", "color": "#f08c00", "x": 120, "y": 40, "width": 180, "height": 30}
+  ],
   "stretched-flex-item-percentage-height": [
     {"name": "definite row height", "color": "#1971c2", "x": 0, "y": 20, "width": 100, "height": 80},
     {"name": "min-height row", "color": "#087f5b", "x": 0, "y": 140, "width": 100, "height": 80},
