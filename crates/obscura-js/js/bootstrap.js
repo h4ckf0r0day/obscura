@@ -140,13 +140,13 @@ globalThis.onerror = function(msg, src, line, col, error) {
   globalThis.__obscura_errors.push({msg: String(msg), src: String(src||""), line, error: String(error||"")});
 };
 globalThis.addEventListener = function(type, fn, options) {
-  _eventTargetAdd(globalThis, type, fn, options);
+  _eventTargetAdd(this, type, fn, options);
 };
 globalThis.removeEventListener = function(type, fn, options) {
-  _eventTargetRemove(globalThis, type, fn, options);
+  _eventTargetRemove(this, type, fn, options);
 };
 globalThis.dispatchEvent = function(event) {
-  return _eventTargetDispatch(globalThis, event, true);
+  return _eventTargetDispatch(this, event, true);
 };
 
 let _domMutationEpoch = 0;
@@ -2739,6 +2739,17 @@ function _shallowCloneNode(node) {
 // DOM node.  This is also what makes `new EventTarget()` and subclasses used by
 // framework schedulers work: those targets deliberately have no native node id.
 const _eventTargetListeners = new WeakMap();
+// WebIDL section 3.7.4: operations on EventTarget (inherited by Window /
+// WorkerGlobalScope) coerce nullish receivers to the realm's global object and
+// reject non-object primitives with TypeError("Illegal invocation") instead of
+// failing inside WeakMap.
+function _coerceEventTarget(target, defaultTarget = globalThis) {
+  if (target == null) return defaultTarget;
+  if (typeof target !== "object" && typeof target !== "function") {
+    throw new TypeError("Illegal invocation");
+  }
+  return target;
+}
 const _eventTargetListenerChanged = new WeakMap();
 const _eventComposedPaths = new WeakMap();
 function _demoteAuthorEvent(event) {
@@ -2751,6 +2762,7 @@ function _eventCapture(options) {
   return typeof options === "boolean" ? options : !!(options && options.capture);
 }
 function _eventTargetAdd(target, type, callback, options) {
+  target = _coerceEventTarget(target);
   if (callback == null) return;
   const isFunction = typeof callback === "function";
   if (!isFunction && typeof callback.handleEvent !== "function") return;
@@ -2785,6 +2797,7 @@ function _eventTargetAdd(target, type, callback, options) {
   }
 }
 function _eventTargetRemove(target, type, callback, options) {
+  target = _coerceEventTarget(target);
   const byType = _eventTargetListeners.get(target);
   if (!byType) return;
   type = String(type);
@@ -2805,6 +2818,7 @@ function _eventTargetRemove(target, type, callback, options) {
   _eventTargetListenerChanged.get(target)?.();
 }
 function _eventTargetDispatch(target, event, authorDispatch = false, invoke = null) {
+  target = _coerceEventTarget(target);
   if (!event || typeof event.type === "undefined") {
     throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
   }
@@ -2931,6 +2945,7 @@ function _domEventInvokeHandlers(target, event, capture, phase) {
 // running before target/bubble listeners, so build the path once and dispatch
 // each phase explicitly.
 function _domEventDispatch(target, event, authorDispatch = false) {
+  target = _coerceEventTarget(target);
   if (!event || typeof event.type === "undefined") {
     throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
   }
@@ -22418,9 +22433,9 @@ globalThis.Worker = class Worker {
     // Adapt the worker prototype chain from PR #1612 by @lkarlslund.
     // The window aliases EventTarget to Node. Keep DOM members off workers.
     class EventTarget {
-      addEventListener(type, fn, options) { _eventTargetAdd(this, type, fn, options); }
-      removeEventListener(type, fn, options) { _eventTargetRemove(this, type, fn, options); }
-      dispatchEvent(event) { return _eventTargetDispatch(this, event, true, worker.#invokeListener); }
+      addEventListener(type, fn, options) { _eventTargetAdd(this == null ? scope : this, type, fn, options); }
+      removeEventListener(type, fn, options) { _eventTargetRemove(this == null ? scope : this, type, fn, options); }
+      dispatchEvent(event) { return _eventTargetDispatch(this == null ? scope : this, event, true, worker.#invokeListener); }
     }
     class WorkerGlobalScope extends EventTarget {
       constructor() { throw new TypeError('Illegal constructor'); }
@@ -22464,9 +22479,9 @@ globalThis.Worker = class Worker {
         if (worker._terminated) return;
         _eventTargetDispatch(worker, new _workerMessageEvent('message', {data}));
       },
-      addEventListener: (type, fn, options) => _eventTargetAdd(scope, type, fn, options),
-      removeEventListener: (type, fn, options) => _eventTargetRemove(scope, type, fn, options),
-      dispatchEvent: event => _eventTargetDispatch(scope, event, true, worker.#invokeListener),
+      addEventListener(type, fn, options) { _eventTargetAdd(this == null ? scope : this, type, fn, options); },
+      removeEventListener(type, fn, options) { _eventTargetRemove(this == null ? scope : this, type, fn, options); },
+      dispatchEvent(event) { return _eventTargetDispatch(this == null ? scope : this, event, true, worker.#invokeListener); },
       close: () => { worker.terminate(); },
       crypto: globalThis.crypto,
       Crypto: globalThis.Crypto,
