@@ -3987,6 +3987,23 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
         && previous.base_url.as_deref() == base_url
         && !previous.has_dynamic_fonts
         && dynamic_fonts.is_empty()
+        && !sample_changed
+        && previous.query_seed.is_none()
+        && !previous.has_active_waapi_animations
+        && crate::dom::try_update_retained_styles_without_layout(
+            tree,
+            viewport,
+            stylesheet_cache,
+            &mut previous.layout,
+            mutations,
+        )
+    {
+        return Some(previous);
+    }
+    if previous.viewport == viewport
+        && previous.base_url.as_deref() == base_url
+        && !previous.has_dynamic_fonts
+        && dynamic_fonts.is_empty()
     {
         if let Some(images) = crate::dom::image_source_updates_without_style_damage(
             tree, viewport, stylesheet_cache, mutations,
