@@ -4786,6 +4786,12 @@ class NamedNodeMap {
         if (typeof prop === "string") return target.getNamedItem(prop);
         return undefined;
       },
+      has(target, prop) {
+        if (typeof prop === "string" && /^(?:0|[1-9]\d*)$/.test(prop)) {
+          return +prop < target.length;
+        }
+        return Reflect.has(target, prop) || (typeof prop === "string" && target._names().includes(prop));
+      },
       ownKeys(target) {
         const names = target._names();
         return Reflect.ownKeys(target).concat(
