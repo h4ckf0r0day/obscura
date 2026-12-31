@@ -17472,6 +17472,34 @@ for (const _proto of [Document.prototype, DocumentFragment.prototype]) {
   _proto.replaceChildren = Element.prototype.replaceChildren;
 }
 globalThis.EventTarget = Node;
+
+// Window interface (#2073): the three event methods move from own globals
+// to Window.prototype (window -> Window.prototype -> Node.prototype =
+// EventTarget.prototype) so prototype-level wrappers (analytics,
+// instrumentation, players) observe window events, and Object.keys(window)
+// omits them, as in Chrome. The Window function defined above keeps its
+// identity: the own `constructor` and Symbol.hasInstance still point at it.
+const _windowPrototype = Object.create(Node.prototype);
+Object.defineProperty(_windowPrototype, 'constructor', {
+  value: globalThis.Window,
+  writable: true,
+  enumerable: false,
+  configurable: true,
+});
+globalThis.Window.prototype = _windowPrototype;
+// A bare `addEventListener(...)` call in strict page code has an undefined
+// receiver; the previous own-property shim resolved it to the window, so the
+// prototype methods keep that coercion instead of throwing on a WeakMap.set.
+const _windowReceiver = (self) => (self == null ? globalThis : self);
+Object.defineProperties(_windowPrototype, {
+  addEventListener: { value: _markNative(function addEventListener(type, fn, options) { _eventTargetAdd(_windowReceiver(this), type, fn, options); }), writable: true, enumerable: true, configurable: true },
+  removeEventListener: { value: _markNative(function removeEventListener(type, fn, options) { _eventTargetRemove(_windowReceiver(this), type, fn, options); }), writable: true, enumerable: true, configurable: true },
+  dispatchEvent: { value: _markNative(function dispatchEvent(event) { return _eventTargetDispatch(_windowReceiver(this), event, true); }), writable: true, enumerable: true, configurable: true },
+});
+Object.setPrototypeOf(globalThis, _windowPrototype);
+for (const name of ['addEventListener', 'removeEventListener', 'dispatchEvent']) {
+  delete globalThis[name];
+}
 globalThis.HTMLCollection = class HTMLCollection extends Array {
   item(i) {
     i = i >>> 0;
