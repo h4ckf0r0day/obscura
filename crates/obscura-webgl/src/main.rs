@@ -3,7 +3,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
 use std::ptr;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod limits;
 mod native;
 #[cfg(target_os = "linux")]
@@ -157,7 +157,7 @@ unsafe fn native_self_test(context: &mut native::Context) -> Result<serde_json::
     ensure!(gl_error == 0, "textured draw failed: GL {gl_error:#x}");
     Ok(serde_json::json!({
         "api": "OpenGL ES 2.0", "version": context.version, "renderer": context.renderer,
-        "software": true, "webgl_compatibility": true, "robust_initialization": true,
+        "software": context.software, "webgl_compatibility": true, "robust_initialization": true,
         "robust_access": true, "client_arrays_disabled": true,
         "width": 3, "height": 2, "rgba_bottom_up": pixels, "gl_error": gl_error,
         "invalid_shader_rejected": !invalid_compiled,
@@ -168,7 +168,7 @@ unsafe fn native_self_test(context: &mut native::Context) -> Result<serde_json::
 fn serve_session(directory: &Path, radv: bool) -> Result<()> {
     use obscura_webgl::protocol::{Batch, Command, GL_ERRORS, MAX_REQUEST_BYTES};
     use std::io::{Read, Write};
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     limits::apply()?;
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
@@ -683,7 +683,7 @@ fn run() -> Result<()> {
         return serve_session(Path::new(&args[2]), args[0] == "--session-radv");
     }
     let result = if args[0] == "--probe" {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             obscura_webgl::probe(
                 &std::env::current_exe()?,
@@ -691,9 +691,9 @@ fn run() -> Result<()> {
                 std::time::Duration::from_secs(10),
             )?
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         {
-            bail!("supervised graphics probes are currently supported only on Linux")
+            bail!("supervised graphics probes are currently supported only on Unix")
         }
     } else {
         self_test(Path::new(&args[2]))?

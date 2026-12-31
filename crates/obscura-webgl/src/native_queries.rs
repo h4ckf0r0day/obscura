@@ -501,20 +501,23 @@ impl Context {
                 .map_err(|error| anyhow::anyhow!("initialize resized drawing buffer: {error}"));
         }
         let old = self._session.surface;
+        #[cfg(target_os = "macos")]
+        let surface_attributes = [0x3057, width as i32, 0x3056, height as i32, NONE];
+        #[cfg(not(target_os = "macos"))]
+        let surface_attributes = [
+            0x3057,
+            width as i32,
+            0x3056,
+            height as i32,
+            ROBUST_INIT,
+            1,
+            NONE,
+        ];
         let surface = unsafe {
             (self.create_surface)(
                 self._session.display,
                 self.config,
-                [
-                    0x3057,
-                    width as i32,
-                    0x3056,
-                    height as i32,
-                    ROBUST_INIT,
-                    1,
-                    NONE,
-                ]
-                .as_ptr(),
+                surface_attributes.as_ptr(),
             )
         };
         ensure!(!surface.is_null(), "drawing buffer allocation failed");

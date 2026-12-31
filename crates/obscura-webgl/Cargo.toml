@@ -14,5 +14,5 @@ anyhow = { workspace = true }
 libloading = "0.8"
 serde_json = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"

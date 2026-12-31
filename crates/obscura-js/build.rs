@@ -16,7 +16,7 @@ fn main() {
     let is_cross = target != host;
 
     let native_webgl = if std::env::var_os("CARGO_FEATURE_NATIVE_WEBGL").is_some()
-        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && std::env::var_os("CARGO_CFG_UNIX").is_some()
     {
         println!("cargo:rerun-if-changed=js/webgl.js");
         std::fs::read_to_string("js/webgl.js").expect("Failed to read WebGL bootstrap")

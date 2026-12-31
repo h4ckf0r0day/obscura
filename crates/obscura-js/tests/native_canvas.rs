@@ -1,4 +1,4 @@
-#![cfg(all(feature = "native-webgl", target_os = "linux"))]
+#![cfg(all(feature = "native-webgl", unix))]
 
 use obscura_dom::NodeId;
 use obscura_js::runtime::ObscuraJsRuntime;

@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 use std::process::Command;
 
@@ -2594,8 +2594,13 @@ fn native_helper_rejects_an_incomplete_runtime() {
     std::fs::remove_dir_all(runtime_dir).expect("remove temporary runtime directory");
 
     assert!(!output.status.success());
+    let expected_lib = if cfg!(target_os = "macos") {
+        "libEGL.dylib"
+    } else {
+        "libEGL.so"
+    };
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("libEGL.so"),
+        String::from_utf8_lossy(&output.stderr).contains(expected_lib),
         "unexpected error: {}",
         String::from_utf8_lossy(&output.stderr)
     );
