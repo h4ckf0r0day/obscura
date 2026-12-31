@@ -100,10 +100,9 @@ impl StealthPlatform {
     }
 
     /// `navigator.userAgentData.getHighEntropyValues(['platformVersion'])`
-    /// value of the identity, and what `sec-ch-ua-platform-version` would
-    /// carry. That header is a high-entropy hint Chrome sends only after an
-    /// `Accept-CH` opt-in, which obscura does not honour, so no identity sends
-    /// it on the wire. On Linux Chrome reports the kernel version.
+    /// value of the identity, and what `sec-ch-ua-platform-version` carries
+    /// when a trustworthy origin opts in via `Accept-CH`. On Linux Chrome
+    /// reports the kernel version.
     pub const fn ua_platform_version(self) -> &'static str {
         match self {
             Self::Windows => "15.0.0",
