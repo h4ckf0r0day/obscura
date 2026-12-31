@@ -34,9 +34,9 @@ const DEFAULT_CONTENT_IMAGE_INTRINSIC_ENTRIES: usize = 256;
 const MISSING_RESOURCE_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_HTML_IMAGE_REQUESTS: usize = 16 * 1024;
 /// Exact formats the renderer can decode. Do not use `image/*` or `*/*` here:
-/// either wildcard permits a content-negotiating server to choose AVIF,
-/// JPEG-XL, or another format that this build cannot rasterize.
-const IMAGE_ACCEPT: &str = "image/webp,image/apng,image/svg+xml,image/png,image/jpeg,image/gif,image/bmp,image/x-icon,image/vnd.microsoft.icon";
+/// either wildcard permits a content-negotiating server to choose JPEG-XL or
+/// another format that this build cannot rasterize.
+const IMAGE_ACCEPT: &str = "image/avif,image/webp,image/apng,image/svg+xml,image/png,image/jpeg,image/gif,image/bmp,image/x-icon,image/vnd.microsoft.icon";
 
 /// Synchronous byte loader used by [`RenderResourceCache`]. The default
 /// implementation uses Obscura's pooled image agent; tests and embedding
@@ -9592,9 +9592,86 @@ fn bounded_raster_size(w: u32, h: u32) -> (u32, u32) {
     (rw, rh)
 }
 
+/// Upper dimension bound for AVIF pre-allocation anti-bomb checks (paired
+/// with `MAX_IMAGE_RASTER_PIXELS` = 64 MiP / 256 MiB RGBA).
+const MAX_AVIF_DIMENSION: u32 = 16_384;
+
+/// Fast ISO-BMFF `ftyp` header check for AVIF/AVIS containers so non-AVIF
+/// bytes never enter the AVIF parser.
+fn is_avif_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let major = &bytes[8..12];
+    if matches!(major, b"avif" | b"avis") {
+        return true;
+    }
+    let box_len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let ftyp_end = if box_len >= 16 {
+        box_len.min(bytes.len()).min(256)
+    } else {
+        bytes.len().min(256)
+    };
+    bytes
+        .get(16..ftyp_end)
+        .is_some_and(|brands| brands.chunks_exact(4).any(|b| matches!(b, b"avif" | b"avis")))
+}
+
+/// Header-only AVIF intrinsic dimensions without decoding AV1 pixels.
+/// Fails closed (`None`) on non-AVIF, corrupt, zero-sized, or oversized headers.
+fn avif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !is_avif_header(bytes) {
+        return None;
+    }
+    let info = heifer::read_info(bytes).ok()?;
+    if info.kind != heifer::FileKind::Avif
+        || info.width == 0
+        || info.height == 0
+        || info.width > MAX_AVIF_DIMENSION
+        || info.height > MAX_AVIF_DIMENSION
+        || u64::from(info.width).saturating_mul(u64::from(info.height)) > MAX_IMAGE_RASTER_PIXELS
+    {
+        return None;
+    }
+    Some((info.width, info.height))
+}
+
+/// Decode a bounded AVIF image into straight sRGB RGBA8 pixels using pure-Rust
+/// `heifer` (zero unsafe, zero C/NASM), enforcing dimension, pixel, and byte
+/// caps before any pixel buffer allocation.
+fn decode_avif_rgba8(
+    bytes: &[u8],
+    max_dim: u32,
+    max_pixels: u64,
+    max_memory_bytes: u64,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let (w, h) = avif_dimensions(bytes)?;
+    let pixels = u64::from(w).checked_mul(u64::from(h))?;
+    if w > max_dim || h > max_dim || pixels > max_pixels {
+        return None;
+    }
+    let expected_len = usize::try_from(pixels.checked_mul(4)?).ok()?;
+    let options = heifer::Options::new()
+        .with_max_threads(1)
+        .with_max_pixels(max_pixels)
+        .with_max_memory_bytes(max_memory_bytes)
+        .with_fallback_to_coded_color(true);
+    let decoded = heifer::decode_srgb_rgba8(bytes, &options).ok()?;
+    if decoded.width != w || decoded.height != h || decoded.data.len() != expected_len {
+        return None;
+    }
+    Some((decoded.width, decoded.height, decoded.data))
+}
+
 // Formats that cannot animate, plus PNG only after its decoder explicitly
-// excludes APNG. Unknown formats, GIF and WebP retain the existing path.
+// excludes APNG and AVIF only when it is a still primary image without a
+// sequence track. Unknown formats, GIF and WebP retain the existing path.
 fn static_raster_cacheable(bytes: &[u8]) -> bool {
+    if is_avif_header(bytes) {
+        return heifer::read_info(bytes).is_ok_and(|info| {
+            info.kind == heifer::FileKind::Avif && info.has_primary_image && !info.has_sequence
+        });
+    }
     match image::guess_format(bytes) {
         Ok(image::ImageFormat::Jpeg | image::ImageFormat::Bmp | image::ImageFormat::Ico) => true,
         Ok(image::ImageFormat::Png) => image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes))
@@ -9603,10 +9680,20 @@ fn static_raster_cacheable(bytes: &[u8]) -> bool {
     }
 }
 
-/// Decode raster image bytes (GIF/JPEG/PNG/WebP) to a premultiplied-alpha pixmap
-/// resized to `w`x`h`.
+/// Decode raster image bytes (AVIF/GIF/JPEG/PNG/WebP/BMP/ICO) to a
+/// premultiplied-alpha pixmap resized to `w`x`h`.
 fn raster_to_pixmap(bytes: &[u8], w: u32, h: u32) -> Option<Pixmap> {
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let img = if is_avif_header(bytes) {
+        let (aw, ah, rgba) = decode_avif_rgba8(
+            bytes,
+            MAX_AVIF_DIMENSION,
+            MAX_IMAGE_RASTER_PIXELS,
+            MAX_IMAGE_RASTER_PIXELS.saturating_mul(4),
+        )?;
+        image::RgbaImage::from_raw(aw, ah, rgba)?
+    } else {
+        image::load_from_memory(bytes).ok()?.to_rgba8()
+    };
     let resized = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
     let mut raw = resized.into_raw();
     for pixel in raw.chunks_exact_mut(4) {
@@ -10635,6 +10722,14 @@ pub fn image_rgba8(bytes: &[u8], max_bytes: usize) -> Option<(u32, u32, Vec<u8>)
     if width == 0 || height == 0 || width > 4096 || height > 4096 || len > max_bytes {
         return None;
     }
+    if is_avif_header(bytes) {
+        return decode_avif_rgba8(
+            bytes,
+            4096,
+            4096 * 4096,
+            (max_bytes as u64).saturating_mul(4),
+        );
+    }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(4096);
@@ -10647,6 +10742,9 @@ pub fn image_rgba8(bytes: &[u8], max_bytes: usize) -> Option<(u32, u32, Vec<u8>)
 }
 
 fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if is_avif_header(bytes) {
+        return avif_dimensions(bytes);
+    }
     image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?
@@ -16114,7 +16212,7 @@ mod tests {
     #[test]
     fn image_accept_advertises_exactly_decodable_mime_types() {
         assert!(!IMAGE_ACCEPT.contains('*'));
-        assert!(!IMAGE_ACCEPT.to_ascii_lowercase().contains("avif"));
+        assert!(!IMAGE_ACCEPT.to_ascii_lowercase().contains("jxl"));
         for mime in IMAGE_ACCEPT.split(',') {
             assert!(
                 crate::source_type_supported(mime),
@@ -16122,6 +16220,7 @@ mod tests {
             );
         }
         for required in [
+            "image/avif",
             "image/webp",
             "image/apng",
             "image/svg+xml",
@@ -16140,10 +16239,11 @@ mod tests {
     }
 
     #[test]
-    fn picture_type_filter_skips_avif_and_accepts_parameterized_mime_essence() {
+    fn picture_type_filter_skips_jxl_and_accepts_parameterized_avif_and_webp() {
         let tree = parse_html(
             r#"<picture>
-                 <source type="IMAGE/AVIF; codecs=av01" srcset="unsupported.avif">
+                 <source type="IMAGE/JXL" srcset="unsupported.jxl">
+                 <source type="IMAGE/AVIF; codecs=av01" srcset="supported.avif">
                  <source type=" Image/WebP ; codecs=lossless " srcset="supported.webp">
                  <img id="hero" src="fallback.png">
                </picture>"#,
@@ -16151,7 +16251,7 @@ mod tests {
         let hero = tree.get_element_by_id("hero").expect("hero");
         assert_eq!(
             picture_source_url(&tree, hero, (800.0, 600.0)),
-            Some(("supported.webp".to_string(), 1.0))
+            Some(("supported.avif".to_string(), 1.0))
         );
     }
 
@@ -23315,5 +23415,46 @@ mod tests {
                 "{id} glyph coverage diverged from shaped inline span: {font_px} vs {ref_with}"
             );
         }
+    }
+
+    #[test]
+    fn avif_static_raster_cacheable_and_raster_to_pixmap_handle_valid_and_corrupt() {
+        // Minimal 4x4 solid-red still AVIF (`ftypavif`, 375 bytes).
+        const RED_4X4_AVIF: &[u8] = &[
+            0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66, 0x00, 0x00, 0x00,
+            0x00, 0x4d, 0x69, 0x50, 0x72, 0x61, 0x76, 0x69, 0x66, 0x6d, 0x69, 0x61, 0x66, 0x6d, 0x69,
+            0x66, 0x31, 0x00, 0x00, 0x01, 0x21, 0x6d, 0x65, 0x74, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x21, 0x68, 0x64, 0x6c, 0x72, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x70, 0x69, 0x63, 0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x24, 0x64, 0x69, 0x6e, 0x66, 0x00, 0x00, 0x00, 0x1c, 0x64,
+            0x72, 0x65, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0c,
+            0x75, 0x72, 0x6c, 0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0e, 0x70, 0x69, 0x74,
+            0x6d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x23, 0x69, 0x69, 0x6e, 0x66,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x15, 0x69, 0x6e, 0x66, 0x65, 0x02,
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x61, 0x76, 0x30, 0x31, 0x00, 0x00, 0x00, 0x00,
+            0x81, 0x69, 0x70, 0x72, 0x70, 0x00, 0x00, 0x00, 0x60, 0x69, 0x70, 0x63, 0x6f, 0x00, 0x00,
+            0x00, 0x13, 0x63, 0x6f, 0x6c, 0x72, 0x6e, 0x63, 0x6c, 0x78, 0x00, 0x02, 0x00, 0x02, 0x00,
+            0x06, 0x80, 0x00, 0x00, 0x00, 0x0c, 0x63, 0x6c, 0x6c, 0x69, 0x00, 0xcb, 0x00, 0x40, 0x00,
+            0x00, 0x00, 0x14, 0x69, 0x73, 0x70, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04,
+            0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x09, 0x69, 0x72, 0x6f, 0x74, 0x00, 0x00, 0x00,
+            0x00, 0x10, 0x70, 0x69, 0x78, 0x69, 0x00, 0x00, 0x00, 0x00, 0x03, 0x08, 0x08, 0x08, 0x00,
+            0x00, 0x00, 0x0c, 0x61, 0x76, 0x31, 0x43, 0x81, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x19,
+            0x69, 0x70, 0x6d, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x06,
+            0x81, 0x02, 0x03, 0x05, 0x86, 0x84, 0x00, 0x00, 0x00, 0x1e, 0x69, 0x6c, 0x6f, 0x63, 0x00,
+            0x00, 0x00, 0x00, 0x44, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+            0x01, 0x51, 0x00, 0x00, 0x00, 0x26, 0x00, 0x00, 0x00, 0x01, 0x6d, 0x64, 0x61, 0x74, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x12, 0x00, 0x0a, 0x0c, 0x00, 0x00, 0x00, 0x00,
+            0x8f, 0x9f, 0xff, 0x02, 0x04, 0x04, 0x0d, 0x08, 0x32, 0x14, 0x10, 0x01, 0x92, 0x00, 0x08,
+            0x20, 0x82, 0x20, 0x00, 0x68, 0xd3, 0x06, 0x87, 0xb3, 0xbe, 0x21, 0xd6, 0x07, 0x7e, 0xb8,
+        ];
+        assert!(static_raster_cacheable(RED_4X4_AVIF));
+        assert!(raster_to_pixmap(RED_4X4_AVIF, 4, 4).is_some());
+        assert!(raster_to_pixmap(&RED_4X4_AVIF[..32], 4, 4).is_none());
+        let mut bomb = RED_4X4_AVIF.to_vec();
+        let ispe_pos = bomb.windows(4).position(|w| w == b"ispe").expect("ispe");
+        let big = 30_000u32.to_be_bytes();
+        bomb[ispe_pos + 8..ispe_pos + 12].copy_from_slice(&big);
+        bomb[ispe_pos + 12..ispe_pos + 16].copy_from_slice(&big);
+        assert!(raster_to_pixmap(&bomb, 16, 16).is_none());
     }
 }

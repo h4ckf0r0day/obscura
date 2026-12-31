@@ -11,7 +11,7 @@ default = []
 # Rasterize the laid-out tree to a pixmap (tiny-skia) with text (cosmic-text
 # shaping + line breaking, ab_glyph fallback) and images.
 # Off by default; the layout core (getBoundingClientRect etc.) works without it.
-paint = ["dep:obscura-ssrf", "dep:tiny-skia", "dep:ab_glyph", "dep:cosmic-text", "dep:rustybuzz", "dep:swash", "dep:skrifa", "dep:image", "dep:ureq", "dep:base64", "dep:resvg", "dep:usvg", "dep:url", "dep:wuff"]
+paint = ["dep:obscura-ssrf", "dep:tiny-skia", "dep:ab_glyph", "dep:cosmic-text", "dep:rustybuzz", "dep:swash", "dep:skrifa", "dep:image", "dep:heifer", "dep:ureq", "dep:base64", "dep:resvg", "dep:usvg", "dep:url", "dep:wuff"]
 
 [dependencies]
 taffy = { workspace = true }
@@ -31,6 +31,9 @@ swash = { version = "=0.2.0", default-features = false, features = ["std", "scal
 # Reuse the same pure-Rust outline scaler as swash, with light auto-hinting.
 skrifa = { version = "=0.26.6", default-features = false, features = ["std"], optional = true }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"], optional = true }
+# Pure-Rust, zero-unsafe, zero-C/NASM AVIF decoder (MIT/Apache-2.0) gated
+# strictly behind `paint` so default layout-only builds pay zero cost.
+heifer = { version = "1.11", default-features = false, features = ["avif"], optional = true }
 ureq = { version = "2.9", default-features = false, features = ["tls"], optional = true }
 base64 = { workspace = true, optional = true }
 # SVG rasterization for <img src="*.svg">, inline <svg>, and background-image
