@@ -4336,6 +4336,7 @@ fn paint_prepared_with_surface_color(
         &prepared.scroll_tree,
         &mut prepared.layout,
         None,
+        PaintScope::FullStackingContext,
         None,
         None,
         None,
@@ -4425,6 +4426,7 @@ pub fn paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
         &prepared.scroll_tree,
         &mut prepared.layout,
         None,
+        PaintScope::FullStackingContext,
         None,
         None,
         None,
@@ -4580,6 +4582,7 @@ fn paint_prepared_region_with_scroll_policy(
         &prepared.scroll_tree,
         &mut prepared.layout,
         None,
+        PaintScope::FullStackingContext,
         None,
         None,
         None,
@@ -4713,27 +4716,81 @@ fn stacking_z_index(
     if style.position_fixed || style.position_sticky {
         return Some(style.z_index.unwrap_or(0));
     }
-    let z = style.z_index?;
-    if style.position.is_some() {
-        return Some(z);
-    }
-
-    let mut parent = crate::dom::rendered_parent(tree, id);
-    while let Some(parent_id) = parent {
-        let Some(parent_style) = laid.styles.get(&parent_id) else {
-            parent = crate::dom::rendered_parent(tree, parent_id);
-            continue;
-        };
-        if parent_style.display_contents {
-            parent = crate::dom::rendered_parent(tree, parent_id);
-            continue;
+    let establishes_sc = style.establishes_stacking_context_trigger();
+    if let Some(z) = style.z_index {
+        if style.position.is_some() {
+            return Some(z);
         }
-        let is_flex_or_grid = parent_style.display == crate::Display::Grid
-            || (parent_style.display == crate::Display::Flex
-                && !parent_style.internal_flex_container);
-        return is_flex_or_grid.then_some(z);
+
+        let mut parent = crate::dom::rendered_parent(tree, id);
+        while let Some(parent_id) = parent {
+            let Some(parent_style) = laid.styles.get(&parent_id) else {
+                parent = crate::dom::rendered_parent(tree, parent_id);
+                continue;
+            };
+            if parent_style.display_contents {
+                parent = crate::dom::rendered_parent(tree, parent_id);
+                continue;
+            }
+            let is_flex_or_grid = parent_style.display == crate::Display::Grid
+                || (parent_style.display == crate::Display::Flex
+                    && !parent_style.internal_flex_container);
+            if is_flex_or_grid {
+                return Some(z);
+            }
+            break;
+        }
+    }
+    if establishes_sc {
+        return Some(0);
     }
     None
+}
+
+/// Whether `id` is a positioned box (`relative` / `absolute`) with `z-index: auto`
+/// and no stacking-context trigger. Per CSS 2.1 Appendix E Step 7, it paints in
+/// the positioned layer (above normal blocks, floats, and inline IFC text,
+/// interleaved in tree order with `z-index: 0` stacking contexts) without
+/// trapping `z-index != auto` descendants.
+fn is_positioned_auto_non_sc(laid: &crate::DomLayout, id: obscura_dom::tree::NodeId) -> bool {
+    let Some(style) = laid.styles.get(&id) else {
+        return false;
+    };
+    style.display != crate::Display::None
+        && !style.display_contents
+        && style.position.is_some()
+        && !style.position_fixed
+        && !style.position_sticky
+        && style.z_index.is_none()
+        && !style.establishes_stacking_context_trigger()
+}
+
+/// Mark `root` and its non-stacking, non-positioned-auto descendants in `out`,
+/// stopping descent at any descendant that establishes a stacking context or
+/// its own Step 7 positioned layer so the enclosing stacking context paints
+/// those descendants at their true Appendix E band.
+fn mark_non_sc_positioned_subtree(
+    tree: &DomTree,
+    laid: &crate::DomLayout,
+    root: obscura_dom::tree::NodeId,
+    out: &mut std::collections::HashSet<obscura_dom::tree::NodeId>,
+) {
+    out.insert(root);
+    let mut stack = crate::dom::rendered_children(tree, root);
+    while let Some(nid) = stack.pop() {
+        if stacking_z_index(tree, laid, nid).is_some() || is_positioned_auto_non_sc(laid, nid) {
+            continue;
+        }
+        if out.insert(nid) {
+            stack.extend(crate::dom::rendered_children(tree, nid));
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaintScope {
+    FullStackingContext,
+    NonStackingPositionedLayer,
 }
 
 /// Whether this box participates in the float painting band of its current
@@ -5062,6 +5119,7 @@ fn paint_canvas_background(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_laid_dom_scrolled(
     tree: &DomTree,
     viewport: (f32, f32),
@@ -5080,6 +5138,7 @@ fn paint_laid_dom_scrolled(
     scroll_tree: &crate::dom::ScrollTree,
     laid: &mut crate::DomLayout,
     paint_root: Option<obscura_dom::tree::NodeId>,
+    paint_scope: PaintScope,
     suppress_opacity_for: Option<obscura_dom::tree::NodeId>,
     suppress_stacking_for: Option<obscura_dom::tree::NodeId>,
     suppress_transform_for: Option<obscura_dom::tree::NodeId>,
@@ -5197,16 +5256,30 @@ fn paint_laid_dom_scrolled(
     // tree order). The unit is recursively painted at its sorted position,
     // preventing its backgrounds, replaced content, and shaped text from
     // leaking into different global paint phases.
-    // Classify once. Each atomic layer has exactly one root in this pass.
-    // Its descendants are painted only when we recurse into that root.
+    // Paint order follows CSS 2.1 Appendix E stacking bands:
+    //   1-2. Stacking-context root's own background & borders (`root_nodes`)
+    //   3.   Negative z-index child stacking contexts (`neg_layers`, ascending)
+    //   4.   In-flow non-positioned block boxes (`normal`)
+    //   5.   Non-positioned floats (`float_layers`)
+    //   6.   In-flow inline/IFC shaped text for `root_nodes` + `normal`
+    //        (painted strictly before Step 7/8 so scrolled page text never
+    //         bleeds on top of position:fixed/sticky or positive-z overlays)
+    //   7.   Positioned `z-index: auto` non-SC layers interleaved in tree
+    //        order with `z-index: 0` stacking contexts (`step7_layers`,
+    //        including opacity < 1, transform, filter, isolation: isolate,
+    //        fixed/sticky auto-z)
+    //   8.   Positive z-index child stacking contexts (`pos_layers`, ascending)
     #[derive(Clone, Copy)]
     enum Band {
         Stacking,
+        PositionedAuto,
         Normal,
         Float,
     }
+    let mut root_nodes = Vec::new();
     let mut neg_layers = Vec::new();
     let mut pos_layers = Vec::new();
+    let mut step7_layers = Vec::new();
     let mut float_layers = Vec::new();
     let mut normal = Vec::new();
     let mut consumed: std::collections::HashSet<obscura_dom::tree::NodeId> =
@@ -5224,29 +5297,80 @@ fn paint_laid_dom_scrolled(
             && laid.styles.get(&nid).is_some_and(needs_group_layer);
         let is_transform_root = suppress_transform_for != Some(nid)
             && laid.styles.get(&nid).is_some_and(has_authored_transform);
+        if paint_root == Some(nid) {
+            if is_group_root || is_transform_root {
+                consumed.insert(nid);
+                consumed.extend(crate::dom::rendered_descendants(tree, nid));
+            }
+            root_nodes.push(nid);
+            continue;
+        }
         let z = (suppress_stacking_for != Some(nid))
             .then(|| stacking_z_index(tree, laid, nid))
             .flatten();
-        let is_float_root = paint_root != Some(nid) && is_effective_float(tree, laid, nid);
-        if is_group_root || is_transform_root || z.is_some() || is_float_root {
-            consumed.extend(crate::dom::rendered_descendants(tree, nid));
+        let positioned_auto = is_positioned_auto_non_sc(laid, nid);
+
+        // Inside a non-stacking positioned layer (`position: relative|absolute;
+        // z-index: auto`), any descendant that establishes a stacking context or
+        // its own Step 7 positioned layer belongs to the enclosing stacking
+        // context rather than being trapped here.
+        if paint_scope == PaintScope::NonStackingPositionedLayer {
+            if z.is_some() {
+                consumed.insert(nid);
+                consumed.extend(crate::dom::rendered_descendants(tree, nid));
+                opacity_subtree_skip.insert(nid);
+                opacity_subtree_skip.extend(crate::dom::rendered_descendants(tree, nid));
+                continue;
+            }
+            if positioned_auto {
+                mark_non_sc_positioned_subtree(tree, laid, nid, &mut consumed);
+                mark_non_sc_positioned_subtree(tree, laid, nid, &mut opacity_subtree_skip);
+                continue;
+            }
         }
-        match z {
-            Some(z) if z < 0 => neg_layers.push((z, nid)),
-            Some(z) => pos_layers.push((z, nid)),
-            None if is_float_root => float_layers.push(nid),
-            None => normal.push(nid),
+
+        if let Some(z) = z {
+            consumed.insert(nid);
+            consumed.extend(crate::dom::rendered_descendants(tree, nid));
+            if z < 0 {
+                neg_layers.push((z, nid));
+            } else if z == 0 {
+                step7_layers.push((nid, Band::Stacking));
+            } else {
+                pos_layers.push((z, nid));
+            }
+        } else if positioned_auto {
+            mark_non_sc_positioned_subtree(tree, laid, nid, &mut consumed);
+            step7_layers.push((nid, Band::PositionedAuto));
+        } else if is_effective_float(tree, laid, nid) {
+            consumed.insert(nid);
+            consumed.extend(crate::dom::rendered_descendants(tree, nid));
+            float_layers.push(nid);
+        } else {
+            if is_group_root || is_transform_root {
+                consumed.extend(crate::dom::rendered_descendants(tree, nid));
+            }
+            normal.push(nid);
         }
     }
     drop(consumed);
     neg_layers.sort_by_key(|(z, _)| *z);
     pos_layers.sort_by_key(|(z, _)| *z);
-    let paint_count = neg_layers.len() + normal.len() + float_layers.len() + pos_layers.len();
-    let paint_order = neg_layers
+    let pre_text_len =
+        root_nodes.len() + neg_layers.len() + normal.len() + float_layers.len();
+    let paint_count = pre_text_len + step7_layers.len() + pos_layers.len();
+    let ifc_text_nodes: Vec<obscura_dom::tree::NodeId> = root_nodes
         .iter()
-        .map(|&(_, id)| (id, Band::Stacking))
+        .chain(normal.iter())
+        .copied()
+        .collect();
+    let paint_order = root_nodes
+        .iter()
+        .map(|&id| (id, Band::Normal))
+        .chain(neg_layers.iter().map(|&(_, id)| (id, Band::Stacking)))
         .chain(normal.iter().map(|&id| (id, Band::Normal)))
         .chain(float_layers.iter().map(|&id| (id, Band::Float)))
+        .chain(step7_layers.iter().copied())
         .chain(pos_layers.iter().map(|&(_, id)| (id, Band::Stacking)));
 
     // Generated boxes are anonymous layout children. ::before paints directly
@@ -5302,7 +5426,25 @@ fn paint_laid_dom_scrolled(
         }
     }
 
+    let mut painted_ifc_text = false;
     for (paint_index, (nid, band)) in paint_order.enumerate() {
+        if !painted_ifc_text && paint_index == pre_text_len {
+            paint_normal_ifc_text_pass(
+                &ifc_text_nodes,
+                &svg_subtree_skip,
+                &opacity_subtree_skip,
+                laid,
+                resolved_scroll,
+                scroll_tree,
+                &scroll_state,
+                &mut overflow_mask_cache,
+                &mut pixmap,
+                viewport,
+                raster_scale,
+                print_economy,
+            );
+            painted_ifc_text = true;
+        }
         if svg_subtree_skip.contains(&nid) {
             continue;
         }
@@ -5333,8 +5475,42 @@ fn paint_laid_dom_scrolled(
                 scroll_tree,
                 laid,
                 Some(nid),
+                PaintScope::FullStackingContext,
                 suppress_opacity_for,
                 Some(nid),
+                suppress_transform_for,
+                clip_scope_root,
+                surface_extent,
+                surface_offset,
+                raster_scale,
+                print_economy,
+                canvas_background,
+            )?;
+            continue;
+        }
+        if matches!(band, Band::PositionedAuto) {
+            mark_non_sc_positioned_subtree(tree, laid, nid, &mut opacity_subtree_skip);
+            pixmap = paint_laid_dom_scrolled(
+                tree,
+                viewport,
+                base_url,
+                scroll,
+                resolved_scroll,
+                Some(&scroll_state),
+                pixmap,
+                image_cache,
+                selected_images,
+                canvas_surfaces,
+                svg_fonts,
+                content_size,
+                viewport_fixed,
+                sticky,
+                scroll_tree,
+                laid,
+                Some(nid),
+                PaintScope::NonStackingPositionedLayer,
+                suppress_opacity_for,
+                suppress_stacking_for,
                 suppress_transform_for,
                 clip_scope_root,
                 surface_extent,
@@ -5370,6 +5546,7 @@ fn paint_laid_dom_scrolled(
                 scroll_tree,
                 laid,
                 Some(nid),
+                paint_scope,
                 suppress_opacity_for,
                 suppress_stacking_for,
                 suppress_transform_for,
@@ -5478,6 +5655,7 @@ fn paint_laid_dom_scrolled(
                     scroll_tree,
                     laid,
                     Some(nid),
+                    PaintScope::FullStackingContext,
                     suppress_opacity_for,
                     suppress_stacking_for,
                     Some(nid),
@@ -5568,6 +5746,7 @@ fn paint_laid_dom_scrolled(
                 scroll_tree,
                 laid,
                 Some(nid),
+                PaintScope::FullStackingContext,
                 suppress_opacity_for,
                 suppress_stacking_for,
                 Some(nid),
@@ -5716,6 +5895,7 @@ fn paint_laid_dom_scrolled(
                 scroll_tree,
                 laid,
                 Some(nid),
+                PaintScope::FullStackingContext,
                 Some(nid),
                 suppress_stacking_for,
                 suppress_transform_for,
@@ -6706,11 +6886,46 @@ fn paint_laid_dom_scrolled(
         }
     }
 
+    if !painted_ifc_text {
+        paint_normal_ifc_text_pass(
+            &ifc_text_nodes,
+            &svg_subtree_skip,
+            &opacity_subtree_skip,
+            laid,
+            resolved_scroll,
+            scroll_tree,
+            &scroll_state,
+            &mut overflow_mask_cache,
+            &mut pixmap,
+            viewport,
+            raster_scale,
+            print_economy,
+        );
+    }
+
+    Some(pixmap)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_normal_ifc_text_pass(
+    ifc_text_nodes: &[obscura_dom::tree::NodeId],
+    svg_subtree_skip: &std::collections::HashSet<obscura_dom::tree::NodeId>,
+    opacity_subtree_skip: &std::collections::HashSet<obscura_dom::tree::NodeId>,
+    laid: &mut crate::DomLayout,
+    resolved_scroll: Option<&ResolvedScrollState>,
+    scroll_tree: &crate::dom::ScrollTree,
+    scroll_state: &ScrollPaintState<'_>,
+    overflow_mask_cache: &mut OverflowClipMaskCache,
+    pixmap: &mut Pixmap,
+    viewport: (f32, f32),
+    raster_scale: f32,
+    print_economy: bool,
+) {
     // Inline formatting contexts shaped by cosmic-text (paragraphs, headings,
-    // cells, labels) draw last, in tree order, so their glyphs sit above the
-    // box backgrounds/borders painted in the loop above. Each item already
-    // carries its final origin and clip from `TextEngine::finalize`.
-    for nid in paint_nodes {
+    // cells, labels) draw in CSS 2.1 Appendix E Step 6: above in-flow block
+    // backgrounds/borders and floats, and strictly below Step 7/8 positioned
+    // layers and positive z-index stacking contexts.
+    for &nid in ifc_text_nodes {
         if svg_subtree_skip.contains(&nid) || opacity_subtree_skip.contains(&nid) {
             continue;
         }
@@ -6748,7 +6963,7 @@ fn paint_laid_dom_scrolled(
         }
         let clip_mask = overflow_clip.as_ref().and_then(|clip| {
             cached_overflow_clip_mask(
-                &mut overflow_mask_cache,
+                overflow_mask_cache,
                 pixmap.width(),
                 pixmap.height(),
                 clip,
@@ -6758,7 +6973,7 @@ fn paint_laid_dom_scrolled(
         if let Some(idx) = whole {
             laid.text_engine.paint_item_with_clip_mask_scaled_for_print(
                 idx,
-                &mut pixmap,
+                pixmap,
                 off,
                 clip,
                 clip_mask.as_deref(),
@@ -6772,7 +6987,7 @@ fn paint_laid_dom_scrolled(
             for &idx in items {
                 laid.text_engine.paint_item_with_clip_mask_scaled_for_print(
                     idx,
-                    &mut pixmap,
+                    pixmap,
                     off,
                     clip,
                     clip_mask.as_deref(),
@@ -6782,8 +6997,6 @@ fn paint_laid_dom_scrolled(
             }
         }
     }
-
-    Some(pixmap)
 }
 
 fn raster_transform(scale: f32) -> Transform {

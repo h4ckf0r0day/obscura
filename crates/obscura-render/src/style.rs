@@ -2267,6 +2267,19 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             crate::CB_TRIGGER_CONTENT_VISIBILITY,
             value.trim().eq_ignore_ascii_case("auto"),
         ),
+        "isolation" => {
+            let trimmed = value.trim();
+            if trimmed.eq_ignore_ascii_case("isolate") {
+                set_containing_block_trigger(style, crate::SC_TRIGGER_ISOLATION, true);
+            } else if trimmed.eq_ignore_ascii_case("auto")
+                || trimmed.eq_ignore_ascii_case("initial")
+                || trimmed.eq_ignore_ascii_case("unset")
+                || trimmed.eq_ignore_ascii_case("revert")
+                || trimmed.eq_ignore_ascii_case("revert-layer")
+            {
+                set_containing_block_trigger(style, crate::SC_TRIGGER_ISOLATION, false);
+            }
+        }
         "box-shadow" | "-webkit-box-shadow" => {
             if ["none", "initial", "unset", "revert", "revert-layer"]
                 .iter()
@@ -2613,6 +2626,7 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
             | "contain-intrinsic-height"
             | "will-change"
             | "content-visibility"
+            | "isolation"
             | "box-shadow"
             | "-webkit-box-shadow"
     );
@@ -2727,6 +2741,10 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
         "contain-intrinsic-width" | "contain-intrinsic-height" => parse_contain_intrinsic(value, false).is_some(),
         "contain" => value.eq_ignore_ascii_case("none"),
         "content-visibility" => value.eq_ignore_ascii_case("visible"),
+        "isolation" => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "auto" | "isolate"
+        ),
         "content" => supports_content_value(value),
         "animation-fill-mode" => parse_animation_fill_mode(value).is_some(),
         "animation-play-state" => parse_animation_play_state(value).is_some(),

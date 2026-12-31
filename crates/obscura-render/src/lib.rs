@@ -1899,6 +1899,8 @@ pub(crate) const CB_TRIGGER_CONTENT_VISIBILITY: u16 = 1 << 6;
 pub(crate) const CB_TRIGGER_TRANSLATE: u16 = 1 << 7;
 pub(crate) const CB_TRIGGER_ROTATE: u16 = 1 << 8;
 pub(crate) const CB_TRIGGER_SCALE: u16 = 1 << 9;
+pub(crate) const SC_TRIGGER_ISOLATION: u16 = 1 << 10;
+pub(crate) const CB_TRIGGER_FIXED_CB_MASK: u16 = (1 << 10) - 1;
 
 impl LayoutStyle {
     /// The native label inset and disclosure gutter are inside the CSS content box.
@@ -1964,7 +1966,25 @@ impl LayoutStyle {
 
     /// Whether fixed and absolute descendants use this element as a containing block.
     pub fn establishes_positioning_containing_block(&self) -> bool {
+        (self.containing_block_triggers & CB_TRIGGER_FIXED_CB_MASK) != 0
+    }
+
+    /// Whether a non-z-index CSS property on this element establishes an atomic
+    /// stacking context (opacity < 1, transform, filter, backdrop-filter,
+    /// perspective, contain: layout|paint, will-change, content-visibility,
+    /// clip-path, gradient mask, or isolation: isolate).
+    #[cfg(feature = "paint")]
+    #[inline]
+    pub(crate) fn establishes_stacking_context_trigger(&self) -> bool {
         self.containing_block_triggers != 0
+            || self.opacity.is_some_and(|o| o.clamp(0.0, 1.0) < 1.0)
+            || self.color_filters.is_some()
+            || self.gradient_mask.is_some()
+            || self.has_clip_path()
+            || !self.transform_ops.is_empty()
+            || self.individual_translate.is_some()
+            || self.individual_rotate.is_some()
+            || self.individual_scale.is_some()
     }
 
     pub(crate) fn clips_overflow_x(&self) -> bool {

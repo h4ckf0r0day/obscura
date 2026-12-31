@@ -1211,7 +1211,7 @@ impl DomLayout {
             }
 
             let establishes_fixed_cb =
-                style.is_some_and(|style| style.containing_block_triggers != 0);
+                style.is_some_and(|style| style.establishes_positioning_containing_block());
             has_fixed_cb.insert(id, ancestor_has_fixed_cb || establishes_fixed_cb);
         }
 
