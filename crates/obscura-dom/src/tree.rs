@@ -336,6 +336,11 @@ pub(crate) struct DomTreeInner {
     node_generations: Option<Box<NodeAllocationGenerations>>,
     pub(crate) document: NodeId,
     pub(crate) id_index: HashMap<String, NodeId>,
+    /// IDs that have ever been duplicated, mutated via `with_node_mut`, or
+    /// detached via `remove_child` / `remove`. Empty on ordinary unique-ID
+    /// pages; any ID in this set disables `#id`-scoped selector shortcuts so
+    /// duplicate/stale IDs always fall back to a full document-order walk.
+    pub(crate) ambiguous_ids: HashSet<String>,
     /// Every element local name this arena has ever allocated. It only grows,
     /// so a name missing here cannot be in the tree: selector queries use it
     /// to skip scanning for a tag the document never contained.
@@ -388,6 +393,7 @@ impl DomTree {
                 node_generations: None,
                 document: NodeId(0),
                 id_index: HashMap::new(),
+                ambiguous_ids: HashSet::new(),
                 element_names: HashSet::new(),
                 form_controls: HashMap::new(),
                 parser_form_owners: HashMap::new(),
@@ -1066,7 +1072,11 @@ impl DomTree {
                 // Keep the FIRST element created with a given id. Parse order is
                 // document order, so getElementById / querySelector('#id') return
                 // the first-in-tree-order element on duplicate ids, per spec.
-                inner.id_index.entry(id_attr.value.clone()).or_insert(id);
+                if inner.id_index.contains_key(&id_attr.value) {
+                    inner.ambiguous_ids.insert(id_attr.value.clone());
+                } else {
+                    inner.id_index.insert(id_attr.value.clone(), id);
+                }
             }
         }
 
@@ -1196,7 +1206,27 @@ impl DomTree {
         } else {
             None
         };
+        let old_id = inner
+            .nodes
+            .get(id.index())
+            .and_then(Option::as_ref)
+            .and_then(|node| node.get_attribute("id"))
+            .map(str::to_owned);
         let result = inner.nodes.get_mut(id.index())?.as_mut().map(f);
+        let new_id = inner
+            .nodes
+            .get(id.index())
+            .and_then(Option::as_ref)
+            .and_then(|node| node.get_attribute("id"))
+            .map(str::to_owned);
+        if old_id != new_id {
+            if let Some(old) = old_id {
+                inner.ambiguous_ids.insert(old);
+            }
+            if let Some(new) = new_id {
+                inner.ambiguous_ids.insert(new);
+            }
+        }
         if !inner.parser_form_owners.is_empty() && inner.parser_form_owners.contains_key(&id)
             && inner.nodes.get(id.index())?.as_ref()?.get_attribute("form") != old_form.as_deref() {
             inner.parser_form_owners.remove(&id);
@@ -1540,6 +1570,7 @@ impl DomTree {
         let mut inner = self.borrow_inner_mut();
         for id_str in &ids_to_remove {
             inner.id_index.remove(id_str);
+            inner.ambiguous_ids.insert(id_str.clone());
         }
     }
 
@@ -1562,6 +1593,7 @@ impl DomTree {
 
         for id_str in ids_to_remove {
             inner.id_index.remove(&id_str);
+            inner.ambiguous_ids.insert(id_str);
         }
 
         // Remove both directions before freeing any arena slot. Otherwise a
@@ -2788,9 +2820,64 @@ impl DomTree {
         let mut inner = self.borrow_inner_mut();
         if let Some(old) = old_id {
             inner.id_index.remove(old);
+            inner.ambiguous_ids.insert(old.to_string());
         }
         if let Some(new) = new_id {
-            inner.id_index.insert(new.to_string(), node_id);
+            if inner.id_index.contains_key(new) {
+                inner.ambiguous_ids.insert(new.to_string());
+            } else {
+                inner.id_index.insert(new.to_string(), node_id);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_inclusive_ancestor_inner(
+        inner: &DomTreeInner,
+        ancestor: NodeId,
+        node: NodeId,
+    ) -> bool {
+        let mut current = Some(node);
+        for _ in 0..=inner.nodes.len() {
+            let Some(id) = current else {
+                return false;
+            };
+            if id == ancestor {
+                return true;
+            }
+            current = inner
+                .nodes
+                .get(id.index())
+                .and_then(Option::as_ref)
+                .and_then(|n| n.parent);
+        }
+        false
+    }
+
+    /// Resolve a duplicate-ID-, mutation-, and quirks-mode-safe walk root for
+    /// a selector requiring ancestor `#id`.
+    /// Returns `Some(walk_root)` when scoping is safe, or `None` when no
+    /// descendant of `root` can possibly match.
+    pub(crate) fn resolve_unique_id_walk_root(&self, root: NodeId, id_str: &str) -> Option<NodeId> {
+        let inner = self.inner.borrow();
+        if inner.quirks || inner.ambiguous_ids.contains(id_str) {
+            return Some(root);
+        }
+        let &id_node = inner.id_index.get(id_str)?;
+        let valid_id_node = inner
+            .nodes
+            .get(id_node.index())
+            .and_then(Option::as_ref)
+            .is_some_and(|node| node.get_attribute("id") == Some(id_str));
+        if !valid_id_node {
+            return Some(root);
+        }
+        if Self::is_inclusive_ancestor_inner(&inner, root, id_node) {
+            Some(id_node)
+        } else if Self::is_inclusive_ancestor_inner(&inner, id_node, root) {
+            Some(root)
+        } else {
+            None
         }
     }
 }
