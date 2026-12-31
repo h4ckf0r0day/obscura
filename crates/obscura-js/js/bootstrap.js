@@ -6663,25 +6663,6 @@ class Element extends Node {
     return HTMLCollection._from(this.namespaceURI === 'http://www.w3.org/1999/xhtml'
       ? _selectOptions(this) : this.querySelectorAll('option'));
   }
-  add(item, before = null) {
-    _selectApply(_validateSelect, this, []);
-    if (!_isDomNode(item) || item.nodeType !== 1
-        || item.namespaceURI !== 'http://www.w3.org/1999/xhtml'
-        || (item.localName !== 'option' && item.localName !== 'optgroup')) {
-      throw new TypeError("Failed to execute 'add' on 'HTMLSelectElement': parameter 1 is not of type 'HTMLOptionElement' or 'HTMLOptGroupElement'.");
-    }
-    let reference = before;
-    if (before !== null && !(_isDomNode(before) && before.nodeType === 1
-        && before.namespaceURI === 'http://www.w3.org/1999/xhtml')) {
-      const index = +before | 0;
-      reference = _selectOptions(this)[index] || null;
-    }
-    if (reference && (reference === this || !this.contains(reference))) {
-      throw new DOMException("The reference node is not a descendant of this select.", "NotFoundError");
-    }
-    const parent = reference ? reference.parentNode : this;
-    parent.insertBefore(item, reference);
-  }
   get selectedIndex() {
     const opts = this.options;
     for (let i = 0; i < opts.length; i++) {
@@ -8298,10 +8279,10 @@ class Document extends Node {
     if (!this._styleSheetList) this._styleSheetList = new StyleSheetList(this);
     return this._styleSheetList;
   }
-  get forms() { return this.querySelectorAll("form"); }
-  get images() { return this.querySelectorAll("img"); }
-  get links() { return this.querySelectorAll("a[href], area[href]"); }
-  get scripts() { return this.querySelectorAll("script"); }
+  get forms() { return HTMLCollection._from(this.querySelectorAll("form")); }
+  get images() { return HTMLCollection._from(this.querySelectorAll("img")); }
+  get links() { return HTMLCollection._from(this.querySelectorAll("a[href], area[href]")); }
+  get scripts() { return HTMLCollection._from(this.querySelectorAll("script")); }
   get cookie() {
     // A document without a browsing context is cookie-averse.
     if (this._detached) return "";
@@ -10953,12 +10934,25 @@ if (typeof Response === 'undefined') {
     _consumeBody() {
       if (this.bodyUsed || this._streamSource?.locked || this._bodyStream?.locked) throw new TypeError("Body is already consumed or locked");
       this._bodyUsed = true;
+      if (!this._streamSource && this._bodyStream) {
+        this._bodyStream._disturbed = true;
+        this._bodyStream._queue.length = 0;
+        this._bodyStream._controller.close();
+      }
       if (this._bodyAborted) throw this._bodyAbortReason;
     }
     get body() {
       if (this._streamSource) return this._streamSource;
       if (this._bodyNull) return null;
-      if (this._bodyUsed) throw new TypeError("Body is already consumed");
+      if (this._bodyStream) return this._bodyStream;
+      if (this._bodyUsed) {
+        const closed = new ReadableStream({
+          start(controller) { controller.close(); },
+        });
+        closed._disturbed = true;
+        this._bodyStream = closed;
+        return closed;
+      }
       if (!this._bodyStream) {
         this._bodyStream = new ReadableStream({
           start: (controller) => {
@@ -17118,6 +17112,28 @@ Object.defineProperties(HTMLSelectElement.prototype, {
     },
     configurable: true, enumerable: true,
   },
+  add: {
+    value: function add(item, before = null) {
+      _selectApply(_validateSelect, this, []);
+      if (!_isDomNode(item) || item.nodeType !== 1
+          || item.namespaceURI !== 'http://www.w3.org/1999/xhtml'
+          || (item.localName !== 'option' && item.localName !== 'optgroup')) {
+        throw new TypeError("Failed to execute 'add' on 'HTMLSelectElement': parameter 1 is not of type 'HTMLOptionElement' or 'HTMLOptGroupElement'.");
+      }
+      let reference = before;
+      if (before !== null && !(_isDomNode(before) && before.nodeType === 1
+          && before.namespaceURI === 'http://www.w3.org/1999/xhtml')) {
+        const index = +before | 0;
+        reference = _selectOptions(this)[index] || null;
+      }
+      if (reference && (reference === this || !this.contains(reference))) {
+        throw new DOMException("The reference node is not a descendant of this select.", "NotFoundError");
+      }
+      const parent = reference ? reference.parentNode : this;
+      parent.insertBefore(item, reference);
+    },
+    writable: true, configurable: true, enumerable: true,
+  },
   item: {
     value: function item(index) {
       _selectApply(_validateSelect, this, []);
@@ -17160,7 +17176,7 @@ Object.defineProperty(_optionIndexGetter, 'name', {value: 'get index', configura
 Object.defineProperty(HTMLOptionElement.prototype, 'index', {
   get: _optionIndexGetter, configurable: true, enumerable: true,
 });
-for (const name of ['length', 'item', 'namedItem', 'remove']) {
+for (const name of ['length', 'add', 'item', 'namedItem', 'remove']) {
   const descriptor = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, name);
   for (const method of [descriptor.get, descriptor.set, descriptor.value]) {
     if (method) _markNative(method);
