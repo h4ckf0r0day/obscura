@@ -271,6 +271,9 @@ pub struct ResourceRequest {
     /// Hard limit for the decoded response body retained by this request.
     /// Callers can lower it for especially constrained resource consumers.
     pub max_response_bytes: usize,
+    /// Optional stricter byte cap enforced before buffering when the response
+    /// carries `Content-Disposition: attachment`.
+    pub download_max_bytes: Option<usize>,
 }
 
 impl ResourceRequest {
@@ -287,6 +290,7 @@ impl ResourceRequest {
             mode: RequestMode::Navigate,
             credentials: RequestCredentials::Include,
             max_response_bytes: 64 * 1024 * 1024,
+            download_max_bytes: None,
         }
     }
 
@@ -323,6 +327,7 @@ impl ResourceRequest {
                 | ResourceType::Xhr
                 | ResourceType::Fetch => 64 * 1024 * 1024,
             },
+            download_max_bytes: None,
         }
     }
 
@@ -344,11 +349,17 @@ impl ResourceRequest {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(32 * 1024 * 1024),
+            download_max_bytes: None,
         }
     }
 
     pub fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
         self.max_response_bytes = max_response_bytes;
+        self
+    }
+
+    pub fn with_download_max_bytes(mut self, download_max_bytes: Option<usize>) -> Self {
+        self.download_max_bytes = download_max_bytes;
         self
     }
 
@@ -1627,10 +1638,26 @@ impl ObscuraHttpClient {
         headers: Option<HashMap<String, String>>, initiator: Option<&Url>,
         callbacks: Option<&CallbackRegistry>,
     ) -> Result<Response, ObscuraNetError> {
+        self.fetch_navigation_request_with_download_cap(
+            url, method, body, headers, initiator, callbacks, None,
+        )
+        .await
+    }
+
+    /// Fetch a navigation while enforcing an optional streaming byte ceiling when
+    /// the server responds with `Content-Disposition: attachment`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_navigation_request_with_download_cap(
+        &self, url: &Url, method: &str, body: Option<Vec<u8>>,
+        headers: Option<HashMap<String, String>>, initiator: Option<&Url>,
+        callbacks: Option<&CallbackRegistry>, download_max_bytes: Option<usize>,
+    ) -> Result<Response, ObscuraNetError> {
         let method = Method::from_bytes(method.as_bytes())
             .map_err(|error| ObscuraNetError::Network(error.to_string()))?;
-        let request = initiator.map(ResourceRequest::navigation_from_document)
-            .unwrap_or_else(ResourceRequest::navigation);
+        let request = initiator
+            .map(ResourceRequest::navigation_from_document)
+            .unwrap_or_else(ResourceRequest::navigation)
+            .with_download_max_bytes(download_max_bytes);
         self.fetch_request_uncached(method, url, body, callbacks, request, headers).await
     }
 
@@ -1906,6 +1933,19 @@ impl ObscuraHttpClient {
                 }
             }
 
+            let is_attachment = response_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-disposition"))
+                .and_then(|(_, v)| parse_content_disposition_attachment(v))
+                .is_some();
+            let effective_body_limit = if is_attachment {
+                request
+                    .download_max_bytes
+                    .map_or(request.max_response_bytes, |cap| cap.min(request.max_response_bytes))
+            } else {
+                request.max_response_bytes
+            };
+
             let response = Response {
                 url: current_url,
                 status: status.as_u16(),
@@ -1916,7 +1956,7 @@ impl ObscuraHttpClient {
             let mut captured = document_request.response(response, method.as_str(), referer.as_deref().unwrap_or(""));
             let read = {
                 let response = captured.get_mut();
-                read_reqwest_body_into(resp, &response.url, request.max_response_bytes, &mut response.body).await
+                read_reqwest_body_into(resp, &response.url, effective_body_limit, &mut response.body).await
             };
             if let Err(failure) = read {
                 captured.failed(failure.timeout);
@@ -2011,6 +2051,113 @@ pub(crate) fn request_error(url: &Url, error: &(dyn std::error::Error + 'static)
         cause = error.source();
     }
     ObscuraNetError::Network(text)
+}
+
+/// Parses an RFC 6266 `Content-Disposition` header value.
+///
+/// Returns `Some(suggested_filename)` iff the disposition type is `attachment`
+/// (case-insensitive). Honors RFC 5987 `filename*=UTF-8''...` with higher
+/// precedence than `filename="..."` / token parameters.
+pub fn parse_content_disposition_attachment(header: &str) -> Option<Option<String>> {
+    let mut parts = split_cd_params(header);
+    let disp_type = parts.next()?.trim();
+    if !disp_type.eq_ignore_ascii_case("attachment") {
+        return None;
+    }
+    let mut plain_filename: Option<String> = None;
+    let mut ext_filename: Option<String> = None;
+    for part in parts {
+        let Some((raw_k, raw_v)) = part.split_once('=') else {
+            continue;
+        };
+        let key = raw_k.trim();
+        let val = raw_v.trim();
+        if key.eq_ignore_ascii_case("filename*") {
+            if let Some(decoded) = decode_rfc5987_value(val) {
+                ext_filename = Some(decoded);
+            }
+        } else if key.eq_ignore_ascii_case("filename") && plain_filename.is_none() {
+            plain_filename = Some(unquote_cd_value(val));
+        }
+    }
+    Some(ext_filename.or(plain_filename))
+}
+
+fn split_cd_params(input: &str) -> impl Iterator<Item = &str> {
+    let mut slices = Vec::new();
+    let bytes = input.as_bytes();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b';' {
+            slices.push(&input[start..idx]);
+            start = idx + 1;
+        }
+    }
+    slices.push(&input[start..]);
+    slices.into_iter()
+}
+
+fn unquote_cd_value(raw: &str) -> String {
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        let inner = &raw[1..raw.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        raw.to_string()
+    }
+}
+
+fn decode_rfc5987_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    let first_tick = trimmed.find('\'')?;
+    let rest = &trimmed[first_tick + 1..];
+    let second_tick = rest.find('\'')?;
+    let charset = &trimmed[..first_tick];
+    if !charset.eq_ignore_ascii_case("utf-8") && !charset.eq_ignore_ascii_case("utf8") && !charset.is_empty() {
+        return None;
+    }
+    let encoded = &rest[second_tick + 1..];
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
 }
 
 #[derive(Clone, Debug, thiserror::Error)]

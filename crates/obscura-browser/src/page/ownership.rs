@@ -148,6 +148,8 @@ impl Page {
         let suspended_console_messages = take(&mut self.suspended_console_messages);
         let callbacks = self.callbacks.clone();
         let navigation_commit_notifier = self.navigation_commit_notifier.take();
+        let download_policy = self.download_policy;
+        let captured_downloads = take(&mut self.captured_downloads);
         #[cfg(feature = "stealth")]
         let stealth_client = self.stealth_client.take();
 
@@ -197,6 +199,8 @@ impl Page {
             suspended_console_messages,
             callbacks,
             navigation_commit_notifier,
+            download_policy,
+            captured_downloads,
             #[cfg(feature = "stealth")]
             stealth_client,
             dom: None,
