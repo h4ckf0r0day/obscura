@@ -3811,10 +3811,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
         "document_url" => serde_json::to_string(&gs.url).unwrap_or("\"\"".into()),
         "scripting_enabled" => gs.scripting_enabled.to_string(),
         "sandbox_opaque_origin" => gs.sandbox_opaque_origin.to_string(),
-        "document_origin" => serde_json::to_string(&gs.inherited_origin.clone().unwrap_or_else(|| {
-            url::Url::parse(&gs.url).map(|url| url.origin().ascii_serialization())
-                .unwrap_or_else(|_| "null".to_string())
-        })).unwrap_or("\"null\"".into()),
+        "document_origin" => serde_json::to_string(&document_origin(&gs)).unwrap_or("\"null\"".into()),
         // The base for relative URLs. It differs from document_url exactly when the page carries
         // a <base href>, and that is the point: HTML resolves against the base, not the document.
         "document_base_url" => serde_json::to_string(
@@ -5567,9 +5564,10 @@ async fn op_fetch_url(
 ) -> Result<String, deno_error::JsErrorBox> {
     // Keep the existing op arity rather than exceeding deno_core's
     // async-op code-generation limit with another positional argument.
-    let (destination, cancel_rid) = match options {
-        FetchOptions::Destination(destination) => (destination, None),
-        FetchOptions::Cancelable { cancel_rid, destination } => (destination, Some(cancel_rid)),
+    let (destination, cancel_rid, origin) = match options {
+        FetchOptions::Destination(destination) => (destination, None, origin),
+        FetchOptions::Scripted { frame_id, cancel_rid, destination } =>
+            (destination, cancel_rid, fetch_client_origin(&state.borrow(), frame_id)),
     };
     let cancel = cancel_rid.map(|rid| state.borrow().resource_table.get::<FetchCancelResource>(rid)
         .map(|resource| resource.0.clone())
@@ -5587,7 +5585,32 @@ async fn op_fetch_url(
 #[serde(untagged)]
 enum FetchOptions {
     Destination(String),
-    Cancelable { cancel_rid: u32, destination: String },
+    /// fetch() and XHR. The page can redefine every global the shim reads, so
+    /// the shim names its realm and the origin comes from the host's state.
+    Scripted { frame_id: u32, cancel_rid: Option<u32>, destination: String },
+}
+
+/// The origin a document fetches as: inherited for about:blank and srcdoc,
+/// "null" for an opaque sandbox.
+fn document_origin(state: &ObscuraState) -> String {
+    state.inherited_origin.clone().unwrap_or_else(|| {
+        url::Url::parse(&state.url)
+            .map(|url| url.origin().ascii_serialization())
+            .unwrap_or_else(|_| "null".to_string())
+    })
+}
+
+/// Unlike `frame_state`, a frame that is gone gets an opaque origin, not the
+/// page's: its realm can outlive the document it was allowed to act for.
+fn fetch_client_origin(op_state: &OpState, frame_id: u32) -> String {
+    if frame_id == 0 {
+        return document_origin(&op_state.borrow::<SharedState>().borrow());
+    }
+    op_state
+        .try_borrow::<Rc<RefCell<RealmStates>>>()
+        .and_then(|registry| registry.borrow().by_frame_id(frame_id))
+        .map(|state| document_origin(&state.borrow()))
+        .unwrap_or_else(|| "null".to_string())
 }
 
 /// The document URL a script subresource's `Referer` and `Sec-Fetch-Site`
@@ -5672,6 +5695,22 @@ fn script_subresource_headers(
     headers
 }
 
+/// The network error for a same-origin-mode request that would leave the page's
+/// origin, in the shape the fetch shim reports as a CORS failure.
+fn same_origin_mode_blocked(url: &str, page_origin: &str) -> String {
+    serde_json::json!({
+        "status": 0,
+        "body": "",
+        "url": url,
+        "headers": {},
+        "corsBlocked": true,
+        "corsError": format!(
+            "Request mode is \"same-origin\" but the URL's origin is not same as the request origin {page_origin}."
+        ),
+    })
+    .to_string()
+}
+
 async fn fetch_url_inner(
     state: Rc<RefCell<OpState>>, url: String, method: String, headers_json: String,
     body: JsBuffer, origin: String, mode: String, credentials: String,
@@ -5687,6 +5726,12 @@ async fn fetch_url_inner(
     let internal_load = matches!(resource_type,
         ResourceType::Script | ResourceType::Stylesheet | ResourceType::Document);
     let body = body.to_vec();
+    // Only "no-cors" makes a cross-origin answer opaque and only "same-origin"
+    // refuses it. Every other value gets the CORS checks.
+    let mode = match mode.as_str() {
+        "no-cors" | "same-origin" => mode,
+        _ => "cors".to_string(),
+    };
     tracing::debug!(
         "op_fetch_url called: {} {} (intercept check pending)",
         method,
@@ -5808,6 +5853,14 @@ async fn fetch_url_inner(
         cancel: cancel.clone(),
     };
     let credentials = FetchCredentials::parse(&credentials);
+    // Checked before interception, here and on each redirect below. A URL the
+    // consumer itself rewrites is its own choice and is not checked.
+    if mode == "same-origin"
+        && !origin.is_empty()
+        && request_origin(&url).is_some_and(|target| target != origin)
+    {
+        return Ok(same_origin_mode_blocked(&url, &origin));
+    }
 
     // Slots the interception channel can override via Continue so a consumer
     // can rewrite url/method/headers/body before the request goes out.
@@ -6307,6 +6360,9 @@ async fn fetch_url_inner(
             })
             .to_string());
         }
+        if mode == "same-origin" && next_url.origin().ascii_serialization() != page_origin {
+            return Ok(same_origin_mode_blocked(next_url.as_str(), &page_origin));
+        }
 
         // Browser semantics: 301/302/303 downgrade to GET with no body.
         // 307/308 preserve method and body.
@@ -6638,6 +6694,9 @@ async fn stealth_fetch_all(
                 "error": format!("Too many redirects (>{})", FETCH_REDIRECT_LIMIT),
             })
             .to_string());
+        }
+        if mode == "same-origin" && next_url.origin().ascii_serialization() != page_origin {
+            return Ok(same_origin_mode_blocked(next_url.as_str(), &page_origin));
         }
         // Browser semantics: 301/302/303 downgrade to GET with no body.
         let downgraded_to_get = r.status == 301 || r.status == 302 || r.status == 303;

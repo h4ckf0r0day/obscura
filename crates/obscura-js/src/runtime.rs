@@ -27844,6 +27844,178 @@ mod tests {
         )
     }
 
+    async fn assert_fetch_outcomes(rt: &mut ObscuraJsRuntime, script: &str, expected: serde_json::Value) {
+        let result = rt
+            .call_function_on_for_cdp(script, None, &[], true, true)
+            .await
+            .unwrap();
+        assert_eq!(result.value.unwrap(), expected);
+    }
+
+    // Only "cors" got CORS checks and only "no-cors" made answers opaque, so any
+    // other mode string read cross-origin responses. Unknown values must be a
+    // TypeError and same-origin mode must refuse another origin.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_modes_other_than_cors_and_no_cors_cannot_read_other_origins() {
+        let (mut rt, other) = cross_origin_intermediate_redirect_runtime();
+        let script = format!(
+            r#"async () => {{
+                const out = [];
+                for (const mode of ["same-origin", "NAVIGATE", "navigate", "websocket"]) {{
+                    try {{ await fetch("{other}/start", {{ mode }}); out.push(mode + ": allowed"); }}
+                    catch (e) {{ out.push(mode + ": " + e.name); }}
+                }}
+                try {{ new Request("{other}/start", {{ mode: "navigate" }}); out.push("Request: allowed"); }}
+                catch (e) {{ out.push("Request: " + e.name); }}
+                return out;
+            }}"#
+        );
+        assert_fetch_outcomes(&mut rt, &script, serde_json::json!([
+            "same-origin: TypeError", "NAVIGATE: TypeError", "navigate: TypeError",
+            "websocket: TypeError", "Request: TypeError",
+        ])).await;
+    }
+
+    // A same-origin request whose redirect leaves the page's origin must fail
+    // before the other server sees a request.
+    async fn assert_same_origin_mode_stops_at_a_cross_origin_redirect(stealth: bool, intercept: bool) {
+        use std::io::{Read as _, Write as _};
+        let (_, other, other_requests) = raw_request_runtime(1);
+        let page = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", page.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = page.accept() else { break };
+                let mut buffer = [0u8; 1024];
+                let length = stream.read(&mut buffer).unwrap_or(0);
+                let target = if buffer[..length].starts_with(b"GET /away ") {
+                    format!("{other}/final")
+                } else {
+                    "/away".to_string()
+                };
+                let _ = stream.write_all(format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ).as_bytes());
+            }
+        });
+        let mut rt = redirect_runtime_for_origin(&origin);
+        #[cfg(feature = "stealth")]
+        if stealth {
+            rt.set_stealth_client(std::sync::Arc::new(obscura_net::StealthHttpClient::new(
+                std::sync::Arc::new(obscura_net::CookieJar::new()),
+            )));
+        }
+        #[cfg(not(feature = "stealth"))]
+        assert!(!stealth);
+        let script = format!(
+            r#"async () => {{
+                try {{ return "read: " + await (await fetch("{origin}/start", {{ mode: "same-origin" }})).text(); }}
+                catch (e) {{ return e.name; }}
+            }}"#
+        );
+        // A consumer that would answer the forbidden hop must never be asked.
+        let paused = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        if intercept {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            rt.set_intercept_tx(tx);
+            rt.set_intercept_enabled(true);
+            let paused = paused.clone();
+            tokio::spawn(async move {
+                while let Some(request) = rx.recv().await {
+                    let forbidden = request.url.ends_with("/final");
+                    paused.lock().unwrap().push(request.url);
+                    let _ = request.resolver.send(if forbidden {
+                        crate::ops::InterceptResolution::Fulfill {
+                            status: 200, headers: std::collections::HashMap::new(),
+                            body: "fulfilled".to_string(), body_base64: String::new(),
+                        }
+                    } else {
+                        crate::ops::InterceptResolution::Continue {
+                            url: None, method: None, headers: None, body: None,
+                        }
+                    });
+                }
+            });
+        }
+        assert_fetch_outcomes(&mut rt, &script, serde_json::json!("TypeError")).await;
+        assert!(other_requests.try_recv().is_err(), "the other origin was contacted");
+        if intercept {
+            assert_eq!(*paused.lock().unwrap(), vec![format!("{origin}/start"), format!("{origin}/away")]);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_origin_mode_stops_at_a_cross_origin_redirect() {
+        assert_same_origin_mode_stops_at_a_cross_origin_redirect(false, false).await;
+        assert_same_origin_mode_stops_at_a_cross_origin_redirect(false, true).await;
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stealth_same_origin_mode_stops_at_a_cross_origin_redirect() {
+        assert_same_origin_mode_stops_at_a_cross_origin_redirect(true, false).await;
+        assert_same_origin_mode_stops_at_a_cross_origin_redirect(true, true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn interception_can_still_rewrite_a_same_origin_mode_request() {
+        let (_, other, _requests) = raw_request_runtime(1);
+        let mut rt = redirect_runtime_for_origin("http://127.0.0.1:1");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.set_intercept_tx(tx);
+        rt.set_intercept_enabled(true);
+        tokio::spawn(async move {
+            let request: crate::ops::InterceptedRequest = rx.recv().await.unwrap();
+            let _ = request.resolver.send(crate::ops::InterceptResolution::Continue {
+                url: Some(format!("{other}/mock")), method: None, headers: None, body: None,
+            });
+        });
+        let script = r#"async () => (await fetch("/own", { mode: "same-origin" })).text()"#;
+        assert_fetch_outcomes(&mut rt, script, serde_json::json!("ok")).await;
+    }
+
+    // The shim used to compute the page's origin with globals the page can
+    // replace, and an empty origin was treated as same-origin.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_page_cannot_choose_the_origin_it_fetches_as() {
+        for tamper in [
+            r#"Object.defineProperty(URL.prototype, "origin", { get: () => OTHER, configurable: true })"#,
+            r#"globalThis.URL = class { constructor() { throw new Error("no"); } }"#,
+            r#"JSON.parse = (parse => text => /^"http/.test(text) ? OTHER : parse(text))(JSON.parse)"#,
+        ] {
+            let (mut rt, other) = cross_origin_intermediate_redirect_runtime();
+            let script = format!(
+                r#"async () => {{
+                    const OTHER = "{other}";
+                    {tamper};
+                    try {{ return "read: " + await (await fetch(OTHER + "/start")).text(); }}
+                    catch (e) {{ return e.name; }}
+                }}"#
+            );
+            assert_fetch_outcomes(&mut rt, &script, serde_json::json!("TypeError")).await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn about_blank_frame_fetches_with_its_inherited_origin() {
+        let (mut rt, origin, _requests) = raw_request_runtime(2);
+        let script = format!(
+            r#"async () => {{
+                const frame = document.createElement("iframe");
+                document.body.appendChild(frame);
+                const out = [];
+                for (const init of [{{ mode: "same-origin" }}, {{}}]) {{
+                    try {{
+                        const response = await frame.contentWindow.fetch("{origin}/own", init);
+                        out.push(response.type + " " + await response.text());
+                    }} catch (e) {{ out.push(e.name + ": " + e.message); }}
+                }}
+                return out;
+            }}"#
+        );
+        assert_fetch_outcomes(&mut rt, &script, serde_json::json!(["basic ok", "basic ok"])).await;
+    }
+
     // #973: in cors mode, a cross-origin redirect response that lacks
     // Access-Control-Allow-Origin must be rejected before it is followed, even
     // if the final destination would authorize the request.
