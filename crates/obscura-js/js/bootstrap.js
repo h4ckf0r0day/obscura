@@ -68,7 +68,7 @@ const __obscuraCore = globalThis.Deno.core;
     //   Object.getOwnPropertyDescriptor(window, 'Node').enumerable
     // Pre-declaring them non-enumerable here is enough -- per the note above,
     // the later `globalThis.X = X` assignments only update the value.
-    'Node', 'Element', 'Document', 'DocumentFragment', 'DocumentType',
+    'Node', 'Element', 'Document', 'HTMLDocument', 'DocumentFragment', 'DocumentType',
     'DOMImplementation', 'Navigator', 'PluginArray', 'Plugin', 'MimeType', 'MimeTypeArray',
     'Animation', 'KeyframeEffect', 'DocumentTimeline',
     'Text', 'Comment', 'CDATASection', 'ProcessingInstruction', 'CharacterData',
@@ -17437,6 +17437,7 @@ globalThis.DOMImplementation = DOMImplementation;
 globalThis.Node = Node;
 globalThis.Element = Element;
 globalThis.Document = Document;
+globalThis.HTMLDocument = Document;
 // CSSStyleDeclaration is the type of element.style and getComputedStyle(); it is
 // pre-declared non-enumerable in _preHideInternals, but unlike the other WebIDL
 // interfaces it had no value assignment, leaving `window.CSSStyleDeclaration`
