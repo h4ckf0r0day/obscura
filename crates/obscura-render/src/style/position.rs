@@ -201,10 +201,11 @@ pub(super) fn apply(style: &mut LayoutStyle, value: &str) {
     ) else {
         return;
     };
-    style.background_position = layers.first();
+    style.background_layers_mut().background_position = layers.first();
     #[cfg(feature = "paint")]
     {
         style
+            .extras_mut()
             .color_syntax
             .get_or_insert_with(Default::default)
             .positions = Some(layers);
@@ -214,16 +215,18 @@ pub(super) fn apply(style: &mut LayoutStyle, value: &str) {
 #[cfg(feature = "paint")]
 pub(crate) fn resolve(style: &mut LayoutStyle, em: f32, rem: f32, vw: f32, vh: f32) {
     let Some(layers) = style
-        .color_syntax
+        .extras
         .as_deref_mut()
+        .and_then(|e| e.color_syntax.as_deref_mut())
         .and_then(|s| s.positions.as_mut())
     else {
         return;
     };
     if let Some(value) = layers.deferred.as_deref() {
         if let Some(result) = Layers::parse(value, Units { em, rem, vw, vh }) {
-            style.background_position = result.first();
+            let first = result.first();
             *layers = result;
+            style.background_layers_mut().background_position = first;
         }
     }
 }
@@ -244,8 +247,8 @@ mod tests {
             non_geometric_computed_style(&s)["background-position"],
             "calc(100% + 18px) 17px, 93% 50%, 0% 84%"
         );
-        assert_eq!(s.background_position.x.resolve(200.), 218.);
-        assert_eq!(s.background_position.y.resolve(80.), 17.);
+        assert_eq!(s.background_position().x.resolve(200.), 218.);
+        assert_eq!(s.background_position().y.resolve(80.), 17.);
     }
     #[test]
     fn position_resolves_against_the_final_font_size() {
@@ -258,8 +261,8 @@ mod tests {
             non_geometric_computed_style(&s)["background-position"],
             "30px -10px"
         );
-        assert_eq!(s.background_position.x.resolve(100.), 30.);
-        assert_eq!(s.background_position.y.resolve(0.), -10.);
+        assert_eq!(s.background_position().x.resolve(100.), 30.);
+        assert_eq!(s.background_position().y.resolve(0.), -10.);
     }
     #[test]
     fn position_rejects_invalid_axes_and_missing_layers() {

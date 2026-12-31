@@ -197,8 +197,8 @@ pub mod inline {
             let index = self.controls.len();
             let zero_min_content = matches!(style.width, crate::Dimension::Percent(_))
                 || matches!(style.max_width, crate::Dimension::Percent(_))
-                || [0, 4].into_iter().any(|index| style.size_expressions[index]
-                    .as_deref().is_some_and(|expression| expression.contains('%')));
+                || [0, 4].into_iter().any(|index| style.size_expression(index)
+                    .is_some_and(|expression| expression.contains('%')));
             self.controls.push((taffy::Size { width, height }, zero_min_content));
             (1usize << (usize::BITS - 1)) | index
         }
@@ -1087,7 +1087,146 @@ pub(crate) enum ContainedSize {
     Fallback { length: Dimension, auto: bool },
 }
 
+/// Deferred CSS math expressions (`calc()`/`min()`/`max()`/`clamp()`) stored
+/// behind one pointer on [`LayoutStyle`] so elements without functional math
+/// expressions do not carry 25 inline `Option<String>` slots.
+#[derive(Debug, Clone, Default)]
+pub struct SizeExprs {
+    pub size_expressions: [Option<String>; 6],
+    pub margin_expressions: [Option<String>; 4],
+    pub padding_expressions: [Option<String>; 4],
+    pub inset_expressions: [Option<String>; 4],
+    pub font_size_expression: Option<String>,
+    pub letter_spacing_expression: Option<String>,
+    pub line_height_expression: Option<String>,
+    pub column_gap_expression: Option<String>,
+    pub row_gap_expression: Option<String>,
+    pub individual_translate_expressions: [Option<String>; 2],
+}
+
+/// Percentage/font/viewport-relative margin/padding lengths and positioned
+/// box insets, boxed so static elements with pixel spacing stay compact.
+#[derive(Debug, Clone, Default)]
+pub struct RelativeSpacing {
+    pub margin_percent: [Option<f32>; 4],
+    pub margin_relative: [Option<Dimension>; 4],
+    pub padding_percent: [Option<f32>; 4],
+    pub padding_relative: [Option<Dimension>; 4],
+    pub inset: [Option<Dimension>; 4],
+}
+
+/// CSS Grid container and item properties, boxed out of [`LayoutStyle`].
+#[derive(Debug, Clone, Default)]
+pub struct GridStyle {
+    pub grid_template_columns: Vec<taffy::GridTemplateComponent<String>>,
+    pub grid_template_rows: Vec<taffy::GridTemplateComponent<String>>,
+    pub(crate) grid_calc_expressions:
+        [Vec<std::sync::Arc<crate::style::GridCalcExpression>>; 4],
+    pub grid_auto_columns: Vec<taffy::TrackSizingFunction>,
+    pub grid_auto_rows: Vec<taffy::TrackSizingFunction>,
+    pub(crate) grid_auto_columns_inherit: bool,
+    pub(crate) grid_auto_rows_inherit: bool,
+    pub grid_template_columns_subgrid: bool,
+    pub grid_template_rows_subgrid: bool,
+    pub grid_auto_flow: Option<taffy::GridAutoFlow>,
+    pub grid_areas: Option<Vec<Vec<String>>>,
+    pub grid_area_name: Option<String>,
+    pub grid_column: Option<taffy::Line<taffy::GridPlacement>>,
+    pub grid_row: Option<taffy::Line<taffy::GridPlacement>>,
+    pub grid_col_line_names: Option<std::collections::HashMap<String, i16>>,
+    pub grid_row_line_names: Option<std::collections::HashMap<String, i16>>,
+    pub grid_column_raw: Option<String>,
+    pub grid_row_raw: Option<String>,
+}
+
+/// Gradient, background-image, background sizing/positioning, and mask layers.
+/// Plain solid `background_color` remains inline on [`LayoutStyle`].
+#[derive(Debug, Clone, Default)]
+pub struct BackgroundLayers {
+    pub background_gradient: Option<(f32, Vec<([u8; 4], Option<f32>)>)>,
+    pub background_radial_gradient: Option<((f32, f32), Vec<([u8; 4], Option<f32>)>)>,
+    pub(crate) background_radial_gradient_geometry: Option<RadialGradientGeometry>,
+    pub background_conic_gradient: Option<(f32, (f32, f32), Vec<([u8; 4], Option<f32>)>)>,
+    pub background_gradient_layers: Vec<BackgroundGradientLayer>,
+    pub(crate) background_gradient_layer_geometry: Vec<Option<GradientGeometry>>,
+    pub background_image: Option<String>,
+    pub background_size: Option<(f32, f32)>,
+    pub background_size_expression: Option<String>,
+    pub background_size_fit: Option<ObjectFit>,
+    pub background_position: BackgroundPosition,
+    pub background_repeat: Option<(bool, bool)>,
+    pub background_tile_fit: [BackgroundTileFit; 2],
+    pub background_origin: BackgroundOrigin,
+    pub background_clip: BackgroundClip,
+    pub background_clip_text: bool,
+    pub mask_image: Option<String>,
+    pub(crate) gradient_mask: Option<std::sync::Arc<style::GradientMask>>,
+    pub mask_size: Option<(f32, f32)>,
+    pub mask_repeat: Option<(bool, bool)>,
+}
+
+/// CSS animation properties, boxed out of [`LayoutStyle`].
+#[derive(Debug, Clone, Default)]
+pub struct AnimationStyle {
+    pub animation_name: Option<String>,
+    pub animation_timing: AnimationTiming,
+    pub animation_has_render_effect: bool,
+    pub(crate) animation_effect_impact: AnimationEffectImpact,
+    pub animation_local_time_ms: f32,
+}
+
+/// Authored CSS transform list and individual `translate`/`rotate`/`scale` properties.
+#[derive(Debug, Clone, Default)]
+pub struct TransformStyle {
+    pub transform_ops: Vec<TransformOp>,
+    pub(crate) waapi_sample_state: Option<Box<WaapiSampleState>>,
+    pub individual_translate: Option<(Dimension, Dimension)>,
+    pub individual_rotate: Option<f32>,
+    pub individual_scale: Option<(f32, f32)>,
+    pub transform_origin: Option<(Dimension, Dimension)>,
+}
+
+/// Cold/rarely-set visual, pseudo-element, counter, SVG, replaced, and logical-border state.
+#[derive(Debug, Clone, Default)]
+pub struct StyleExtras {
+    pub(crate) border_cascade_base: Option<BorderModel>,
+    pub(crate) border_cascade_ops: Vec<BorderCascadeOp>,
+    pub outline: OutlineModel,
+    pub clip_path: Option<ClipPathPolygon>,
+    pub(crate) basic_clip_shape: Option<Box<BasicClipShape>>,
+    pub box_shadow: Option<BoxShadow>,
+    pub(crate) additional_box_shadows: Option<std::sync::Arc<Vec<BoxShadow>>>,
+    pub(crate) color_filters: Option<std::sync::Arc<style::ColorFilters>>,
+    #[cfg(feature = "paint")]
+    pub(crate) color_syntax: Option<Box<style::ColorSyntax>>,
+    pub(crate) contain_intrinsic: Option<Box<[ContainedSize; 2]>>,
+    pub container_names: Vec<String>,
+    pub svg_fill: Option<String>,
+    pub svg_stroke: Option<String>,
+    pub svg_stroke_width: Option<String>,
+    pub counter_reset: Vec<CounterDirective>,
+    pub counter_increment: Vec<CounterDirective>,
+    pub counter_set: Vec<CounterDirective>,
+    pub content_image: Option<String>,
+    pub before_content: Option<String>,
+    pub after_content: Option<String>,
+    pub generated_content: Option<Vec<GeneratedContentItem>>,
+    pub before_pseudo: Option<Box<LayoutStyle>>,
+    pub after_pseudo: Option<Box<LayoutStyle>>,
+    pub placeholder_pseudo: Option<Box<LayoutStyle>>,
+    pub intrinsic_size: Option<(f32, f32)>,
+    pub(crate) replaced_intrinsic: Option<ReplacedIntrinsic>,
+    pub(crate) ratio_only_available_width: Option<f32>,
+    pub border_spacing: Option<(f32, f32)>,
+    pub object_fit: ObjectFit,
+    pub object_position: ObjectPosition,
+}
+
 /// The subset of CSS that influences box layout. Expanded in later phases.
+///
+/// Cold/rarely-set property groups (`size_exprs`, `relative_spacing`, `grid`,
+/// `background_layers`, `animation`, `transforms`, `extras`, `border_model`)
+/// are boxed behind `Option<Box<_>>` to keep the common element footprint compact.
 #[derive(Debug, Clone, Default)]
 pub struct LayoutStyle {
     pub display: Display,
@@ -1095,332 +1234,102 @@ pub struct LayoutStyle {
     /// state before the DOM top-down pass resolves it.
     pub direction: Option<taffy::Direction>,
     /// The specified `display` value was the CSS-wide `inherit` keyword.
-    ///
-    /// `display` is normally non-inherited, so the cascade cannot resolve this
-    /// until the parent's computed outer/inner display is known. The DOM
-    /// top-down pass copies that provenance and then clears this marker.
     pub(crate) display_inherit: bool,
     /// Only MathML elements retain the math inner display type at computed-value time.
     pub(crate) is_mathml: bool,
     pub(crate) math_display: bool,
-    /// Inline outer display before absolute-position blockification. Retained
-    /// styles need this provenance to reconstruct the hypothetical static box.
+    /// Inline outer display before absolute-position blockification.
     pub(crate) static_position_inline: bool,
-    /// Original legacy flexbox display provenance. `Some(false)` is
-    /// `-webkit-box`; `Some(true)` is `-webkit-inline-box`. A vertical legacy
-    /// box with an active line clamp computes to flow-root/inline-block, but
-    /// retaining the specified display makes that adjustment independent of
-    /// declaration order and keeps unclamped CSSOM serialization honest.
+    /// Original legacy flexbox display provenance (`-webkit-box` / `-webkit-inline-box`).
     pub(crate) webkit_box_display: Option<bool>,
-    /// Computed legacy box orientation. Only the vertical/block-axis form
-    /// activates the legacy WebKit line-clamp contract.
+    /// Computed legacy box orientation.
     pub(crate) webkit_box_orient_vertical: bool,
     /// Computed CSS `container-type` (not inherited).
     pub container_type: ContainerType,
-    /// The specified value was the CSS-wide `inherit` keyword. Resolved
-    /// top-down before layout because `container-type` is otherwise
-    /// non-inherited.
+    /// The specified value was the CSS-wide `inherit` keyword.
     pub(crate) container_type_inherit: bool,
     /// Explicit `contain` flags, independent of size-query eligibility.
     pub(crate) containment: u8,
-    /// Physical width and height fallbacks for size-contained content.
-    pub(crate) contain_intrinsic: Option<Box<[ContainedSize; 2]>>,
-    /// Computed CSS `container-name`; empty represents `none` (not inherited).
-    pub container_names: Vec<String>,
     /// The specified `container-name` value was CSS-wide `inherit`.
     pub(crate) container_names_inherit: bool,
-    /// True when `display:flex` is only an internal stand-in for native HTML
-    /// layout such as table cells, rather than the computed CSS display.
-    /// Descendants are not CSS flex items in these containers.
+    /// True when `display:flex` is only an internal stand-in for native HTML layout.
     pub internal_flex_container: bool,
     /// The computed inner display is `table`.
-    ///
-    /// Taffy has no table display mode, so authored table boxes are represented
-    /// by block/grid-compatible layout styles. Keep this provenance for CSS
-    /// features such as container-query axis availability that depend on the
-    /// computed display rather than our internal layout approximation.
     pub(crate) is_table_box: bool,
-    /// The computed `table-layout: fixed` value. The fixed algorithm is only
-    /// activated when the table also has a definite inline size; otherwise
-    /// CSS requires the automatic table layout algorithm.
+    /// The computed `table-layout: fixed` value.
     pub(crate) table_layout_fixed: bool,
     /// The computed inner display is `table-cell`.
-    ///
-    /// Authored internal table boxes need the same cell sizing path as native
-    /// `<td>`/`<th>` elements even though Taffy represents their cell-content
-    /// wrapper as an internal column flexbox.
     pub(crate) is_table_cell_box: bool,
     /// Table row/group provenance, independent of the internal layout stand-in.
     pub(crate) table_row_display: Option<TableRowDisplay>,
     /// The HTML UA sheet's vendor `text-align` behavior for `<center>`.
-    /// Unlike ordinary `text-align:center`, it also centers fixed-width block
-    /// descendants while leaving auto-width blocks fill-available.
     pub legacy_center: bool,
     pub width: Dimension,
     /// The preferred inline size is the intrinsic `fit-content` keyword.
-    ///
-    /// Taffy's box-size dimension cannot represent intrinsic sizing keywords,
-    /// so `width` remains `Auto` while the DOM layout convergence pass applies
-    /// the CSS shrink-to-fit formula from min/max-content measurements.
     pub width_fit_content: bool,
     /// An exact intrinsic width uses a single measurement, independent of available space.
     pub width_intrinsic: Option<IntrinsicWidth>,
     /// Preferred, minimum and maximum block sizes that fill the margin box.
     pub(crate) block_stretch: [bool; 3],
     pub height: Dimension,
-    /// Which box edge `width`/`height` and min/max sizes describe. CSS starts
-    /// at `content-box`; many modern reset sheets opt into `border-box`.
+    /// Which box edge `width`/`height` and min/max sizes describe.
     pub box_sizing: BoxSizing,
-    /// Whether `width`/`height` was set by an author rule (including an explicit
-    /// `auto`). Presentational `width`/`height` HTML attributes are a lower
-    /// priority than author CSS, so they apply only when these are false; an
-    /// explicit `width:auto` must still suppress a `width="408"` attribute so
-    /// the element keeps its aspect-ratio size instead of the intrinsic one.
+    /// Whether `width`/`height` was set by an author rule.
     pub width_set: bool,
     pub height_set: bool,
     pub min_width: Dimension,
     pub min_height: Dimension,
     pub max_width: Dimension,
     pub max_height: Dimension,
-    /// Deferred CSS math expressions for width, height, min-width, min-height,
-    /// max-width, and max-height. Functional lengths can depend on the actual
-    /// viewport, containing block, or computed font size and cannot be safely
-    /// collapsed to pixels during stylesheet parsing.
-    pub size_expressions: [Option<String>; 6],
-    /// `aspect-ratio` as width/height, or an image's intrinsic ratio resolved
-    /// at layout. Lets a replaced element (or a padding-box card) derive the
-    /// missing dimension from the given one, so a `width:100%` image gets a
-    /// real height instead of collapsing to zero.
+    /// `aspect-ratio` as width/height, or an image's intrinsic ratio resolved at layout.
     pub aspect_ratio: Option<f32>,
-    /// Whether the preferred ratio came from decoded intrinsic media and
-    /// therefore applies to the content box regardless of `box-sizing`.
+    /// Whether the preferred ratio came from decoded intrinsic media.
     pub aspect_ratio_is_intrinsic: bool,
-    /// Fetched intrinsic CSS-pixel size for a replaced element. Kept alongside
-    /// `aspect_ratio` so its taffy leaf can contribute a real min/max-content
-    /// size when percentage dimensions are resolved through an auto-sized
-    /// wrapper (`img { width:100%; height:auto }`).
-    pub intrinsic_size: Option<(f32, f32)>,
-    /// Per-axis decoded intrinsic metadata used by the replaced sizing path.
-    /// SVG can expose only one dimension or a `viewBox` ratio, distinctions
-    /// that the stable public `intrinsic_size` tuple cannot represent.
-    pub(crate) replaced_intrinsic: Option<ReplacedIntrinsic>,
-    /// Definite content-box width available to an auto/auto ratio-only
-    /// replaced element in ordinary block flow. Taffy's flex-row stand-in for
-    /// an inline formatting context asks atomic children for max-content first,
-    /// so its measure callback otherwise never sees the definite line width
-    /// that CSS replaced sizing uses for this special case.
-    pub(crate) ratio_only_available_width: Option<f32>,
-    /// The current ratio came from HTML width/height presentation hints
-    /// (`<img>` or its selected `<picture><source>`), rather than authored
-    /// CSS. A decoded image's natural ratio replaces this provisional ratio.
+    /// The current ratio came from HTML width/height presentation hints.
     pub aspect_ratio_is_mapped: bool,
     /// Whether this element generates a replaced box.
-    ///
-    /// Replaced elements with `display:inline` are atomic and therefore keep
-    /// authored width/height/min/max sizing. Ordinary inline boxes compute
-    /// those properties but ignore them for used layout. This provenance
-    /// cannot be inferred from intrinsic dimensions because an unloaded or
-    /// broken image remains replaced.
     pub(crate) is_replaced_box: bool,
-    /// Whether this element uses the intrinsic replaced-element sizing
-    /// algorithm. This is narrower than `is_replaced_box`: form controls such
-    /// as buttons are atomic inline boxes but still use ordinary grid `normal`
-    /// stretch behavior in Chromium and Gecko.
+    /// Whether this element uses the intrinsic replaced-element sizing algorithm.
     pub(crate) has_replaced_sizing: bool,
-    /// Direct media items use their intrinsic contribution for the
-    /// automatic minimum in a row flex container.
+    /// Direct media items use their intrinsic contribution for automatic minimum in row flex.
     pub(crate) row_flex_media: bool,
     pub margin: Edges,
-    /// Which margin sides are `auto` (top, right, bottom, left). `margin: 0
-    /// auto` / `margin-inline: auto` centering needs a real Auto margin, which
-    /// the f32 `margin` cannot express; this flag drives it at taffy mapping.
+    /// Which margin sides are `auto` (top, right, bottom, left).
     pub margin_auto: [bool; 4],
-    /// Percentage margin per side (top, right, bottom, left) as a 0..1 fraction,
-    /// `None` when the side is a fixed length. Like padding, every side resolves
-    /// against the containing block's WIDTH; the f32 `margin` cannot carry a
-    /// percentage, so this is resolved to px during `dom::layout_dom`'s top-down
-    /// pass once the containing-block width is known.
-    pub margin_percent: [Option<f32>; 4],
-    /// Font- and viewport-relative margin lengths (top, right, bottom, left).
-    /// These retain their unit until the top-down pass knows the element font
-    /// size, root font size, and viewport dimensions.
-    pub margin_relative: [Option<Dimension>; 4],
-    /// Deferred `calc()`/`min()`/`max()`/`clamp()` margin expressions.
-    pub margin_expressions: [Option<String>; 4],
     pub padding: Edges,
-    /// Percentage padding per side (top, right, bottom, left) as a 0..1
-    /// fraction, `None` when the side is a fixed length. All four sides resolve
-    /// against the containing block's WIDTH (per CSS, including top/bottom): this
-    /// is the responsive aspect-ratio-box trick (`padding-top:56.25%` reserves a
-    /// 16:9 area). The percentage remains typed through Taffy layout so flex/grid
-    /// min/max sizing can establish the final containing-block width first.
-    /// `dom::layout_dom` writes Taffy's resolved used pixels back into `padding`
-    /// before paint and geometry consumers inspect the computed layout.
-    pub padding_percent: [Option<f32>; 4],
-    /// Font- and viewport-relative padding lengths (top, right, bottom, left),
-    /// resolved alongside `margin_relative` during the top-down pass.
-    pub padding_relative: [Option<Dimension>; 4],
-    /// Deferred `calc()`/`min()`/`max()`/`clamp()` padding expressions.
-    pub padding_expressions: [Option<String>; 4],
     pub border: Edges,
-    /// Specified border state. `border` above is the derived used-width view
-    /// consumed by layout; it is zero on `none`/`hidden` sides while this
-    /// model retains their specified widths for later cascade declarations.
-    pub border_model: BorderModel,
-    /// Border state before the first cascaded physical/logical border
-    /// declaration. Logical sides cannot be mapped until inherited direction
-    /// is known, so the top-down pass replays `border_cascade_ops` over this
-    /// snapshot in exact cascade order.
-    pub(crate) border_cascade_base: Option<BorderModel>,
-    pub(crate) border_cascade_ops: Vec<BorderCascadeOp>,
-    /// Outline paint state. It deliberately has no counterpart in Taffy:
-    /// outlines never contribute to box geometry.
-    pub outline: OutlineModel,
-    /// `clip-path: polygon(...)`, resolved against the final border box at
-    /// paint time. Other basic shapes are stored separately.
-    pub clip_path: Option<ClipPathPolygon>,
-    pub(crate) basic_clip_shape: Option<Box<BasicClipShape>>,
     /// RGBA for the paint step. Parsed always (cheap), used only with `paint`.
     pub background_color: Option<[u8; 4]>,
-    /// Color syntax that cannot be recovered from quantized raster channels.
-    #[cfg(feature = "paint")]
-    pub(crate) color_syntax: Option<Box<style::ColorSyntax>>,
-    /// `linear-gradient(...)` background: (angle in degrees clockwise from 12
-    /// o'clock per CSS, list of (rgba, optional 0..1 stop position)). Modern
-    /// hero sections use gradients heavily; without this they paint white.
-    pub background_gradient: Option<(f32, Vec<([u8; 4], Option<f32>)>)>,
-    /// First `radial-gradient(...)` layer: center in box-relative fractions
-    /// and color stops. It is painted below the first linear layer, matching
-    /// the common `linear-gradient(...), radial-gradient(...)` hero pattern.
-    pub background_radial_gradient: Option<((f32, f32), Vec<([u8; 4], Option<f32>)>)>,
-    /// Geometry paired with `background_radial_gradient`. The legacy public
-    /// tuple above remains unchanged for API compatibility.
-    pub(crate) background_radial_gradient_geometry: Option<RadialGradientGeometry>,
-    /// `conic-gradient(...)` background. The angle is the CSS `from` angle,
-    /// the center is a fraction of the border box, and stops are normalized
-    /// during paint. Conic gradients commonly provide the color source for a
-    /// repeated SVG mask in modern hero artwork.
-    pub background_conic_gradient: Option<(f32, (f32, f32), Vec<([u8; 4], Option<f32>)>)>,
-    /// Every parsed gradient in authored background-layer order. The legacy
-    /// single-kind fields above remain populated for mask/text fast paths.
-    pub background_gradient_layers: Vec<BackgroundGradientLayer>,
-    /// One entry per `background_gradient_layers` item.
-    pub(crate) background_gradient_layer_geometry: Vec<Option<GradientGeometry>>,
-    /// The first `url(...)` reference from `background`/`background-image`
-    /// (gradients and repeat keywords in the same shorthand are ignored: we
-    /// paint the referenced image, not the gradient layer).
-    pub background_image: Option<String>,
-    /// `background-size`, in px, when given as explicit length(s) (a bare
-    /// `10px` applies to both axes, matching how small square icons are
-    /// almost always sized).
-    pub background_size: Option<(f32, f32)>,
-    /// Raw one/two-axis `background-size` expression, retained for paint-time
-    /// resolution against the final owner box (`calc(100% - 2rem) auto`).
-    pub background_size_expression: Option<String>,
-    /// Keyword `background-size` behavior. `None` is CSS `auto`, which uses
-    /// the image's intrinsic dimensions rather than stretching it to the box.
-    pub background_size_fit: Option<ObjectFit>,
-    /// `background-position`, retained as a length-plus-percentage per axis.
-    /// Percentages apply to the leftover space after resolving explicit,
-    /// intrinsic, cover, or contain size.
-    pub background_position: BackgroundPosition,
-    /// Explicit `(repeat-x, repeat-y)` choice. `None` is the CSS initial
-    /// `repeat` in both axes.
-    pub background_repeat: Option<(bool, bool)>,
-    /// Horizontal and vertical fit policies for repeating tiles.
-    pub background_tile_fit: [BackgroundTileFit; 2],
-    /// Geometry longhands retained independently: gradients and images are
-    /// authored in `background-origin`, while `background-clip` only limits
-    /// which portion becomes visible.
-    pub background_origin: BackgroundOrigin,
-    pub background_clip: BackgroundClip,
-    /// `background-clip: text` / `-webkit-background-clip: text`: the background
-    /// paints only through the element's glyphs, not as a filled box. Combined
-    /// with a transparent text color this is the common gradient-text technique
-    /// (hero headings, buttons like astro.build's "Get Started"); without
-    /// honoring it those labels paint invisible. Consumed in the text paint path
-    /// (`inline::TextEngine` fills glyphs from the background; `paint` suppresses
-    /// the box fill so the gradient does not paint as a rectangle).
-    pub background_clip_text: bool,
-    /// `mask-image`/`-webkit-mask-image: url(...)`: the ubiquitous "colored,
-    /// scalable icon" pattern (an SVG shape used as a stencil, tinted by
-    /// `background-color`/`color` instead of carrying its own colors). Without
-    /// this, every such icon paints as a solid filled square.
-    pub mask_image: Option<String>,
-    /// CSS gradient masks apply to the finished subtree via their alpha channel.
-    pub(crate) gradient_mask: Option<std::sync::Arc<style::GradientMask>>,
-    /// Explicit `mask-size` / `-webkit-mask-size` in CSS px.
-    pub mask_size: Option<(f32, f32)>,
-    /// Explicit `(repeat-x, repeat-y)` choice. `None` retains the CSS default
-    /// (`repeat` on both axes) when an explicit tile size exists, while
-    /// preserving the legacy fill-box fallback for unsized icon masks.
-    pub mask_repeat: Option<(bool, bool)>,
     /// Foreground (text) color for the paint step.
     pub color: Option<[u8; 4]>,
-    /// Computed SVG presentation properties supplied by author CSS. Inline
-    /// SVG is serialized into a standalone document for resvg; without
-    /// carrying these values across that boundary, stylesheet-driven icons
-    /// and text lose their fill/stroke and can become completely invisible.
-    pub svg_fill: Option<String>,
-    pub svg_stroke: Option<String>,
-    pub svg_stroke_width: Option<String>,
-    /// Compatibility mirror for uniform border colors. New code should use
-    /// `border_model.colors`; this remains for programmatic LayoutStyle users.
+    /// Compatibility mirror for uniform border colors.
     pub border_color: Option<[u8; 4]>,
-    /// Used color scheme for CSS Color 5 `light-dark()`. The renderer's
-    /// current user preference is light; an inherited `color-scheme: dark`
-    /// subtree switches this to true, while `normal`, `light`, or a list that
-    /// permits light keeps the light scheme.
+    /// Used color scheme for CSS Color 5 `light-dark()`.
     pub color_scheme_dark: bool,
     pub font_size: Option<f32>,
-    /// `font-size` given in a font/viewport-relative unit, resolved to
-    /// `font_size` (px) during the inheritance pass against the parent and
-    /// root font-sizes. `None` when font-size was absolute or unset.
+    /// `font-size` given in a font/viewport-relative unit.
     pub font_size_raw: Option<Dimension>,
-    /// Deferred functional `font-size` (`clamp()`, `min()`, `max()`, `calc()`).
-    /// These expressions must see the live viewport and parent font size;
-    /// eagerly treating `9vw` as the number 9 made responsive headings pin to
-    /// the minimum arm of their clamp.
-    pub font_size_expression: Option<String>,
-    /// Computed `letter-spacing` in CSS pixels. This inherited property is
-    /// resolved top-down because `em` is relative to the element's own
-    /// computed font size while `rem` and viewport units need live context.
+    /// Computed `letter-spacing` in CSS pixels.
     pub letter_spacing: Option<f32>,
     /// Non-pixel `letter-spacing` retained until the inheritance pass.
     pub letter_spacing_raw: Option<Dimension>,
-    /// Deferred functional `letter-spacing` (`calc()`, `min()`, `clamp()`).
-    pub letter_spacing_expression: Option<String>,
     /// Whether the computed value came from a non-`normal` declaration.
-    /// Keeping this provenance distinguishes an explicit zero from the
-    /// `normal` initial value while resolving the inherited property.
     pub letter_spacing_non_normal: Option<bool>,
     /// Additional advance per word separator, resolved to CSS pixels before inheritance.
     pub word_spacing: Option<f32>,
     /// Relative length retained until the element's font size is resolved.
     pub word_spacing_raw: Option<Dimension>,
-    /// Specified CSS font weight during cascade (`1..1000`, `bolder`, or
-    /// `lighter`), normalized to its numeric computed value by the inheritance
-    /// pass before layout and shaping.
+    /// Specified CSS font weight during cascade.
     pub font_weight: Option<String>,
-    /// The computed `font-family` list, lowercased. Inherited. The text engine
-    /// resolves it to a bundled face (Liberation Sans/Serif/Mono) the way
-    /// Chromium picks a generic family on this host.
+    /// The computed `font-family` list, lowercased. Inherited.
     pub font_family: Option<String>,
-    /// Computed inherited `font-optical-sizing`. `None` during cascade means
-    /// inherit; the top-down pass resolves every element to `Some`.
+    /// Computed inherited `font-optical-sizing`.
     pub font_optical_sizing: Option<FontOpticalSizing>,
-    /// Computed inherited `font-variation-settings`. `None` during cascade
-    /// means inherit, while `Some(Vec::new())` is the `normal` initial value.
+    /// Computed inherited `font-variation-settings`.
     pub font_variation_settings: Option<Vec<FontVariationSetting>>,
-    /// Inherited `text-align`, represented with the matching horizontal
-    /// alignment keywords. Kept separate from flex/grid `align-items`: using
-    /// one field for both made `text-align:left` shrink-wrap flex children.
+    /// Inherited `text-align`.
     pub text_align: Option<taffy::AlignItems>,
-    /// Computed inherited `text-indent`. Font/viewport-relative lengths are
-    /// resolved to pixels during the top-down inheritance pass; percentages
-    /// remain typed until the final inline-formatting-context width is known.
-    /// `None` during cascade means inherit, while the root resolves to the
-    /// initial zero length.
+    /// Computed inherited `text-indent`.
     pub text_indent: Option<Dimension>,
     pub align_items: Option<taffy::AlignItems>,
     pub justify_items: Option<taffy::JustifyItems>,
@@ -1432,125 +1341,33 @@ pub struct LayoutStyle {
     pub justify_content: Option<taffy::JustifyContent>,
     pub flex_grow: Option<f32>,
     pub flex_shrink: Option<f32>,
-    /// Flex/grid item order. The formatting algorithm consumes children in
-    /// order-modified document order, with source order breaking ties.
+    /// Flex/grid item order.
     pub order: i32,
-    /// `flex-basis` (longhand, or the length in a `flex:` shorthand). `Auto`
-    /// is the default. Fixed-basis sidebars/columns (`flex: 0 0 260px`)
-    /// collapse to content width without it.
+    /// `flex-basis` (longhand, or the length in a `flex:` shorthand).
     pub flex_basis: Dimension,
-    /// Owns a functional basis until the local Taffy tree is dropped. Retained
-    /// restyles build a new tree, so replacing this owner cannot stale a handle.
+    /// Owns a functional basis until the local Taffy tree is dropped.
     pub(crate) flex_basis_calc: Option<std::sync::Arc<crate::style::GridCalcExpression>>,
-
-    // CSS Grid. Tracks are stored as taffy sizing functions; `grid_areas` is the
-    // parsed `grid-template-areas` matrix (one Vec per row, `.` for a null cell),
-    // resolved to line placements on children in a later pass.
-    pub grid_template_columns: Vec<taffy::GridTemplateComponent<String>>,
-    pub grid_template_rows: Vec<taffy::GridTemplateComponent<String>>,
-    /// Keeps the opaque `calc()` handles embedded in grid track sizing
-    /// functions alive until every Taffy layout pass has completed.
-    pub(crate) grid_calc_expressions:
-        [Vec<std::sync::Arc<crate::style::GridCalcExpression>>; 4],
-    /// Track sizing functions for columns created outside the explicit grid.
-    /// An empty list is the CSS initial `auto` value: taffy supplies one
-    /// automatic implicit track and cycles a non-empty authored list.
-    pub grid_auto_columns: Vec<taffy::TrackSizingFunction>,
-    /// Track sizing functions for rows created outside the explicit grid.
-    pub grid_auto_rows: Vec<taffy::TrackSizingFunction>,
-    /// Explicit CSS-wide `inherit` markers. The properties are normally
-    /// non-inherited, so only the keyword copies the parent's computed list.
-    pub(crate) grid_auto_columns_inherit: bool,
-    pub(crate) grid_auto_rows_inherit: bool,
-    /// Subgrid axes inherit definite tracks before layout. Intrinsic
-    /// full-span columns require a second pass after measuring descendants.
-    pub grid_template_columns_subgrid: bool,
-    pub grid_template_rows_subgrid: bool,
-    pub grid_auto_flow: Option<taffy::GridAutoFlow>,
-    pub grid_areas: Option<Vec<Vec<String>>>,
-    pub grid_area_name: Option<String>,
-    pub grid_column: Option<taffy::Line<taffy::GridPlacement>>,
-    pub grid_row: Option<taffy::Line<taffy::GridPlacement>>,
-    /// `[line-name]` -> 1-based grid line number, parsed from
-    /// `grid-template-columns`/`-rows`. taffy has no native named-line support,
-    /// so children placed by name (`grid-column: content-start / content-end`,
-    /// widely used by the Guardian and other editorial grids) are resolved to
-    /// numeric lines against these maps in `dom::resolve_grid_areas`.
-    pub grid_col_line_names: Option<std::collections::HashMap<String, i16>>,
-    pub grid_row_line_names: Option<std::collections::HashMap<String, i16>>,
-    /// Raw `grid-column`/`grid-row` value when it references a named line (so it
-    /// cannot be resolved to a `taffy::Line` until the parent's line-name map is
-    /// known). Resolved in the same later pass; numeric/`span` values still fill
-    /// `grid_column`/`grid_row` directly at cascade time.
-    pub grid_column_raw: Option<String>,
-    pub grid_row_raw: Option<String>,
     pub column_gap: Option<f32>,
     pub row_gap: Option<f32>,
-    /// Deferred gap values. Font- and viewport-relative units cannot be
-    /// converted until the element's computed font-size and the live viewport
-    /// are known; eagerly treating `rem` as 16px breaks pages that customize
-    /// the root font-size.
-    pub column_gap_expression: Option<String>,
-    pub row_gap_expression: Option<String>,
-
-    // CSS Multi-column Layout. A count greater than one creates that many
-    // equal-width fragmentainer columns in `dom::build`; the first layout
-    // pass measures the in-flow child boxes at their real column width and a
-    // bounded balancing pass then distributes them in column-major order.
-    // `None` is the initial `auto` column count.
+    // CSS Multi-column Layout.
     pub column_count: Option<u16>,
-    /// A leading spanning block precedes the first row of columns.
     pub(crate) column_span_all: bool,
-    /// Use sequential fill in a column set with a definite block size.
     pub(crate) column_fill_auto: bool,
-    /// Forced column boundaries are not soft fragmentation opportunities.
     pub(crate) column_break_before: bool,
     pub(crate) column_break_after: bool,
-    /// `break-inside: avoid` makes this box an atomic balancing unit. The
-    /// current box-level multicol implementation cannot fragment the inside
-    /// of a child yet, but retaining the computed value makes that limitation
-    /// explicit and lets the balancing path distinguish authored break
-    /// avoidance as finer-grained fragmentation is added.
     pub break_inside_avoid: bool,
-
-    /// `border-spacing: <horizontal> <vertical>?` (or the `cellspacing`
-    /// attribute). Only meaningful on a `<table>`; taffy has no native table
-    /// display mode, so `dom::propagate_border_spacing` distributes this down
-    /// as the table's own row gap and each descendant `<tr>`'s column gap.
-    pub border_spacing: Option<(f32, f32)>,
-    /// Computed `border-collapse`. This property is inherited; `None` means
-    /// no value was specified on this node yet and is resolved top-down
-    /// before table construction. The collapsed-border conflict/paint model
-    /// is still approximate, but collapsed tables must at minimum contribute
-    /// no border-spacing to their geometry.
+    /// Computed `border-collapse`.
     pub border_collapse: Option<bool>,
-    /// Inherited CSS caption-side. None inherits the ancestor's value.
+    /// Inherited CSS caption-side.
     pub(crate) caption_below: Option<bool>,
-    /// Track inherited flow orientation so horizontal-only painters can opt out.
+    /// Track inherited flow orientation.
     pub(crate) vertical_writing: Option<bool>,
-
-    // Positioning. `position: absolute|fixed` takes the box out of normal flow.
+    // Positioning.
     pub position: Option<taffy::Position>,
-    /// Distinguishes `fixed` from `absolute`; both map to taffy's absolute
-    /// layout mode, but fixed boxes use the initial containing block.
     pub position_fixed: bool,
-    /// Distinguishes `sticky` from ordinary relative positioning. Sticky boxes
-    /// remain in normal flow; their insets constrain a scroll-time translation
-    /// and therefore must not be applied as taffy relative offsets.
     pub position_sticky: bool,
-    pub inset: [Option<Dimension>; 4], // top, right, bottom, left
-    /// Deferred functional inset expressions in top/right/bottom/left order.
-    pub inset_expressions: [Option<String>; 4],
-
-    /// `overflow`/-x/-y other than `visible`: clips this element's descendants
-    /// to its border box during paint. This is what makes the ubiquitous
-    /// "visually-hidden but accessible" pattern (a 1x1 absolutely-positioned,
-    /// clipped box used for skip-links and screen-reader-only labels) actually
-    /// invisible instead of painting its text wherever it lands.
+    // Overflow.
     pub overflow_hidden: bool,
-    /// Independent computed overflow clips. `overflow_hidden` remains the
-    /// aggregate compatibility/BFC flag; paint and automatic minimum sizing
-    /// must consult the relevant axis.
     pub overflow_clip_x: bool,
     pub overflow_clip_y: bool,
     pub(crate) overflow_axes_set: bool,
@@ -1560,231 +1377,50 @@ pub struct LayoutStyle {
     pub(crate) overflow_inherit_y: bool,
     pub(crate) overflow_scroll_x: bool,
     pub(crate) overflow_scroll_y: bool,
-    /// This element's authored overflow is propagated to the viewport. Its
-    /// own box therefore behaves as `overflow: visible` for layout/BFC
-    /// purposes while the capture viewport supplies the paint clip.
     pub(crate) overflow_propagated_to_viewport: bool,
-    /// Whether computed overflow establishes a scroll container. `clip`
-    /// clips paint but deliberately does not establish one, which matters for
-    /// selecting the scrollport that controls a sticky descendant.
     pub overflow_scroll_container: bool,
-    /// Number of classic scrollbar gutters reserved by
-    /// `scrollbar-gutter:stable` (one) or `stable both-edges` (two). Root
-    /// gutters reduce the initial containing block even when the scrollbar
-    /// itself is visually hidden in a headless screenshot.
     pub scrollbar_gutters: u8,
-    /// Classic scrollbar width override used for intrinsic control sizing.
     pub(crate) control_scrollbar_width: Option<u8>,
-    /// Only closed selects have a dropdown. CSS appearance controls its decoration.
     pub(crate) native_dropdown: Option<bool>,
-
-    /// `float: left|right`. True CSS float needs per-line reflow around the
-    /// float's shape, which taffy's block/flex/grid modes do not do; see
-    /// `dom::group_float_zone` for the bounded approximation this drives.
     pub float: Option<Float>,
-
-    /// `visibility: hidden|visible`, own value. `None` means "inherit the
-    /// ancestor's computed value" (visibility, unlike most box properties, is
-    /// a real inherited CSS property). Resolved into `effectively_invisible`
-    /// during `dom::layout_dom`'s inheritance pass.
     pub visibility_hidden: Option<bool>,
-    // Preserve the own value above for retained inheritance updates while
-    // exposing the resolved inherited value through CSSOM snapshots.
     pub(crate) computed_visibility_hidden: bool,
-    /// Computed `pointer-events: none|auto`. The property is inherited, so
-    /// `None` means the top-down style pass still needs the parent's value.
     pub pointer_events_none: Option<bool>,
     /// `opacity`, own (non-inherited) value in 0.0-1.0. `None` means the
     /// default of 1.0.
     pub opacity: Option<f32>,
-    pub(crate) color_filters: Option<std::sync::Arc<style::ColorFilters>>,
-    /// First CSS animation name and its timing contract. The stylesheet
-    /// sampler contributes animated opacity after normal declarations and
-    /// before author `!important`, matching the animation cascade origin.
-    pub animation_name: Option<String>,
-    pub animation_timing: AnimationTiming,
-    /// True when the selected keyframes contain at least one property this
-    /// renderer can sample. Unsupported custom-property-only animations must
-    /// not keep layout or screencast damage active forever.
-    pub animation_has_render_effect: bool,
-    /// Strongest effect of the selected CSS keyframes. Geometry consumers use
-    /// this to retain an older sampled layout only when every live effect is
-    /// known to be paint-only.
-    pub(crate) animation_effect_impact: AnimationEffectImpact,
-    /// Local time used for this element's sampled animation instance.
-    pub animation_local_time_ms: f32,
-    /// `vertical-align` for a table cell's content. Cells effectively default
-    /// to `middle` in browsers (the HTML UA sheet sets it on row groups and
-    /// cells inherit it); obscura applies it as main-axis alignment of the
-    /// cell's flex-column stand-in. `None` on non-cell elements.
     pub vertical_align: Option<VerticalAlign>,
-    /// `z-index` on a positioned element. `None` is `auto` (tree order). A
-    /// non-zero value lifts the element's whole subtree into a separate paint
-    /// layer: negatives under the normal flow, positives above it, sorted.
     pub z_index: Option<i32>,
-    /// `clear`, when set: this element moves below preceding floats on the
-    /// given side(s), ending their float zone.
     pub clear: Option<Clear>,
-    /// Non-inherited CSS counter operations in computed declaration order.
-    /// Reset operations run before increments on the same element.
-    pub counter_reset: Vec<CounterDirective>,
-    pub counter_increment: Vec<CounterDirective>,
-    pub counter_set: Vec<CounterDirective>,
-    /// Resolved during the inheritance pass: true when this element should
-    /// not be painted at all, either from its own or an inherited
-    /// `visibility: hidden`, or because the product of its own and every
-    /// ancestor's `opacity` is zero. Fractional values remain paintable and
-    /// are isolated into composited groups by the paint pass.
     pub effectively_invisible: bool,
-
-    /// A CSS image supplied by `content: url(...)` on a replaced element.
-    /// This is distinct from generated pseudo text: on an `<img>` it becomes
-    /// the element's image source and contributes intrinsic dimensions just
-    /// like an HTML `src`.
-    pub content_image: Option<String>,
-    /// Literal text injected by a `::before`/`::after` rule with a plain
-    /// string-literal `content` (see `css::Stylesheet::pseudo_content`).
-    /// Rendered as an extra word-run at the start/end of this element's
-    /// children, same as if it were real text content.
-    pub before_content: Option<String>,
-    pub after_content: Option<String>,
-    /// Typed computed `content` items retained until the document-order
-    /// counter pass can resolve `counter()` and `counters()`.
-    pub generated_content: Option<Vec<GeneratedContentItem>>,
-    /// Computed boxes generated by `::before`/`::after`. Text-only pseudos
-    /// continue through `before_content`/`after_content`; these styles retain
-    /// positioned decorative boxes for layout-independent painting.
-    pub before_pseudo: Option<Box<LayoutStyle>>,
-    pub after_pseudo: Option<Box<LayoutStyle>>,
-    /// Computed author style for the native text-control `::placeholder`
-    /// pseudo-element. Its anonymous glyphs are painted by the control.
-    pub placeholder_pseudo: Option<Box<LayoutStyle>>,
-
-    /// True for `inline-block`/`inline-flex`/`inline-grid`: participates in
-    /// the surrounding inline flow from the outside, like plain `inline`
-    /// (both currently collapse to `Display::Inline` — this engine has no
-    /// separate inline-block layout mode), but unlike plain `inline` it must
-    /// stay a single atomic box rather than have its own content merge into
-    /// the parent's line-breaking. `dom::is_flattenable_inline` uses this to
-    /// avoid flattening these away: doing so would lose the element as its
-    /// own box (including any `::before`/`::after` content attached to it).
     pub is_inline_block: bool,
-
-    /// `display: flow-root`: generates a normal block box but establishes a
-    /// new block formatting context, containing descendant floats and stopping
-    /// their exclusion bands from propagating into outside siblings.
     pub flow_root: bool,
-
-    /// `display: contents`: the element generates no box of its own; its
-    /// children participate in the parent's formatting context directly
-    /// (`dom::build_any` splices them into the parent's child list). Kept as a
-    /// flag beside `display` because the element still carries inherited styles
-    /// for its subtree and `display:none` must still win.
     pub display_contents: bool,
-
-    /// `list-style-type` (or the `list-style` shorthand). Inherited, like in
-    /// real CSS; `None` means "not set on this element, inherit". Resolved to
-    /// a concrete value during the inheritance pass. Only `<li>` elements draw
-    /// a marker from it, but it is carried on every element because it
-    /// inherits (a `list-style: none` on a `<ul>` must reach its `<li>`
-    /// children, which is how nav menus suppress bullets).
     pub list_style: Option<ListStyle>,
-
-    /// `line-height`. Inherited. `None` means "not set, inherit"; resolved to
-    /// a concrete value in the inheritance pass. Drives the vertical rhythm of
-    /// shaped text (a fixed ratio made real-site prose noticeably tighter than
-    /// Chromium).
     pub line_height: Option<LineHeight>,
-    /// `white-space`. Inherited; `None` means inherit the nearest ancestor's
-    /// value (or the initial `normal`). The inline shaper uses this to retain
-    /// author/source newlines in code blocks and to select wrapping behavior.
     pub white_space: Option<WhiteSpace>,
-    /// Non-inherited `text-overflow`. This first implementation deliberately
-    /// models Chromium's single-value `clip|ellipsis` syntax; bidi/two-sided
-    /// markers remain a separate extension.
     pub text_overflow: TextOverflow,
-    /// Non-inherited legacy line count. It affects direct pure-text inline
-    /// formatting contexts only; nested descendant line counting needs a real
-    /// block-line iterator and must not be approximated by clipping children.
     pub webkit_line_clamp: Option<u32>,
-    /// `overflow-wrap` (legacy alias: `word-wrap`). Inherited; `None` means
-    /// inherit the nearest ancestor's value (or the initial `normal`).
-    ///
-    /// `Anywhere` contributes its emergency grapheme opportunities to
-    /// min-content sizing, while legacy `BreakWord` uses those opportunities
-    /// only for actual line layout.
     pub overflow_wrap: Option<OverflowWrap>,
-    /// `word-break`. Inherited; `None` means inherit the nearest ancestor's
-    /// value (or the initial `normal`). Kept separate from `overflow-wrap`
-    /// because `break-all` adds typographic-letter opportunities while
-    /// retaining UAX#14 punctuation constraints, whereas `keep-all`
-    /// suppresses eligible letter/number boundaries without altering text.
     pub word_break: Option<WordBreak>,
-    /// `text-wrap-style`. Inherited; `None` means inherit the nearest
-    /// ancestor's value (or the initial `auto`). `Balance` keeps the natural
-    /// line count but tightens the effective line-breaking width during the
-    /// inline formatter's final shaping pass.
     pub text_wrap_style: Option<TextWrapStyle>,
-    /// Deferred functional line-height (`calc()`, `min()`, `clamp()`) resolved
-    /// after the element font and live viewport are known.
-    pub line_height_expression: Option<String>,
-
-    /// `text-transform`. Inherited. Applied to span text before shaping.
     pub text_transform: Option<TextTransform>,
-
-    /// `text-decoration-line: underline` (or the `text-decoration` shorthand).
-    /// Not inherited in CSS, but a decoration visually covers descendant inline
-    /// text, so it is propagated into the shaped spans of the element's subtree
-    /// (this is what underlines links, which are underlined by UA default).
     pub underline: Option<bool>,
     pub overline: Option<bool>,
     pub line_through: Option<bool>,
-
-    /// `font-style: italic|oblique`. Inherited. Selects an available oblique
-    /// face when shaping; the bundled Linux `system-ui` face synthesizes its
-    /// slant from DejaVu Sans regular/bold to match Chromium. `None` means
-    /// inherit.
     pub font_style_italic: Option<bool>,
-
-    /// `object-fit` for a replaced element (`<img>`). Controls how the decoded
-    /// image is scaled into the element's box when their aspect ratios differ;
-    /// `Fill` (default) stretches to the box, the rest preserve aspect ratio.
-    /// Only consulted in the image paint path.
-    pub object_fit: ObjectFit,
-    /// `object-position` for replaced image content. Percentages resolve
-    /// against the leftover space after `object-fit`; the CSS initial value
-    /// is centered on both axes.
-    pub object_position: ObjectPosition,
-    /// Ordered operations in the non-inherited `transform` property. Length
-    /// percentages remain unresolved until the final border box is known.
-    pub transform_ops: Vec<TransformOp>,
-    /// Transform value immediately below the Web Animations cascade origin.
-    /// A retained compositor-style sample restores this value before replaying
-    /// the registered effects, so sparse keyframes never compound on the
-    /// previously sampled transform.
-    pub(crate) waapi_sample_state: Option<Box<WaapiSampleState>>,
-    /// Individual CSS `translate` property. This composes independently with
-    /// the legacy `transform` property, so `transform:none` must not clear it.
-    /// Functional values are retained separately until the final border box
-    /// is known because percentages resolve against that box's own axes.
-    pub individual_translate: Option<(Dimension, Dimension)>,
-    pub individual_translate_expressions: [Option<String>; 2],
-    /// Individual CSS `rotate` property, in degrees. It composes after
-    /// individual translate and before individual scale and `transform`.
-    pub individual_rotate: Option<f32>,
-    /// Individual CSS `scale` property. Kept separate from `transform` so
-    /// declaration order cannot accidentally overwrite either property.
-    pub individual_scale: Option<(f32, f32)>,
-    /// Independent CSS-property triggers that establish containing blocks for
-    /// absolute and fixed descendants. Kept as a bitset so `filter:none`
-    /// cannot clear a transform/containment trigger from another property.
     pub containing_block_triggers: u16,
-    /// Authored `transform-origin`, unresolved so percentages use the final
-    /// border-box dimensions. `None` is the CSS initial value, 50% 50%.
-    pub transform_origin: Option<(Dimension, Dimension)>,
-    /// First authored shadow. Keep the common single-layer case inline.
-    pub box_shadow: Option<BoxShadow>,
-    pub(crate) additional_box_shadows: Option<std::sync::Arc<Vec<BoxShadow>>>,
+    // Boxed cold/rarely-set property groups.
+    pub size_exprs: Option<Box<SizeExprs>>,
+    pub relative_spacing: Option<Box<RelativeSpacing>>,
+    pub grid: Option<Box<GridStyle>>,
+    pub background_layers: Option<Box<BackgroundLayers>>,
+    pub animation: Option<Box<AnimationStyle>>,
+    pub transforms: Option<Box<TransformStyle>>,
+    pub extras: Option<Box<StyleExtras>>,
+    /// Specified border state (widths, styles, colors, radii). Boxed so the
+    /// common borderless element does not carry 104 B inline.
+    pub border_model: Option<Box<BorderModel>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1901,6 +1537,564 @@ pub(crate) const CB_TRIGGER_ROTATE: u16 = 1 << 8;
 pub(crate) const CB_TRIGGER_SCALE: u16 = 1 << 9;
 
 impl LayoutStyle {
+    #[inline]
+    pub fn size_exprs(&self) -> Option<&SizeExprs> {
+        self.size_exprs.as_deref()
+    }
+    #[inline]
+    pub fn size_exprs_mut(&mut self) -> &mut SizeExprs {
+        self.size_exprs.get_or_insert_with(Default::default)
+    }
+    #[inline]
+    pub fn size_expression(&self, i: usize) -> Option<&str> {
+        self.size_exprs.as_deref().and_then(|e| e.size_expressions[i].as_deref())
+    }
+    #[inline]
+    pub fn set_size_expression(&mut self, i: usize, val: Option<String>) {
+        if let Some(v) = val {
+            self.size_exprs_mut().size_expressions[i] = Some(v);
+        } else if let Some(e) = self.size_exprs.as_deref_mut() {
+            e.size_expressions[i] = None;
+        }
+    }
+    #[inline]
+    pub fn margin_expression(&self, i: usize) -> Option<&str> {
+        self.size_exprs.as_deref().and_then(|e| e.margin_expressions[i].as_deref())
+    }
+    #[inline]
+    pub fn set_margin_expression(&mut self, i: usize, val: Option<String>) {
+        if let Some(v) = val {
+            self.size_exprs_mut().margin_expressions[i] = Some(v);
+        } else if let Some(e) = self.size_exprs.as_deref_mut() {
+            e.margin_expressions[i] = None;
+        }
+    }
+    #[inline]
+    pub fn padding_expression(&self, i: usize) -> Option<&str> {
+        self.size_exprs.as_deref().and_then(|e| e.padding_expressions[i].as_deref())
+    }
+    #[inline]
+    pub fn set_padding_expression(&mut self, i: usize, val: Option<String>) {
+        if let Some(v) = val {
+            self.size_exprs_mut().padding_expressions[i] = Some(v);
+        } else if let Some(e) = self.size_exprs.as_deref_mut() {
+            e.padding_expressions[i] = None;
+        }
+    }
+    #[inline]
+    pub fn inset_expression(&self, i: usize) -> Option<&str> {
+        self.size_exprs.as_deref().and_then(|e| e.inset_expressions[i].as_deref())
+    }
+    #[inline]
+    pub fn set_inset_expression(&mut self, i: usize, val: Option<String>) {
+        if let Some(v) = val {
+            self.size_exprs_mut().inset_expressions[i] = Some(v);
+        } else if let Some(e) = self.size_exprs.as_deref_mut() {
+            e.inset_expressions[i] = None;
+        }
+    }
+    #[inline]
+    pub fn font_size_expression(&self) -> Option<&str> {
+        self.size_exprs.as_deref().and_then(|e| e.font_size_expression.as_deref())
+    }
+    #[inline]
+    pub fn set_font_size_expression(&mut self, val: Option<String>) {
+        if let Some(v) = val {
+            self.size_exprs_mut().font_size_expression = Some(v);
+        } else if let Some(e) = self.size_exprs.as_deref_mut() {
+            e.font_size_expression = None;
+        }
+    }
+    #[inline]
+    pub fn letter_spacing_expression(&self) -> Option<&str> {
+        self.size_exprs.as_deref().and_then(|e| e.letter_spacing_expression.as_deref())
+    }
+    #[inline]
+    pub fn set_letter_spacing_expression(&mut self, val: Option<String>) {
+        if let Some(v) = val {
+            self.size_exprs_mut().letter_spacing_expression = Some(v);
+        } else if let Some(e) = self.size_exprs.as_deref_mut() {
+            e.letter_spacing_expression = None;
+        }
+    }
+    #[inline]
+    pub fn line_height_expression(&self) -> Option<&str> {
+        self.size_exprs.as_deref().and_then(|e| e.line_height_expression.as_deref())
+    }
+    #[inline]
+    pub fn set_line_height_expression(&mut self, val: Option<String>) {
+        if let Some(v) = val {
+            self.size_exprs_mut().line_height_expression = Some(v);
+        } else if let Some(e) = self.size_exprs.as_deref_mut() {
+            e.line_height_expression = None;
+        }
+    }
+    #[inline]
+    pub fn column_gap_expression(&self) -> Option<&str> {
+        self.size_exprs.as_deref().and_then(|e| e.column_gap_expression.as_deref())
+    }
+    #[inline]
+    pub fn set_column_gap_expression(&mut self, val: Option<String>) {
+        if let Some(v) = val {
+            self.size_exprs_mut().column_gap_expression = Some(v);
+        } else if let Some(e) = self.size_exprs.as_deref_mut() {
+            e.column_gap_expression = None;
+        }
+    }
+    #[inline]
+    pub fn row_gap_expression(&self) -> Option<&str> {
+        self.size_exprs.as_deref().and_then(|e| e.row_gap_expression.as_deref())
+    }
+    #[inline]
+    pub fn set_row_gap_expression(&mut self, val: Option<String>) {
+        if let Some(v) = val {
+            self.size_exprs_mut().row_gap_expression = Some(v);
+        } else if let Some(e) = self.size_exprs.as_deref_mut() {
+            e.row_gap_expression = None;
+        }
+    }
+    #[inline]
+    pub fn individual_translate_expression(&self, i: usize) -> Option<&str> {
+        self.size_exprs.as_deref().and_then(|e| e.individual_translate_expressions[i].as_deref())
+    }
+
+    #[inline]
+    pub fn relative_spacing(&self) -> Option<&RelativeSpacing> {
+        self.relative_spacing.as_deref()
+    }
+    #[inline]
+    pub fn relative_spacing_mut(&mut self) -> &mut RelativeSpacing {
+        self.relative_spacing.get_or_insert_with(Default::default)
+    }
+    #[inline]
+    pub fn margin_percent(&self) -> [Option<f32>; 4] {
+        self.relative_spacing.as_deref().map_or([None; 4], |r| r.margin_percent)
+    }
+    #[inline]
+    pub fn set_margin_percent(&mut self, i: usize, val: Option<f32>) {
+        if let Some(v) = val {
+            self.relative_spacing_mut().margin_percent[i] = Some(v);
+        } else if let Some(r) = self.relative_spacing.as_deref_mut() {
+            r.margin_percent[i] = None;
+        }
+    }
+    #[inline]
+    pub fn margin_relative(&self) -> [Option<Dimension>; 4] {
+        self.relative_spacing.as_deref().map_or([None; 4], |r| r.margin_relative)
+    }
+    #[inline]
+    pub fn set_margin_relative(&mut self, i: usize, val: Option<Dimension>) {
+        if let Some(v) = val {
+            self.relative_spacing_mut().margin_relative[i] = Some(v);
+        } else if let Some(r) = self.relative_spacing.as_deref_mut() {
+            r.margin_relative[i] = None;
+        }
+    }
+    #[inline]
+    pub fn padding_percent(&self) -> [Option<f32>; 4] {
+        self.relative_spacing.as_deref().map_or([None; 4], |r| r.padding_percent)
+    }
+    #[inline]
+    pub fn set_padding_percent(&mut self, i: usize, val: Option<f32>) {
+        if let Some(v) = val {
+            self.relative_spacing_mut().padding_percent[i] = Some(v);
+        } else if let Some(r) = self.relative_spacing.as_deref_mut() {
+            r.padding_percent[i] = None;
+        }
+    }
+    #[inline]
+    pub fn padding_relative(&self) -> [Option<Dimension>; 4] {
+        self.relative_spacing.as_deref().map_or([None; 4], |r| r.padding_relative)
+    }
+    #[inline]
+    pub fn set_padding_relative(&mut self, i: usize, val: Option<Dimension>) {
+        if let Some(v) = val {
+            self.relative_spacing_mut().padding_relative[i] = Some(v);
+        } else if let Some(r) = self.relative_spacing.as_deref_mut() {
+            r.padding_relative[i] = None;
+        }
+    }
+    #[inline]
+    pub fn inset(&self) -> [Option<Dimension>; 4] {
+        self.relative_spacing.as_deref().map_or([None; 4], |r| r.inset)
+    }
+    #[inline]
+    pub fn set_inset(&mut self, i: usize, val: Option<Dimension>) {
+        if let Some(v) = val {
+            self.relative_spacing_mut().inset[i] = Some(v);
+        } else if let Some(r) = self.relative_spacing.as_deref_mut() {
+            r.inset[i] = None;
+        }
+    }
+
+    #[inline]
+    pub fn grid(&self) -> Option<&GridStyle> {
+        self.grid.as_deref()
+    }
+    #[inline]
+    pub fn grid_mut(&mut self) -> &mut GridStyle {
+        self.grid.get_or_insert_with(Default::default)
+    }
+    #[inline]
+    pub fn grid_template_columns(&self) -> &[taffy::GridTemplateComponent<String>] {
+        self.grid.as_deref().map_or(&[], |g| &g.grid_template_columns)
+    }
+    #[inline]
+    pub fn grid_template_rows(&self) -> &[taffy::GridTemplateComponent<String>] {
+        self.grid.as_deref().map_or(&[], |g| &g.grid_template_rows)
+    }
+    #[inline]
+    pub fn grid_auto_columns(&self) -> &[taffy::TrackSizingFunction] {
+        self.grid.as_deref().map_or(&[], |g| &g.grid_auto_columns)
+    }
+    #[inline]
+    pub fn grid_auto_rows(&self) -> &[taffy::TrackSizingFunction] {
+        self.grid.as_deref().map_or(&[], |g| &g.grid_auto_rows)
+    }
+    #[inline]
+    pub(crate) fn grid_auto_columns_inherit(&self) -> bool {
+        self.grid.as_deref().is_some_and(|g| g.grid_auto_columns_inherit)
+    }
+    #[inline]
+    pub(crate) fn grid_auto_rows_inherit(&self) -> bool {
+        self.grid.as_deref().is_some_and(|g| g.grid_auto_rows_inherit)
+    }
+    #[inline]
+    pub fn grid_template_columns_subgrid(&self) -> bool {
+        self.grid.as_deref().is_some_and(|g| g.grid_template_columns_subgrid)
+    }
+    #[inline]
+    pub fn grid_template_rows_subgrid(&self) -> bool {
+        self.grid.as_deref().is_some_and(|g| g.grid_template_rows_subgrid)
+    }
+    #[inline]
+    pub fn grid_auto_flow(&self) -> Option<taffy::GridAutoFlow> {
+        self.grid.as_deref().and_then(|g| g.grid_auto_flow)
+    }
+    #[inline]
+    pub fn grid_areas(&self) -> Option<&[Vec<String>]> {
+        self.grid.as_deref().and_then(|g| g.grid_areas.as_deref())
+    }
+    #[inline]
+    pub fn grid_area_name(&self) -> Option<&str> {
+        self.grid.as_deref().and_then(|g| g.grid_area_name.as_deref())
+    }
+    #[inline]
+    pub fn grid_column(&self) -> Option<&taffy::Line<taffy::GridPlacement>> {
+        self.grid.as_deref().and_then(|g| g.grid_column.as_ref())
+    }
+    #[inline]
+    pub fn grid_row(&self) -> Option<&taffy::Line<taffy::GridPlacement>> {
+        self.grid.as_deref().and_then(|g| g.grid_row.as_ref())
+    }
+    #[inline]
+    pub fn grid_col_line_names(&self) -> Option<&std::collections::HashMap<String, i16>> {
+        self.grid.as_deref().and_then(|g| g.grid_col_line_names.as_ref())
+    }
+    #[inline]
+    pub fn grid_row_line_names(&self) -> Option<&std::collections::HashMap<String, i16>> {
+        self.grid.as_deref().and_then(|g| g.grid_row_line_names.as_ref())
+    }
+    #[inline]
+    pub fn grid_column_raw(&self) -> Option<&str> {
+        self.grid.as_deref().and_then(|g| g.grid_column_raw.as_deref())
+    }
+    #[inline]
+    pub fn grid_row_raw(&self) -> Option<&str> {
+        self.grid.as_deref().and_then(|g| g.grid_row_raw.as_deref())
+    }
+
+    #[inline]
+    pub fn background_layers(&self) -> Option<&BackgroundLayers> {
+        self.background_layers.as_deref()
+    }
+    #[inline]
+    pub fn background_layers_mut(&mut self) -> &mut BackgroundLayers {
+        self.background_layers.get_or_insert_with(Default::default)
+    }
+    #[inline]
+    pub fn background_clip_text(&self) -> bool {
+        self.background_layers.as_deref().is_some_and(|b| b.background_clip_text)
+    }
+    #[inline]
+    pub fn background_gradient(&self) -> Option<&(f32, Vec<([u8; 4], Option<f32>)>)> {
+        self.background_layers.as_deref().and_then(|b| b.background_gradient.as_ref())
+    }
+    #[inline]
+    pub fn background_radial_gradient(&self) -> Option<&((f32, f32), Vec<([u8; 4], Option<f32>)>)> {
+        self.background_layers.as_deref().and_then(|b| b.background_radial_gradient.as_ref())
+    }
+    #[inline]
+    pub(crate) fn background_radial_gradient_geometry(&self) -> Option<RadialGradientGeometry> {
+        self.background_layers.as_deref().and_then(|b| b.background_radial_gradient_geometry)
+    }
+    #[inline]
+    pub fn background_conic_gradient(
+        &self,
+    ) -> Option<&(f32, (f32, f32), Vec<([u8; 4], Option<f32>)>)> {
+        self.background_layers.as_deref().and_then(|b| b.background_conic_gradient.as_ref())
+    }
+    #[inline]
+    pub(crate) fn background_gradient_layer_geometry(&self) -> &[Option<GradientGeometry>] {
+        self.background_layers
+            .as_deref()
+            .map_or(&[], |b| &b.background_gradient_layer_geometry)
+    }
+    #[inline]
+    pub fn background_image(&self) -> Option<&str> {
+        self.background_layers.as_deref().and_then(|b| b.background_image.as_deref())
+    }
+    #[inline]
+    pub fn background_size(&self) -> Option<(f32, f32)> {
+        self.background_layers.as_deref().and_then(|b| b.background_size)
+    }
+    #[inline]
+    pub fn background_size_expression(&self) -> Option<&str> {
+        self.background_layers
+            .as_deref()
+            .and_then(|b| b.background_size_expression.as_deref())
+    }
+    #[inline]
+    pub fn background_size_fit(&self) -> Option<ObjectFit> {
+        self.background_layers.as_deref().and_then(|b| b.background_size_fit)
+    }
+    #[inline]
+    pub fn background_position(&self) -> BackgroundPosition {
+        self.background_layers
+            .as_deref()
+            .map_or_else(BackgroundPosition::default, |b| b.background_position)
+    }
+    #[inline]
+    pub fn background_repeat(&self) -> Option<(bool, bool)> {
+        self.background_layers.as_deref().and_then(|b| b.background_repeat)
+    }
+    #[inline]
+    pub fn background_tile_fit(&self) -> [BackgroundTileFit; 2] {
+        self.background_layers
+            .as_deref()
+            .map_or([BackgroundTileFit::default(); 2], |b| b.background_tile_fit)
+    }
+    #[inline]
+    pub fn background_origin(&self) -> BackgroundOrigin {
+        self.background_layers
+            .as_deref()
+            .map_or_else(BackgroundOrigin::default, |b| b.background_origin)
+    }
+    #[inline]
+    pub fn background_clip(&self) -> BackgroundClip {
+        self.background_layers
+            .as_deref()
+            .map_or_else(BackgroundClip::default, |b| b.background_clip)
+    }
+    #[inline]
+    pub fn background_gradient_layers(&self) -> &[BackgroundGradientLayer] {
+        self.background_layers.as_deref().map_or(&[], |b| &b.background_gradient_layers)
+    }
+    #[inline]
+    pub fn mask_image(&self) -> Option<&str> {
+        self.background_layers.as_deref().and_then(|b| b.mask_image.as_deref())
+    }
+    #[inline]
+    pub fn mask_size(&self) -> Option<(f32, f32)> {
+        self.background_layers.as_deref().and_then(|b| b.mask_size)
+    }
+    #[inline]
+    pub fn mask_repeat(&self) -> Option<(bool, bool)> {
+        self.background_layers.as_deref().and_then(|b| b.mask_repeat)
+    }
+    #[inline]
+    pub(crate) fn gradient_mask(&self) -> Option<&std::sync::Arc<style::GradientMask>> {
+        self.background_layers.as_deref().and_then(|b| b.gradient_mask.as_ref())
+    }
+
+    #[inline]
+    pub fn animation(&self) -> Option<&AnimationStyle> {
+        self.animation.as_deref()
+    }
+    #[inline]
+    pub fn animation_mut(&mut self) -> &mut AnimationStyle {
+        self.animation.get_or_insert_with(Default::default)
+    }
+    #[inline]
+    pub fn animation_name(&self) -> Option<&str> {
+        self.animation.as_deref().and_then(|a| a.animation_name.as_deref())
+    }
+    #[inline]
+    pub fn animation_timing(&self) -> AnimationTiming {
+        self.animation.as_deref().map_or_else(AnimationTiming::default, |a| a.animation_timing)
+    }
+    #[inline]
+    pub fn animation_has_render_effect(&self) -> bool {
+        self.animation.as_deref().is_some_and(|a| a.animation_has_render_effect)
+    }
+    #[inline]
+    pub(crate) fn animation_effect_impact(&self) -> AnimationEffectImpact {
+        self.animation.as_deref().map_or(AnimationEffectImpact::None, |a| a.animation_effect_impact)
+    }
+    #[inline]
+    pub fn animation_local_time_ms(&self) -> f32 {
+        self.animation.as_deref().map_or(0.0, |a| a.animation_local_time_ms)
+    }
+
+    #[inline]
+    pub fn transforms(&self) -> Option<&TransformStyle> {
+        self.transforms.as_deref()
+    }
+    #[inline]
+    pub fn transforms_mut(&mut self) -> &mut TransformStyle {
+        self.transforms.get_or_insert_with(Default::default)
+    }
+    #[inline]
+    pub fn transform_ops(&self) -> &[TransformOp] {
+        self.transforms.as_deref().map_or(&[], |t| &t.transform_ops)
+    }
+    #[inline]
+    pub fn individual_translate(&self) -> Option<(Dimension, Dimension)> {
+        self.transforms.as_deref().and_then(|t| t.individual_translate)
+    }
+    #[inline]
+    pub fn individual_rotate(&self) -> Option<f32> {
+        self.transforms.as_deref().and_then(|t| t.individual_rotate)
+    }
+    #[inline]
+    pub fn individual_scale(&self) -> Option<(f32, f32)> {
+        self.transforms.as_deref().and_then(|t| t.individual_scale)
+    }
+    #[inline]
+    pub fn transform_origin(&self) -> Option<(Dimension, Dimension)> {
+        self.transforms.as_deref().and_then(|t| t.transform_origin)
+    }
+
+    #[inline]
+    pub fn extras(&self) -> Option<&StyleExtras> {
+        self.extras.as_deref()
+    }
+    #[inline]
+    pub fn extras_mut(&mut self) -> &mut StyleExtras {
+        self.extras.get_or_insert_with(Default::default)
+    }
+    #[inline]
+    pub fn border_model(&self) -> BorderModel {
+        self.border_model.as_deref().copied().unwrap_or_default()
+    }
+    #[inline]
+    pub fn border_model_ref(&self) -> Option<&BorderModel> {
+        self.border_model.as_deref()
+    }
+    #[inline]
+    pub fn border_model_mut(&mut self) -> &mut BorderModel {
+        self.border_model.get_or_insert_with(Default::default)
+    }
+    #[inline]
+    pub fn outline(&self) -> OutlineModel {
+        self.extras.as_deref().map_or_else(OutlineModel::default, |e| e.outline)
+    }
+    #[inline]
+    pub fn clip_path(&self) -> Option<&ClipPathPolygon> {
+        self.extras.as_deref().and_then(|e| e.clip_path.as_ref())
+    }
+    #[inline]
+    pub(crate) fn basic_clip_shape(&self) -> Option<&BasicClipShape> {
+        self.extras.as_deref().and_then(|e| e.basic_clip_shape.as_deref())
+    }
+    #[inline]
+    pub fn box_shadow(&self) -> Option<BoxShadow> {
+        self.extras.as_deref().and_then(|e| e.box_shadow)
+    }
+    #[inline]
+    pub(crate) fn color_filters(&self) -> Option<&std::sync::Arc<style::ColorFilters>> {
+        self.extras.as_deref().and_then(|e| e.color_filters.as_ref())
+    }
+    #[cfg(feature = "paint")]
+    #[inline]
+    pub(crate) fn color_syntax(&self) -> Option<&style::ColorSyntax> {
+        self.extras.as_deref().and_then(|e| e.color_syntax.as_deref())
+    }
+    #[inline]
+    pub(crate) fn contain_intrinsic(&self) -> Option<&[ContainedSize; 2]> {
+        self.extras.as_deref().and_then(|e| e.contain_intrinsic.as_deref())
+    }
+    #[inline]
+    pub fn container_names(&self) -> &[String] {
+        self.extras.as_deref().map_or(&[], |e| &e.container_names)
+    }
+    #[inline]
+    pub fn svg_fill(&self) -> Option<&str> {
+        self.extras.as_deref().and_then(|e| e.svg_fill.as_deref())
+    }
+    #[inline]
+    pub fn svg_stroke(&self) -> Option<&str> {
+        self.extras.as_deref().and_then(|e| e.svg_stroke.as_deref())
+    }
+    #[inline]
+    pub fn svg_stroke_width(&self) -> Option<&str> {
+        self.extras.as_deref().and_then(|e| e.svg_stroke_width.as_deref())
+    }
+    #[inline]
+    pub fn counter_reset(&self) -> &[CounterDirective] {
+        self.extras.as_deref().map_or(&[], |e| &e.counter_reset)
+    }
+    #[inline]
+    pub fn counter_increment(&self) -> &[CounterDirective] {
+        self.extras.as_deref().map_or(&[], |e| &e.counter_increment)
+    }
+    #[inline]
+    pub fn counter_set(&self) -> &[CounterDirective] {
+        self.extras.as_deref().map_or(&[], |e| &e.counter_set)
+    }
+    #[inline]
+    pub fn content_image(&self) -> Option<&str> {
+        self.extras.as_deref().and_then(|e| e.content_image.as_deref())
+    }
+    #[inline]
+    pub fn before_content(&self) -> Option<&str> {
+        self.extras.as_deref().and_then(|e| e.before_content.as_deref())
+    }
+    #[inline]
+    pub fn after_content(&self) -> Option<&str> {
+        self.extras.as_deref().and_then(|e| e.after_content.as_deref())
+    }
+    #[inline]
+    pub fn generated_content(&self) -> Option<&[GeneratedContentItem]> {
+        self.extras.as_deref().and_then(|e| e.generated_content.as_deref())
+    }
+    #[inline]
+    pub fn before_pseudo(&self) -> Option<&LayoutStyle> {
+        self.extras.as_deref().and_then(|e| e.before_pseudo.as_deref())
+    }
+    #[inline]
+    pub fn after_pseudo(&self) -> Option<&LayoutStyle> {
+        self.extras.as_deref().and_then(|e| e.after_pseudo.as_deref())
+    }
+    #[inline]
+    pub fn placeholder_pseudo(&self) -> Option<&LayoutStyle> {
+        self.extras.as_deref().and_then(|e| e.placeholder_pseudo.as_deref())
+    }
+    #[inline]
+    pub fn intrinsic_size(&self) -> Option<(f32, f32)> {
+        self.extras.as_deref().and_then(|e| e.intrinsic_size)
+    }
+    #[inline]
+    pub(crate) fn replaced_intrinsic(&self) -> Option<ReplacedIntrinsic> {
+        self.extras.as_deref().and_then(|e| e.replaced_intrinsic)
+    }
+    #[inline]
+    pub(crate) fn ratio_only_available_width(&self) -> Option<f32> {
+        self.extras.as_deref().and_then(|e| e.ratio_only_available_width)
+    }
+    #[inline]
+    pub fn border_spacing(&self) -> Option<(f32, f32)> {
+        self.extras.as_deref().and_then(|e| e.border_spacing)
+    }
+    #[inline]
+    pub fn object_fit(&self) -> ObjectFit {
+        self.extras.as_deref().map_or(ObjectFit::Fill, |e| e.object_fit)
+    }
+    #[inline]
+    pub fn object_position(&self) -> ObjectPosition {
+        self.extras.as_deref().map_or_else(ObjectPosition::default, |e| e.object_position)
+    }
+
     /// The native label inset and disclosure gutter are inside the CSS content box.
     pub(crate) fn dropdown_insets(&self) -> Edges {
         if self.native_dropdown != Some(true) {
@@ -1916,14 +2110,21 @@ impl LayoutStyle {
 
     /// Shadows in CSS declaration order, front to back within each paint phase.
     pub fn box_shadows(&self) -> impl DoubleEndedIterator<Item = &BoxShadow> {
-        self.box_shadow.iter().chain(
-            self.additional_box_shadows.iter().flat_map(|layers| layers.iter()),
-        )
+        let first = self.extras.as_deref().and_then(|e| e.box_shadow.as_ref());
+        let extra = self
+            .extras
+            .as_deref()
+            .and_then(|e| e.additional_box_shadows.as_deref())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        first.into_iter().chain(extra.iter())
     }
 
     #[cfg(feature = "paint")]
     pub(crate) fn has_clip_path(&self) -> bool {
-        self.clip_path.is_some() || self.basic_clip_shape.is_some()
+        self.extras
+            .as_deref()
+            .is_some_and(|e| e.clip_path.is_some() || e.basic_clip_shape.is_some())
     }
 
 
@@ -2778,7 +2979,17 @@ fn initialize_grid_calc_contexts(
 }
 
 pub(crate) fn new_taffy_tree<NodeContext>() -> TaffyTree<NodeContext> {
-    let mut tree = TaffyTree::new();
+    new_taffy_tree_with_capacity(0)
+}
+
+pub(crate) fn new_taffy_tree_with_capacity<NodeContext>(
+    capacity: usize,
+) -> TaffyTree<NodeContext> {
+    let mut tree = if capacity > 0 {
+        TaffyTree::with_capacity(capacity)
+    } else {
+        TaffyTree::new()
+    };
     // Every opaque handle is backed by an Arc retained in the LayoutStyle
     // map/input tree, which outlives all computations on `tree`.
     tree.set_calc_resolver(crate::style::resolve_grid_calc);
@@ -2902,7 +3113,8 @@ pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
     let definite_replaced_axes = style.has_replaced_sizing
         && matches!(style.width, Dimension::Px(_))
         && matches!(style.height, Dimension::Px(_))
-        && style.size_expressions[..2].iter().all(Option::is_none);
+        && style.size_expression(0).is_none()
+        && style.size_expression(1).is_none();
     if !definite_replaced_axes {
         if let Some(ar) = style.aspect_ratio {
             if ar.is_finite() && ar > 0.0 {
@@ -2970,20 +3182,22 @@ pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
     // vertical available space as indefinite, so fr rows of an auto-height grid
     // size to their content the way real CSS does.
     if style.display == Display::Grid {
-        if !style.grid_template_columns.is_empty() {
-            s.grid_template_columns = style.grid_template_columns.clone();
-        }
-        if !style.grid_template_rows.is_empty() {
-            s.grid_template_rows = style.grid_template_rows.clone();
-        }
-        if !style.grid_auto_columns.is_empty() {
-            s.grid_auto_columns = style.grid_auto_columns.clone();
-        }
-        if !style.grid_auto_rows.is_empty() {
-            s.grid_auto_rows = style.grid_auto_rows.clone();
-        }
-        if let Some(flow) = style.grid_auto_flow {
-            s.grid_auto_flow = flow;
+        if let Some(grid) = style.grid() {
+            if !grid.grid_template_columns.is_empty() {
+                s.grid_template_columns = grid.grid_template_columns.clone();
+            }
+            if !grid.grid_template_rows.is_empty() {
+                s.grid_template_rows = grid.grid_template_rows.clone();
+            }
+            if !grid.grid_auto_columns.is_empty() {
+                s.grid_auto_columns = grid.grid_auto_columns.clone();
+            }
+            if !grid.grid_auto_rows.is_empty() {
+                s.grid_auto_rows = grid.grid_auto_rows.clone();
+            }
+            if let Some(flow) = grid.grid_auto_flow {
+                s.grid_auto_flow = flow;
+            }
         }
     }
     let cg = style.column_gap.unwrap_or(0.0);
@@ -2996,28 +3210,31 @@ pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
     // Grid item placement (resolved from grid-area names or explicit lines).
     // `GridPlacement` is no longer `Copy` in taffy 0.12 (it can carry a named
     // line), so clone out of the borrowed style.
-    if let Some(gc) = &style.grid_column {
-        s.grid_column = gc.clone();
-    }
-    if let Some(gr) = &style.grid_row {
-        s.grid_row = gr.clone();
+    if let Some(grid) = style.grid() {
+        if let Some(gc) = &grid.grid_column {
+            s.grid_column = gc.clone();
+        }
+        if let Some(gr) = &grid.grid_row {
+            s.grid_row = gr.clone();
+        }
     }
 
     // Positioning. Absolute/fixed take the box out of flow.
     if let Some(pos) = style.position {
         s.position = pos;
         if !style.position_sticky {
+            let inset = style.inset();
             s.inset = taffy::Rect {
-                top: inset_lpa(style.inset[0]),
-                right: inset_lpa(style.inset[1]),
-                bottom: inset_lpa(style.inset[2]),
-                left: inset_lpa(style.inset[3]),
+                top: inset_lpa(inset[0]),
+                right: inset_lpa(inset[1]),
+                bottom: inset_lpa(inset[2]),
+                left: inset_lpa(inset[3]),
             };
         }
     }
 
     s.margin = rect_auto(style.margin, style.margin_auto);
-    s.padding = rect_lp_percent(style.padding, style.padding_percent);
+    s.padding = rect_lp_percent(style.padding, style.padding_percent());
     s.border = rect_lp(style.border);
     if style.ignores_used_box_sizes() {
         // Block-axis margins on an ordinary non-replaced inline neither move

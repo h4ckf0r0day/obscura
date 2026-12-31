@@ -115,41 +115,41 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
         style.font_size = None;
         style.font_size_raw = Some(crate::Dimension::Em(2.0));
         style.font_weight = Some("bold".to_string());
-        style.margin_relative[0] = Some(crate::Dimension::Em(0.67));
-        style.margin_relative[2] = Some(crate::Dimension::Em(0.67));
+        style.set_margin_relative(0, Some(crate::Dimension::Em(0.67)));
+        style.set_margin_relative(2, Some(crate::Dimension::Em(0.67)));
     } else if tag == "h2" {
         style.font_size = None;
         style.font_size_raw = Some(crate::Dimension::Em(1.5));
         style.font_weight = Some("bold".to_string());
-        style.margin_relative[0] = Some(crate::Dimension::Em(0.83));
-        style.margin_relative[2] = Some(crate::Dimension::Em(0.83));
+        style.set_margin_relative(0, Some(crate::Dimension::Em(0.83)));
+        style.set_margin_relative(2, Some(crate::Dimension::Em(0.83)));
     } else if tag == "h3" {
         style.font_size = None;
         style.font_size_raw = Some(crate::Dimension::Em(1.17));
         style.font_weight = Some("bold".to_string());
-        style.margin_relative[0] = Some(crate::Dimension::Em(1.0));
-        style.margin_relative[2] = Some(crate::Dimension::Em(1.0));
+        style.set_margin_relative(0, Some(crate::Dimension::Em(1.0)));
+        style.set_margin_relative(2, Some(crate::Dimension::Em(1.0)));
     } else if tag == "h4" {
         style.font_size = None;
         style.font_size_raw = Some(crate::Dimension::Em(1.0));
         style.font_weight = Some("bold".to_string());
-        style.margin_relative[0] = Some(crate::Dimension::Em(1.33));
-        style.margin_relative[2] = Some(crate::Dimension::Em(1.33));
+        style.set_margin_relative(0, Some(crate::Dimension::Em(1.33)));
+        style.set_margin_relative(2, Some(crate::Dimension::Em(1.33)));
     } else if tag == "h5" {
         style.font_size = None;
         style.font_size_raw = Some(crate::Dimension::Em(0.83));
         style.font_weight = Some("bold".to_string());
-        style.margin_relative[0] = Some(crate::Dimension::Em(1.67));
-        style.margin_relative[2] = Some(crate::Dimension::Em(1.67));
+        style.set_margin_relative(0, Some(crate::Dimension::Em(1.67)));
+        style.set_margin_relative(2, Some(crate::Dimension::Em(1.67)));
     } else if tag == "h6" {
         style.font_size = None;
         style.font_size_raw = Some(crate::Dimension::Em(0.67));
         style.font_weight = Some("bold".to_string());
-        style.margin_relative[0] = Some(crate::Dimension::Em(2.33));
-        style.margin_relative[2] = Some(crate::Dimension::Em(2.33));
+        style.set_margin_relative(0, Some(crate::Dimension::Em(2.33)));
+        style.set_margin_relative(2, Some(crate::Dimension::Em(2.33)));
     } else if matches!(tag, "p" | "dl" | "ul" | "ol" | "menu" | "dir") {
-        style.margin_relative[0] = Some(crate::Dimension::Em(1.0));
-        style.margin_relative[2] = Some(crate::Dimension::Em(1.0));
+        style.set_margin_relative(0, Some(crate::Dimension::Em(1.0)));
+        style.set_margin_relative(2, Some(crate::Dimension::Em(1.0)));
         if matches!(tag, "ul" | "menu" | "dir") {
             style.list_style = Some(crate::ListStyle::Disc);
             style.padding.left = 40.0;
@@ -173,7 +173,7 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
     } else if tag == "fieldset" {
         style.margin.left = 2.0;
         style.margin.right = 2.0;
-        style.padding_relative = [0.35, 0.75, 0.625, 0.75]
+        style.relative_spacing_mut().padding_relative = [0.35, 0.75, 0.625, 0.75]
             .map(|em| Some(crate::Dimension::Em(em)));
         style.border = Edges {
             top: 2.0,
@@ -181,9 +181,10 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
             bottom: 2.0,
             left: 2.0,
         };
-        style.border_model.specified_widths = crate::Sides::all(2.0);
-        style.border_model.styles = crate::Sides::all(crate::BorderStyle::Groove);
-        style.border_model.colors = crate::Sides::all(Some([192, 192, 192, 255]));
+        let bm = style.border_model_mut();
+        bm.specified_widths = crate::Sides::all(2.0);
+        bm.styles = crate::Sides::all(crate::BorderStyle::Groove);
+        bm.colors = crate::Sides::all(Some([192, 192, 192, 255]));
         style.border_color = Some([192, 192, 192, 255]);
         style.flow_root = true;
     } else if tag == "legend" {
@@ -198,8 +199,9 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
             bottom: 2.0,
             left: 2.0,
         };
-        style.border_model.specified_widths = crate::Sides::all(2.0);
-        style.border_model.styles = crate::Sides::all(crate::BorderStyle::Inset);
+        let bm = style.border_model_mut();
+        bm.specified_widths = crate::Sides::all(2.0);
+        bm.styles = crate::Sides::all(crate::BorderStyle::Inset);
     } else if tag == "button" {
         // HTML buttons are inline-block controls whose anonymous inner
         // content is centered by the browser UA sheet. Keep the atomic outer
@@ -230,9 +232,10 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
             bottom: 2.0,
             left: 2.0,
         };
-        style.border_model.specified_widths = crate::Sides::all(2.0);
-        style.border_model.styles = crate::Sides::all(crate::BorderStyle::Outset);
-        style.border_model.colors = crate::Sides::all(Some([118, 118, 118, 255]));
+        let bm = style.border_model_mut();
+        bm.specified_widths = crate::Sides::all(2.0);
+        bm.styles = crate::Sides::all(crate::BorderStyle::Outset);
+        bm.colors = crate::Sides::all(Some([118, 118, 118, 255]));
         style.border_color = Some([118, 118, 118, 255]);
     } else if matches!(tag, "meter" | "progress") {
         // Native gauges are inline-level boxes. Their default dimensions
@@ -266,9 +269,10 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
             bottom: 1.0,
             left: 1.0,
         };
-        style.border_model.specified_widths = crate::Sides::all(1.0);
-        style.border_model.styles = crate::Sides::all(crate::BorderStyle::Solid);
-        style.border_model.colors = crate::Sides::all(Some([118, 118, 118, 255]));
+        let bm = style.border_model_mut();
+        bm.specified_widths = crate::Sides::all(1.0);
+        bm.styles = crate::Sides::all(crate::BorderStyle::Solid);
+        bm.colors = crate::Sides::all(Some([118, 118, 118, 255]));
         style.border_color = Some([118, 118, 118, 255]);
         style.background_color = Some([255, 255, 255, 255]);
     } else if tag == "input" {
@@ -295,9 +299,10 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
             bottom: 2.0,
             left: 2.0,
         };
-        style.border_model.specified_widths = crate::Sides::all(2.0);
-        style.border_model.styles = crate::Sides::all(crate::BorderStyle::Solid);
-        style.border_model.colors = crate::Sides::all(Some([118, 118, 118, 255]));
+        let bm = style.border_model_mut();
+        bm.specified_widths = crate::Sides::all(2.0);
+        bm.styles = crate::Sides::all(crate::BorderStyle::Solid);
+        bm.colors = crate::Sides::all(Some([118, 118, 118, 255]));
         style.border_color = Some([118, 118, 118, 255]);
         style.background_color = Some([255, 255, 255, 255]);
     } else if tag == "textarea" {
@@ -322,9 +327,10 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
             bottom: 1.0,
             left: 1.0,
         };
-        style.border_model.specified_widths = crate::Sides::all(1.0);
-        style.border_model.styles = crate::Sides::all(crate::BorderStyle::Solid);
-        style.border_model.colors = crate::Sides::all(Some([118, 118, 118, 255]));
+        let bm = style.border_model_mut();
+        bm.specified_widths = crate::Sides::all(1.0);
+        bm.styles = crate::Sides::all(crate::BorderStyle::Solid);
+        bm.colors = crate::Sides::all(Some([118, 118, 118, 255]));
         style.border_color = Some([118, 118, 118, 255]);
         style.background_color = Some([255, 255, 255, 255]);
     } else if matches!(tag, "table" | "tbody" | "thead" | "tfoot") {
@@ -345,7 +351,7 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
             // Author declarations and the legacy `cellspacing` hint cascade
             // over these values.
             style.box_sizing = crate::BoxSizing::BorderBox;
-            style.border_spacing = Some((2.0, 2.0));
+            style.extras_mut().border_spacing = Some((2.0, 2.0));
             style.border_collapse = Some(false);
         } else {
             style.table_row_display = Some(match tag {
@@ -1150,21 +1156,37 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         }
         "container-name" => {
             if value.eq_ignore_ascii_case("inherit") {
-                style.container_names.clear();
+                if let Some(e) = style.extras.as_deref_mut() {
+                    e.container_names.clear();
+                }
                 style.container_names_inherit = true;
             } else if let Some(names) = parse_container_names(value) {
-                style.container_names = names;
+                if names.is_empty() {
+                    if let Some(e) = style.extras.as_deref_mut() {
+                        e.container_names.clear();
+                    }
+                } else {
+                    style.extras_mut().container_names = names;
+                }
                 style.container_names_inherit = false;
             }
         }
         "container" => {
             if value.eq_ignore_ascii_case("inherit") {
-                style.container_names.clear();
+                if let Some(e) = style.extras.as_deref_mut() {
+                    e.container_names.clear();
+                }
                 style.container_type = crate::ContainerType::Normal;
                 style.container_names_inherit = true;
                 style.container_type_inherit = true;
             } else if let Some((names, kind)) = parse_container_shorthand(value) {
-                style.container_names = names;
+                if names.is_empty() {
+                    if let Some(e) = style.extras.as_deref_mut() {
+                        e.container_names.clear();
+                    }
+                } else {
+                    style.extras_mut().container_names = names;
+                }
                 style.container_type = kind;
                 style.container_names_inherit = false;
                 style.container_type_inherit = false;
@@ -1185,13 +1207,13 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             } else {
                 None
             };
-            style.size_expressions[0] = deferred_length_expression(value);
+            style.set_size_expression(0, deferred_length_expression(value));
             style.width_set = true;
         }
         "height" | "block-size" => {
             style.height = dimension_value(value);
             style.block_stretch[0] = is_block_stretch(value);
-            style.size_expressions[1] = deferred_length_expression(value);
+            style.set_size_expression(1, deferred_length_expression(value));
             style.height_set = true;
         }
         "box-sizing" => {
@@ -1223,21 +1245,21 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         }
         "min-width" | "min-inline-size" => {
             style.min_width = dimension_value(value);
-            style.size_expressions[2] = deferred_length_expression(value);
+            style.set_size_expression(2, deferred_length_expression(value));
         }
         "min-height" | "min-block-size" => {
             style.min_height = dimension_value(value);
             style.block_stretch[1] = is_block_stretch(value);
-            style.size_expressions[3] = deferred_length_expression(value);
+            style.set_size_expression(3, deferred_length_expression(value));
         }
         "max-width" | "max-inline-size" => {
             style.max_width = dimension_value(value);
-            style.size_expressions[4] = deferred_length_expression(value);
+            style.set_size_expression(4, deferred_length_expression(value));
         }
         "max-height" | "max-block-size" => {
             style.max_height = dimension_value(value);
             style.block_stretch[2] = is_block_stretch(value);
-            style.size_expressions[5] = deferred_length_expression(value);
+            style.set_size_expression(5, deferred_length_expression(value));
         }
         "aspect-ratio" => {
             style.aspect_ratio = parse_aspect_ratio(value);
@@ -1294,14 +1316,18 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 lower.as_str(),
                 "none" | "initial" | "unset" | "revert" | "revert-layer"
             ) {
-                style.clip_path = None;
-                style.basic_clip_shape = None;
+                if let Some(e) = style.extras.as_deref_mut() {
+                    e.clip_path = None;
+                    e.basic_clip_shape = None;
+                }
             } else if let Some(polygon) = parse_clip_path_polygon(value) {
-                style.clip_path = Some(polygon);
-                style.basic_clip_shape = None;
+                let e = style.extras_mut();
+                e.clip_path = Some(polygon);
+                e.basic_clip_shape = None;
             } else if let Some(shape) = parse_basic_clip_shape(&lower) {
-                style.clip_path = None;
-                style.basic_clip_shape = Some(Box::new(shape));
+                let e = style.extras_mut();
+                e.clip_path = None;
+                e.basic_clip_shape = Some(Box::new(shape));
             }
         }
         "border" => apply_border_shorthand(style, None, value),
@@ -1372,10 +1398,14 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             if !value.trim().is_empty() && set_background_gradients(style, value) {
                 style.background_color = None;
                 #[cfg(feature = "paint")]
-                if let Some(syntax) = style.color_syntax.as_mut() {
+                if let Some(syntax) = style
+                    .extras
+                    .as_deref_mut()
+                    .and_then(|e| e.color_syntax.as_deref_mut())
+                {
                     syntax.background = None;
                 }
-                if style.background_gradient_layers.is_empty() {
+                if style.background_gradient_layers().is_empty() {
                     set_style_color(style, value, true);
                 } else if let Some(layer) = split_top_level(value, ',').last() {
                     // Only the final layer can supply a color beneath the images.
@@ -1393,66 +1423,125 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                         }
                     }
                 }
-                style.background_image = parse_url(value);
-                style.background_size = None;
-                style.background_size_expression = background_size_expression(value);
-                style.background_size_fit = parse_background_size_fit(value);
-                style.background_position = crate::BackgroundPosition::default();
                 #[cfg(feature = "paint")]
-                if let Some(syntax) = style.color_syntax.as_mut() {
+                if let Some(syntax) = style
+                    .extras
+                    .as_deref_mut()
+                    .and_then(|e| e.color_syntax.as_deref_mut())
+                {
                     syntax.positions = None;
                 }
-                (style.background_repeat, style.background_tile_fit) = background_repetition(value);
-                style.background_origin = crate::BackgroundOrigin::default();
-                style.background_clip = crate::BackgroundClip::default();
-                if let Some((origin, clip)) = parse_background_box_shorthand(value) {
-                    style.background_origin = origin;
-                    style.background_clip = clip;
+                let bg_image = parse_url(value);
+                let (bg_repeat, bg_tile_fit) = background_repetition(value);
+                let bg_size_expr = background_size_expression(value);
+                let bg_size_fit = parse_background_size_fit(value);
+                let bg_box = parse_background_box_shorthand(value);
+                let need_bg = style.background_layers.is_some()
+                    || bg_image.is_some()
+                    || bg_repeat.is_some()
+                    || bg_tile_fit != [crate::BackgroundTileFit::default(); 2]
+                    || bg_size_expr.is_some()
+                    || bg_size_fit.is_some()
+                    || bg_box.is_some();
+                if need_bg {
+                    let bg = style.background_layers_mut();
+                    bg.background_image = bg_image;
+                    bg.background_size = None;
+                    bg.background_position = crate::BackgroundPosition::default();
+                    bg.background_repeat = bg_repeat;
+                    bg.background_tile_fit = bg_tile_fit;
+                    bg.background_origin = crate::BackgroundOrigin::default();
+                    bg.background_clip = crate::BackgroundClip::default();
+                    bg.background_clip_text = false;
+                    bg.background_size_expression = bg_size_expr;
+                    bg.background_size_fit = bg_size_fit;
+                    if let Some((origin, clip)) = bg_box {
+                        bg.background_origin = origin;
+                        bg.background_clip = clip;
+                    }
+                    bg.background_clip_text = bg.background_clip == crate::BackgroundClip::Text;
                 }
-                style.background_clip_text = style.background_clip == crate::BackgroundClip::Text;
             }
         }
         "background-image" => {
             if set_background_gradients(style, value) {
-                style.background_image = parse_url(value);
+                let url = parse_url(value);
+                if let Some(u) = url {
+                    style.background_layers_mut().background_image = Some(u);
+                } else if let Some(bg) = style.background_layers.as_deref_mut() {
+                    bg.background_image = None;
+                }
             }
         }
         "background-size" => {
-            style.background_size = parse_background_size(value);
-            style.background_size_expression =
+            let bg = style.background_layers_mut();
+            bg.background_size = parse_background_size(value);
+            bg.background_size_expression =
                 (!value.trim().is_empty()).then(|| value.trim().to_string());
-            style.background_size_fit = parse_background_size_fit(value);
+            bg.background_size_fit = parse_background_size_fit(value);
         }
         "background-position" => position::apply(style, value),
         "background-repeat" => {
-            (style.background_repeat, style.background_tile_fit) = background_repetition(value);
+            let (rep, fit) = background_repetition(value);
+            if rep.is_some()
+                || fit != [crate::BackgroundTileFit::default(); 2]
+                || style.background_layers.is_some()
+            {
+                let bg = style.background_layers_mut();
+                bg.background_repeat = rep;
+                bg.background_tile_fit = fit;
+            }
         }
         "background-origin" => {
-            style.background_origin = parse_background_origin(value).unwrap_or_default();
+            let origin = parse_background_origin(value).unwrap_or_default();
+            if origin != crate::BackgroundOrigin::default() || style.background_layers.is_some() {
+                style.background_layers_mut().background_origin = origin;
+            }
         }
         // On replaced elements, an image-valued `content` replaces the
         // ordinary source and participates in intrinsic sizing. String-valued
         // generated content is handled separately for pseudo-elements.
-        "content" => style.content_image = parse_url(value),
+        "content" => {
+            if let Some(url) = parse_url(value) {
+                style.extras_mut().content_image = Some(url);
+            } else if let Some(e) = style.extras.as_deref_mut() {
+                e.content_image = None;
+            }
+        }
         "mask-image" | "-webkit-mask-image" => {
-            style.mask_image = parse_url(value);
-            style.gradient_mask = if style.mask_image.is_none() {
+            let mask_img = parse_url(value);
+            let grad_mask = if mask_img.is_none() {
                 let (layers, geometries) =
                     parse_background_gradient_layers(value, style.color_scheme_dark);
-                (!layers.is_empty()).then(|| {
-                    std::sync::Arc::new(GradientMask { layers, geometries })
-                })
+                (!layers.is_empty()).then(|| std::sync::Arc::new(GradientMask { layers, geometries }))
             } else {
                 None
             };
+            if mask_img.is_some() || grad_mask.is_some() || style.background_layers.is_some() {
+                let bg = style.background_layers_mut();
+                bg.mask_image = mask_img;
+                bg.gradient_mask = grad_mask;
+            }
         }
-        "mask-size" | "-webkit-mask-size" => style.mask_size = parse_background_size(value),
+        "mask-size" | "-webkit-mask-size" => {
+            let size = parse_background_size(value);
+            if size.is_some() || style.background_layers.is_some() {
+                style.background_layers_mut().mask_size = size;
+            }
+        }
         "mask-repeat" | "-webkit-mask-repeat" => {
-            style.mask_repeat = parse_image_repeat(value);
+            let rep = parse_image_repeat(value);
+            if rep.is_some() || style.background_layers.is_some() {
+                style.background_layers_mut().mask_repeat = rep;
+            }
         }
         "background-clip" | "-webkit-background-clip" => {
-            style.background_clip = parse_background_clip(value).unwrap_or_default();
-            style.background_clip_text = style.background_clip == crate::BackgroundClip::Text;
+            let clip = parse_background_clip(value).unwrap_or_default();
+            if clip != crate::BackgroundClip::default() || style.background_layers.is_some() {
+                let bg = style.background_layers_mut();
+                bg.background_clip = clip;
+                bg.background_clip_text = bg.background_clip == crate::BackgroundClip::Text;
+            }
         }
         // Blink/WebKit gradient text commonly makes the glyph fill
         // transparent through this inherited property while clipping a
@@ -1466,18 +1555,16 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         // computed cascade into that document (including currentColor,
         // `none`, and paint-server URLs).
         "fill" => {
-            style.svg_fill = Some(resolve_svg_presentation_color(
-                value,
-                style.color_scheme_dark,
-            ))
+            let resolved = resolve_svg_presentation_color(value, style.color_scheme_dark);
+            style.extras_mut().svg_fill = Some(resolved);
         }
         "stroke" => {
-            style.svg_stroke = Some(resolve_svg_presentation_color(
-                value,
-                style.color_scheme_dark,
-            ))
+            let resolved = resolve_svg_presentation_color(value, style.color_scheme_dark);
+            style.extras_mut().svg_stroke = Some(resolved);
         }
-        "stroke-width" => style.svg_stroke_width = Some(value.trim().to_string()),
+        "stroke-width" => {
+            style.extras_mut().svg_stroke_width = Some(value.trim().to_string());
+        }
         "font-size" => {
             // Absolute lengths resolve now; font/viewport-relative ones defer
             // to the inheritance pass (they need parent/root font-size).
@@ -1689,30 +1776,35 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         },
         "counter-reset" => {
             if let Some(counters) = parse_counter_directives(value, 0) {
-                style.counter_reset = counters;
+                style.extras_mut().counter_reset = counters;
             }
         }
         "counter-increment" => {
             if let Some(counters) = parse_counter_directives(value, 1) {
-                style.counter_increment = counters;
+                style.extras_mut().counter_increment = counters;
             }
         }
         "counter-set" => {
             if let Some(counters) = parse_counter_directives(value, 0) {
-                style.counter_set = counters;
+                style.extras_mut().counter_set = counters;
             }
         }
         "object-fit" => match value.trim().to_ascii_lowercase().as_str() {
-            "fill" => style.object_fit = crate::ObjectFit::Fill,
-            "contain" => style.object_fit = crate::ObjectFit::Contain,
-            "cover" => style.object_fit = crate::ObjectFit::Cover,
-            "scale-down" => style.object_fit = crate::ObjectFit::ScaleDown,
-            "none" => style.object_fit = crate::ObjectFit::None,
+            "fill" => {
+                if let Some(e) = style.extras.as_deref_mut() {
+                    e.object_fit = crate::ObjectFit::Fill;
+                }
+            }
+            "contain" => style.extras_mut().object_fit = crate::ObjectFit::Contain,
+            "cover" => style.extras_mut().object_fit = crate::ObjectFit::Cover,
+            "scale-down" => style.extras_mut().object_fit = crate::ObjectFit::ScaleDown,
+            "none" => style.extras_mut().object_fit = crate::ObjectFit::None,
             _ => {}
         },
         "object-position" => {
             if let Some(position) = position::first(value) {
-                style.object_position = crate::ObjectPosition::new(position.x, position.y);
+                style.extras_mut().object_position =
+                    crate::ObjectPosition::new(position.x, position.y);
             }
         }
         "top" => set_inset_side(style, 0, value),
@@ -1823,15 +1915,18 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 .next()
                 .unwrap_or("")
                 .trim();
-            style.animation_name = if first.is_empty()
+            if first.is_empty()
                 || matches!(
                     first.to_ascii_lowercase().as_str(),
                     "none" | "initial" | "inherit" | "unset" | "revert" | "revert-layer"
-                ) {
-                None
+                )
+            {
+                if let Some(a) = style.animation.as_deref_mut() {
+                    a.animation_name = None;
+                }
             } else {
-                Some(first.to_string())
-            };
+                style.animation_mut().animation_name = Some(first.to_string());
+            }
         }
         "animation-duration" => {
             let first = split_top_level(value, ',')
@@ -1843,11 +1938,13 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 first.to_ascii_lowercase().as_str(),
                 "initial" | "inherit" | "unset" | "revert" | "revert-layer"
             ) {
-                style.animation_timing.duration_ms = 0.0;
+                if let Some(a) = style.animation.as_deref_mut() {
+                    a.animation_timing.duration_ms = 0.0;
+                }
             } else if let Some(milliseconds) =
                 parse_animation_time_ms(first).filter(|time| *time >= 0.0)
             {
-                style.animation_timing.duration_ms = milliseconds;
+                style.animation_mut().animation_timing.duration_ms = milliseconds;
             }
         }
         "animation-delay" => {
@@ -1860,9 +1957,11 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 first.to_ascii_lowercase().as_str(),
                 "initial" | "inherit" | "unset" | "revert" | "revert-layer"
             ) {
-                style.animation_timing.delay_ms = 0.0;
+                if let Some(a) = style.animation.as_deref_mut() {
+                    a.animation_timing.delay_ms = 0.0;
+                }
             } else if let Some(milliseconds) = parse_animation_time_ms(first) {
-                style.animation_timing.delay_ms = milliseconds;
+                style.animation_mut().animation_timing.delay_ms = milliseconds;
             }
         }
         "animation-fill-mode" => {
@@ -1875,9 +1974,11 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 first.to_ascii_lowercase().as_str(),
                 "initial" | "inherit" | "unset" | "revert" | "revert-layer"
             ) {
-                style.animation_timing.fill_mode = crate::AnimationFillMode::None;
+                if let Some(a) = style.animation.as_deref_mut() {
+                    a.animation_timing.fill_mode = crate::AnimationFillMode::None;
+                }
             } else if let Some(fill) = parse_animation_fill_mode(first) {
-                style.animation_timing.fill_mode = fill;
+                style.animation_mut().animation_timing.fill_mode = fill;
             }
         }
         "animation-iteration-count" => {
@@ -1890,9 +1991,11 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 first.to_ascii_lowercase().as_str(),
                 "initial" | "inherit" | "unset" | "revert" | "revert-layer"
             ) {
-                style.animation_timing.iteration_count = 1.0;
+                if let Some(a) = style.animation.as_deref_mut() {
+                    a.animation_timing.iteration_count = 1.0;
+                }
             } else if let Some(iterations) = parse_animation_iteration_count(first) {
-                style.animation_timing.iteration_count = iterations;
+                style.animation_mut().animation_timing.iteration_count = iterations;
             }
         }
         "animation-direction" => {
@@ -1905,9 +2008,11 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 first.to_ascii_lowercase().as_str(),
                 "initial" | "inherit" | "unset" | "revert" | "revert-layer"
             ) {
-                style.animation_timing.direction = crate::AnimationDirection::Normal;
+                if let Some(a) = style.animation.as_deref_mut() {
+                    a.animation_timing.direction = crate::AnimationDirection::Normal;
+                }
             } else if let Some(direction) = parse_animation_direction(first) {
-                style.animation_timing.direction = direction;
+                style.animation_mut().animation_timing.direction = direction;
             }
         }
         "animation-play-state" => {
@@ -1920,9 +2025,11 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 first.to_ascii_lowercase().as_str(),
                 "initial" | "inherit" | "unset" | "revert" | "revert-layer"
             ) {
-                style.animation_timing.play_state = crate::AnimationPlayState::Running;
+                if let Some(a) = style.animation.as_deref_mut() {
+                    a.animation_timing.play_state = crate::AnimationPlayState::Running;
+                }
             } else if let Some(play_state) = parse_animation_play_state(first) {
-                style.animation_timing.play_state = play_state;
+                style.animation_mut().animation_timing.play_state = play_state;
             }
         }
         "z-index" => {
@@ -1966,10 +2073,10 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             let v = value.trim();
             if v.contains('(') {
                 style.line_height = None;
-                style.line_height_expression = Some(v.to_string());
+                style.set_line_height_expression(Some(v.to_string()));
                 return;
             }
-            style.line_height_expression = None;
+            style.set_line_height_expression(None);
             style.line_height = if v.eq_ignore_ascii_case("normal") {
                 Some(crate::LineHeight::Normal)
             } else if let Some(pct) = v.strip_suffix('%') {
@@ -2142,7 +2249,7 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         "border-spacing" => {
             let dims: Vec<f32> = value.split_whitespace().filter_map(px_value).collect();
             if let Some(&h) = dims.first() {
-                style.border_spacing = Some((h, *dims.get(1).unwrap_or(&h)));
+                style.extras_mut().border_spacing = Some((h, *dims.get(1).unwrap_or(&h)));
             }
         }
         "writing-mode" => match value.trim().to_ascii_lowercase().as_str() {
@@ -2179,24 +2286,37 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         },
         "grid-template-columns" => {
             let (tracks, names, calc_expressions) = parse_track_list_named(value);
-            style.grid_template_columns_subgrid = is_subgrid_track_list(value);
-            style.grid_template_columns = tracks;
-            style.grid_calc_expressions[0] = calc_expressions;
-            style.grid_col_line_names = (!names.is_empty()).then(|| build_line_map(names));
+            let subgrid = is_subgrid_track_list(value);
+            if subgrid || !tracks.is_empty() || !names.is_empty() || style.grid.is_some() {
+                let g = style.grid_mut();
+                g.grid_template_columns_subgrid = subgrid;
+                g.grid_template_columns = tracks;
+                g.grid_calc_expressions[0] = calc_expressions;
+                g.grid_col_line_names = (!names.is_empty()).then(|| build_line_map(names));
+            }
         }
         "grid-template-rows" => {
             let (tracks, names, calc_expressions) = parse_track_list_named(value);
-            style.grid_template_rows_subgrid = is_subgrid_track_list(value);
-            style.grid_template_rows = tracks;
-            style.grid_calc_expressions[1] = calc_expressions;
-            style.grid_row_line_names = (!names.is_empty()).then(|| build_line_map(names));
+            let subgrid = is_subgrid_track_list(value);
+            if subgrid || !tracks.is_empty() || !names.is_empty() || style.grid.is_some() {
+                let g = style.grid_mut();
+                g.grid_template_rows_subgrid = subgrid;
+                g.grid_template_rows = tracks;
+                g.grid_calc_expressions[1] = calc_expressions;
+                g.grid_row_line_names = (!names.is_empty()).then(|| build_line_map(names));
+            }
         }
         "grid-auto-columns" => apply_grid_auto_tracks(style, value, true),
         "grid-auto-rows" => apply_grid_auto_tracks(style, value, false),
-        "grid-template-areas" => style.grid_areas = Some(parse_grid_areas(value)),
+        "grid-template-areas" => style.grid_mut().grid_areas = Some(parse_grid_areas(value)),
         "grid-template" => parse_grid_template(style, value),
         "grid" => parse_grid_shorthand(style, value),
-        "grid-auto-flow" => style.grid_auto_flow = parse_grid_auto_flow(value),
+        "grid-auto-flow" => {
+            let flow = parse_grid_auto_flow(value);
+            if flow.is_some() || style.grid.is_some() {
+                style.grid_mut().grid_auto_flow = flow;
+            }
+        }
         "grid-area" => set_grid_area(style, value),
         "grid-column" | "grid-row" | "grid-column-start" | "grid-column-end"
         | "grid-row-start" | "grid-row-end"
@@ -2211,7 +2331,12 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         "grid-row-start" => set_grid_placement_side(style, value, false, true),
         "grid-row-end" => set_grid_placement_side(style, value, false, false),
         "transform" => parse_transform(style, value),
-        "transform-origin" => style.transform_origin = parse_transform_origin(value),
+        "transform-origin" => {
+            let origin = parse_transform_origin(value);
+            if origin.is_some() || style.transforms.is_some() {
+                style.transforms_mut().transform_origin = origin;
+            }
+        }
         "translate" => parse_individual_translate(style, value),
         "rotate" => parse_individual_rotate(style, value),
         "scale" => parse_individual_scale(style, value),
@@ -2219,10 +2344,16 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             if matches!(value.trim().to_ascii_lowercase().as_str(),
                 "initial" | "unset" | "revert" | "revert-layer")
             {
-                style.color_filters = None;
+                if let Some(e) = style.extras.as_deref_mut() {
+                    e.color_filters = None;
+                }
                 set_containing_block_trigger(style, crate::CB_TRIGGER_FILTER, false);
             } else if let Ok(filters) = parse_color_filters(value) {
-                style.color_filters = filters.map(std::sync::Arc::new);
+                if let Some(f) = filters {
+                    style.extras_mut().color_filters = Some(std::sync::Arc::new(f));
+                } else if let Some(e) = style.extras.as_deref_mut() {
+                    e.color_filters = None;
+                }
                 set_containing_block_trigger(style, crate::CB_TRIGGER_FILTER, non_none_value(value));
             }
         }
@@ -2238,7 +2369,10 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         ),
         "contain-intrinsic-size" | "contain-intrinsic-width" | "contain-intrinsic-height" => {
             if let Some(pair) = parse_contain_intrinsic(value, name == "contain-intrinsic-size") {
-                let sizes = style.contain_intrinsic.get_or_insert_with(Default::default);
+                let sizes = style
+                    .extras_mut()
+                    .contain_intrinsic
+                    .get_or_insert_with(Default::default);
                 match name {
                     "contain-intrinsic-width" => sizes[0] = pair[0],
                     "contain-intrinsic-height" => sizes[1] = pair[1],
@@ -2272,16 +2406,19 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 .iter()
                 .any(|keyword| value.trim().eq_ignore_ascii_case(keyword))
             {
-                style.box_shadow = None;
-                style.additional_box_shadows = None;
+                if let Some(e) = style.extras.as_deref_mut() {
+                    e.box_shadow = None;
+                    e.additional_box_shadows = None;
+                }
             } else {
                 let mut layers = split_top_level(value, ',').into_iter().map(|layer| {
                     parse_box_shadow(layer, style.color, style.color_scheme_dark)
                 });
                 if let Some(Some(first)) = layers.next() {
                     if let Some(rest) = layers.collect::<Option<Vec<_>>>() {
-                        style.box_shadow = Some(first);
-                        style.additional_box_shadows =
+                        let e = style.extras_mut();
+                        e.box_shadow = Some(first);
+                        e.additional_box_shadows =
                             (!rest.is_empty()).then(|| std::sync::Arc::new(rest));
                     }
                 }
@@ -3543,8 +3680,10 @@ fn apply_animation_shorthand(style: &mut LayoutStyle, value: &str) {
         first.to_ascii_lowercase().as_str(),
         "initial" | "inherit" | "unset" | "revert" | "revert-layer"
     ) {
-        style.animation_name = None;
-        style.animation_timing = crate::AnimationTiming::default();
+        if let Some(a) = style.animation.as_deref_mut() {
+            a.animation_name = None;
+            a.animation_timing = crate::AnimationTiming::default();
+        }
         return;
     }
 
@@ -3591,8 +3730,11 @@ fn apply_animation_shorthand(style: &mut LayoutStyle, value: &str) {
             return;
         }
     }
-    style.animation_name = name;
-    style.animation_timing = timing;
+    if name.is_some() || style.animation.is_some() {
+        let a = style.animation_mut();
+        a.animation_name = name;
+        a.animation_timing = timing;
+    }
 }
 
 fn parse_animation_direction(value: &str) -> Option<crate::AnimationDirection> {
@@ -3986,14 +4128,16 @@ fn parse_transform(style: &mut LayoutStyle, value: &str) {
         v.to_ascii_lowercase().as_str(),
         "none" | "initial" | "unset" | "revert" | "revert-layer"
     ) {
-        style.transform_ops.clear();
+        if let Some(t) = style.transforms.as_deref_mut() {
+            t.transform_ops.clear();
+        }
         set_containing_block_trigger(style, crate::CB_TRIGGER_TRANSFORM, false);
         return;
     }
     let Some(operations) = parse_transform_ops(v) else {
         return;
     };
-    style.transform_ops = operations;
+    style.transforms_mut().transform_ops = operations;
     set_containing_block_trigger(style, crate::CB_TRIGGER_TRANSFORM, true);
 }
 
@@ -4275,7 +4419,9 @@ fn parse_individual_scale(style: &mut LayoutStyle, value: &str) {
         value.trim().to_ascii_lowercase().as_str(),
         "none" | "initial" | "unset" | "revert" | "revert-layer"
     ) {
-        style.individual_scale = None;
+        if let Some(t) = style.transforms.as_deref_mut() {
+            t.individual_scale = None;
+        }
         set_containing_block_trigger(style, crate::CB_TRIGGER_SCALE, false);
         return;
     }
@@ -4286,7 +4432,7 @@ fn parse_individual_scale(style: &mut LayoutStyle, value: &str) {
         .collect();
     let Some(&x) = values.first() else { return };
     let y = values.get(1).copied().unwrap_or(x);
-    style.individual_scale = Some((x, y));
+    style.transforms_mut().individual_scale = Some((x, y));
     set_containing_block_trigger(style, crate::CB_TRIGGER_SCALE, true);
 }
 
@@ -4296,14 +4442,16 @@ fn parse_individual_rotate(style: &mut LayoutStyle, value: &str) {
         value.to_ascii_lowercase().as_str(),
         "none" | "initial" | "unset" | "revert" | "revert-layer"
     ) {
-        style.individual_rotate = None;
+        if let Some(t) = style.transforms.as_deref_mut() {
+            t.individual_rotate = None;
+        }
         set_containing_block_trigger(style, crate::CB_TRIGGER_ROTATE, false);
         return;
     }
     let Some(angle) = angle_degrees(value) else {
         return;
     };
-    style.individual_rotate = Some(angle);
+    style.transforms_mut().individual_rotate = Some(angle);
     set_containing_block_trigger(style, crate::CB_TRIGGER_ROTATE, true);
 }
 
@@ -4313,8 +4461,12 @@ fn parse_individual_translate(style: &mut LayoutStyle, value: &str) {
         value.to_ascii_lowercase().as_str(),
         "none" | "initial" | "unset" | "revert" | "revert-layer"
     ) {
-        style.individual_translate = None;
-        style.individual_translate_expressions = [None, None];
+        if let Some(t) = style.transforms.as_deref_mut() {
+            t.individual_translate = None;
+        }
+        if let Some(e) = style.size_exprs.as_deref_mut() {
+            e.individual_translate_expressions = [None, None];
+        }
         set_containing_block_trigger(style, crate::CB_TRIGGER_TRANSLATE, false);
         return;
     }
@@ -4350,8 +4502,12 @@ fn parse_individual_translate(style: &mut LayoutStyle, value: &str) {
     {
         return;
     }
-    style.individual_translate = Some((x, y));
-    style.individual_translate_expressions = [x_expression, y_expression];
+    style.transforms_mut().individual_translate = Some((x, y));
+    if x_expression.is_some() || y_expression.is_some() {
+        style.size_exprs_mut().individual_translate_expressions = [x_expression, y_expression];
+    } else if let Some(e) = style.size_exprs.as_deref_mut() {
+        e.individual_translate_expressions = [None, None];
+    }
     set_containing_block_trigger(style, crate::CB_TRIGGER_TRANSLATE, true);
 }
 
@@ -4578,7 +4734,12 @@ pub(crate) fn set_grid_calc_context(
     vw: f32,
     vh: f32,
 ) {
-    for expression in style.grid_calc_expressions.iter().flatten().chain(style.flex_basis_calc.iter()) {
+    if let Some(grid) = style.grid() {
+        for expression in grid.grid_calc_expressions.iter().flatten() {
+            expression.set_context(em_px, rem_px, vw, vh);
+        }
+    }
+    if let Some(expression) = style.flex_basis_calc.as_ref() {
         expression.set_context(em_px, rem_px, vw, vh);
     }
 }
@@ -4910,14 +5071,17 @@ fn apply_grid_auto_tracks(style: &mut LayoutStyle, value: &str, columns: bool) {
             (tracks, false, calc_expressions)
         }
     };
-    if columns {
-        style.grid_auto_columns = tracks;
-        style.grid_calc_expressions[2] = calc_expressions;
-        style.grid_auto_columns_inherit = inherit;
-    } else {
-        style.grid_auto_rows = tracks;
-        style.grid_calc_expressions[3] = calc_expressions;
-        style.grid_auto_rows_inherit = inherit;
+    if !tracks.is_empty() || inherit || style.grid.is_some() {
+        let g = style.grid_mut();
+        if columns {
+            g.grid_auto_columns = tracks;
+            g.grid_calc_expressions[2] = calc_expressions;
+            g.grid_auto_columns_inherit = inherit;
+        } else {
+            g.grid_auto_rows = tracks;
+            g.grid_calc_expressions[3] = calc_expressions;
+            g.grid_auto_rows_inherit = inherit;
+        }
     }
 }
 
@@ -5024,23 +5188,24 @@ fn parse_grid_template(style: &mut LayoutStyle, value: &str) {
         Some((r, c)) => (r.trim(), Some(c.trim())),
         None => (value.trim(), None),
     };
+    let g = style.grid_mut();
     if rows_part.contains('\'') || rows_part.contains('"') {
         // Rows side carries area strings interleaved with row track sizes.
-        style.grid_template_rows_subgrid = false;
-        style.grid_areas = Some(parse_grid_areas(rows_part));
+        g.grid_template_rows_subgrid = false;
+        g.grid_areas = Some(parse_grid_areas(rows_part));
     } else if !rows_part.is_empty() {
         let (tracks, names, calc_expressions) = parse_track_list_named(rows_part);
-        style.grid_template_rows_subgrid = is_subgrid_track_list(rows_part);
-        style.grid_template_rows = tracks;
-        style.grid_calc_expressions[1] = calc_expressions;
-        style.grid_row_line_names = (!names.is_empty()).then(|| build_line_map(names));
+        g.grid_template_rows_subgrid = is_subgrid_track_list(rows_part);
+        g.grid_template_rows = tracks;
+        g.grid_calc_expressions[1] = calc_expressions;
+        g.grid_row_line_names = (!names.is_empty()).then(|| build_line_map(names));
     }
     if let Some(cols) = cols_part {
         let (tracks, names, calc_expressions) = parse_track_list_named(cols);
-        style.grid_template_columns_subgrid = is_subgrid_track_list(cols);
-        style.grid_template_columns = tracks;
-        style.grid_calc_expressions[0] = calc_expressions;
-        style.grid_col_line_names = (!names.is_empty()).then(|| build_line_map(names));
+        g.grid_template_columns_subgrid = is_subgrid_track_list(cols);
+        g.grid_template_columns = tracks;
+        g.grid_calc_expressions[0] = calc_expressions;
+        g.grid_col_line_names = (!names.is_empty()).then(|| build_line_map(names));
     }
 }
 
@@ -5055,29 +5220,31 @@ fn parse_grid_shorthand(style: &mut LayoutStyle, value: &str) {
     let rows = rows.trim();
     let columns = columns.trim();
     if rows.to_ascii_lowercase().contains("auto-flow") {
-        style.grid_template_rows.clear();
-        style.grid_template_rows_subgrid = false;
-        style.grid_calc_expressions[1].clear();
+        let g = style.grid_mut();
+        g.grid_template_rows.clear();
+        g.grid_template_rows_subgrid = false;
+        g.grid_calc_expressions[1].clear();
         let (tracks, names, calc_expressions) = parse_track_list_named(columns);
-        style.grid_template_columns_subgrid = is_subgrid_track_list(columns);
-        style.grid_template_columns = tracks;
-        style.grid_calc_expressions[0] = calc_expressions;
-        style.grid_col_line_names = (!names.is_empty()).then(|| build_line_map(names));
-        style.grid_auto_flow = Some(if rows.to_ascii_lowercase().contains("dense") {
+        g.grid_template_columns_subgrid = is_subgrid_track_list(columns);
+        g.grid_template_columns = tracks;
+        g.grid_calc_expressions[0] = calc_expressions;
+        g.grid_col_line_names = (!names.is_empty()).then(|| build_line_map(names));
+        g.grid_auto_flow = Some(if rows.to_ascii_lowercase().contains("dense") {
             taffy::GridAutoFlow::RowDense
         } else {
             taffy::GridAutoFlow::Row
         });
     } else if columns.to_ascii_lowercase().contains("auto-flow") {
-        style.grid_template_columns.clear();
-        style.grid_calc_expressions[0].clear();
-        style.grid_template_columns_subgrid = false;
+        let g = style.grid_mut();
+        g.grid_template_columns.clear();
+        g.grid_calc_expressions[0].clear();
+        g.grid_template_columns_subgrid = false;
         let (tracks, names, calc_expressions) = parse_track_list_named(rows);
-        style.grid_template_rows_subgrid = is_subgrid_track_list(rows);
-        style.grid_template_rows = tracks;
-        style.grid_calc_expressions[1] = calc_expressions;
-        style.grid_row_line_names = (!names.is_empty()).then(|| build_line_map(names));
-        style.grid_auto_flow = Some(if columns.to_ascii_lowercase().contains("dense") {
+        g.grid_template_rows_subgrid = is_subgrid_track_list(rows);
+        g.grid_template_rows = tracks;
+        g.grid_calc_expressions[1] = calc_expressions;
+        g.grid_row_line_names = (!names.is_empty()).then(|| build_line_map(names));
+        g.grid_auto_flow = Some(if columns.to_ascii_lowercase().contains("dense") {
             taffy::GridAutoFlow::ColumnDense
         } else {
             taffy::GridAutoFlow::Column
@@ -5119,7 +5286,9 @@ fn set_grid_area(style: &mut LayoutStyle, value: &str) {
         value.trim().to_ascii_lowercase().as_str(),
         "initial" | "inherit" | "unset" | "revert" | "revert-layer"
     ) {
-        style.grid_area_name = None;
+        if let Some(g) = style.grid.as_deref_mut() {
+            g.grid_area_name = None;
+        }
         set_grid_placement(style, "auto / auto", true);
         set_grid_placement(style, "auto / auto", false);
         return;
@@ -5157,9 +5326,9 @@ fn set_grid_area(style: &mut LayoutStyle, value: &str) {
     // `resolve_grid_areas`, while also retaining the generated `name-start` /
     // `name-end` line form for grids that expose those named lines directly.
     if parts.len() == 1 && is_grid_custom_ident(row_start) {
-        style.grid_area_name = Some(row_start.to_string());
-    } else {
-        style.grid_area_name = None;
+        style.grid_mut().grid_area_name = Some(row_start.to_string());
+    } else if let Some(g) = style.grid.as_deref_mut() {
+        g.grid_area_name = None;
     }
 
     set_grid_placement(style, &format!("{column_start} / {column_end}"), true);
@@ -5356,21 +5525,23 @@ fn set_grid_placement(style: &mut LayoutStyle, value: &str, is_col: bool) {
         let line = parse_grid_line(value).filter(|line| {
             line.start != taffy::GridPlacement::Auto || line.end != taffy::GridPlacement::Auto
         });
+        let g = style.grid_mut();
         if is_col {
-            style.grid_column_raw = raw;
-            style.grid_column = line;
+            g.grid_column_raw = raw;
+            g.grid_column = line;
         } else {
-            style.grid_row_raw = raw;
-            style.grid_row = line;
+            g.grid_row_raw = raw;
+            g.grid_row = line;
         }
     } else {
         let line = parse_grid_line(value);
+        let g = style.grid_mut();
         if is_col {
-            style.grid_column = line;
-            style.grid_column_raw = None;
+            g.grid_column = line;
+            g.grid_column_raw = None;
         } else {
-            style.grid_row = line;
-            style.grid_row_raw = None;
+            g.grid_row = line;
+            g.grid_row_raw = None;
         }
     }
 }
@@ -5382,7 +5553,7 @@ fn set_grid_placement(style: &mut LayoutStyle, value: &str, is_col: bool) {
 /// auto-placed track.
 fn set_grid_placement_side(style: &mut LayoutStyle, value: &str, is_col: bool, is_start: bool) {
     let named = grid_line_has_name(value);
-    let raw = if is_col { style.grid_column_raw.as_deref() } else { style.grid_row_raw.as_deref() };
+    let raw = if is_col { style.grid_column_raw() } else { style.grid_row_raw() };
     if named || raw.is_some() {
         let serialize = |placement: &taffy::GridPlacement| match placement {
             taffy::GridPlacement::Auto => "auto".to_string(),
@@ -5399,7 +5570,7 @@ fn set_grid_placement_side(style: &mut LayoutStyle, value: &str, is_col: bool, i
             // A single area name contributes both edges until one is overridden.
             Some(raw) => (raw.trim().to_string(), raw.trim().to_string()),
             None => {
-                let line = if is_col { style.grid_column.as_ref() } else { style.grid_row.as_ref() };
+                let line = if is_col { style.grid_column() } else { style.grid_row() };
                 match line {
                     Some(line) => (serialize(&line.start), serialize(&line.end)),
                     None => ("auto".to_string(), "auto".to_string()),
@@ -5418,12 +5589,13 @@ fn set_grid_placement_side(style: &mut LayoutStyle, value: &str, is_col: bool, i
     }
 
     let placement = parse_grid_placement(value);
+    let g = style.grid_mut();
     let line_slot = if is_col {
-        style.grid_column_raw = None;
-        &mut style.grid_column
+        g.grid_column_raw = None;
+        &mut g.grid_column
     } else {
-        style.grid_row_raw = None;
-        &mut style.grid_row
+        g.grid_row_raw = None;
+        &mut g.grid_row
     };
     let mut line = line_slot.clone().unwrap_or(taffy::Line {
         start: taffy::GridPlacement::Auto,
@@ -5511,8 +5683,11 @@ fn set_style_color(style: &mut LayoutStyle, value: &str, background: bool) {
         style.color = rgba;
     }
     #[cfg(feature = "paint")]
-    if computed.is_some() || style.color_syntax.is_some() {
-        let syntax = style.color_syntax.get_or_insert_with(Default::default);
+    if computed.is_some() || style.color_syntax().is_some() {
+        let syntax = style
+            .extras_mut()
+            .color_syntax
+            .get_or_insert_with(Default::default);
         if background {
             syntax.background = computed;
         } else {
@@ -5960,7 +6135,7 @@ fn border_color(value: &str, dark_scheme: bool) -> Option<Option<[u8; 4]>> {
 }
 
 fn sync_used_border(style: &mut LayoutStyle) {
-    let used = style.border_model.used_widths();
+    let used = style.border_model().used_widths();
     style.border = Edges {
         top: used.top,
         right: used.right,
@@ -6037,7 +6212,7 @@ fn for_each_border_cascade_side(
 }
 
 fn record_border_cascade_op(style: &mut LayoutStyle, op: crate::BorderCascadeOp) {
-    style.border_cascade_ops.push(op);
+    style.extras_mut().border_cascade_ops.push(op);
 }
 
 fn record_physical_border_component(
@@ -6051,7 +6226,7 @@ fn record_physical_border_component(
     // appears. Avoid per-element logs on the overwhelmingly common
     // physical-only path; once logical replay is active, later physical
     // aliases must join the ordered stream.
-    if style.border_cascade_base.is_none() {
+    if style.extras().is_none_or(|e| e.border_cascade_base.is_none()) {
         return;
     }
     record_border_cascade_op(
@@ -6072,8 +6247,9 @@ fn record_logical_border_component(
     line_style: Option<crate::BorderStyle>,
     color: Option<Option<[u8; 4]>>,
 ) {
-    if style.border_cascade_base.is_none() {
-        style.border_cascade_base = Some(style.border_model);
+    if style.extras().is_none_or(|e| e.border_cascade_base.is_none()) {
+        let base = style.border_model();
+        style.extras_mut().border_cascade_base = Some(base);
     }
     record_border_cascade_op(
         style,
@@ -6100,27 +6276,29 @@ fn physical_border_cascade_side(side: Side) -> crate::BorderCascadeSide {
 /// declaration beat an earlier logical alias (and vice versa), independent of
 /// whether `direction` appeared before or after either declaration.
 pub(crate) fn resolve_logical_borders(style: &mut LayoutStyle) {
-    let Some(mut model) = style.border_cascade_base else {
+    let Some(mut model) = style.extras().and_then(|e| e.border_cascade_base) else {
         return;
     };
     // Border radius is an independent family and may have cascaded after the
     // base snapshot was taken.
-    model.radii = style.border_model.radii;
+    model.radii = style.border_model().radii;
     let direction = style.direction.unwrap_or(taffy::Direction::Ltr);
-    for op in &style.border_cascade_ops {
-        for_each_border_cascade_side(op.side, direction, |side| {
-            if let Some(width) = op.width {
-                *side_widths_mut(&mut model, side) = width;
-            }
-            if let Some(line_style) = op.style {
-                *side_styles_mut(&mut model, side) = line_style;
-            }
-            if let Some(color) = op.color {
-                *side_colors_mut(&mut model, side) = color;
-            }
-        });
+    if let Some(extras) = style.extras() {
+        for op in &extras.border_cascade_ops {
+            for_each_border_cascade_side(op.side, direction, |side| {
+                if let Some(width) = op.width {
+                    *side_widths_mut(&mut model, side) = width;
+                }
+                if let Some(line_style) = op.style {
+                    *side_styles_mut(&mut model, side) = line_style;
+                }
+                if let Some(color) = op.color {
+                    *side_colors_mut(&mut model, side) = color;
+                }
+            });
+        }
     }
-    style.border_model = model;
+    *style.border_model_mut() = model;
     let colors = model.colors;
     style.border_color = (colors.top == colors.right
         && colors.right == colors.bottom
@@ -6156,7 +6334,7 @@ fn apply_border_widths(style: &mut LayoutStyle, value: &str) {
     ] {
         record_physical_border_component(style, side, Some(width), None, None);
     }
-    style.border_model.specified_widths = values;
+    style.border_model_mut().specified_widths = values;
     sync_used_border(style);
 }
 
@@ -6177,7 +6355,7 @@ fn set_border_width(style: &mut LayoutStyle, side: Side, value: &str) {
             None,
             None,
         );
-        *side_widths_mut(&mut style.border_model, side) = width;
+        *side_widths_mut(style.border_model_mut(), side) = width;
         sync_used_border(style);
     }
 }
@@ -6208,7 +6386,7 @@ fn apply_border_styles(style: &mut LayoutStyle, value: &str) {
     ] {
         record_physical_border_component(style, side, None, Some(line_style), None);
     }
-    style.border_model.styles = values;
+    style.border_model_mut().styles = values;
     sync_used_border(style);
 }
 
@@ -6229,7 +6407,7 @@ fn set_border_style(style: &mut LayoutStyle, side: Side, value: &str) {
             Some(line_style),
             None,
         );
-        *side_styles_mut(&mut style.border_model, side) = line_style;
+        *side_styles_mut(style.border_model_mut(), side) = line_style;
         sync_used_border(style);
     }
 }
@@ -6262,7 +6440,7 @@ fn apply_border_colors(style: &mut LayoutStyle, value: &str) {
     ] {
         record_physical_border_component(style, side, None, None, Some(color));
     }
-    style.border_model.colors = colors;
+    style.border_model_mut().colors = colors;
     style.border_color = (colors.top == colors.right
         && colors.right == colors.bottom
         && colors.bottom == colors.left)
@@ -6287,8 +6465,9 @@ fn set_border_color(style: &mut LayoutStyle, side: Side, value: &str) {
             None,
             Some(color),
         );
-        *side_colors_mut(&mut style.border_model, side) = color;
-        let colors = style.border_model.colors;
+        let bm = style.border_model_mut();
+        *side_colors_mut(bm, side) = color;
+        let colors = bm.colors;
         style.border_color = (colors.top == colors.right
             && colors.right == colors.bottom
             && colors.bottom == colors.left)
@@ -6560,16 +6739,22 @@ fn apply_border_shorthand(style: &mut LayoutStyle, side: Option<Side>, value: &s
         Some(parsed.color),
     );
     if let Some(side) = side {
-        *side_widths_mut(&mut style.border_model, side) = parsed.width;
-        *side_styles_mut(&mut style.border_model, side) = parsed.style;
-        *side_colors_mut(&mut style.border_model, side) = parsed.color;
-    } else {
-        style.border_model.specified_widths = crate::Sides::all(parsed.width);
-        style.border_model.styles = crate::Sides::all(parsed.style);
-        style.border_model.colors = crate::Sides::all(parsed.color);
+        let bm = style.border_model_mut();
+        *side_widths_mut(bm, side) = parsed.width;
+        *side_styles_mut(bm, side) = parsed.style;
+        *side_colors_mut(bm, side) = parsed.color;
+    } else if parsed.style != crate::BorderStyle::None
+        || parsed.color.is_some()
+        || parsed.width != crate::border::MEDIUM_BORDER_WIDTH
+        || style.border_model.is_some()
+    {
+        let bm = style.border_model_mut();
+        bm.specified_widths = crate::Sides::all(parsed.width);
+        bm.styles = crate::Sides::all(parsed.style);
+        bm.colors = crate::Sides::all(parsed.color);
         style.border_color = parsed.color;
     }
-    let colors = style.border_model.colors;
+    let colors = style.border_model().colors;
     style.border_color = (colors.top == colors.right
         && colors.right == colors.bottom
         && colors.bottom == colors.left)
@@ -6635,9 +6820,13 @@ fn apply_border_radius_shorthand(style: &mut LayoutStyle, value: &str) {
         value.trim().to_ascii_lowercase().as_str(),
         "initial" | "unset" | "revert" | "revert-layer"
     ) {
-        style.border_model.radii = crate::BorderRadii::default();
+        if let Some(bm) = style.border_model.as_deref_mut() {
+            bm.radii = crate::BorderRadii::default();
+        }
     } else if let Some(radii) = parsed_border_radii(value) {
-        style.border_model.radii = radii;
+        if radii != crate::BorderRadii::default() || style.border_model.is_some() {
+            style.border_model_mut().radii = radii;
+        }
     }
 }
 
@@ -6658,11 +6847,15 @@ fn set_corner_radius(style: &mut LayoutStyle, corner: usize, value: &str) {
         }
     };
     let Some(parsed) = parsed else { return };
+    if parsed == crate::CornerRadius::default() && style.border_model.is_none() {
+        return;
+    }
+    let bm = style.border_model_mut();
     match corner {
-        0 => style.border_model.radii.top_left = parsed,
-        1 => style.border_model.radii.top_right = parsed,
-        2 => style.border_model.radii.bottom_right = parsed,
-        3 => style.border_model.radii.bottom_left = parsed,
+        0 => bm.radii.top_left = parsed,
+        1 => bm.radii.top_right = parsed,
+        2 => bm.radii.bottom_right = parsed,
+        3 => bm.radii.bottom_left = parsed,
         _ => {}
     }
 }
@@ -6711,7 +6904,9 @@ fn parse_outline_shorthand(value: &str, dark_scheme: bool) -> Option<crate::Outl
 
 fn apply_outline_shorthand(style: &mut LayoutStyle, value: &str) {
     if let Some(outline) = parse_outline_shorthand(value, style.color_scheme_dark) {
-        style.outline = outline;
+        if outline != crate::OutlineModel::default() || style.extras.is_some() {
+            style.extras_mut().outline = outline;
+        }
     }
 }
 
@@ -6725,7 +6920,7 @@ fn set_outline_width(style: &mut LayoutStyle, value: &str) {
         border_width(value)
     };
     if let Some(width) = width {
-        style.outline.specified_width = width;
+        style.extras_mut().outline.specified_width = width;
     }
 }
 
@@ -6739,7 +6934,9 @@ fn set_outline_style(style: &mut LayoutStyle, value: &str) {
         outline_style(value)
     };
     if let Some(line_style) = line_style {
-        style.outline.style = line_style;
+        if line_style != crate::BorderStyle::None || style.extras.is_some() {
+            style.extras_mut().outline.style = line_style;
+        }
     }
 }
 
@@ -6753,7 +6950,9 @@ fn set_outline_color(style: &mut LayoutStyle, value: &str) {
         border_color(value, style.color_scheme_dark)
     };
     if let Some(color) = color {
-        style.outline.color = color;
+        if color.is_some() || style.extras.is_some() {
+            style.extras_mut().outline.color = color;
+        }
     }
 }
 
@@ -6767,7 +6966,9 @@ fn set_outline_offset(style: &mut LayoutStyle, value: &str) {
         strict_border_length(value).filter(|value| value.is_finite())
     };
     if let Some(offset) = offset {
-        style.outline.offset = offset;
+        if offset != 0.0 || style.extras.is_some() {
+            style.extras_mut().outline.offset = offset;
+        }
     }
 }
 
@@ -7328,12 +7529,12 @@ fn inset_dim(value: &str) -> Option<crate::Dimension> {
 fn set_inset_side(style: &mut LayoutStyle, index: usize, value: &str) {
     let value = value.trim();
     if let Some(expression) = deferred_length_expression(value) {
-        style.inset[index] = None;
-        style.inset_expressions[index] = Some(expression);
+        style.set_inset(index, None);
+        style.set_inset_expression(index, Some(expression));
     } else {
         let inset = inset_dim(value);
-        style.inset[index] = inset;
-        style.inset_expressions[index] = inset
+        style.set_inset(index, inset);
+        let expr = inset
             .filter(|dimension| {
                 matches!(
                     dimension,
@@ -7344,6 +7545,7 @@ fn set_inset_side(style: &mut LayoutStyle, index: usize, value: &str) {
                 )
             })
             .map(|_| value.to_string());
+        style.set_inset_expression(index, expr);
     }
 }
 
@@ -7425,13 +7627,13 @@ fn apply_font_size(style: &mut LayoutStyle, value: &str) {
         "inherit" | "unset" => {
             style.font_size = None;
             style.font_size_raw = None;
-            style.font_size_expression = None;
+            style.set_font_size_expression(None);
             return;
         }
         "initial" => {
             style.font_size = Some(16.0);
             style.font_size_raw = None;
-            style.font_size_expression = None;
+            style.set_font_size_expression(None);
             return;
         }
         // The compact cascade does not retain origin/layer history. Preserve
@@ -7443,10 +7645,10 @@ fn apply_font_size(style: &mut LayoutStyle, value: &str) {
     if value.contains('(') {
         style.font_size = None;
         style.font_size_raw = None;
-        style.font_size_expression = Some(value.to_string());
+        style.set_font_size_expression(Some(value.to_string()));
         return;
     }
-    style.font_size_expression = None;
+    style.set_font_size_expression(None);
     match dimension_value(value) {
         crate::Dimension::Px(p) => {
             style.font_size = Some(p);
@@ -7520,7 +7722,7 @@ fn apply_letter_spacing(style: &mut LayoutStyle, value: &str) {
     ) {
         style.letter_spacing = Some(0.0);
         style.letter_spacing_raw = None;
-        style.letter_spacing_expression = None;
+        style.set_letter_spacing_expression(None);
         style.letter_spacing_non_normal = Some(false);
         return;
     }
@@ -7538,10 +7740,10 @@ fn apply_letter_spacing(style: &mut LayoutStyle, value: &str) {
     if value.contains('(') {
         style.letter_spacing = None;
         style.letter_spacing_raw = None;
-        style.letter_spacing_expression = Some(value.to_string());
+        style.set_letter_spacing_expression(Some(value.to_string()));
         return;
     }
-    style.letter_spacing_expression = None;
+    style.set_letter_spacing_expression(None);
     match dimension_value(value) {
         crate::Dimension::Px(pixels) if pixels.is_finite() => {
             style.letter_spacing = Some(pixels);
@@ -7603,10 +7805,10 @@ fn apply_gap_value(style: &mut LayoutStyle, row: bool, value: &str) {
     };
     if row {
         style.row_gap = immediate;
-        style.row_gap_expression = expression;
+        style.set_row_gap_expression(expression);
     } else {
         style.column_gap = immediate;
-        style.column_gap_expression = expression;
+        style.set_column_gap_expression(expression);
     }
 }
 
@@ -7839,14 +8041,14 @@ pub(crate) fn apply_font_shorthand(style: &mut LayoutStyle, value: &str) {
         // including native-control UA defaults, before the top-down pass.
         style.font_size = None;
         style.font_size_raw = None;
-        style.font_size_expression = None;
+        style.set_font_size_expression(None);
         style.font_family = None;
         style.font_weight = None;
         style.font_style_italic = None;
         style.font_optical_sizing = None;
         style.font_variation_settings = None;
         style.line_height = None;
-        style.line_height_expression = None;
+        style.set_line_height_expression(None);
         return;
     }
     let tokens = split_ws_paren(value);
@@ -7885,7 +8087,7 @@ pub(crate) fn apply_font_shorthand(style: &mut LayoutStyle, value: &str) {
     style.font_optical_sizing = Some(crate::FontOpticalSizing::Auto);
     style.font_variation_settings = Some(Vec::new());
     style.line_height = Some(crate::LineHeight::Normal);
-    style.line_height_expression = None;
+    style.set_line_height_expression(None);
     for token in &tokens[..size_index] {
         let lower = token.to_ascii_lowercase();
         if lower == "italic" || lower.starts_with("oblique") {
@@ -8174,17 +8376,17 @@ fn set_margin_side(style: &mut LayoutStyle, idx: usize, value: &str) {
     let v = value.trim();
     let is_auto = v.eq_ignore_ascii_case("auto");
     if let Some(expression) = deferred_length_expression(v) {
-        style.margin_expressions[idx] = Some(expression);
-        style.margin_percent[idx] = None;
-        style.margin_relative[idx] = None;
+        style.set_margin_expression(idx, Some(expression));
+        style.set_margin_percent(idx, None);
+        style.set_margin_relative(idx, None);
         style.margin_auto[idx] = false;
         set_margin_px(&mut style.margin, idx, 0.0);
         return;
     }
-    style.margin_expressions[idx] = None;
+    style.set_margin_expression(idx, None);
     if let Some(frac) = percent_fraction(v) {
-        style.margin_percent[idx] = Some(frac);
-        style.margin_relative[idx] = None;
+        style.set_margin_percent(idx, Some(frac));
+        style.set_margin_relative(idx, None);
         set_margin_px(&mut style.margin, idx, 0.0);
         style.margin_auto[idx] = false;
         return;
@@ -8193,7 +8395,7 @@ fn set_margin_side(style: &mut LayoutStyle, idx: usize, value: &str) {
     match dimension {
         crate::Dimension::Px(px) => {
             set_margin_px(&mut style.margin, idx, px);
-            style.margin_relative[idx] = None;
+            style.set_margin_relative(idx, None);
         }
         crate::Dimension::Em(_)
         | crate::Dimension::Ex(_)
@@ -8203,15 +8405,15 @@ fn set_margin_side(style: &mut LayoutStyle, idx: usize, value: &str) {
         | crate::Dimension::Vmin(_)
         | crate::Dimension::Vmax(_) => {
             set_margin_px(&mut style.margin, idx, 0.0);
-            style.margin_relative[idx] = Some(dimension);
+            style.set_margin_relative(idx, Some(dimension));
         }
         _ => {
             set_margin_px(&mut style.margin, idx, 0.0);
-            style.margin_relative[idx] = None;
+            style.set_margin_relative(idx, None);
         }
     }
     style.margin_auto[idx] = is_auto;
-    style.margin_percent[idx] = None;
+    style.set_margin_percent(idx, None);
 }
 
 fn set_margin_px(margin: &mut Edges, idx: usize, px: f32) {
@@ -8230,16 +8432,16 @@ fn set_margin_px(margin: &mut Edges, idx: usize, px: f32) {
 fn set_padding_side(style: &mut LayoutStyle, idx: usize, value: &str) {
     let value = value.trim();
     if let Some(expression) = deferred_length_expression(value) {
-        style.padding_expressions[idx] = Some(expression);
-        style.padding_percent[idx] = None;
-        style.padding_relative[idx] = None;
+        style.set_padding_expression(idx, Some(expression));
+        style.set_padding_percent(idx, None);
+        style.set_padding_relative(idx, None);
         set_padding_px(&mut style.padding, idx, 0.0);
         return;
     }
-    style.padding_expressions[idx] = None;
+    style.set_padding_expression(idx, None);
     if let Some(frac) = percent_fraction(value) {
-        style.padding_percent[idx] = Some(frac);
-        style.padding_relative[idx] = None;
+        style.set_padding_percent(idx, Some(frac));
+        style.set_padding_relative(idx, None);
         set_padding_px(&mut style.padding, idx, 0.0);
         return;
     }
@@ -8247,8 +8449,8 @@ fn set_padding_side(style: &mut LayoutStyle, idx: usize, value: &str) {
     match dimension {
         crate::Dimension::Px(px) => {
             set_padding_px(&mut style.padding, idx, px);
-            style.padding_relative[idx] = None;
-            style.padding_percent[idx] = None;
+            style.set_padding_relative(idx, None);
+            style.set_padding_percent(idx, None);
         }
         crate::Dimension::Em(_)
         | crate::Dimension::Ex(_)
@@ -8258,8 +8460,8 @@ fn set_padding_side(style: &mut LayoutStyle, idx: usize, value: &str) {
         | crate::Dimension::Vmin(_)
         | crate::Dimension::Vmax(_) => {
             set_padding_px(&mut style.padding, idx, 0.0);
-            style.padding_relative[idx] = Some(dimension);
-            style.padding_percent[idx] = None;
+            style.set_padding_relative(idx, Some(dimension));
+            style.set_padding_percent(idx, None);
         }
         _ => {}
     }
@@ -8363,24 +8565,32 @@ fn set_background_gradients(style: &mut LayoutStyle, value: &str) -> bool {
     };
     let raster = parsed.as_ref().and_then(|gradient| gradient.raster_input(value));
     #[cfg(feature = "paint")]
-    if parsed.is_some() || style.color_syntax.is_some() {
-        style.color_syntax.get_or_insert_with(Default::default).gradient = parsed;
+    if parsed.is_some() || style.color_syntax().is_some() {
+        style
+            .extras_mut()
+            .color_syntax
+            .get_or_insert_with(Default::default)
+            .gradient = parsed;
     }
     let (layers, geometries) =
         parse_background_gradient_layers(raster.as_deref().unwrap_or(value), style.color_scheme_dark);
-    style.background_gradient = layers.iter().find_map(|layer| match layer {
+    if layers.is_empty() && style.background_layers.is_none() {
+        return true;
+    }
+    let bg = style.background_layers_mut();
+    bg.background_gradient = layers.iter().find_map(|layer| match layer {
         crate::BackgroundGradientLayer::Linear { angle, stops, .. } => {
             Some((*angle, stops.clone()))
         }
         _ => None,
     });
-    style.background_radial_gradient = layers.iter().find_map(|layer| match layer {
+    bg.background_radial_gradient = layers.iter().find_map(|layer| match layer {
         crate::BackgroundGradientLayer::Radial { center, stops } => Some((*center, stops.clone())),
         _ => None,
     });
-    style.background_radial_gradient_geometry =
+    bg.background_radial_gradient_geometry =
         geometries.iter().flatten().find_map(|geometry| geometry.radial());
-    style.background_conic_gradient = layers.iter().find_map(|layer| match layer {
+    bg.background_conic_gradient = layers.iter().find_map(|layer| match layer {
         crate::BackgroundGradientLayer::Conic {
             angle,
             center,
@@ -8388,8 +8598,8 @@ fn set_background_gradients(style: &mut LayoutStyle, value: &str) -> bool {
         } => Some((*angle, *center, stops.clone())),
         _ => None,
     });
-    style.background_gradient_layers = layers;
-    style.background_gradient_layer_geometry = geometries;
+    bg.background_gradient_layers = layers;
+    bg.background_gradient_layer_geometry = geometries;
     true
 }
 
@@ -9372,7 +9582,7 @@ mod tests {
             ),
         );
         assert_eq!(later_logical.border.right, 12.0);
-        assert_eq!(later_logical.border_model.colors.right, Some([0x86, 0x2e, 0x9c, 255]));
+        assert_eq!(later_logical.border_model().colors.right, Some([0x86, 0x2e, 0x9c, 255]));
 
         let later_physical = compute_style(
             "div",
@@ -9382,7 +9592,7 @@ mod tests {
             ),
         );
         assert_eq!(later_physical.border.right, 4.0);
-        assert_eq!(later_physical.border_model.colors.right, Some([0x0b, 0x72, 0x85, 255]));
+        assert_eq!(later_physical.border_model().colors.right, Some([0x0b, 0x72, 0x85, 255]));
 
         let late_direction = compute_style(
             "div",
@@ -9405,10 +9615,10 @@ mod tests {
         );
         assert_eq!((style.border.left, style.border.right), (5.0, 9.0));
         assert_eq!((style.border.top, style.border.bottom), (3.0, 3.0));
-        assert_eq!(style.border_model.styles.left, crate::BorderStyle::Solid);
-        assert_eq!(style.border_model.styles.top, crate::BorderStyle::Dashed);
-        assert_eq!(style.border_model.colors.top, Some([0xe0, 0x31, 0x31, 255]));
-        assert_eq!(style.border_model.colors.bottom, Some([0x2f, 0x9e, 0x44, 255]));
+        assert_eq!(style.border_model().styles.left, crate::BorderStyle::Solid);
+        assert_eq!(style.border_model().styles.top, crate::BorderStyle::Dashed);
+        assert_eq!(style.border_model().colors.top, Some([0xe0, 0x31, 0x31, 255]));
+        assert_eq!(style.border_model().colors.bottom, Some([0x2f, 0x9e, 0x44, 255]));
 
         for (property, value) in [
             ("border-inline", "1px solid red"),
@@ -9445,10 +9655,10 @@ mod tests {
             assert!(!supports_declaration("filter", invalid), "{invalid}");
         }
         let style = compute_style("div", Some("filter:opacity(50%);filter:invert(-1)"));
-        assert_eq!(style.color_filters.unwrap().opacity, 0.5);
+        assert_eq!(style.color_filters().unwrap().opacity, 0.5);
         for reset in ["none", "initial", "unset", "revert", "revert-layer", "invert(100%) blur(1px)"] {
             let css = format!("filter:invert(); filter:{reset}");
-            assert!(compute_style("div", Some(&css)).color_filters.is_none());
+            assert!(compute_style("div", Some(&css)).color_filters().is_none());
         }
     }
 
@@ -9582,7 +9792,7 @@ mod tests {
             "div",
             Some("clip-path:polygon(evenodd, -10px 0, 100% 0, 50% 2em)"),
         );
-        let polygon = style.clip_path.expect("computed polygon");
+        let polygon = style.clip_path().expect("computed polygon");
         assert_eq!(polygon.fill_rule, crate::ClipPathFillRule::Evenodd);
         assert_eq!(
             polygon.points,
@@ -9614,9 +9824,9 @@ mod tests {
             "div",
             Some("clip-path:polygon(0 0);clip-path:circle();clip-path:inset()"),
         );
-        assert!(style.basic_clip_shape.is_some() && style.clip_path.is_none());
+        assert!(style.basic_clip_shape().is_some() && style.clip_path().is_none());
         let style = compute_style("div", Some("clip-path:ellipse();clip-path:none"));
-        assert!(style.basic_clip_shape.is_none() && style.clip_path.is_none());
+        assert!(style.basic_clip_shape().is_none() && style.clip_path().is_none());
     }
 
     #[test]
@@ -9684,22 +9894,22 @@ mod tests {
             "div",
             Some("animation: dismiss-overlay .6s ease-out forwards"),
         );
-        assert_eq!(finite.animation_name.as_deref(), Some("dismiss-overlay"));
-        assert_eq!(finite.animation_timing.duration_ms, 600.0);
+        assert_eq!(finite.animation_name(), Some("dismiss-overlay"));
+        assert_eq!(finite.animation_timing().duration_ms, 600.0);
         assert_eq!(
-            finite.animation_timing.fill_mode,
+            finite.animation_timing().fill_mode,
             crate::AnimationFillMode::Forwards
         );
-        assert_eq!(finite.animation_timing.iteration_count, 1.0);
+        assert_eq!(finite.animation_timing().iteration_count, 1.0);
 
         let infinite = compute_style("div", Some("animation: pulse 1s linear infinite"));
-        assert_eq!(infinite.animation_name.as_deref(), Some("pulse"));
-        assert_eq!(infinite.animation_timing.duration_ms, 1000.0);
+        assert_eq!(infinite.animation_name(), Some("pulse"));
+        assert_eq!(infinite.animation_timing().duration_ms, 1000.0);
         assert_eq!(
-            infinite.animation_timing.fill_mode,
+            infinite.animation_timing().fill_mode,
             crate::AnimationFillMode::None
         );
-        assert!(infinite.animation_timing.iteration_count.is_infinite());
+        assert!(infinite.animation_timing().iteration_count.is_infinite());
 
         let calculated = compute_style(
             "div",
@@ -9711,17 +9921,17 @@ mod tests {
                  animation-play-state:paused",
             ),
         );
-        assert_eq!(calculated.animation_timing.delay_ms, -250.0);
+        assert_eq!(calculated.animation_timing().delay_ms, -250.0);
         assert_eq!(
-            calculated.animation_timing.direction,
+            calculated.animation_timing().direction,
             crate::AnimationDirection::AlternateReverse
         );
         assert_eq!(
-            calculated.animation_timing.fill_mode,
+            calculated.animation_timing().fill_mode,
             crate::AnimationFillMode::Both
         );
         assert_eq!(
-            calculated.animation_timing.play_state,
+            calculated.animation_timing().play_state,
             crate::AnimationPlayState::Paused
         );
         assert_eq!(parse_animation_time_ms("calc(1s / 2 + 25ms)"), Some(525.0));
@@ -9731,8 +9941,8 @@ mod tests {
             "div",
             Some("animation:fade 2s -1s 3 reverse both paused;animation:initial"),
         );
-        assert_eq!(reset.animation_name, None);
-        assert_eq!(reset.animation_timing, crate::AnimationTiming::default());
+        assert_eq!(reset.animation_name(), None);
+        assert_eq!(reset.animation_timing(), crate::AnimationTiming::default());
     }
 
     #[test]
@@ -9851,7 +10061,7 @@ mod tests {
     fn table_ua_geometry_and_border_collapse_parse() {
         let table = compute_style("table", None);
         assert_eq!(table.box_sizing, crate::BoxSizing::BorderBox);
-        assert_eq!(table.border_spacing, Some((2.0, 2.0)));
+        assert_eq!(table.border_spacing(), Some((2.0, 2.0)));
         assert_eq!(table.border_collapse, Some(false));
 
         let cell = compute_style("td", None);
@@ -9870,7 +10080,7 @@ mod tests {
             "table",
             Some("border-spacing:8px; border-collapse:collapse"),
         );
-        assert_eq!(collapsed.border_spacing, Some((8.0, 8.0)));
+        assert_eq!(collapsed.border_spacing(), Some((8.0, 8.0)));
         assert_eq!(collapsed.border_collapse, Some(true));
     }
 
@@ -9908,7 +10118,7 @@ mod tests {
         let input = compute_style("input", Some("border:none"));
         assert_eq!(input.border, Edges::default());
         assert_eq!(
-            input.border_model.specified_widths,
+            input.border_model().specified_widths,
             crate::Sides::all(crate::border::MEDIUM_BORDER_WIDTH)
         );
 
@@ -9923,7 +10133,7 @@ mod tests {
     fn border_radius_expands_ellipses_and_scales_overlaps() {
         let percentage = compute_style("div", Some("border-radius:50%"));
         assert_eq!(
-            percentage.border_model.radii.resolve(80.0, 40.0).top_left,
+            percentage.border_model().radii.resolve(80.0, 40.0).top_left,
             (40.0, 20.0)
         );
 
@@ -9931,12 +10141,12 @@ mod tests {
             "div",
             Some("border-radius:80px 60px 40px 20px/50px 40px 30px 10px"),
         );
-        let resolved = elliptical.border_model.radii.resolve(100.0, 50.0);
+        let resolved = elliptical.border_model().radii.resolve(100.0, 50.0);
         assert!((resolved.top_left.0 - 80.0 * 5.0 / 7.0).abs() < 0.001);
         assert!((resolved.bottom_right.1 - 30.0 * 5.0 / 7.0).abs() < 0.001);
 
         let reset = compute_style("div", Some("border-radius:50%;border-radius:revert"));
-        assert!(reset.border_model.radii.is_zero());
+        assert!(reset.border_model().radii.is_zero());
     }
 
     #[test]
@@ -9960,15 +10170,15 @@ mod tests {
             }
         );
         assert_eq!(
-            style.border_model.styles,
+            style.border_model().styles,
             crate::Sides::all(crate::BorderStyle::Dashed)
         );
         assert_eq!(
-            style.border_model.colors,
+            style.border_model().colors,
             crate::Sides::all(Some([255, 0, 0, 255]))
         );
         assert_eq!(
-            style.border_model.radii.top_left.x,
+            style.border_model().radii.top_left.x,
             crate::RadiusValue::pixels(12.0)
         );
         assert!(!supports_declaration("border-width", "10%"));
@@ -9994,13 +10204,13 @@ mod tests {
             }
         );
         assert_eq!(
-            style.border_model.styles,
+            style.border_model().styles,
             crate::Sides::all(crate::BorderStyle::Solid)
         );
-        assert_eq!(style.border_model.colors, crate::Sides::all(None));
-        assert_eq!(style.outline.specified_width, 3.0);
-        assert_eq!(style.outline.style, crate::BorderStyle::None);
-        assert_eq!(style.outline.color, Some([0, 128, 0, 255]));
+        assert_eq!(style.border_model().colors, crate::Sides::all(None));
+        assert_eq!(style.outline().specified_width, 3.0);
+        assert_eq!(style.outline().style, crate::BorderStyle::None);
+        assert_eq!(style.outline().color, Some([0, 128, 0, 255]));
     }
 
     #[test]
@@ -10474,21 +10684,21 @@ mod tests {
     fn container_properties_and_shorthand_preserve_values() {
         let defaults = compute_style("div", None);
         assert_eq!(defaults.container_type, crate::ContainerType::Normal);
-        assert!(defaults.container_names.is_empty());
+        assert!(defaults.container_names().is_empty());
 
         let longhands = compute_style(
             "div",
             Some("container-name:main sidebar;container-type:inline-size"),
         );
         assert_eq!(longhands.container_type, crate::ContainerType::InlineSize);
-        assert_eq!(longhands.container_names, ["main", "sidebar"]);
+        assert_eq!(longhands.container_names(), ["main", "sidebar"]);
 
         let shorthand = compute_style(
             "div",
             Some("container-name:old;container-type:size;container:main/inline-size"),
         );
         assert_eq!(shorthand.container_type, crate::ContainerType::InlineSize);
-        assert_eq!(shorthand.container_names, ["main"]);
+        assert_eq!(shorthand.container_names(), ["main"]);
         let name_only = compute_style("div", Some("container-type:size;container:card"));
         assert_eq!(name_only.container_type, crate::ContainerType::Normal);
 
@@ -10510,7 +10720,7 @@ mod tests {
             Some("container:main/inline-size;container:broken/unknown;container-name:also not"),
         );
         assert_eq!(style.container_type, crate::ContainerType::InlineSize);
-        assert_eq!(style.container_names, ["main"]);
+        assert_eq!(style.container_names(), ["main"]);
         assert!(!style.establishes_positioning_containing_block());
         assert!(supports_declaration("container-type", "inline-size"));
         assert!(!supports_declaration("container-type", "inline"));
@@ -10554,7 +10764,7 @@ mod tests {
             }
         );
         assert_eq!(
-            style.border_model.colors,
+            style.border_model().colors,
             crate::Sides::all(Some([208, 217, 251, 102]))
         );
 
@@ -10586,21 +10796,21 @@ mod tests {
         // not eagerly converted to a bogus px value: it resolves against the
         // containing block width later, in the top-down pass.
         let s = compute_style("div", Some("padding-top: 56.25%"));
-        assert_eq!(s.padding_percent[0], Some(0.5625));
+        assert_eq!(s.padding_percent()[0], Some(0.5625));
         assert_eq!(s.padding.top, 0.0);
 
         // The shorthand splits per side, so a mix of length and percent lands
         // in the right buckets.
         let s = compute_style("div", Some("padding: 10px 25%"));
         assert_eq!(s.padding.top, 10.0);
-        assert_eq!(s.padding_percent[0], None);
-        assert_eq!(s.padding_percent[1], Some(0.25));
+        assert_eq!(s.padding_percent()[0], None);
+        assert_eq!(s.padding_percent()[1], Some(0.25));
     }
 
     #[test]
     fn percentage_margin_recorded() {
         let s = compute_style("div", Some("margin-left: 10%"));
-        assert_eq!(s.margin_percent[3], Some(0.1));
+        assert_eq!(s.margin_percent()[3], Some(0.1));
         assert!(!s.margin_auto[3]);
     }
 
@@ -10610,12 +10820,12 @@ mod tests {
             "div",
             Some("font-size:20px;margin:15vh auto 2em 10vw;padding:1rem 2vmin"),
         );
-        assert_eq!(s.margin_relative[0], Some(crate::Dimension::Vh(15.0)));
+        assert_eq!(s.margin_relative()[0], Some(crate::Dimension::Vh(15.0)));
         assert!(s.margin_auto[1]);
-        assert_eq!(s.margin_relative[2], Some(crate::Dimension::Em(2.0)));
-        assert_eq!(s.margin_relative[3], Some(crate::Dimension::Vw(10.0)));
-        assert_eq!(s.padding_relative[0], Some(crate::Dimension::Rem(1.0)));
-        assert_eq!(s.padding_relative[1], Some(crate::Dimension::Vmin(2.0)));
+        assert_eq!(s.margin_relative()[2], Some(crate::Dimension::Em(2.0)));
+        assert_eq!(s.margin_relative()[3], Some(crate::Dimension::Vw(10.0)));
+        assert_eq!(s.padding_relative()[0], Some(crate::Dimension::Rem(1.0)));
+        assert_eq!(s.padding_relative()[1], Some(crate::Dimension::Vmin(2.0)));
     }
 
     #[test]
@@ -10629,12 +10839,12 @@ mod tests {
             ),
         );
 
-        assert_eq!(style.inset[3], Some(crate::Dimension::Px(3.0)));
-        assert_eq!(style.inset[1], Some(crate::Dimension::Percent(0.2)));
-        assert_eq!(style.inset[0], Some(crate::Dimension::Rem(1.0)));
-        assert!(style.inset[2].is_none());
+        assert_eq!(style.inset()[3], Some(crate::Dimension::Px(3.0)));
+        assert_eq!(style.inset()[1], Some(crate::Dimension::Percent(0.2)));
+        assert_eq!(style.inset()[0], Some(crate::Dimension::Rem(1.0)));
+        assert!(style.inset()[2].is_none());
         assert_eq!(
-            style.inset_expressions[2].as_deref(),
+            style.inset_expression(2),
             Some("calc(100vh - 2px)")
         );
         assert!(supports_declaration("inset-inline", "0"));
@@ -10678,13 +10888,13 @@ mod tests {
             ),
         );
         assert_eq!(
-            deferred.size_expressions[0].as_deref(),
+            deferred.size_expression(0),
             Some("calc(50vw - 10px)")
         );
         assert_eq!(deferred.height, crate::Dimension::Vh(20.0));
         assert_eq!(deferred.min_width, crate::Dimension::Rem(2.0));
         assert_eq!(
-            deferred.size_expressions[5].as_deref(),
+            deferred.size_expression(5),
             Some("calc(100vh - 5px)")
         );
 
@@ -10720,19 +10930,19 @@ mod tests {
         };
 
         assert_eq!(
-            pairs(&style.counter_reset),
+            pairs(style.counter_reset()),
             [("chapter".to_string(), 2), ("line".to_string(), 0)]
         );
         assert_eq!(
-            pairs(&style.counter_increment),
+            pairs(style.counter_increment()),
             [("chapter".to_string(), 1), ("line".to_string(), 3)]
         );
-        assert_eq!(pairs(&style.counter_set), [("folio".to_string(), 9)]);
+        assert_eq!(pairs(style.counter_set()), [("folio".to_string(), 9)]);
         assert!(supports_declaration("counter-reset", "line"));
         assert!(supports_declaration("counter-increment", "line 2"));
 
         let cleared = compute_style("div", Some("counter-reset:line 4;counter-reset:none"));
-        assert!(cleared.counter_reset.is_empty());
+        assert!(cleared.counter_reset().is_empty());
     }
 
     #[test]
@@ -10742,8 +10952,8 @@ mod tests {
             Some("display:grid;grid-template-columns:1fr;grid-template-rows:10px;\
                   grid-template-columns:none;grid-template-rows:NONE"),
         );
-        assert!(grid.grid_template_columns.is_empty());
-        assert!(grid.grid_template_rows.is_empty());
+        assert!(grid.grid_template_columns().is_empty());
+        assert!(grid.grid_template_rows().is_empty());
         assert!(supports_declaration("grid-template-columns", "none"));
         assert!(supports_declaration("grid-template-rows", "NONE"));
     }
@@ -10755,7 +10965,7 @@ mod tests {
             Some("display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr))"),
         );
         assert!(matches!(
-            auto.grid_template_columns.as_slice(),
+            auto.grid_template_columns(),
             [taffy::GridTemplateComponent::Repeat(
                 taffy::GridTemplateRepetition {
                     count: taffy::RepetitionCount::AutoFit,
@@ -10765,8 +10975,8 @@ mod tests {
         ));
 
         let shorthand = compute_style("div", Some("display:grid;grid:auto-flow/repeat(3,1fr)"));
-        assert_eq!(shorthand.grid_auto_flow, Some(taffy::GridAutoFlow::Row));
-        assert_eq!(shorthand.grid_template_columns.len(), 3);
+        assert_eq!(shorthand.grid_auto_flow(), Some(taffy::GridAutoFlow::Row));
+        assert_eq!(shorthand.grid_template_columns().len(), 3);
     }
 
     #[test]
@@ -10787,7 +10997,7 @@ mod tests {
                  minmax(0,max(10px,min(calc(25% - 5px),clamp(20px,10%,200px))))",
             ),
         );
-        let owners = &style.grid_calc_expressions[0];
+        let owners = &style.grid().unwrap().grid_calc_expressions[0];
         assert_eq!(owners.len(), 2);
 
         set_grid_calc_context(&style, 16.0, 16.0, 14.4, 10.0);
@@ -10807,10 +11017,10 @@ mod tests {
                  grid-template-columns:1fr",
             ),
         );
-        assert!(style.grid_calc_expressions[0].is_empty());
+        assert!(style.grid().unwrap().grid_calc_expressions[0].is_empty());
         // A non-minmax breadth supplies both the minimum and maximum sizing
         // function, each with its own stable opaque handle.
-        assert_eq!(style.grid_calc_expressions[1].len(), 2);
+        assert_eq!(style.grid().unwrap().grid_calc_expressions[1].len(), 2);
     }
 
     #[test]
@@ -10819,11 +11029,12 @@ mod tests {
         set_grid_calc_context(&parent, 20.0, 16.0, 10.0, 10.0);
 
         let mut child = compute_style("div", Some("grid-auto-columns:inherit"));
-        child.grid_auto_columns = parent.grid_auto_columns.clone();
-        child.grid_calc_expressions[2] = parent.grid_calc_expressions[2].clone();
+        child.grid_mut().grid_auto_columns = parent.grid_auto_columns().to_vec();
+        child.grid_mut().grid_calc_expressions[2] =
+            parent.grid().unwrap().grid_calc_expressions[2].clone();
         set_grid_calc_context(&child, 40.0, 16.0, 10.0, 10.0);
 
-        let handle = std::sync::Arc::as_ptr(&child.grid_calc_expressions[2][0]).cast();
+        let handle = std::sync::Arc::as_ptr(&child.grid().unwrap().grid_calc_expressions[2][0]).cast();
         assert!((resolve_grid_calc(handle, 100.0) - 30.0).abs() < 0.01);
     }
 
@@ -10836,8 +11047,8 @@ mod tests {
                  grid-auto-rows:min-content 25%;",
             ),
         );
-        assert_eq!(tracks.grid_auto_columns.len(), 2);
-        assert_eq!(tracks.grid_auto_rows.len(), 2);
+        assert_eq!(tracks.grid_auto_columns().len(), 2);
+        assert_eq!(tracks.grid_auto_rows().len(), 2);
         assert!(supports_declaration(
             "grid-auto-columns",
             "50px minmax(20px,1fr)"
@@ -10854,19 +11065,19 @@ mod tests {
                 )),
             );
             assert!(
-                reset.grid_auto_columns.is_empty() && reset.grid_auto_rows.is_empty(),
+                reset.grid_auto_columns().is_empty() && reset.grid_auto_rows().is_empty(),
                 "{keyword} must restore the initial automatic implicit track"
             );
-            assert!(!reset.grid_auto_columns_inherit);
-            assert!(!reset.grid_auto_rows_inherit);
+            assert!(!reset.grid_auto_columns_inherit());
+            assert!(!reset.grid_auto_rows_inherit());
         }
 
         let inherited = compute_style(
             "div",
             Some("grid-auto-columns:inherit;grid-auto-rows:inherit"),
         );
-        assert!(inherited.grid_auto_columns_inherit);
-        assert!(inherited.grid_auto_rows_inherit);
+        assert!(inherited.grid_auto_columns_inherit());
+        assert!(inherited.grid_auto_rows_inherit());
     }
 
     #[test]
@@ -10879,14 +11090,14 @@ mod tests {
             ),
         );
         assert_eq!(
-            style.grid_column,
+            style.grid_column().cloned(),
             Some(taffy::Line {
                 start: taffy::style_helpers::line(2),
                 end: taffy::style_helpers::span(4),
             })
         );
         assert_eq!(
-            style.grid_row,
+            style.grid_row().cloned(),
             Some(taffy::Line {
                 start: taffy::style_helpers::line(3),
                 end: taffy::style_helpers::line(5),
@@ -10898,67 +11109,67 @@ mod tests {
     fn grid_placement_shorthand_keeps_auto_span_out_of_named_line_resolution() {
         let style = compute_style("div", Some("grid-column:auto / span 4"));
         assert_eq!(
-            style.grid_column,
+            style.grid_column().cloned(),
             Some(taffy::Line {
                 start: taffy::GridPlacement::Auto,
                 end: taffy::style_helpers::span(4),
             })
         );
-        assert_eq!(style.grid_column_raw, None);
+        assert_eq!(style.grid_column_raw(), None);
 
         let named = compute_style("div", Some("grid-column:content-start / content-end"));
         assert_eq!(
-            named.grid_column_raw.as_deref(),
+            named.grid_column_raw(),
             Some("content-start / content-end")
         );
-        assert_eq!(named.grid_column, None);
+        assert_eq!(named.grid_column(), None);
 
         let reset = compute_style("div", Some("grid-column:2 / span 4;grid-column:initial"));
         assert_eq!(
-            reset.grid_column,
+            reset.grid_column().cloned(),
             Some(taffy::Line {
                 start: taffy::GridPlacement::Auto,
                 end: taffy::GridPlacement::Auto,
             })
         );
-        assert_eq!(reset.grid_column_raw, None);
+        assert_eq!(reset.grid_column_raw(), None);
     }
 
     #[test]
     fn grid_area_expands_slash_placements_and_named_area_defaults() {
         let overlay = compute_style("div", Some("grid-area:1 / 2 / 3 / 4"));
         assert_eq!(
-            overlay.grid_row,
+            overlay.grid_row().cloned(),
             Some(taffy::Line {
                 start: taffy::style_helpers::line(1),
                 end: taffy::style_helpers::line(3),
             })
         );
         assert_eq!(
-            overlay.grid_column,
+            overlay.grid_column().cloned(),
             Some(taffy::Line {
                 start: taffy::style_helpers::line(2),
                 end: taffy::style_helpers::line(4),
             })
         );
-        assert_eq!(overlay.grid_area_name, None);
+        assert_eq!(overlay.grid_area_name(), None);
 
         let named = compute_style("div", Some("grid-area:hero"));
-        assert_eq!(named.grid_area_name.as_deref(), Some("hero"));
-        assert_eq!(named.grid_row_raw.as_deref(), Some("hero / hero"));
-        assert_eq!(named.grid_column_raw.as_deref(), Some("hero / hero"));
+        assert_eq!(named.grid_area_name(), Some("hero"));
+        assert_eq!(named.grid_row_raw(), Some("hero / hero"));
+        assert_eq!(named.grid_column_raw(), Some("hero / hero"));
 
         let reset = compute_style("div", Some("grid-area:hero;grid-area:initial"));
-        assert_eq!(reset.grid_area_name, None);
+        assert_eq!(reset.grid_area_name(), None);
         assert_eq!(
-            reset.grid_row,
+            reset.grid_row().cloned(),
             Some(taffy::Line {
                 start: taffy::GridPlacement::Auto,
                 end: taffy::GridPlacement::Auto,
             })
         );
         assert_eq!(
-            reset.grid_column,
+            reset.grid_column().cloned(),
             Some(taffy::Line {
                 start: taffy::GridPlacement::Auto,
                 end: taffy::GridPlacement::Auto,
@@ -10969,12 +11180,12 @@ mod tests {
             let line = compute_style("div", Some(&format!("grid-area:{value}")));
             let expected_row = format!("{value} / auto");
             assert_eq!(
-                line.grid_area_name, None,
+                line.grid_area_name(), None,
                 "{value} is a grid line, not an ident-only named area"
             );
-            assert_eq!(line.grid_row_raw.as_deref(), Some(expected_row.as_str()));
+            assert_eq!(line.grid_row_raw(), Some(expected_row.as_str()));
             assert_eq!(
-                line.grid_column,
+                line.grid_column().cloned(),
                 Some(taffy::Line {
                     start: taffy::GridPlacement::Auto,
                     end: taffy::GridPlacement::Auto,
@@ -10984,14 +11195,14 @@ mod tests {
 
         let one = compute_style("div", Some("grid-area:1"));
         assert_eq!(
-            one.grid_row,
+            one.grid_row().cloned(),
             Some(taffy::Line {
                 start: taffy::style_helpers::line(1),
                 end: taffy::GridPlacement::Auto,
             })
         );
         assert_eq!(
-            one.grid_column,
+            one.grid_column().cloned(),
             Some(taffy::Line {
                 start: taffy::GridPlacement::Auto,
                 end: taffy::GridPlacement::Auto,
@@ -10999,9 +11210,9 @@ mod tests {
         );
 
         let mixed = compute_style("div", Some("grid-area:hero / 2"));
-        assert_eq!(mixed.grid_row_raw.as_deref(), Some("hero / hero"));
+        assert_eq!(mixed.grid_row_raw(), Some("hero / hero"));
         assert_eq!(
-            mixed.grid_column,
+            mixed.grid_column().cloned(),
             Some(taffy::Line {
                 start: taffy::style_helpers::line(2),
                 end: taffy::GridPlacement::Auto,
@@ -11010,20 +11221,20 @@ mod tests {
 
         let copied_column_ident = compute_style("div", Some("grid-area:1 / col / 3"));
         assert_eq!(
-            copied_column_ident.grid_row,
+            copied_column_ident.grid_row().cloned(),
             Some(taffy::Line {
                 start: taffy::style_helpers::line(1),
                 end: taffy::style_helpers::line(3),
             })
         );
         assert_eq!(
-            copied_column_ident.grid_column_raw.as_deref(),
+            copied_column_ident.grid_column_raw(),
             Some("col / col")
         );
 
         let uppercase_span = compute_style("div", Some("grid-area:SPAN 2"));
         assert_eq!(
-            uppercase_span.grid_row,
+            uppercase_span.grid_row().cloned(),
             Some(taffy::Line {
                 start: taffy::style_helpers::span(2),
                 end: taffy::GridPlacement::Auto,
@@ -11044,7 +11255,7 @@ mod tests {
                 Some(&format!("grid-area:7 / 8 / 9 / 10;grid-area:{invalid}")),
             );
             assert_eq!(
-                style.grid_row,
+                style.grid_row().cloned(),
                 Some(taffy::Line {
                     start: taffy::style_helpers::line(7),
                     end: taffy::style_helpers::line(9),
@@ -11052,7 +11263,7 @@ mod tests {
                 "invalid `{invalid}` must not partially mutate the earlier shorthand"
             );
             assert_eq!(
-                style.grid_column,
+                style.grid_column().cloned(),
                 Some(taffy::Line {
                     start: taffy::style_helpers::line(8),
                     end: taffy::style_helpers::line(10),
@@ -11179,7 +11390,7 @@ mod tests {
                 "background-image:{prefix}linear-gradient({angle}, red 0%, blue 100%)"
             );
             let style = compute_style("div", Some(&declaration));
-            let (actual, stops) = style.background_gradient.unwrap();
+            let (actual, stops) = style.background_gradient().unwrap();
             assert!((actual - expected).abs() < 0.001, "{declaration}: {actual}");
             assert_eq!(stops.len(), 2);
         }
@@ -11191,7 +11402,7 @@ mod tests {
             "h1",
             Some("color: transparent; -webkit-background-clip: text"),
         );
-        assert!(s.background_clip_text);
+        assert!(s.background_clip_text());
         let vendor_fill = compute_style(
             "h1",
             Some(
@@ -11201,20 +11412,20 @@ mod tests {
             ),
         );
         assert_eq!(vendor_fill.color, Some([0, 0, 0, 0]));
-        assert!(vendor_fill.background_clip_text);
-        assert!(vendor_fill.background_gradient.is_some());
+        assert!(vendor_fill.background_clip_text());
+        assert!(vendor_fill.background_gradient().is_some());
         let legacy_angle = compute_style(
             "span",
             Some("background:-webkit-linear-gradient(315deg,#42d392 25%,#647eff)"),
         )
-        .background_gradient
+        .background_gradient()
         .expect("prefixed gradient")
         .0;
         assert_eq!(legacy_angle, 135.0);
         let n = compute_style("h1", Some("background-clip: border-box"));
-        assert!(!n.background_clip_text);
+        assert!(!n.background_clip_text());
         let l = compute_style("h1", Some("background-clip: text"));
-        assert!(l.background_clip_text);
+        assert!(l.background_clip_text());
     }
 
     #[test]
@@ -11242,7 +11453,7 @@ mod tests {
         assert_eq!(style.color, Some([0x12, 0x34, 0x56, 255]));
         assert_eq!(style.background_color, Some([1, 2, 3, 255]));
         assert_eq!(
-            style.border_model.colors,
+            style.border_model().colors,
             crate::Sides::all(Some([255, 0, 0, 255]))
         );
         assert!(supports_declaration(
@@ -11291,31 +11502,31 @@ mod tests {
             ),
         );
         assert_eq!(s.background_color, None);
-        assert_eq!(s.background_gradient, None);
-        assert_eq!(s.background_conic_gradient, None);
-        assert!(s.background_gradient_layers.is_empty());
-        assert_eq!(s.background_image, None);
-        assert_eq!(s.background_size, None);
-        assert_eq!(s.background_size_expression, None);
-        assert_eq!(s.background_size_fit, None);
-        assert_eq!(s.background_position, crate::BackgroundPosition::default());
-        assert_eq!(s.background_origin, crate::BackgroundOrigin::PaddingBox);
-        assert_eq!(s.background_clip, crate::BackgroundClip::BorderBox);
-        assert!(!s.background_clip_text);
+        assert_eq!(s.background_gradient(), None);
+        assert_eq!(s.background_conic_gradient(), None);
+        assert!(s.background_gradient_layers().is_empty());
+        assert_eq!(s.background_image(), None);
+        assert_eq!(s.background_size(), None);
+        assert_eq!(s.background_size_expression(), None);
+        assert_eq!(s.background_size_fit(), None);
+        assert_eq!(s.background_position(), crate::BackgroundPosition::default());
+        assert_eq!(s.background_origin(), crate::BackgroundOrigin::PaddingBox);
+        assert_eq!(s.background_clip(), crate::BackgroundClip::BorderBox);
+        assert!(!s.background_clip_text());
 
         let cover = compute_style(
             "div",
             Some("background:url(hero.svg) center/cover no-repeat"),
         );
-        assert_eq!(cover.background_size_fit, Some(crate::ObjectFit::Cover));
+        assert_eq!(cover.background_size_fit(), Some(crate::ObjectFit::Cover));
         let contain = compute_style("div", Some("background-size:contain"));
-        assert_eq!(contain.background_size_fit, Some(crate::ObjectFit::Contain));
+        assert_eq!(contain.background_size_fit(), Some(crate::ObjectFit::Contain));
         let contextual = compute_style(
             "a",
             Some("background:url(icon.svg) no-repeat 0 50% / calc(100% - 2rem) auto"),
         );
         assert_eq!(
-            contextual.background_size_expression.as_deref(),
+            contextual.background_size_expression(),
             Some("calc(100% - 2rem) auto")
         );
     }
@@ -11327,36 +11538,36 @@ mod tests {
             Some("background-origin:content-box;background-clip:padding-box"),
         );
         assert_eq!(
-            longhands.background_origin,
+            longhands.background_origin(),
             crate::BackgroundOrigin::ContentBox
         );
-        assert_eq!(longhands.background_clip, crate::BackgroundClip::PaddingBox);
-        assert!(!longhands.background_clip_text);
+        assert_eq!(longhands.background_clip(), crate::BackgroundClip::PaddingBox);
+        assert!(!longhands.background_clip_text());
 
         let shorthand = compute_style(
             "div",
             Some("background:linear-gradient(90deg,red,blue) content-box padding-box no-repeat"),
         );
         assert_eq!(
-            shorthand.background_origin,
+            shorthand.background_origin(),
             crate::BackgroundOrigin::ContentBox
         );
-        assert_eq!(shorthand.background_clip, crate::BackgroundClip::PaddingBox);
+        assert_eq!(shorthand.background_clip(), crate::BackgroundClip::PaddingBox);
 
         let one_box = compute_style("div", Some("background:red content-box"));
         assert_eq!(
-            one_box.background_origin,
+            one_box.background_origin(),
             crate::BackgroundOrigin::ContentBox
         );
-        assert_eq!(one_box.background_clip, crate::BackgroundClip::ContentBox);
+        assert_eq!(one_box.background_clip(), crate::BackgroundClip::ContentBox);
 
         let text = compute_style(
             "h1",
             Some("background-origin:border-box;background-clip:text"),
         );
-        assert_eq!(text.background_origin, crate::BackgroundOrigin::BorderBox);
-        assert_eq!(text.background_clip, crate::BackgroundClip::Text);
-        assert!(text.background_clip_text);
+        assert_eq!(text.background_origin(), crate::BackgroundOrigin::BorderBox);
+        assert_eq!(text.background_clip(), crate::BackgroundClip::Text);
+        assert!(text.background_clip_text());
 
         assert!(supports_declaration("background-origin", "border-box"));
         assert!(supports_declaration("background-origin", "padding-box"));
@@ -11377,14 +11588,14 @@ mod tests {
                  radial-gradient(ellipse at center left,fuchsia,transparent 50%)",
             ),
         );
-        assert_eq!(style.background_gradient_layers.len(), 5);
+        assert_eq!(style.background_gradient_layers().len(), 5);
         assert!(matches!(
-            style.background_gradient_layers[0],
+            style.background_gradient_layers()[0],
             crate::BackgroundGradientLayer::Linear { angle, .. }
                 if (angle - 180.0).abs() < 0.001
         ));
         let centers: Vec<(f32, f32)> = style
-            .background_gradient_layers
+            .background_gradient_layers()
             .iter()
             .filter_map(|layer| match layer {
                 crate::BackgroundGradientLayer::Radial { center, .. } => Some(*center),
@@ -11407,7 +11618,7 @@ mod tests {
             ),
         );
         assert_eq!(
-            explicit.background_radial_gradient_geometry,
+            explicit.background_radial_gradient_geometry(),
             Some(crate::RadialGradientGeometry {
                 shape: crate::RadialGradientShape::Ellipse,
                 size: crate::RadialGradientSize::Explicit(
@@ -11418,7 +11629,7 @@ mod tests {
         );
         assert_eq!(
             explicit
-                .background_radial_gradient
+                .background_radial_gradient()
                 .as_ref()
                 .map(|value| value.0),
             Some((0.8746, 0.5527))
@@ -11429,7 +11640,7 @@ mod tests {
             Some("background-image:radial-gradient(circle closest-side at 25% 75%,red,blue)"),
         );
         assert_eq!(
-            keyword.background_radial_gradient_geometry,
+            keyword.background_radial_gradient_geometry(),
             Some(crate::RadialGradientGeometry {
                 shape: crate::RadialGradientShape::Circle,
                 size: crate::RadialGradientSize::ClosestSide,
@@ -11441,7 +11652,7 @@ mod tests {
             Some("background-image:radial-gradient(80px 2em at center,#fff 0%,#000 100%)"),
         );
         assert_eq!(
-            lengths.background_radial_gradient_geometry,
+            lengths.background_radial_gradient_geometry(),
             Some(crate::RadialGradientGeometry {
                 shape: crate::RadialGradientShape::Ellipse,
                 size: crate::RadialGradientSize::Explicit(
@@ -11462,7 +11673,7 @@ mod tests {
         ] {
             let style = compute_style("div", Some(&format!("background-image:{value}")));
             assert!(
-                style.background_gradient_layers.is_empty(),
+                style.background_gradient_layers().is_empty(),
                 "invalid radial geometry must not become a painted layer: {value}"
             );
         }
@@ -11479,12 +11690,12 @@ mod tests {
                  background-size:10px 10px;background-repeat:repeat-x no-repeat",
             ),
         );
-        assert_eq!(style.background_repeat, Some((true, false)));
+        assert_eq!(style.background_repeat(), Some((true, false)));
         let crate::BackgroundGradientLayer::Linear {
             stop_positions,
             repeating,
             ..
-        } = &style.background_gradient_layers[0]
+        } = &style.background_gradient_layers()[0]
         else {
             panic!("expected a linear gradient layer");
         };
@@ -11506,7 +11717,7 @@ mod tests {
 
         let first = compute_style("div", Some("background-position:0"));
         assert_eq!(
-            first.background_position,
+            first.background_position(),
             BackgroundPosition::new(
                 BackgroundPositionAxis::pixels(0.0),
                 BackgroundPositionAxis::percentage(0.5),
@@ -11515,7 +11726,7 @@ mod tests {
 
         let selected = compute_style("div", Some("background-position:-24px"));
         assert_eq!(
-            selected.background_position,
+            selected.background_position(),
             BackgroundPosition::new(
                 BackgroundPositionAxis::pixels(-24.0),
                 BackgroundPositionAxis::percentage(0.5),
@@ -11524,7 +11735,7 @@ mod tests {
 
         let edge_offsets = compute_style("div", Some("background-position:right 10px bottom 20px"));
         assert_eq!(
-            edge_offsets.background_position,
+            edge_offsets.background_position(),
             BackgroundPosition::new(
                 BackgroundPositionAxis::length_percentage(-10.0, 1.0),
                 BackgroundPositionAxis::length_percentage(-20.0, 1.0),
@@ -11545,14 +11756,14 @@ mod tests {
             ),
         );
         let (angle, center, stops) = style
-            .background_conic_gradient
+            .background_conic_gradient()
             .expect("conic gradient should parse");
-        assert_eq!(angle, 122.0);
-        assert_eq!(center, (0.5, 0.5));
+        assert_eq!(*angle, 122.0);
+        assert_eq!(*center, (0.5, 0.5));
         assert_eq!(stops.len(), 4);
-        assert_eq!(style.mask_size, Some((22.0, 22.0)));
-        assert_eq!(style.mask_repeat, Some((true, true)));
-        let mask = style.mask_image.expect("data SVG mask should parse");
+        assert_eq!(style.mask_size(), Some((22.0, 22.0)));
+        assert_eq!(style.mask_repeat(), Some((true, true)));
+        let mask = style.mask_image().expect("data SVG mask should parse");
         assert!(mask.ends_with("</svg>"));
         assert!(mask.contains("rotate(-60)"));
     }
@@ -11838,7 +12049,7 @@ mod tests {
     #[test]
     fn box_shadow_outset_parses() {
         let s = compute_style("div", Some("box-shadow: 0 2px 8px rgba(0,0,0,.15)"));
-        let sh = s.box_shadow.expect("box-shadow parsed");
+        let sh = s.box_shadow().expect("box-shadow parsed");
         assert!(!sh.inset);
         assert_eq!(sh.offset_x, 0.0);
         assert_eq!(sh.offset_y, 2.0);
@@ -11850,7 +12061,7 @@ mod tests {
     #[test]
     fn box_shadow_inset_parses() {
         let s = compute_style("div", Some("box-shadow: inset 0 0 0 1px #ccc"));
-        let sh = s.box_shadow.expect("box-shadow parsed");
+        let sh = s.box_shadow().expect("box-shadow parsed");
         assert!(sh.inset);
         assert_eq!(sh.offset_x, 0.0);
         assert_eq!(sh.offset_y, 0.0);
@@ -11863,7 +12074,7 @@ mod tests {
     fn box_shadow_color_defaults_to_current_color() {
         // No explicit color: falls back to the element's text color.
         let s = compute_style("div", Some("color: red; box-shadow: 1px 1px 2px"));
-        let sh = s.box_shadow.expect("box-shadow parsed");
+        let sh = s.box_shadow().expect("box-shadow parsed");
         assert_eq!(sh.color, [255, 0, 0, 255]);
     }
 

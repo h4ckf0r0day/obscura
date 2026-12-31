@@ -380,7 +380,7 @@ mod tests {
                     "background-image:linear-gradient(black,white);background-image:{value}"
                 )),
             );
-            assert_eq!(style.background_gradient.unwrap().1[0].0, [0, 0, 0, 255]);
+            assert_eq!(style.background_gradient().unwrap().1[0].0, [0, 0, 0, 255]);
         }
         for value in [
             "linear-gradient(in var(--space), green, blue)",
@@ -395,8 +395,8 @@ mod tests {
     #[test]
     fn unhandled_layers_and_variable_stops_still_use_the_existing_parser() {
         let style = compute_style("div", Some("background-image:linear-gradient(var(--tint, red), navy), radial-gradient(lime, black)"));
-        assert_eq!(style.background_gradient_layers.len(), 2);
-        assert_eq!(style.background_gradient.unwrap().1[0].0, [255, 0, 0, 255]);
+        assert_eq!(style.background_gradient_layers().len(), 2);
+        assert_eq!(style.background_gradient().unwrap().1[0].0, [255, 0, 0, 255]);
         assert!(supports_declaration(
             "background-image",
             "linear-gradient(in var(--space), red, navy)"
@@ -409,8 +409,8 @@ mod tests {
         let style = compute_style("div", Some("color:color(srgb 0.5 0 1); background-image:linear-gradient(in hsl, red, blue); background:black"));
         let css = crate::paint::non_geometric_computed_style(&style);
         assert_eq!(css["color"], "color(srgb 0.5 0 1)");
-        assert!(style.color_syntax.unwrap().gradient.is_none());
-        assert!(style.background_gradient_layers.is_empty());
+        assert!(style.color_syntax().unwrap().gradient.is_none());
+        assert!(style.background_gradient_layers().is_empty());
     }
 
     #[cfg(feature = "paint")]
@@ -420,7 +420,7 @@ mod tests {
             assert!(supports_declaration("background-image", value), "{value}");
             let mut style = compute_style("div", Some(&format!("background-image:{value}")));
             style.font_size = Some(12.0);
-            assert_eq!(style.background_gradient_layers.len(), 1, "{value}");
+            assert_eq!(style.background_gradient_layers().len(), 1, "{value}");
             crate::paint::non_geometric_computed_style(&style)["background-image"].clone()
         };
         let colors = "rgb(0, 255, 0), rgb(0, 0, 128)";

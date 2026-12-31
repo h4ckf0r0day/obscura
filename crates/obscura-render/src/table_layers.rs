@@ -16,7 +16,7 @@ fn supported(style: &LayoutStyle) -> bool {
         && !style.display_contents
         && style.visibility_hidden.is_none()
         && style.position.is_none()
-        && !style.background_clip_text
+        && !style.background_clip_text()
 }
 
 #[allow(clippy::too_many_arguments)]

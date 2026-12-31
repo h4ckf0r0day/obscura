@@ -55,32 +55,40 @@ struct Junction {
 }
 
 pub(crate) fn plain(style: &LayoutStyle) -> bool {
+    let no_transforms = style.transforms.as_deref().is_none_or(|t| {
+        t.transform_ops.is_empty()
+            && t.individual_translate.is_none()
+            && t.individual_rotate.is_none()
+            && t.individual_scale.is_none()
+    });
+    let no_extras = style.extras.as_deref().is_none_or(|e| {
+        e.color_filters.is_none()
+            && e.clip_path.is_none()
+            && e.basic_clip_shape.is_none()
+            && e.box_shadow.is_none()
+    });
+    let plain_border = style.border_model.as_deref().is_none_or(|bm| {
+        bm.radii == Default::default()
+            && !bm.styles.as_array().contains(&BorderStyle::Hidden)
+    });
+    let no_bg_layers = style.background_layers.as_deref().is_none_or(|bg| {
+        bg.mask_image.is_none()
+            && bg.gradient_mask.is_none()
+            && bg.background_clip == BackgroundClip::BorderBox
+            && bg.background_image.is_none()
+            && bg.background_gradient.is_none()
+            && bg.background_radial_gradient.is_none()
+            && bg.background_conic_gradient.is_none()
+            && bg.background_gradient_layers.is_empty()
+    });
     style.direction != Some(taffy::Direction::Rtl)
         && !style.effectively_invisible
         && style.opacity.unwrap_or(1.0) == 1.0
-        && style.transform_ops.is_empty()
-        && style.individual_translate.is_none()
-        && style.individual_rotate.is_none()
-        && style.individual_scale.is_none()
-        && style.color_filters.is_none()
-        && style.mask_image.is_none()
-        && style.gradient_mask.is_none()
-        && style.clip_path.is_none()
-        && style.basic_clip_shape.is_none()
-        && style.box_shadow.is_none()
         && !style.overflow_hidden
-        && style.border_model.radii == Default::default()
-        && !style
-            .border_model
-            .styles
-            .as_array()
-            .contains(&BorderStyle::Hidden)
-        && style.background_clip == BackgroundClip::BorderBox
-        && style.background_image.is_none()
-        && style.background_gradient.is_none()
-        && style.background_radial_gradient.is_none()
-        && style.background_conic_gradient.is_none()
-        && style.background_gradient_layers.is_empty()
+        && no_transforms
+        && no_extras
+        && plain_border
+        && no_bg_layers
 }
 
 fn strokes(style: &LayoutStyle) -> Option<[Stroke; 4]> {
@@ -97,8 +105,9 @@ fn border_strokes(style: &LayoutStyle) -> Option<[Stroke; 4]> {
     let b = style.border;
     let widths = [b.top, b.right, b.bottom, b.left];
     let mut edges = [Stroke::default(); 4];
+    let bm = style.border_model();
     for (side, edge) in edges.iter_mut().enumerate() {
-        let line = style.border_model.styles.as_array()[side];
+        let line = bm.styles.as_array()[side];
         if !matches!(
             line,
             BorderStyle::None | BorderStyle::Solid | BorderStyle::Double
@@ -107,7 +116,7 @@ fn border_strokes(style: &LayoutStyle) -> Option<[Stroke; 4]> {
         }
         edge.width = widths[side];
         edge.double = line == BorderStyle::Double && edge.width >= 3.0;
-        edge.color = style.border_model.colors.as_array()[side]
+        edge.color = bm.colors.as_array()[side]
             .or(style.border_color)
             .or(style.color)
             .unwrap_or([0, 0, 0, 255]);
