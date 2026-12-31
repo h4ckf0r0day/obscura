@@ -14,6 +14,7 @@
 use taffy::prelude::*;
 
 pub mod css;
+pub(crate) mod fxhash;
 pub use css::{CssMediaType, Stylesheet, StylesheetCache};
 
 pub mod style;
@@ -782,7 +783,7 @@ impl Dimension {
 }
 
 /// Computed CSS `font-optical-sizing`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FontOpticalSizing {
     /// Let a variable font's `opsz` axis follow the computed font size.
     #[default]
@@ -2091,7 +2092,7 @@ pub enum LineHeight {
 /// The legacy `white-space` shorthand values needed by inline collection and
 /// line breaking. `BreakSpaces` currently shares pre-wrap's wrapping model;
 /// its finer trailing-space opportunity rules can be added independently.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum WhiteSpace {
     #[default]
     Normal,
@@ -2113,7 +2114,7 @@ pub enum TextOverflow {
 }
 
 /// Emergency wrapping behavior for otherwise-unbreakable text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum OverflowWrap {
     #[default]
     Normal,
@@ -2124,7 +2125,7 @@ pub enum OverflowWrap {
 /// The supported `word-break` values. `BreakWord` is the legacy compatibility
 /// value whose effective behavior is `word-break: normal` plus
 /// `overflow-wrap: anywhere`, matching Blink and Gecko.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum WordBreak {
     #[default]
     Normal,

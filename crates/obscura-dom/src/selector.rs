@@ -933,11 +933,13 @@ impl DomTree {
         let specificity = sel.specificity();
         let keys = SubjectKeys::from_vec(subject_keys(&sel));
         let hashes = parser::AncestorHashes::new(&sel, self.selector_quirks_mode());
+        let ancestor_attr_mask = compute_ancestor_attr_mask(&sel);
         Some(CompiledSelector {
             sel,
             specificity,
             keys,
             hashes,
+            ancestor_attr_mask,
         })
     }
 
@@ -1007,6 +1009,12 @@ impl Matcher {
     /// Match `nid` (matched as if it were the subject element; the ancestor
     /// filter reflects `nid`'s ancestors, not `nid` itself) against `compiled`.
     pub fn matches(&mut self, tree: &DomTree, nid: NodeId, compiled: &CompiledSelector) -> bool {
+        if compiled.ancestor_attr_mask != 0
+            && (compiled.ancestor_attr_mask & self.ancestors.attr_mask)
+                != compiled.ancestor_attr_mask
+        {
+            return false;
+        }
         if !tree.with_node(nid, |n| n.is_element()).unwrap_or(false) {
             return false;
         }
@@ -1102,6 +1110,14 @@ struct AncestorFilter {
     filter: Box<selectors::bloom::BloomFilter>,
     /// Hashes pushed per tree-depth level, so `pop` knows what to remove.
     levels: Vec<Vec<u32>>,
+    /// Compact 64-bit counting bloom tracking exact `(local_name, value)`
+    /// no-namespace attribute pairs on active ancestors so descendant rules
+    /// like `.card[data-index="42"] .title` fast-reject in O(1) without
+    /// walking the ancestor chain.
+    attr_mask: u64,
+    attr_counts: [u16; 64],
+    attr_buckets: Vec<u8>,
+    attr_level_starts: Vec<usize>,
 }
 
 impl AncestorFilter {
@@ -1109,6 +1125,10 @@ impl AncestorFilter {
         AncestorFilter {
             filter: Box::default(),
             levels: Vec::new(),
+            attr_mask: 0,
+            attr_counts: [0; 64],
+            attr_buckets: Vec::with_capacity(64),
+            attr_level_starts: Vec::with_capacity(32),
         }
     }
 
@@ -1117,6 +1137,7 @@ impl AncestorFilter {
     }
 
     fn push(&mut self, tree: &DomTree, nid: NodeId) {
+        self.attr_level_starts.push(self.attr_buckets.len());
         let mut hashes = Vec::new();
         tree.with_node(nid, |node| {
             if let Some(elem) = node.as_element() {
@@ -1141,6 +1162,28 @@ impl AncestorFilter {
                         );
                     }
                 }
+                if let Some(attrs) = node.attrs() {
+                    for attr in attrs {
+                        if attr.name.ns == ns!() {
+                            let (b1, b2) =
+                                attr_pair_hash_bits(attr.name.local.as_ref(), &attr.value);
+                            push_attr_bit(
+                                &mut self.attr_buckets,
+                                &mut self.attr_counts,
+                                &mut self.attr_mask,
+                                b1,
+                            );
+                            if b2 != b1 {
+                                push_attr_bit(
+                                    &mut self.attr_buckets,
+                                    &mut self.attr_counts,
+                                    &mut self.attr_mask,
+                                    b2,
+                                );
+                            }
+                        }
+                    }
+                }
             }
         });
         self.levels.push(hashes);
@@ -1152,9 +1195,94 @@ impl AncestorFilter {
                 self.filter.remove_hash(h);
             }
         }
+        if let Some(start) = self.attr_level_starts.pop() {
+            for bucket in self.attr_buckets.drain(start..) {
+                let count = &mut self.attr_counts[bucket as usize];
+                // Preserve bit conservatively if a pathological tree ever
+                // saturated the u16 counter so we never introduce false negatives.
+                if *count != u16::MAX && *count > 0 {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.attr_mask &= !(1u64 << bucket);
+                    }
+                }
+            }
+        }
     }
 }
 
+#[inline]
+fn push_attr_bit(buckets: &mut Vec<u8>, counts: &mut [u16; 64], mask: &mut u64, bit: u8) {
+    let idx = bit as usize;
+    let count = &mut counts[idx];
+    if *count == 0 {
+        *mask |= 1u64 << bit;
+    }
+    *count = count.saturating_add(1);
+    buckets.push(bit);
+}
+
+#[inline]
+fn attr_pair_hash_bits(local_name: &str, value: &str) -> (u8, u8) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in local_name.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= 0xff;
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    for &b in value.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    ((h & 63) as u8, ((h >> 6) & 63) as u8)
+}
+
+/// Extract a 64-bit mask of exact case-sensitive `(local_name, value)`
+/// no-namespace attributes that must appear on some ancestor of any matching
+/// subject element. Never collects across sibling (`+`/`~`) or shadow/pseudo
+/// combinators, or inside `:is()`/`:where()`/`:not()`, so it has zero false
+/// negatives.
+fn compute_ancestor_attr_mask(sel: &parser::Selector<ObscuraSelector>) -> u64 {
+    use parser::{Combinator, Component};
+    use selectors::attr::{AttrSelectorOperator, ParsedCaseSensitivity};
+    let mut mask = 0u64;
+    let mut in_ancestor = false;
+    for comp in sel.iter_raw_match_order() {
+        match comp {
+            Component::Combinator(Combinator::Descendant | Combinator::Child) => {
+                in_ancestor = true;
+            }
+            Component::Combinator(Combinator::NextSibling | Combinator::LaterSibling) => {
+                in_ancestor = false;
+            }
+            Component::Combinator(_) => {
+                break;
+            }
+            Component::AttributeInNoNamespace {
+                local_name,
+                operator: AttrSelectorOperator::Equal,
+                value,
+                case_sensitivity:
+                    ParsedCaseSensitivity::CaseSensitive
+                    | ParsedCaseSensitivity::ExplicitCaseSensitive,
+                ..
+            } if in_ancestor
+                && !local_name.0.as_ref().bytes().any(|b| b.is_ascii_uppercase()) =>
+            {
+                let (b1, b2) = attr_pair_hash_bits(local_name.0.as_ref(), value.0.as_str());
+                mask |= (1u64 << b1) | (1u64 << b2);
+            }
+            _ => {}
+        }
+    }
+    mask
+}
+
+#[inline]
 fn push_hash(hashes: &mut Vec<u32>, filter: &mut selectors::bloom::BloomFilter, hash: u32) {
     let masked = hash & selectors::bloom::BLOOM_HASH_MASK;
     filter.insert_hash(masked);
@@ -1182,9 +1310,25 @@ pub struct CompiledSelector {
     specificity: u32,
     keys: SubjectKeys,
     hashes: parser::AncestorHashes,
+    ancestor_attr_mask: u64,
 }
 
 impl CompiledSelector {
+    /// True when this selector is a single bare component whose bucket lookup
+    /// (`by_local`, `by_class`, `by_id`, `by_root`, or `universal`) already
+    /// proves the element matches without invoking full selector matching.
+    pub fn matches_single_bucket_key(&self) -> bool {
+        use parser::Component;
+        let mut iter = self.sel.iter_raw_match_order();
+        match (iter.next(), iter.next()) {
+            (Some(Component::Class(_)), None)
+            | (Some(Component::ID(_)), None)
+            | (Some(Component::Root), None)
+            | (Some(Component::ExplicitUniversalType), None) => true,
+            (Some(Component::LocalName(local)), None) => local.name.0 == local.lower_name.0,
+            _ => false,
+        }
+    }
     /// Whether this selector is eligible to match a featureless shadow host.
     /// Shadow-tree stylesheets use this to retain only `:host` selectors when
     /// matching against the host in their own tree scope.
@@ -2089,5 +2233,54 @@ mod tests {
 
         // Document matching parses the selector but has no shadow scope.
         assert!(!tree.matches_selector(item, "::slotted(.item)").unwrap());
+    }
+
+    #[test]
+    fn ancestor_attr_filter_agrees_with_combinator_semantics() {
+        let tree = parse_html(
+            r#"<!doctype html><html><body>
+                <section data-theme="dark">
+                    <div class="sib" data-flag="prev"></div>
+                    <div class="card" data-index="7">
+                        <span class="title">match</span>
+                    </div>
+                    <div class="card" data-index="8">
+                        <span class="title">other</span>
+                    </div>
+                </section>
+            </body></html>"#,
+        );
+        let titles = tree.query_selector_all(".title").unwrap();
+        assert_eq!(titles.len(), 2);
+
+        let selectors = [
+            r#".card[data-index="7"] .title"#,
+            r#".card[data-index="8"] .title"#,
+            r#".card[data-index="99"] .title"#,
+            r#"[data-theme="dark"] > .card[data-index="7"] > .title"#,
+            r#"[data-flag="prev"] + .card[data-index="7"] .title"#,
+            r#"[data-theme="dark"] [data-flag="prev"] + .card[data-index="7"] .title"#,
+            r#"[data-index="7" i] .title"#,
+            r#":not([data-index="99"]) .title"#,
+            r#".title"#,
+        ];
+
+        for sel_text in selectors {
+            let compiled = tree.compile_rule_selector(sel_text).unwrap();
+            let direct_matches = tree.query_selector_all(sel_text).unwrap();
+            for &title in &titles {
+                let mut matcher = tree.matcher();
+                for anc in tree.ancestors(title).into_iter().rev() {
+                    if tree.borrow_node(anc).is_some_and(|n| n.is_element()) {
+                        matcher.push_ancestor(&tree, anc);
+                    }
+                }
+                assert_eq!(
+                    matcher.matches(&tree, title, &compiled),
+                    direct_matches.contains(&title),
+                    "ancestor attr filter mismatch for selector `{sel_text}`"
+                );
+            }
+        }
     }
 }

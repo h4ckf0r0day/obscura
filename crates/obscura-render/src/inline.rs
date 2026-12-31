@@ -116,6 +116,9 @@ const SYSTEM_FAMILY: &str = "DejaVu Sans";
 /// large, and loading it for every page would spend RSS and startup time even
 /// when no emoji can be shaped.
 pub(crate) fn text_may_need_emoji_font(text: &str) -> bool {
+    if text.is_ascii() {
+        return false;
+    }
     text.chars().any(|ch| {
         matches!(
             ch,
@@ -269,7 +272,7 @@ pub(crate) struct WebFont {
 
 type FontDatabase = (
     cosmic_text::fontdb::Database,
-    HashMap<String, LoadedFamily>,
+    Arc<HashMap<String, LoadedFamily>>,
 );
 type FontDeclaration = (
     cosmic_text::fontdb::ID,
@@ -421,7 +424,7 @@ fn base_font_database(load_emoji: bool) -> &'static FontDatabase {
             .into_iter()
             .map(|id| (id, None, None, None)),
         );
-        let loaded_families = register_loaded_faces(&database, declarations);
+        let loaded_families = Arc::new(register_loaded_faces(&database, declarations));
         database.set_sans_serif_family(FAMILY);
         (database, loaded_families)
     });
@@ -430,14 +433,14 @@ fn base_font_database(load_emoji: bool) -> &'static FontDatabase {
         return base;
     }
     EMOJI_FONT_DATABASE.get_or_init(|| {
-        let (mut database, _) = (*base).clone();
+        let mut database = base.0.clone();
         let declarations = database
             .load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(EMOJI_R)))
             .into_iter()
             .map(|id| (id, None, None, None))
             .collect();
         let loaded_families = register_loaded_faces(&database, declarations);
-        let mut all_loaded_families = base.1.clone();
+        let mut all_loaded_families = (*base.1).clone();
         for (name, mut family) in loaded_families {
             all_loaded_families
                 .entry(name)
@@ -445,7 +448,7 @@ fn base_font_database(load_emoji: bool) -> &'static FontDatabase {
                 .faces
                 .append(&mut family.faces);
         }
-        (database, all_loaded_families)
+        (database, Arc::new(all_loaded_families))
     })
 }
 
@@ -855,6 +858,23 @@ pub struct InlineItem {
     /// omits the final empty run for a trailing newline, while CSS still gives
     /// a break-only or consecutive-break line the parent's used line-height.
     forced_min_height: f32,
+    /// Last `(width.map(f32::to_bits), wrap)` shaped into `buffer` when
+    /// `source_buffer.is_none()` and `float_bands.is_empty()`. Avoids redundant
+    /// `set_size` + `shape_until_scroll` when `finalize` matches the final
+    /// `measure_taffy` probe.
+    last_shaped: Option<(Option<u32>, Wrap)>,
+    /// Natural unwrapped line width for left-aligned LTR items with no float
+    /// exclusions or source-buffer indents. When the buffer is already in an
+    /// unwrapped state and the requested width is `None` or `>= natural + 0.5`,
+    /// line-breaking is a no-op and can be skipped.
+    unwrapped_natural_width: Option<f32>,
+    /// Deferred single-span text whose `cosmic-text` `Buffer` is materialized
+    /// lazily only when a layout width misses `TEXT_SHAPE_CACHE` or when the
+    /// item actually intersects the visible paint surface.
+    deferred: Option<Box<DeferredSingleSpan>>,
+    /// Cache key for populating `TEXT_SHAPE_CACHE` when a freshly-materialized
+    /// clean single-span item is probed at wrapped widths by Taffy.
+    shape_cache_key: Option<Box<TextShapeKey>>,
     /// Content-box top-left in viewport coordinates, set by `finalize`.
     origin: (f32, f32),
     /// Ancestor `overflow: hidden` clip, set by `finalize`.
@@ -936,6 +956,10 @@ impl taffy::tree::LeafMeasure<usize> for &mut TextMeasure<'_> {
                 }
             }
             if item.float_bands != bands {
+                if item.deferred.is_some() {
+                    materialize_deferred(&mut self.0.font_system, item);
+                }
+                item.last_shaped = None;
                 if !bands.is_empty() && item.source_buffer.is_none() {
                     item.source_buffer = Some(item.buffer.clone());
                 }
@@ -1032,13 +1056,337 @@ struct MarkerPlacement {
     content_end: f32,
 }
 
+const MAX_TEXT_SHAPE_CACHE_ENTRIES: usize = 2_048;
+const MAX_TEXT_SHAPE_CACHE_TEXT_LEN: usize = 256;
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct TextShapeKey {
+    load_emoji: bool,
+    text: String,
+    metrics_size_bits: u32,
+    metrics_line_height_bits: u32,
+    layout_wrap: u8,
+    min_content_wrap: u8,
+    font_size_bits: u32,
+    line_height_bits: u32,
+    letter_spacing_bits: u32,
+    word_spacing_bits: u32,
+    letter_spacing_non_normal: bool,
+    weight: u16,
+    optical_sizing: crate::FontOpticalSizing,
+    font_id: Option<cosmic_text::fontdb::ID>,
+    italic: bool,
+    synthetic_italic: bool,
+    family: Arc<str>,
+    white_space: crate::WhiteSpace,
+    overflow_wrap: crate::OverflowWrap,
+    word_break: crate::WordBreak,
+}
+
+impl TextShapeKey {
+    fn new(
+        load_emoji: bool,
+        text: &str,
+        metrics: Metrics,
+        layout_wrap: Wrap,
+        min_content_wrap: Wrap,
+        attrs: &SpanAttrs,
+    ) -> Self {
+        Self {
+            load_emoji,
+            text: text.to_owned(),
+            metrics_size_bits: metrics.font_size.to_bits(),
+            metrics_line_height_bits: metrics.line_height.to_bits(),
+            layout_wrap: wrap_discriminant(layout_wrap),
+            min_content_wrap: wrap_discriminant(min_content_wrap),
+            font_size_bits: attrs.font_size.to_bits(),
+            line_height_bits: attrs.line_height.to_bits(),
+            letter_spacing_bits: attrs.letter_spacing.to_bits(),
+            word_spacing_bits: attrs.word_spacing.to_bits(),
+            letter_spacing_non_normal: attrs.letter_spacing_non_normal,
+            weight: attrs.weight,
+            optical_sizing: attrs.optical_sizing,
+            font_id: attrs.font_id,
+            italic: attrs.italic,
+            synthetic_italic: attrs.synthetic_italic,
+            family: Arc::clone(&attrs.family),
+            white_space: attrs.white_space,
+            overflow_wrap: attrs.overflow_wrap,
+            word_break: attrs.word_break,
+        }
+    }
+}
+
+#[inline]
+fn wrap_discriminant(wrap: Wrap) -> u8 {
+    match wrap {
+        Wrap::None => 0,
+        Wrap::Glyph => 1,
+        Wrap::Word => 2,
+        Wrap::WordOrGlyph => 3,
+        Wrap::WordOrGlyphMinContent => 4,
+    }
+}
+
+#[derive(Clone)]
+struct TextShapeEntry {
+    natural_size: (f32, f32),
+    natural_word_size: (f32, f32),
+    unwrapped_natural_width: Option<f32>,
+    probes: Vec<(Option<u32>, u8, (f32, f32))>,
+}
+
+struct DeferredSingleSpan {
+    text: String,
+    attrs: SpanAttrs,
+    metrics: Metrics,
+    cache_key: TextShapeKey,
+    natural_size: (f32, f32),
+    natural_word_size: (f32, f32),
+    finalized_width: Option<f32>,
+    finalized_size: (f32, f32),
+}
+
+const MAX_PAINT_BUFFER_CACHE_ENTRIES: usize = 512;
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct PaintBufferKey {
+    shape_key: TextShapeKey,
+    width_bits: Option<u32>,
+}
+
+thread_local! {
+    static PAINT_BUFFER_CACHE: std::cell::RefCell<crate::fxhash::FxHashMap<PaintBufferKey, Arc<Buffer>>> =
+        std::cell::RefCell::new(crate::fxhash::fx_hash_map());
+}
+
+fn get_or_build_paint_buffer(
+    font_system: &mut FontSystem,
+    deferred: &DeferredSingleSpan,
+    layout_wrap: Wrap,
+    effective_width: Option<f32>,
+) -> Arc<Buffer> {
+    let key = PaintBufferKey {
+        shape_key: deferred.cache_key.clone(),
+        width_bits: effective_width.map(f32::to_bits),
+    };
+    if let Ok(Some(hit)) = PAINT_BUFFER_CACHE.try_with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|cache| cache.get(&key).map(Arc::clone))
+    }) {
+        return hit;
+    }
+    let mut buffer = Buffer::new_empty(deferred.metrics);
+    buffer.set_wrap(font_system, layout_wrap);
+    let single_attrs = deferred.attrs.to_attrs(0);
+    buffer.set_text(font_system, &deferred.text, &single_attrs, Shaping::Advanced);
+    if let Some(width) = effective_width {
+        buffer.set_size(font_system, Some(width.max(0.0)), None);
+        buffer.shape_until_scroll(font_system, false);
+    }
+    let arc = Arc::new(buffer);
+    let _ = PAINT_BUFFER_CACHE.try_with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            if cache.len() >= MAX_PAINT_BUFFER_CACHE_ENTRIES && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            cache.insert(key, Arc::clone(&arc));
+        }
+    });
+    arc
+}
+
+thread_local! {
+    static TEXT_SHAPE_CACHE: std::cell::RefCell<crate::fxhash::FxHashMap<TextShapeKey, TextShapeEntry>> =
+        std::cell::RefCell::new(crate::fxhash::fx_hash_map());
+}
+
+fn text_shape_cache_get(key: &TextShapeKey) -> Option<TextShapeEntry> {
+    TEXT_SHAPE_CACHE
+        .try_with(|cell| cell.try_borrow().ok().and_then(|c| c.get(key).cloned()))
+        .ok()
+        .flatten()
+}
+
+fn text_shape_cache_lookup_probe(
+    key: &TextShapeKey,
+    width_bits: Option<u32>,
+    wrap: Wrap,
+) -> Option<(f32, f32)> {
+    let w_disc = wrap_discriminant(wrap);
+    TEXT_SHAPE_CACHE
+        .try_with(|cell| {
+            cell.try_borrow().ok().and_then(|c| {
+                c.get(key).and_then(|entry| {
+                    entry
+                        .probes
+                        .iter()
+                        .find(|(w, wr, _)| *w == width_bits && *wr == w_disc)
+                        .map(|(_, _, sz)| *sz)
+                })
+            })
+        })
+        .ok()
+        .flatten()
+}
+
+fn text_shape_cache_insert(key: TextShapeKey, entry: TextShapeEntry) {
+    let _ = TEXT_SHAPE_CACHE.try_with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            if cache.len() >= MAX_TEXT_SHAPE_CACHE_ENTRIES && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            cache.insert(key, entry);
+        }
+    });
+}
+
+fn text_shape_cache_record_probe(
+    key: &TextShapeKey,
+    width_bits: Option<u32>,
+    wrap: Wrap,
+    size: (f32, f32),
+) {
+    let w_disc = wrap_discriminant(wrap);
+    let _ = TEXT_SHAPE_CACHE.try_with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            if let Some(entry) = cache.get_mut(key) {
+                if !entry
+                    .probes
+                    .iter()
+                    .any(|(w, wr, _)| *w == width_bits && *wr == w_disc)
+                {
+                    if entry.probes.len() >= 8 {
+                        entry.probes.remove(0);
+                    }
+                    entry.probes.push((width_bits, w_disc, size));
+                }
+            }
+        }
+    });
+}
+
+fn materialize_deferred(font_system: &mut FontSystem, item: &mut InlineItem) {
+    let Some(deferred) = item.deferred.take() else {
+        return;
+    };
+    let single_attrs = deferred.attrs.to_attrs(0);
+    item.buffer.set_wrap(font_system, item.layout_wrap);
+    item.buffer
+        .set_text(font_system, &deferred.text, &single_attrs, Shaping::Advanced);
+    item.last_shaped = Some((None, item.layout_wrap));
+    item.shape_cache_key = Some(Box::new(deferred.cache_key));
+    if let Some(width) = deferred.finalized_width {
+        shape_with_text_indent(font_system, item, Some(width), item.layout_wrap);
+    }
+}
+
+fn build_deferred_buffer(
+    deferred: &DeferredSingleSpan,
+    layout_wrap: Wrap,
+    load_emoji: bool,
+) -> Buffer {
+    let mut fs = PooledFontSystem::acquire_base(load_emoji);
+    let mut buffer = Buffer::new_empty(deferred.metrics);
+    buffer.set_wrap(&mut fs, layout_wrap);
+    let single_attrs = deferred.attrs.to_attrs(0);
+    buffer.set_text(&mut fs, &deferred.text, &single_attrs, Shaping::Advanced);
+    if let Some(width) = deferred.finalized_width {
+        buffer.set_size(&mut fs, Some(width.max(0.0)), None);
+        buffer.shape_until_scroll(&mut fs, false);
+    }
+    buffer
+}
+
+thread_local! {
+    static BASE_FONT_SYSTEM_POOL: std::cell::RefCell<[Option<FontSystem>; 2]> =
+        const { std::cell::RefCell::new([None, None]) };
+}
+
+/// RAII handle around `FontSystem` that returns bundled base-font systems
+/// (along with their warm `font_cache`, `shape_run_cache`, and
+/// `font_matches_cache`) to a bounded 2-slot thread-local pool on drop.
+struct PooledFontSystem {
+    inner: Option<FontSystem>,
+    load_emoji: bool,
+    poolable: bool,
+}
+
+impl PooledFontSystem {
+    fn acquire_base(load_emoji: bool) -> Self {
+        let slot_idx = usize::from(load_emoji);
+        let reused = BASE_FONT_SYSTEM_POOL
+            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut p| p[slot_idx].take()))
+            .ok()
+            .flatten();
+        let fs = reused.unwrap_or_else(|| {
+            FontSystem::new_with_locale_and_db(
+                "en-US".to_string(),
+                base_font_database(load_emoji).0.clone(),
+            )
+        });
+        Self {
+            inner: Some(fs),
+            load_emoji,
+            poolable: true,
+        }
+    }
+
+    fn new_unpooled(font_system: FontSystem, load_emoji: bool) -> Self {
+        Self {
+            inner: Some(font_system),
+            load_emoji,
+            poolable: false,
+        }
+    }
+}
+
+impl std::ops::Deref for PooledFontSystem {
+    type Target = FontSystem;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.inner
+            .as_ref()
+            .expect("invariant: PooledFontSystem live until drop")
+    }
+}
+
+impl std::ops::DerefMut for PooledFontSystem {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.inner
+            .as_mut()
+            .expect("invariant: PooledFontSystem live until drop")
+    }
+}
+
+impl Drop for PooledFontSystem {
+    fn drop(&mut self) {
+        if !self.poolable || std::thread::panicking() {
+            return;
+        }
+        if let Some(fs) = self.inner.take() {
+            let slot_idx = usize::from(self.load_emoji);
+            let _ = BASE_FONT_SYSTEM_POOL.try_with(|cell| {
+                if let Ok(mut pool) = cell.try_borrow_mut() {
+                    if pool[slot_idx].is_none() {
+                        pool[slot_idx] = Some(fs);
+                    }
+                }
+            });
+        }
+    }
+}
+
 /// Owns the font set and shaping caches for one render pass, plus every
 /// inline formatting context discovered while building the tree. Lives in
 /// [`crate::DomLayout`] so paint can rasterize the shaped glyphs.
 pub struct TextEngine {
     canvas_hints: canvas_hints::Hints,
-    font_system: FontSystem,
-    loaded_families: HashMap<String, LoadedFamily>,
+    font_system: PooledFontSystem,
+    loaded_families: Arc<HashMap<String, LoadedFamily>>,
     swash: SwashCache,
     variable_swash: VariableSwashCache,
     shape_templates: HashMap<String, Vec<ShapeTemplate>>,
@@ -1059,8 +1407,8 @@ pub struct TextEngine {
 /// Font caches and measured text reusable across layouts.
 pub(crate) struct RecycledText {
     canvas_hints: canvas_hints::Hints,
-    font_system: FontSystem,
-    loaded_families: HashMap<String, LoadedFamily>,
+    font_system: PooledFontSystem,
+    loaded_families: Arc<HashMap<String, LoadedFamily>>,
     fonts: Vec<WebFont>,
     load_emoji: bool,
     items: Vec<InlineItem>,
@@ -1181,79 +1529,79 @@ impl VariableSwashCache {
         resolved
     }
 
-    fn with_pixels<F: FnMut(i32, i32, Color)>(
+    fn get_image(
         &mut self,
         font_system: &mut FontSystem,
         cache_key: CacheKey,
         variations: Arc<FontVariations>,
-        base: Color,
-        mut f: F,
-    ) {
+    ) -> Option<&SwashImage> {
         let render_variations = Arc::clone(&variations);
         let key = VariableCacheKey {
             glyph: cache_key,
             variations,
         };
-        let image = self.images.entry(key).or_insert_with(|| {
-            let font = font_system.get_font(cache_key.font_id)?;
-            let settings = render_variations.iter().map(|variation| {
-                (
-                    swash::tag_from_bytes(variation.tag.as_bytes()),
-                    variation.value.0,
+        self.images
+            .entry(key)
+            .or_insert_with(|| {
+                let font = font_system.get_font(cache_key.font_id)?;
+                let settings = render_variations.iter().map(|variation| {
+                    (
+                        swash::tag_from_bytes(variation.tag.as_bytes()),
+                        variation.value.0,
+                    )
+                });
+                let mut scaler = self
+                    .context
+                    .builder(font.as_swash())
+                    .size(f32::from_bits(cache_key.font_size_bits))
+                    .hint(true)
+                    .variations(settings)
+                    .build();
+                let offset = Vector::new(cache_key.x_bin.as_float(), cache_key.y_bin.as_float());
+                Render::new(&[
+                    Source::ColorOutline(0),
+                    Source::ColorBitmap(StrikeWith::BestFit),
+                    Source::Outline,
+                ])
+                .format(Format::Alpha)
+                .offset(offset)
+                .transform(
+                    cache_key
+                        .flags
+                        .contains(CacheKeyFlags::FAKE_ITALIC)
+                        .then(|| {
+                            Transform::skew(Angle::from_degrees(14.0), Angle::from_degrees(0.0))
+                        }),
                 )
-            });
-            let mut scaler = self
-                .context
-                .builder(font.as_swash())
-                .size(f32::from_bits(cache_key.font_size_bits))
-                .hint(true)
-                .variations(settings)
-                .build();
-            let offset = Vector::new(cache_key.x_bin.as_float(), cache_key.y_bin.as_float());
-            Render::new(&[
-                Source::ColorOutline(0),
-                Source::ColorBitmap(StrikeWith::BestFit),
-                Source::Outline,
-            ])
-            .format(Format::Alpha)
-            .offset(offset)
-            .transform(
-                cache_key
-                    .flags
-                    .contains(CacheKeyFlags::FAKE_ITALIC)
-                    .then(|| Transform::skew(Angle::from_degrees(14.0), Angle::from_degrees(0.0))),
-            )
-            .render(&mut scaler, cache_key.glyph_id)
-        });
-        let Some(image) = image else { return };
-        let left = image.placement.left;
-        let top = -image.placement.top;
-        match image.content {
-            SwashContent::Mask => {
-                for (index, alpha) in image.data.iter().copied().enumerate() {
-                    let x = index as i32 % image.placement.width as i32;
-                    let y = index as i32 / image.placement.width as i32;
-                    f(
-                        left + x,
-                        top + y,
-                        Color(((alpha as u32) << 24) | base.0 & 0x00FF_FFFF),
-                    );
-                }
-            }
-            SwashContent::Color => {
-                for (index, rgba) in image.data.chunks_exact(4).enumerate() {
-                    let x = index as i32 % image.placement.width as i32;
-                    let y = index as i32 / image.placement.width as i32;
-                    f(
-                        left + x,
-                        top + y,
-                        Color::rgba(rgba[0], rgba[1], rgba[2], rgba[3]),
-                    );
-                }
-            }
-            SwashContent::SubpixelMask => {}
+                .render(&mut scaler, cache_key.glyph_id)
+            })
+            .as_ref()
+    }
+}
+
+const MAX_BUNDLED_GLYPH_CACHE_ENTRIES: usize = 4_096;
+const MAX_BUNDLED_GLYPH_DATA_BYTES: usize = 16_384;
+
+/// Bounded thread-local raster cache for immutable bundled base fonts.
+/// Entries are strictly capped in count and per-glyph byte size so large
+/// display sizes cannot grow TLS memory unboundedly.
+struct BundledGlyphCache {
+    swash: SwashCache,
+    images: crate::fxhash::FxHashMap<(bool, CacheKey), Option<SwashImage>>,
+}
+
+impl BundledGlyphCache {
+    fn new() -> Self {
+        Self {
+            swash: SwashCache::new(),
+            images: crate::fxhash::fx_hash_map(),
         }
     }
+}
+
+thread_local! {
+    static BUNDLED_GLYPH_CACHE: std::cell::RefCell<BundledGlyphCache> =
+        std::cell::RefCell::new(BundledGlyphCache::new());
 }
 
 const REPLACED_CONTEXT_BIT: usize = 1usize << (usize::BITS - 1);
@@ -1538,7 +1886,10 @@ impl TextEngine {
             {
                 continue;
             }
-            if let [line] = item.buffer.lines.as_slice() {
+            if let Some(deferred) = item.deferred.as_deref() {
+                let text = deferred.text.clone();
+                recycled.entry(text).or_default().push(item);
+            } else if let [line] = item.buffer.lines.as_slice() {
                 recycled.entry(line.text().to_owned()).or_default().push(item);
             }
         }
@@ -1580,12 +1931,18 @@ impl TextEngine {
     }
 
     pub(crate) fn new_with_web_fonts_and_emoji(fonts: &[WebFont], load_emoji: bool) -> Self {
-        let (db, loaded_families) = if fonts.is_empty() {
-            (*base_font_database(load_emoji)).clone()
-        } else if let Some(cached) = cached_web_font_database(fonts, load_emoji) {
+        if fonts.is_empty() {
+            let loaded_families = base_font_database(load_emoji).1.clone();
+            let font_system = PooledFontSystem::acquire_base(load_emoji);
+            return Self::with_font_system(font_system, loaded_families, load_emoji);
+        }
+        let (db, loaded_families) = if let Some(cached) = cached_web_font_database(fonts, load_emoji)
+        {
             cached.database.clone()
         } else {
-            let (mut db, mut loaded_families) = (*base_font_database(load_emoji)).clone();
+            let base = base_font_database(load_emoji);
+            let mut db = base.0.clone();
+            let mut loaded_families = (*base.1).clone();
             let mut declarations = Vec::new();
             for font in fonts {
                 for id in db.load_font_source(cosmic_text::fontdb::Source::Binary(
@@ -1601,9 +1958,12 @@ impl TextEngine {
                     .faces
                     .append(&mut family.faces);
             }
-            cache_web_font_database(fonts, load_emoji, (db, loaded_families))
+            cache_web_font_database(fonts, load_emoji, (db, Arc::new(loaded_families)))
         };
-        let font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+        let font_system = PooledFontSystem::new_unpooled(
+            FontSystem::new_with_locale_and_db("en-US".to_string(), db),
+            load_emoji,
+        );
         Self {
             fonts: fonts.to_vec(),
             ..Self::with_font_system(font_system, loaded_families, load_emoji)
@@ -1611,8 +1971,8 @@ impl TextEngine {
     }
 
     fn with_font_system(
-        font_system: FontSystem,
-        loaded_families: HashMap<String, LoadedFamily>,
+        font_system: PooledFontSystem,
+        loaded_families: Arc<HashMap<String, LoadedFamily>>,
         load_emoji: bool,
     ) -> Self {
         TextEngine {
@@ -1802,8 +2162,12 @@ impl TextEngine {
             font_system,
             swash,
             variable_swash,
+            fonts,
+            load_emoji,
             ..
         } = self;
+        let use_bundled_glyph_cache = fonts.is_empty();
+        let load_emoji = *load_emoji;
 
         for run in buffer.layout_runs() {
             let ox = (if align_right { x - run.line_w } else { x }) * raster_scale;
@@ -1815,8 +2179,10 @@ impl TextEngine {
                     font_system,
                     swash,
                     variable_swash,
+                    use_bundled_glyph_cache,
+                    load_emoji,
                     glyph,
-                    physical,
+                    &physical,
                     &variation_sets,
                     glyph_color,
                     ox,
@@ -1825,13 +2191,11 @@ impl TextEngine {
                     raster_scale,
                     clip_bounds,
                     clip_mask,
+                    None,
+                    false,
                     pw,
                     ph,
                     pixels,
-                    |gx, gy, color| {
-                        let _ = (gx, gy);
-                        (color.r(), color.g(), color.b())
-                    },
                 );
             }
         }
@@ -2173,6 +2537,111 @@ impl TextEngine {
         }
         let cacheable_template = single_span && text_len <= SHAPE_TEMPLATE_TEXT_LIMIT;
         let template_text = cacheable_template.then(|| spans[0].0.as_str());
+        let deferrable_single_span = single_span
+            && self.fonts.is_empty()
+            && !indented
+            && !balance_wrap
+            && line_clamp.is_none()
+            && !ellipsis_overflow
+            && align.is_none()
+            && clear_breaks.is_empty()
+            && spans[0].1.variations.is_none()
+            && text_len <= MAX_TEXT_SHAPE_CACHE_TEXT_LEN
+            && !spans[0].0.contains(['\u{2028}', '\u{2029}']);
+        let shape_cache_key = deferrable_single_span.then(|| {
+            TextShapeKey::new(
+                self.load_emoji,
+                &spans[0].0,
+                metrics,
+                layout_wrap,
+                min_content_wrap,
+                &spans[0].1,
+            )
+        });
+        if let Some(cache_key) = shape_cache_key.as_ref() {
+            if let Some(cached) = text_shape_cache_get(cache_key) {
+                #[cfg(test)]
+                if let Some(text) = template_text {
+                    let already_in_engine = self.shape_templates.get(text).is_some_and(|list| {
+                        list.iter().any(|t| {
+                            t.font_size_bits == metrics.font_size.to_bits()
+                                && t.line_height_bits == metrics.line_height.to_bits()
+                                && t.wrap == layout_wrap
+                                && t.attrs == spans[0].1
+                        })
+                    });
+                    if already_in_engine {
+                        self.shape_template_hits += 1;
+                    } else if self.shape_template_count < SHAPE_TEMPLATE_LIMIT {
+                        self.shape_templates
+                            .entry(text.to_owned())
+                            .or_default()
+                            .push(ShapeTemplate {
+                                font_size_bits: metrics.font_size.to_bits(),
+                                line_height_bits: metrics.line_height.to_bits(),
+                                wrap: layout_wrap,
+                                attrs: spans[0].1.clone(),
+                                buffer: Buffer::new_empty(metrics),
+                            });
+                        self.shape_template_count += 1;
+                    }
+                }
+                let idx = self.items.len();
+                let recyclable = recyclable.then(|| Box::new(spans[0].1.clone()));
+                let (text, attrs) = spans.swap_remove(0);
+                let natural_size = (
+                    cached.natural_size.0,
+                    cached.natural_size.1.max(forced_min_height),
+                );
+                let natural_word_size = (
+                    cached.natural_word_size.0,
+                    cached.natural_word_size.1.max(forced_min_height),
+                );
+                self.items.push(InlineItem {
+                    buffer: Buffer::new_empty(metrics),
+                    layout_wrap,
+                    min_content_wrap,
+                    source_buffer: None,
+                    float_bands: Vec::new(),
+                    clear_breaks: Box::new([]),
+                    text_indent,
+                    first_line_offset: 0.0,
+                    balance_wrap: false,
+                    align: None,
+                    forced_min_height,
+                    last_shaped: None,
+                    unwrapped_natural_width: cached.unwrapped_natural_width,
+                    deferred: Some(Box::new(DeferredSingleSpan {
+                        text,
+                        attrs,
+                        metrics,
+                        cache_key: cache_key.clone(),
+                        natural_size,
+                        natural_word_size,
+                        finalized_width: None,
+                        finalized_size: natural_size,
+                    })),
+                    shape_cache_key: None,
+                    origin: (0.0, 0.0),
+                    clip: None,
+                    clip_fills: Vec::new(),
+                    variation_sets: Vec::new(),
+                    line_clamp: None,
+                    ellipsis_overflow: false,
+                    marker_buffer: None,
+                    marker: None,
+                    owner_text: None,
+                    owner_ranges: Vec::new(),
+                    owner_boxes: Vec::new(),
+                    boundary_events: Vec::new(),
+                    relative_owner_ranges: Vec::new(),
+                    caret_run: None,
+                    measured: Vec::new(),
+                    recyclable,
+                });
+                return Some(idx);
+            }
+        }
         let cached_buffer = template_text.and_then(|text| {
             self.shape_templates.get(text).and_then(|templates| {
                 templates.iter().find_map(|template| {
@@ -2231,13 +2700,33 @@ impl TextEngine {
         });
         let defaults = Attrs::new().family(Family::Name(FAMILY));
         if !template_hit {
-            buffer.set_rich_text(
-                &mut self.font_system,
-                rich,
-                &defaults,
-                Shaping::Advanced,
-                None,
-            );
+            if single_span && !spans[0].0.contains(['\u{2028}', '\u{2029}']) {
+                let variation_index = spans[0]
+                    .1
+                    .variations
+                    .as_ref()
+                    .and_then(|variations| {
+                        variation_sets
+                            .iter()
+                            .position(|existing| **existing == **variations)
+                    })
+                    .map_or(0, |index| index + 1);
+                let single_attrs = spans[0].1.to_attrs(variation_index);
+                buffer.set_text(
+                    &mut self.font_system,
+                    &spans[0].0,
+                    &single_attrs,
+                    Shaping::Advanced,
+                );
+            } else {
+                buffer.set_rich_text(
+                    &mut self.font_system,
+                    rich,
+                    &defaults,
+                    Shaping::Advanced,
+                    None,
+                );
+            }
             if let Some(text) = template_text {
                 if self.shape_template_count < SHAPE_TEMPLATE_LIMIT {
                     self.shape_templates
@@ -2327,6 +2816,39 @@ impl TextEngine {
         }
         let source_buffer =
             (indented || !boundary_events.is_empty()).then(|| buffer.clone());
+        let (last_shaped, unwrapped_natural_width) =
+            if source_buffer.is_none() && align.is_none() && !balance_wrap && line_clamp.is_none() {
+                let all_ltr = !buffer.lines.is_empty()
+                    && buffer
+                        .lines
+                        .iter()
+                        .all(|line| line.shape_opt().is_some_and(|shape| !shape.rtl));
+                let natural_w = all_ltr.then(|| {
+                    buffer
+                        .layout_runs()
+                        .fold(0.0f32, |max_w, run| max_w.max(run.line_w))
+                });
+                (Some((None, layout_wrap)), natural_w)
+            } else {
+                (None, None)
+            };
+        if let Some(cache_key) = shape_cache_key.as_ref() {
+            let mut w_raw = 0.0f32;
+            let mut h_raw = 0.0f32;
+            for run in buffer.layout_runs() {
+                w_raw = w_raw.max(run.line_w.max(0.0));
+                h_raw = h_raw.max(run.line_top + run.line_height);
+            }
+            text_shape_cache_insert(
+                cache_key.clone(),
+                TextShapeEntry {
+                    natural_size: (w_raw.ceil(), h_raw),
+                    natural_word_size: (w_raw, h_raw),
+                    unwrapped_natural_width,
+                    probes: Vec::new(),
+                },
+            );
+        }
         self.items.push(InlineItem {
             buffer,
             layout_wrap,
@@ -2339,6 +2861,10 @@ impl TextEngine {
             balance_wrap,
             align,
             forced_min_height,
+            last_shaped,
+            unwrapped_natural_width,
+            deferred: None,
+            shape_cache_key: shape_cache_key.map(Box::new),
             origin: (0.0, 0.0),
             clip: None,
             clip_fills,
@@ -2388,16 +2914,55 @@ impl TextEngine {
             font_system, items, ..
         } = self;
         let item = &mut items[idx];
+        if item.float_bands.is_empty() {
+            if let Some(deferred) = item.deferred.as_deref() {
+                let clamped = width.map(|v| v.max(0.0));
+                if clamped.is_none()
+                    || item
+                        .unwrapped_natural_width
+                        .is_some_and(|nat_w| clamped.is_some_and(|w| w >= nat_w + 0.5))
+                {
+                    let size = deferred.natural_size;
+                    if item.measured.len() == 16 {
+                        item.measured.remove(0);
+                    }
+                    item.measured.push((key, wrap, size));
+                    return size;
+                }
+                let clamped_bits = clamped.map(f32::to_bits);
+                if let Some(cached_size) =
+                    text_shape_cache_lookup_probe(&deferred.cache_key, clamped_bits, wrap)
+                {
+                    let size = (cached_size.0, cached_size.1.max(item.forced_min_height));
+                    if item.measured.len() == 16 {
+                        item.measured.remove(0);
+                    }
+                    item.measured.push((key, wrap, size));
+                    return size;
+                }
+                materialize_deferred(font_system, item);
+            }
+        } else if item.deferred.is_some() {
+            materialize_deferred(font_system, item);
+        }
         shape_with_text_indent(font_system, item, width, wrap);
-        let (width, height, clamped) = buffer_size(item);
+        let (measured_w, height, clamped) = buffer_size(item);
         let size = (
-            width,
+            measured_w,
             if clamped {
                 height
             } else {
                 height.max(item.forced_min_height)
             },
         );
+        if item.float_bands.is_empty() {
+            if let Some(cache_key) = item.shape_cache_key.as_deref() {
+                let clamped_bits = width.map(|v| v.max(0.0).to_bits());
+                if clamped_bits.is_some() {
+                    text_shape_cache_record_probe(cache_key, clamped_bits, wrap, (measured_w, height));
+                }
+            }
+        }
         if item.measured.len() == 16 {
             item.measured.remove(0);
         }
@@ -2416,6 +2981,13 @@ impl TextEngine {
         let Some(item) = items.get_mut(idx) else {
             return (0.0, 0.0);
         };
+        if item.float_bands.is_empty() {
+            if let Some(deferred) = item.deferred.as_deref() {
+                return deferred.natural_word_size;
+            }
+        } else if item.deferred.is_some() {
+            materialize_deferred(font_system, item);
+        }
         let wrap = item.layout_wrap;
         shape_with_text_indent(font_system, item, None, wrap);
         let mut width = 0.0f32;
@@ -2541,6 +3113,31 @@ impl TextEngine {
         let item = &mut items[idx];
         let content_width = content_width.max(0.0);
         let wrap = item.layout_wrap;
+        if item.float_bands.is_empty() && item.marker_buffer.is_none() && !item.balance_wrap {
+            if let Some(deferred) = item.deferred.as_deref_mut() {
+                deferred.finalized_width = Some(content_width);
+                deferred.finalized_size = if item
+                    .unwrapped_natural_width
+                    .is_some_and(|nat_w| content_width >= nat_w + 0.5)
+                {
+                    deferred.natural_size
+                } else if let Some(sz) = text_shape_cache_lookup_probe(
+                    &deferred.cache_key,
+                    Some(content_width.to_bits()),
+                    wrap,
+                ) {
+                    (sz.0, sz.1.max(item.forced_min_height))
+                } else {
+                    deferred.natural_size
+                };
+                item.origin = content_origin;
+                item.clip = clip;
+                return;
+            }
+        }
+        if item.deferred.is_some() {
+            materialize_deferred(font_system, item);
+        }
         shape_with_text_indent(font_system, item, Some(content_width), wrap);
         let balanced_width = (item.balance_wrap && item.float_bands.is_empty())
             .then(|| balance_wrap_width(font_system, &mut item.buffer, content_width))
@@ -2623,6 +3220,17 @@ impl TextEngine {
     /// A plain paragraph needs no source map or per-glyph traversal.
     pub(crate) fn scrolling_bounds(&self, index: usize) -> Option<Rect> {
         let item = self.items.get(index)?;
+        if let Some(deferred) = item.deferred.as_deref() {
+            if deferred.text.trim_ascii().is_empty() || deferred.finalized_size.0 <= 0.0 {
+                return None;
+            }
+            return Some(Rect {
+                x: item.origin.0,
+                y: item.origin.1,
+                width: deferred.finalized_size.0,
+                height: deferred.finalized_size.1,
+            });
+        }
         let starts = item.owner_text.as_deref()
             .filter(|_| !item.boundary_events.is_empty())
             .map(|source| source_line_starts(&item.buffer, source))
@@ -2832,9 +3440,16 @@ impl TextEngine {
         if hit != parent && !boundaries.iter().any(|boundary|
             boundary.node == hit || tree.ancestors(boundary.node).contains(&hit))
         { return None; }
-        let starts = source_line_starts(&item.buffer, &source);
+        let temp_buffer;
+        let buffer = if let Some(deferred) = item.deferred.as_deref() {
+            temp_buffer = build_deferred_buffer(deferred, item.layout_wrap, self.load_emoji);
+            &temp_buffer
+        } else {
+            &item.buffer
+        };
+        let starts = source_line_starts(buffer, &source);
         let mut best: Option<(f32, usize, cosmic_text::Affinity)> = None;
-        for (line_index, run) in item.buffer.layout_runs().enumerate() {
+        for (line_index, run) in buffer.layout_runs().enumerate() {
             if item.line_clamp.is_some_and(|limit| line_index >= limit) { break; }
             let start = *starts.get(run.line_i)?;
             let (line_start, end) = visual_line_source_bounds(item, &run, start);
@@ -2856,7 +3471,7 @@ impl TextEngine {
                 // Buffer::hit already implements grapheme/ligature and bidi
                 // boundaries. Remove the extra offsets applied by paint.
                 let hit_x = (x - dx).clamp(glyph.x, glyph.x + glyph.w);
-                let cursor = item.buffer.hit(hit_x, run.line_top + run.line_height * 0.5)?;
+                let cursor = buffer.hit(hit_x, run.line_top + run.line_height * 0.5)?;
                 best = Some((distance, start + cursor.index, cursor.affinity));
             }
         }
@@ -2886,7 +3501,14 @@ impl TextEngine {
         let mut start = 0;
         for &index in indices {
             let Some(item) = self.items.get(index) else { continue; };
-            let Some(run) = item.buffer.layout_runs().next() else { continue; };
+            let temp_buffer;
+            let buffer = if let Some(deferred) = item.deferred.as_deref() {
+                temp_buffer = build_deferred_buffer(deferred, item.layout_wrap, self.load_emoji);
+                &temp_buffer
+            } else {
+                &item.buffer
+            };
+            let Some(run) = buffer.layout_runs().next() else { continue; };
             let (x, y) = (x - item.origin.0, y - item.origin.1);
             if y >= run.line_top && y < run.line_top + run.line_height
                 && (run.glyphs.iter().any(|g| x >= g.x && x < g.x + g.w)
@@ -2895,7 +3517,7 @@ impl TextEngine {
                     || (final_leaf && !run.rtl && indices.last() == Some(&index)
                         && run.glyphs.last().is_some_and(|g| x >= g.x + g.w)))
             {
-                let cursor = item.buffer.hit(x, y)?;
+                let cursor = buffer.hit(x, y)?;
                 let byte = start + cursor.index;
                 let mut nearest = (usize::MAX, 0);
                 let mut space = true;
@@ -2936,7 +3558,14 @@ impl TextEngine {
         let mut cursor = 0;
         for &index in indices {
             let Some(item) = self.items.get(index) else { continue; };
-            let Some(run) = item.buffer.layout_runs().next() else { continue; };
+            let temp_buffer;
+            let buffer = if let Some(deferred) = item.deferred.as_deref() {
+                temp_buffer = build_deferred_buffer(deferred, item.layout_wrap, self.load_emoji);
+                &temp_buffer
+            } else {
+                &item.buffer
+            };
+            let Some(run) = buffer.layout_runs().next() else { continue; };
             let start = cursor;
             cursor += run.text.len();
             if from == to && (start..=cursor).contains(&lo) {
@@ -2998,8 +3627,15 @@ impl TextEngine {
             spans.push((lo, hi, slot, self.inline_font_box_metrics(style)));
         }
         if spans.is_empty() { return; }
-        let starts = source_line_starts(&item.buffer, &source);
-        for (line_index, run) in item.buffer.layout_runs().enumerate() {
+        let temp_buffer;
+        let buffer = if let Some(deferred) = item.deferred.as_deref() {
+            temp_buffer = build_deferred_buffer(deferred, item.layout_wrap, self.load_emoji);
+            &temp_buffer
+        } else {
+            &item.buffer
+        };
+        let starts = source_line_starts(buffer, &source);
+        for (line_index, run) in buffer.layout_runs().enumerate() {
             if item.line_clamp.is_some_and(|limit| line_index >= limit) { break; }
             let Some(&start) = starts.get(run.line_i) else { continue; };
             let (line_start, line_end) = visual_line_source_bounds(item, &run, start);
@@ -3062,11 +3698,18 @@ impl TextEngine {
         let (source, boundaries) = self.caret_source(index, parent, tree, styles)?;
         let boundary = boundaries.iter().filter(|boundary| boundary.node == node)
             .min_by_key(|boundary| boundary.offset.abs_diff(offset))?;
-        let starts = source_line_starts(&item.buffer, &source);
+        let temp_buffer;
+        let buffer = if let Some(deferred) = item.deferred.as_deref() {
+            temp_buffer = build_deferred_buffer(deferred, item.layout_wrap, self.load_emoji);
+            &temp_buffer
+        } else {
+            &item.buffer
+        };
+        let starts = source_line_starts(buffer, &source);
         let style = tree.with_node(node, |node| node.parent)
             .flatten().and_then(|id| styles.get(&id)).or_else(|| styles.get(&parent))?;
         let (ascent, descent) = self.inline_font_box_metrics(style);
-        for (line_index, run) in item.buffer.layout_runs().enumerate() {
+        for (line_index, run) in buffer.layout_runs().enumerate() {
             if item.line_clamp.is_some_and(|limit| line_index >= limit) { break; }
             let start = *starts.get(run.line_i)?;
             let (line_start, line_end) = visual_line_source_bounds(item, &run, start);
@@ -4023,10 +4666,27 @@ fn shape_with_text_indent(
         };
 
     let Some(source) = item.source_buffer.as_ref() else {
+        let clamped = width.map(|value| value.max(0.0));
+        let key = (clamped.map(f32::to_bits), wrap);
+        if item.last_shaped == Some(key) {
+            return;
+        }
+        if item.align.is_none() {
+            if let Some(natural_w) = item.unwrapped_natural_width {
+                let threshold = natural_w + 0.5;
+                let prev_unwrapped = item.last_shaped.is_some_and(|(prev_w, _)| {
+                    prev_w.is_none_or(|bits| f32::from_bits(bits) >= threshold)
+                });
+                let next_unwrapped = clamped.is_none_or(|w| w >= threshold);
+                if prev_unwrapped && next_unwrapped {
+                    return;
+                }
+            }
+        }
         item.buffer.set_wrap(font_system, wrap);
-        item.buffer
-            .set_size(font_system, width.map(|value| value.max(0.0)), None);
+        item.buffer.set_size(font_system, clamped, None);
         item.buffer.shape_until_scroll(font_system, false);
+        item.last_shaped = Some(key);
         return;
     };
     item.buffer = source.clone();
@@ -4358,12 +5018,13 @@ pub(crate) fn inline_child_ok(
             {
                 *has_text = true;
             }
-            for gc in crate::dom::rendered_children(tree, cid) {
-                if !inline_child_ok(tree, gc, styles, has_text) {
-                    return false;
+            let mut ok = true;
+            crate::dom::for_each_rendered_child(tree, cid, |gc| {
+                if ok && !inline_child_ok(tree, gc, styles, has_text) {
+                    ok = false;
                 }
-            }
-            true
+            });
+            ok
         }
         _ => true,
     }
@@ -4498,6 +5159,15 @@ fn inline_item_may_intersect_surface(
         }
     }
 
+    if let Some(deferred) = item.deferred.as_deref() {
+        let max_font_size = deferred.metrics.font_size.max(0.0);
+        let ink_guard = max_font_size.mul_add(4.0, 4.0);
+        let origin_y = item.origin.1 + offset.1;
+        let visual_top = origin_y - ink_guard;
+        let visual_bottom = origin_y + deferred.finalized_size.1 + ink_guard;
+        return visual_top < surface_bottom && visual_bottom > 0.0;
+    }
+
     let mut line_top = f32::INFINITY;
     let mut line_bottom = f32::NEG_INFINITY;
     let mut max_font_size = 0.0f32;
@@ -4532,7 +5202,97 @@ fn inline_item_may_intersect_surface(
     visual_top < surface_bottom && visual_bottom > 0.0
 }
 
+fn inline_item_ink_bounds(item: &InlineItem, offset: (f32, f32)) -> Option<Rect> {
+    if let Some(deferred) = item.deferred.as_deref() {
+        let ink_guard = deferred.metrics.font_size.max(0.0).mul_add(2.0, 4.0);
+        let x0 = item.origin.0 + offset.0 - ink_guard;
+        let y0 = item.origin.1 + offset.1 - ink_guard;
+        let w = deferred.finalized_size.0 + 2.0 * ink_guard;
+        let h = deferred.finalized_size.1 + 2.0 * ink_guard;
+        if !(x0.is_finite() && y0.is_finite() && w.is_finite() && h.is_finite()) {
+            return None;
+        }
+        return Some(Rect {
+            x: x0,
+            y: y0,
+            width: w.max(0.0),
+            height: h.max(0.0),
+        });
+    }
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut line_top = f32::INFINITY;
+    let mut line_bottom = f32::NEG_INFINITY;
+    let mut max_font_size = 0.0f32;
+    for (line_index, run) in item.buffer.layout_runs().enumerate() {
+        let line_offset = if line_index == 0 {
+            item.first_line_offset
+        } else {
+            0.0
+        };
+        line_top = line_top.min(run.line_top);
+        line_bottom = line_bottom.max(run.line_top + run.line_height);
+        min_x = min_x.min(line_offset);
+        max_x = max_x.max(line_offset + run.line_w);
+        for glyph in run.glyphs {
+            if glyph.font_size.is_finite() {
+                max_font_size = max_font_size.max(glyph.font_size.max(0.0));
+            }
+            let gx = glyph.x + line_offset;
+            if gx.is_finite() && glyph.w.is_finite() {
+                min_x = min_x.min(gx);
+                max_x = max_x.max(gx + glyph.w);
+            }
+        }
+    }
+    if !line_top.is_finite() || !line_bottom.is_finite() || !min_x.is_finite() || !max_x.is_finite()
+    {
+        return None;
+    }
+    let mut rel_min_x = 0.0f32;
+    let mut rel_max_x = 0.0f32;
+    let mut rel_min_y = 0.0f32;
+    let mut rel_max_y = 0.0f32;
+    for range in &item.relative_owner_ranges {
+        if range.offset.0.is_finite() {
+            rel_min_x = rel_min_x.min(range.offset.0);
+            rel_max_x = rel_max_x.max(range.offset.0);
+        }
+        if range.offset.1.is_finite() {
+            rel_min_y = rel_min_y.min(range.offset.1);
+            rel_max_y = rel_max_y.max(range.offset.1);
+        }
+    }
+    if let Some(marker) = item.marker {
+        if marker.x.is_finite() {
+            min_x = min_x.min(marker.x);
+            max_x = max_x.max(marker.x + max_font_size.mul_add(2.0, 8.0));
+        }
+    }
+    let ink_guard = max_font_size.mul_add(2.0, 4.0);
+    let x0 = item.origin.0 + offset.0 + min_x + rel_min_x - ink_guard;
+    let x1 = item.origin.0 + offset.0 + max_x + rel_max_x + ink_guard;
+    let y0 = item.origin.1 + offset.1 + line_top + rel_min_y - ink_guard;
+    let y1 = item.origin.1 + offset.1 + line_bottom + rel_max_y + ink_guard;
+    if !(x0.is_finite() && x1.is_finite() && y0.is_finite() && y1.is_finite()) {
+        return None;
+    }
+    Some(Rect {
+        x: x0,
+        y: y0,
+        width: (x1 - x0).max(0.0),
+        height: (y1 - y0).max(0.0),
+    })
+}
+
 impl TextEngine {
+    /// Conservative paint-space ink bounds for inline item `idx`, shifted by
+    /// `offset`, including overflowing lines, relative offsets, and glyph
+    /// overhang padding.
+    pub(crate) fn item_paint_bounds(&self, idx: usize, offset: (f32, f32)) -> Option<Rect> {
+        let item = self.items.get(idx)?;
+        inline_item_ink_bounds(item, offset)
+    }
     /// Rasterize inline context `idx` into `pixmap`, honoring its finalized
     /// clip. Tests and generated items whose coordinates do not change between
     /// layout and paint use this path.
@@ -4607,8 +5367,12 @@ impl TextEngine {
             swash,
             variable_swash,
             items,
+            fonts,
+            load_emoji,
             ..
         } = self;
+        let use_bundled_glyph_cache = fonts.is_empty();
+        let load_emoji = *load_emoji;
         let Some(item) = items.get_mut(idx) else {
             return;
         };
@@ -4621,6 +5385,181 @@ impl TextEngine {
             raster_scale,
         ) {
             return;
+        }
+        // Fast path for visible deferred single-span bundled-font items:
+        // borrow a cached `Arc<Buffer>` and hold `BUNDLED_GLYPH_CACHE` once
+        // across all glyphs of this item without allocating/mutating `item.buffer`.
+        if use_bundled_glyph_cache
+            && item.clip_fills.is_empty()
+            && item.marker.is_none()
+            && item.variation_sets.is_empty()
+        {
+            if let Some(deferred) = item.deferred.as_deref() {
+                let effective_width = deferred.finalized_width.filter(|&w| {
+                    !item
+                        .unwrapped_natural_width
+                        .is_some_and(|nat_w| w >= nat_w + 0.5)
+                });
+                let cached_buf = get_or_build_paint_buffer(
+                    font_system,
+                    deferred,
+                    item.layout_wrap,
+                    effective_width,
+                );
+                let (ox, oy) = (
+                    (item.origin.0 + offset.0) * raster_scale,
+                    (item.origin.1 + offset.1) * raster_scale,
+                );
+                let pw = pixmap.width() as i32;
+                let ph = pixmap.height() as i32;
+                let clip_bounds = clip.map(|c| {
+                    (
+                        c.x * raster_scale,
+                        c.y * raster_scale,
+                        (c.x + c.width) * raster_scale,
+                        (c.y + c.height) * raster_scale,
+                    )
+                });
+                let c = deferred.attrs.color;
+                let glyph_color = Color::rgba(c[0], c[1], c[2], c[3]);
+                let mut deco_col = c;
+                if print_economy {
+                    deco_col = crate::paint::print_economy_color(deco_col);
+                }
+                let has_deco = deferred.attrs.underline
+                    || deferred.attrs.overline
+                    || deferred.attrs.line_through;
+                let mut underlines: Vec<(f32, f32, f32, f32, [u8; 4])> = Vec::new();
+                let pixels = pixmap.pixels_mut();
+                let painted_via_tls = BUNDLED_GLYPH_CACHE
+                    .try_with(|cell| {
+                        let Ok(mut cache) = cell.try_borrow_mut() else {
+                            return false;
+                        };
+                        for run in cached_buf.layout_runs() {
+                            if has_deco && !run.glyphs.is_empty() {
+                                let x0 = run.glyphs.first().map_or(0.0, |g| g.x);
+                                let x1 = run.glyphs.last().map_or(0.0, |g| g.x + g.w);
+                                let fsize = deferred.attrs.font_size;
+                                let seg = (x0, x1, fsize, deco_col, (0.0f32, 0.0f32));
+                                if deferred.attrs.underline {
+                                    underlines.push(decoration_stroke(seg, run.line_y, META_UNDERLINE));
+                                }
+                                if deferred.attrs.overline {
+                                    underlines.push(decoration_stroke(seg, run.line_y, META_OVERLINE));
+                                }
+                                if deferred.attrs.line_through {
+                                    underlines.push(decoration_stroke(seg, run.line_y, META_LINE_THROUGH));
+                                }
+                            }
+                            for glyph in run.glyphs {
+                                let physical = glyph.physical((0.0, 0.0), raster_scale);
+                                let key = (load_emoji, physical.cache_key);
+                                if let Some(entry) = cache.images.get(&key) {
+                                    if let Some(image) = entry.as_ref() {
+                                        blit_swash_image(
+                                            image,
+                                            &physical,
+                                            glyph_color,
+                                            ox,
+                                            oy,
+                                            run.line_y,
+                                            raster_scale,
+                                            clip_bounds,
+                                            clip_mask,
+                                            None,
+                                            print_economy,
+                                            pw,
+                                            ph,
+                                            pixels,
+                                        );
+                                    }
+                                    continue;
+                                }
+                                let rendered = cache
+                                    .swash
+                                    .get_image_uncached(font_system, physical.cache_key);
+                                if let Some(image) = rendered.as_ref() {
+                                    blit_swash_image(
+                                        image,
+                                        &physical,
+                                        glyph_color,
+                                        ox,
+                                        oy,
+                                        run.line_y,
+                                        raster_scale,
+                                        clip_bounds,
+                                        clip_mask,
+                                        None,
+                                        print_economy,
+                                        pw,
+                                        ph,
+                                        pixels,
+                                    );
+                                }
+                                let fits = rendered
+                                    .as_ref()
+                                    .is_none_or(|img| img.data.len() <= MAX_BUNDLED_GLYPH_DATA_BYTES);
+                                if fits {
+                                    if cache.images.len() >= MAX_BUNDLED_GLYPH_CACHE_ENTRIES {
+                                        cache.images.clear();
+                                    }
+                                    cache.images.insert(key, rendered);
+                                }
+                            }
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if painted_via_tls {
+                    for (x0, x1, y, thick, col) in underlines {
+                        if col[3] == 0 {
+                            continue;
+                        }
+                        let t = (thick.max(1.0) * raster_scale).round().max(1.0) as i32;
+                        for dt in 0..t {
+                            let py = oy as i32 + (y * raster_scale) as i32 + dt;
+                            if py < 0 || py >= ph {
+                                continue;
+                            }
+                            if let Some((_, cy0, _, cy1)) = clip_bounds {
+                                if (py as f32) < cy0 || (py as f32) >= cy1 {
+                                    continue;
+                                }
+                            }
+                            for px in (ox + x0 * raster_scale) as i32..(ox + x1 * raster_scale) as i32 {
+                                if px < 0 || px >= pw {
+                                    continue;
+                                }
+                                if let Some((cx0, _, cx1, _)) = clip_bounds {
+                                    if (px as f32) < cx0 || (px as f32) >= cx1 {
+                                        continue;
+                                    }
+                                }
+                                let i = (py * pw + px) as usize;
+                                let dst = pixels[i];
+                                let sa = col[3] as u32;
+                                let inv = 255 - sa;
+                                let out_a = sa + floor_div255(dst.alpha() as u32 * inv);
+                                let out_r = floor_div255(col[0] as u32 * sa) + floor_div255(dst.red() as u32 * inv);
+                                let out_g = floor_div255(col[1] as u32 * sa) + floor_div255(dst.green() as u32 * inv);
+                                let out_b = floor_div255(col[2] as u32 * sa) + floor_div255(dst.blue() as u32 * inv);
+                                pixels[i] = tiny_skia::PremultipliedColorU8::from_rgba(
+                                    out_r as u8,
+                                    out_g as u8,
+                                    out_b as u8,
+                                    out_a as u8,
+                                )
+                                .unwrap_or(dst);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        if item.deferred.is_some() {
+            materialize_deferred(font_system, item);
         }
         let (ox, oy) = (
             (item.origin.0 + offset.0) * raster_scale,
@@ -4649,44 +5588,45 @@ impl TextEngine {
 
         let mut underlines: Vec<(f32, f32, f32, f32, [u8; 4])> = Vec::new(); // x0, x1, y, thickness, color
         let mut fill_bounds: Vec<Option<(f32, f32, f32, f32)>> = vec![None; item.clip_fills.len()];
-        for (line_index, run) in item.buffer.layout_runs().enumerate() {
-            let line_offset = if line_index == 0 {
-                item.first_line_offset
-            } else {
-                0.0
-            };
-            let line_source_start = line_source_starts.get(run.line_i).copied().unwrap_or(0);
-            let (line_start, line_source_end) = visual_line_source_bounds(item, &run, line_source_start);
-            let inline_alignment =
-                line_edge_alignment_shift(item, line_start, line_source_end);
-            let base_y = run.line_y;
-            let mut segments: [Option<(f32, f32, f32, [u8; 4], (f32, f32))>; 3] = [None; 3];
-            let mut active_decorations = 0;
-            for g in run.glyphs {
-                // Keep decoration and background-clip bounds in lockstep with
-                // glyph painting. A truncated glyph must not leave an
-                // underline tail or expand a gradient's sampling bounds past
-                // the separately painted ellipsis marker.
-                if item.marker.is_some_and(|marker| {
-                    marker.line_index == line_index && g.x + line_offset + g.w > marker.content_end
-                }) {
-                    continue;
-                }
-                let mut relative = glyph_relative_offset(
-                    &item.relative_owner_ranges,
-                    line_source_start,
-                    g.start,
-                    g.end,
-                );
-                relative.0 += inline_alignment
-                    + line_advance_before_text(
-                        item,
-                        line_source_start + g.start,
-                        line_start,
-                        line_source_end,
+        // Only run the pre-pass when `-webkit-background-clip: text` fills are
+        // present (so span bounds are known before sampling each glyph). In the
+        // common case with no clip fills, decorations are accumulated during the
+        // single glyph-painting pass below.
+        if !item.clip_fills.is_empty() {
+            for (line_index, run) in item.buffer.layout_runs().enumerate() {
+                let line_offset = if line_index == 0 {
+                    item.first_line_offset
+                } else {
+                    0.0
+                };
+                let line_source_start = line_source_starts.get(run.line_i).copied().unwrap_or(0);
+                let (line_start, line_source_end) =
+                    visual_line_source_bounds(item, &run, line_source_start);
+                let inline_alignment =
+                    line_edge_alignment_shift(item, line_start, line_source_end);
+                for g in run.glyphs {
+                    if item.marker.is_some_and(|marker| {
+                        marker.line_index == line_index
+                            && g.x + line_offset + g.w > marker.content_end
+                    }) {
+                        continue;
+                    }
+                    let Some(fill_index) = metadata_fill(g.metadata) else {
+                        continue;
+                    };
+                    let mut relative = glyph_relative_offset(
+                        &item.relative_owner_ranges,
+                        line_source_start,
+                        g.start,
+                        g.end,
                     );
-                let decoration_flags = g.metadata & META_DECORATIONS;
-                if let Some(fill_index) = metadata_fill(g.metadata) {
+                    relative.0 += inline_alignment
+                        + line_advance_before_text(
+                            item,
+                            line_source_start + g.start,
+                            line_start,
+                            line_source_end,
+                        );
                     if let Some(bounds) = fill_bounds.get_mut(fill_index) {
                         let glyph_bounds = (
                             g.x + line_offset + relative.0,
@@ -4705,49 +5645,6 @@ impl TextEngine {
                         });
                     }
                 }
-                let mut col = g
-                    .color_opt
-                    .map(|c| [c.r(), c.g(), c.b(), c.a()])
-                    .unwrap_or([0, 0, 0, 255]);
-                if print_economy {
-                    col = crate::paint::print_economy_color(col);
-                }
-                if decoration_flags | active_decorations == 0 {
-                    continue;
-                }
-                active_decorations = decoration_flags;
-                for (index, flag) in [META_UNDERLINE, META_OVERLINE, META_LINE_THROUGH].into_iter().enumerate() {
-                    let segment = &mut segments[index];
-                    if decoration_flags & flag != 0 {
-                        match segment {
-                            Some((_, end, size, color, prior_relative))
-                                if *color == col && *prior_relative == relative =>
-                            {
-                                *end = g.x + line_offset + g.w + relative.0;
-                                *size = size.max(g.font_size);
-                            }
-                            _ => {
-                                if let Some(previous) = segment.take() {
-                                    underlines.push(decoration_stroke(previous, base_y, flag));
-                                }
-                                *segment = Some((
-                                    g.x + line_offset + relative.0,
-                                    g.x + line_offset + g.w + relative.0,
-                                    g.font_size,
-                                    col,
-                                    relative,
-                                ));
-                            }
-                        }
-                    } else if let Some(previous) = segment.take() {
-                        underlines.push(decoration_stroke(previous, base_y, flag));
-                    }
-                }
-            }
-            for (segment, flag) in segments.into_iter().zip([META_UNDERLINE, META_OVERLINE, META_LINE_THROUGH]) {
-                if let Some(previous) = segment {
-                    underlines.push(decoration_stroke(previous, base_y, flag));
-                }
             }
         }
 
@@ -4759,7 +5656,7 @@ impl TextEngine {
         // gradient across the span's own shaped bounds. Buffer::draw omits
         // metadata from its callback, so using it here would force one fill
         // over the entire heading and lose inline accent gradients.
-        let clip_fills = item.clip_fills.clone();
+        let clip_fills = &item.clip_fills;
         let pixels = pixmap.pixels_mut();
         for (line_index, run) in item.buffer.layout_runs().enumerate() {
             let line_offset = if line_index == 0 {
@@ -4771,6 +5668,9 @@ impl TextEngine {
             let (line_start, line_source_end) = visual_line_source_bounds(item, &run, line_source_start);
             let inline_alignment =
                 line_edge_alignment_shift(item, line_start, line_source_end);
+            let base_y = run.line_y;
+            let mut segments: [Option<(f32, f32, f32, [u8; 4], (f32, f32))>; 3] = [None; 3];
+            let mut active_decorations = 0;
             for glyph in run.glyphs {
                 if item.marker.is_some_and(|marker| {
                     marker.line_index == line_index
@@ -4791,18 +5691,66 @@ impl TextEngine {
                         line_start,
                         line_source_end,
                     );
+                let decoration_flags = glyph.metadata & META_DECORATIONS;
+                if (decoration_flags | active_decorations) != 0 {
+                    let mut col = glyph
+                        .color_opt
+                        .map(|c| [c.r(), c.g(), c.b(), c.a()])
+                        .unwrap_or([0, 0, 0, 255]);
+                    if print_economy {
+                        col = crate::paint::print_economy_color(col);
+                    }
+                    active_decorations = decoration_flags;
+                    for (index, flag) in [META_UNDERLINE, META_OVERLINE, META_LINE_THROUGH]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let segment = &mut segments[index];
+                        if decoration_flags & flag != 0 {
+                            match segment {
+                                Some((_, end, size, color, prior_relative))
+                                    if *color == col && *prior_relative == relative =>
+                                {
+                                    *end = glyph.x + line_offset + glyph.w + relative.0;
+                                    *size = size.max(glyph.font_size);
+                                }
+                                _ => {
+                                    if let Some(previous) = segment.take() {
+                                        underlines.push(decoration_stroke(previous, base_y, flag));
+                                    }
+                                    *segment = Some((
+                                        glyph.x + line_offset + relative.0,
+                                        glyph.x + line_offset + glyph.w + relative.0,
+                                        glyph.font_size,
+                                        col,
+                                        relative,
+                                    ));
+                                }
+                            }
+                        } else if let Some(previous) = segment.take() {
+                            underlines.push(decoration_stroke(previous, base_y, flag));
+                        }
+                    }
+                }
                 let physical = glyph.physical((line_offset + relative.0, relative.1), raster_scale);
                 let glyph_color = glyph.color_opt.unwrap_or(default);
                 let fill_index = metadata_fill(glyph.metadata);
                 if print_economy && fill_index.is_some() {
                     continue;
                 }
+                let clip_fill = fill_index.and_then(|index| {
+                    let fill = clip_fills.get(index)?;
+                    let bounds = fill_bounds.get(index).copied().flatten()?;
+                    Some((fill, bounds))
+                });
                 paint_swash_glyph(
                     font_system,
                     swash,
                     variable_swash,
+                    use_bundled_glyph_cache,
+                    load_emoji,
                     glyph,
-                    physical,
+                    &physical,
                     &item.variation_sets,
                     glyph_color,
                     ox,
@@ -4811,31 +5759,20 @@ impl TextEngine {
                     raster_scale,
                     clip_bounds,
                     clip_mask,
+                    clip_fill,
+                    print_economy,
                     pw,
                     ph,
                     pixels,
-                    |gx, gy, color| {
-                        let (mut r, mut g, mut b) = fill_index
-                            .and_then(|index| {
-                                let fill = clip_fills.get(index)?;
-                                let (x0, y0, x1, y1) = fill_bounds.get(index).copied().flatten()?;
-                                let sampled = sample_gradient(
-                                    fill,
-                                    (gx as f32 + 0.5) / raster_scale - x0,
-                                    (gy as f32 + 0.5) / raster_scale - y0,
-                                    x1 - x0,
-                                    y1 - y0,
-                                );
-                                Some((sampled[0], sampled[1], sampled[2]))
-                            })
-                            .unwrap_or_else(|| (color.r(), color.g(), color.b()));
-                        if print_economy {
-                            let adjusted = crate::paint::print_economy_color([r, g, b, 255]);
-                            (r, g, b) = (adjusted[0], adjusted[1], adjusted[2]);
-                        }
-                        (r, g, b)
-                    },
                 );
+            }
+            for (segment, flag) in segments
+                .into_iter()
+                .zip([META_UNDERLINE, META_OVERLINE, META_LINE_THROUGH])
+            {
+                if let Some(previous) = segment {
+                    underlines.push(decoration_stroke(previous, base_y, flag));
+                }
             }
         }
 
@@ -4927,13 +5864,320 @@ impl TextEngine {
     }
 }
 
+/// Exact integer `x / 255` for all `x in 0..=65025` (`u8 * u8` products),
+/// replacing hardware division with a shift-add sequence.
+#[inline(always)]
+fn floor_div255(x: u32) -> u32 {
+    (x + 1 + (x >> 8)) >> 8
+}
+
 #[allow(clippy::too_many_arguments)]
-fn paint_swash_glyph<F>(
+fn blit_swash_image(
+    image: &SwashImage,
+    physical: &cosmic_text::PhysicalGlyph,
+    glyph_color: Color,
+    ox: f32,
+    oy: f32,
+    line_y: f32,
+    raster_scale: f32,
+    clip_bounds: Option<(f32, f32, f32, f32)>,
+    clip_mask: Option<&tiny_skia::Mask>,
+    clip_fill: Option<(&ClipTextFill, (f32, f32, f32, f32))>,
+    print_economy: bool,
+    pw: i32,
+    ph: i32,
+    pixels: &mut [tiny_skia::PremultipliedColorU8],
+) {
+    let img_w = image.placement.width as i32;
+    let img_h = image.placement.height as i32;
+    if img_w <= 0 || img_h <= 0 {
+        return;
+    }
+    let ga = glyph_color.a() as u32;
+    if ga == 0 {
+        return;
+    }
+    let ox_i = ox as i32;
+    let oy_i = oy as i32;
+    let line_y_i = (line_y * raster_scale) as i32;
+    let glyph_gx0 = physical.x + image.placement.left;
+    let glyph_gy0 = line_y_i + physical.y - image.placement.top;
+    let base_x = ox_i + glyph_gx0;
+    let base_y = oy_i + glyph_gy0;
+
+    let mut dst_x0 = base_x.max(0);
+    let mut dst_y0 = base_y.max(0);
+    let mut dst_x1 = (base_x + img_w).min(pw);
+    let mut dst_y1 = (base_y + img_h).min(ph);
+    if let Some((cx0, cy0, cx1, cy1)) = clip_bounds {
+        if !(cx0.is_finite() && cy0.is_finite() && cx1.is_finite() && cy1.is_finite()) {
+            return;
+        }
+        let cx0_i = cx0.clamp(0.0, pw as f32).ceil() as i32;
+        let cy0_i = cy0.clamp(0.0, ph as f32).ceil() as i32;
+        let cx1_i = cx1.clamp(0.0, pw as f32).ceil() as i32;
+        let cy1_i = cy1.clamp(0.0, ph as f32).ceil() as i32;
+        dst_x0 = dst_x0.max(cx0_i);
+        dst_y0 = dst_y0.max(cy0_i);
+        dst_x1 = dst_x1.min(cx1_i);
+        dst_y1 = dst_y1.min(cy1_i);
+    }
+    if dst_x0 >= dst_x1 || dst_y0 >= dst_y1 {
+        return;
+    }
+
+    let pw_usize = pw as usize;
+    let img_w_usize = img_w as usize;
+    let src_x0 = (dst_x0 - base_x) as usize;
+    let copy_w = (dst_x1 - dst_x0) as usize;
+
+    match image.content {
+        SwashContent::Mask => {
+            if clip_fill.is_none() && clip_mask.is_none() {
+                let (r, g, b) = if print_economy {
+                    let adjusted = crate::paint::print_economy_color([
+                        glyph_color.r(),
+                        glyph_color.g(),
+                        glyph_color.b(),
+                        255,
+                    ]);
+                    (adjusted[0] as u32, adjusted[1] as u32, adjusted[2] as u32)
+                } else {
+                    (
+                        glyph_color.r() as u32,
+                        glyph_color.g() as u32,
+                        glyph_color.b() as u32,
+                    )
+                };
+                let opaque_premul =
+                    tiny_skia::PremultipliedColorU8::from_rgba(r as u8, g as u8, b as u8, 255);
+                for dst_y in dst_y0..dst_y1 {
+                    let src_y = (dst_y - base_y) as usize;
+                    let src_start = src_y * img_w_usize + src_x0;
+                    let Some(src_row) = image.data.get(src_start..src_start + copy_w) else {
+                        break;
+                    };
+                    let dst_start = dst_y as usize * pw_usize + dst_x0 as usize;
+                    let dst_row = &mut pixels[dst_start..dst_start + copy_w];
+                    for (&cov, dst) in src_row.iter().zip(dst_row.iter_mut()) {
+                        if cov == 0 {
+                            continue;
+                        }
+                        let sa = if ga == 255 {
+                            cov as u32
+                        } else {
+                            floor_div255(cov as u32 * ga)
+                        };
+                        if sa == 0 {
+                            continue;
+                        }
+                        if sa == 255 {
+                            if let Some(px) = opaque_premul {
+                                *dst = px;
+                            }
+                            continue;
+                        }
+                        let sr = floor_div255(r * sa);
+                        let sg = floor_div255(g * sa);
+                        let sb = floor_div255(b * sa);
+                        let inv = 255 - sa;
+                        let da = dst.alpha() as u32;
+                        if da == 255 {
+                            let out_r = sr + floor_div255(dst.red() as u32 * inv);
+                            let out_g = sg + floor_div255(dst.green() as u32 * inv);
+                            let out_b = sb + floor_div255(dst.blue() as u32 * inv);
+                            if let Some(px) = tiny_skia::PremultipliedColorU8::from_rgba(
+                                out_r as u8,
+                                out_g as u8,
+                                out_b as u8,
+                                255,
+                            ) {
+                                *dst = px;
+                            }
+                        } else {
+                            let out_a = sa + floor_div255(da * inv);
+                            if out_a == 0 {
+                                continue;
+                            }
+                            let out_r = sr + floor_div255(dst.red() as u32 * inv);
+                            let out_g = sg + floor_div255(dst.green() as u32 * inv);
+                            let out_b = sb + floor_div255(dst.blue() as u32 * inv);
+                            if let Some(px) = tiny_skia::PremultipliedColorU8::from_rgba(
+                                out_r as u8,
+                                out_g as u8,
+                                out_b as u8,
+                                out_a as u8,
+                            ) {
+                                *dst = px;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            let mask_data = clip_mask.map(|m| m.data());
+            let base_rgb = if print_economy {
+                let adjusted = crate::paint::print_economy_color([
+                    glyph_color.r(),
+                    glyph_color.g(),
+                    glyph_color.b(),
+                    255,
+                ]);
+                (adjusted[0], adjusted[1], adjusted[2])
+            } else {
+                (glyph_color.r(), glyph_color.g(), glyph_color.b())
+            };
+            for dst_y in dst_y0..dst_y1 {
+                let src_y = (dst_y - base_y) as usize;
+                let src_start = src_y * img_w_usize + src_x0;
+                let Some(src_row) = image.data.get(src_start..src_start + copy_w) else {
+                    break;
+                };
+                let dst_start = dst_y as usize * pw_usize + dst_x0 as usize;
+                let gy = dst_y - oy_i;
+                for (col, &cov) in src_row.iter().enumerate() {
+                    if cov == 0 {
+                        continue;
+                    }
+                    let a = cov as u32 * ga / 255;
+                    if a == 0 {
+                        continue;
+                    }
+                    let idx = dst_start + col;
+                    let sa = match mask_data {
+                        Some(mask) => {
+                            let ma = mask.get(idx).copied().unwrap_or(255) as u32;
+                            a * ma / 255
+                        }
+                        None => a,
+                    };
+                    if sa == 0 {
+                        continue;
+                    }
+                    let (r, g, b) = match clip_fill {
+                        Some((fill, (x0, y0, x1, y1))) => {
+                            let gx = (dst_x0 + col as i32) - ox_i;
+                            let sampled = sample_gradient(
+                                fill,
+                                (gx as f32 + 0.5) / raster_scale - x0,
+                                (gy as f32 + 0.5) / raster_scale - y0,
+                                x1 - x0,
+                                y1 - y0,
+                            );
+                            if print_economy {
+                                let adjusted = crate::paint::print_economy_color([
+                                    sampled[0], sampled[1], sampled[2], 255,
+                                ]);
+                                (adjusted[0] as u32, adjusted[1] as u32, adjusted[2] as u32)
+                            } else {
+                                (sampled[0] as u32, sampled[1] as u32, sampled[2] as u32)
+                            }
+                        }
+                        None => (base_rgb.0 as u32, base_rgb.1 as u32, base_rgb.2 as u32),
+                    };
+                    let dst = pixels[idx];
+                    let sr = (r * sa) / 255;
+                    let sg = (g * sa) / 255;
+                    let sb = (b * sa) / 255;
+                    let inv = 255 - sa;
+                    let out_a = sa + (dst.alpha() as u32 * inv / 255);
+                    if out_a == 0 {
+                        continue;
+                    }
+                    let out_r = sr + (dst.red() as u32 * inv / 255);
+                    let out_g = sg + (dst.green() as u32 * inv / 255);
+                    let out_b = sb + (dst.blue() as u32 * inv / 255);
+                    if let Some(px) = tiny_skia::PremultipliedColorU8::from_rgba(
+                        out_r as u8,
+                        out_g as u8,
+                        out_b as u8,
+                        out_a as u8,
+                    ) {
+                        pixels[idx] = px;
+                    }
+                }
+            }
+        }
+        SwashContent::Color => {
+            let mask_data = clip_mask.map(|m| m.data());
+            for dst_y in dst_y0..dst_y1 {
+                let src_y = (dst_y - base_y) as usize;
+                let src_start = (src_y * img_w_usize + src_x0) * 4;
+                let Some(src_row) = image.data.get(src_start..src_start + copy_w * 4) else {
+                    break;
+                };
+                let dst_start = dst_y as usize * pw_usize + dst_x0 as usize;
+                let gy = dst_y - oy_i;
+                for (col, rgba) in src_row.chunks_exact(4).enumerate() {
+                    let a = rgba[3] as u32 * ga / 255;
+                    if a == 0 {
+                        continue;
+                    }
+                    let idx = dst_start + col;
+                    let sa = match mask_data {
+                        Some(mask) => {
+                            let ma = mask.get(idx).copied().unwrap_or(255) as u32;
+                            a * ma / 255
+                        }
+                        None => a,
+                    };
+                    if sa == 0 {
+                        continue;
+                    }
+                    let (mut r, mut g, mut b) = match clip_fill {
+                        Some((fill, (x0, y0, x1, y1))) => {
+                            let gx = (dst_x0 + col as i32) - ox_i;
+                            let sampled = sample_gradient(
+                                fill,
+                                (gx as f32 + 0.5) / raster_scale - x0,
+                                (gy as f32 + 0.5) / raster_scale - y0,
+                                x1 - x0,
+                                y1 - y0,
+                            );
+                            (sampled[0], sampled[1], sampled[2])
+                        }
+                        None => (rgba[0], rgba[1], rgba[2]),
+                    };
+                    if print_economy {
+                        let adjusted = crate::paint::print_economy_color([r, g, b, 255]);
+                        (r, g, b) = (adjusted[0], adjusted[1], adjusted[2]);
+                    }
+                    let dst = pixels[idx];
+                    let sr = (r as u32 * sa) / 255;
+                    let sg = (g as u32 * sa) / 255;
+                    let sb = (b as u32 * sa) / 255;
+                    let inv = 255 - sa;
+                    let out_a = sa + (dst.alpha() as u32 * inv / 255);
+                    if out_a == 0 {
+                        continue;
+                    }
+                    let out_r = sr + (dst.red() as u32 * inv / 255);
+                    let out_g = sg + (dst.green() as u32 * inv / 255);
+                    let out_b = sb + (dst.blue() as u32 * inv / 255);
+                    if let Some(px) = tiny_skia::PremultipliedColorU8::from_rgba(
+                        out_r as u8,
+                        out_g as u8,
+                        out_b as u8,
+                        out_a as u8,
+                    ) {
+                        pixels[idx] = px;
+                    }
+                }
+            }
+        }
+        SwashContent::SubpixelMask => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_swash_glyph(
     font_system: &mut FontSystem,
     swash: &mut SwashCache,
     variable_swash: &mut VariableSwashCache,
+    use_bundled_glyph_cache: bool,
+    load_emoji: bool,
     glyph: &cosmic_text::LayoutGlyph,
-    physical: cosmic_text::PhysicalGlyph,
+    physical: &cosmic_text::PhysicalGlyph,
     variation_sets: &[Arc<FontVariations>],
     glyph_color: Color,
     ox: f32,
@@ -4942,65 +6186,12 @@ fn paint_swash_glyph<F>(
     raster_scale: f32,
     clip_bounds: Option<(f32, f32, f32, f32)>,
     clip_mask: Option<&tiny_skia::Mask>,
+    clip_fill: Option<(&ClipTextFill, (f32, f32, f32, f32))>,
+    print_economy: bool,
     pw: i32,
     ph: i32,
     pixels: &mut [tiny_skia::PremultipliedColorU8],
-    mut resolve_rgb: F,
-) where
-    F: FnMut(i32, i32, Color) -> (u8, u8, u8),
-{
-    let mut draw_pixel = |x, y, color: Color| {
-        // cosmic-text's mask rasterizer replaces the authored alpha with glyph
-        // coverage (see its `blend base alpha?` TODO). Reapply span alpha here
-        // so transparent and translucent CSS text do not become opaque at paint.
-        let a = color.a() as u32 * glyph_color.a() as u32 / 255;
-        if a == 0 {
-            return;
-        }
-        let gx = physical.x + x;
-        let gy = (line_y * raster_scale) as i32 + physical.y + y;
-        let (r, g, b) = resolve_rgb(gx, gy, color);
-        let px = ox as i32 + gx;
-        let py = oy as i32 + gy;
-        if let Some((cx0, cy0, cx1, cy1)) = clip_bounds {
-            if (px as f32) < cx0 || (px as f32) >= cx1 || (py as f32) < cy0 || (py as f32) >= cy1
-            {
-                return;
-            }
-        }
-        if px < 0 || px >= pw || py < 0 || py >= ph {
-            return;
-        }
-        let idx = (py * pw + px) as usize;
-        let mask_alpha = clip_mask
-            .and_then(|mask| mask.data().get(idx))
-            .copied()
-            .unwrap_or(255) as u32;
-        let a = a * mask_alpha / 255;
-        if a == 0 {
-            return;
-        }
-        let dst = pixels[idx];
-        let sa = a;
-        let sr = (r as u32 * sa) / 255;
-        let sg = (g as u32 * sa) / 255;
-        let sb = (b as u32 * sa) / 255;
-        let inv = 255 - sa;
-        let out_a = sa + (dst.alpha() as u32 * inv / 255);
-        if out_a == 0 {
-            return;
-        }
-        let out_r = sr + (dst.red() as u32 * inv / 255);
-        let out_g = sg + (dst.green() as u32 * inv / 255);
-        let out_b = sb + (dst.blue() as u32 * inv / 255);
-        pixels[idx] = tiny_skia::PremultipliedColorU8::from_rgba(
-            out_r as u8,
-            out_g as u8,
-            out_b as u8,
-            out_a as u8,
-        )
-        .unwrap_or(dst);
-    };
+) {
     let explicit_variations = metadata_variation(glyph.metadata)
         .and_then(|index| variation_sets.get(index))
         .map(Arc::clone);
@@ -5018,19 +6209,105 @@ fn paint_swash_glyph<F>(
         })
         .flatten();
     if let Some(variations) = effective_variations {
-        variable_swash.with_pixels(
-            font_system,
-            physical.cache_key,
-            variations,
+        if let Some(image) = variable_swash.get_image(font_system, physical.cache_key, variations) {
+            blit_swash_image(
+                image,
+                physical,
+                glyph_color,
+                ox,
+                oy,
+                line_y,
+                raster_scale,
+                clip_bounds,
+                clip_mask,
+                clip_fill,
+                print_economy,
+                pw,
+                ph,
+                pixels,
+            );
+        }
+        return;
+    }
+    if use_bundled_glyph_cache {
+        let key = (load_emoji, physical.cache_key);
+        let handled = BUNDLED_GLYPH_CACHE
+            .try_with(|cell| {
+                let Ok(mut cache) = cell.try_borrow_mut() else {
+                    return false;
+                };
+                if let Some(entry) = cache.images.get(&key) {
+                    if let Some(image) = entry.as_ref() {
+                        blit_swash_image(
+                            image,
+                            physical,
+                            glyph_color,
+                            ox,
+                            oy,
+                            line_y,
+                            raster_scale,
+                            clip_bounds,
+                            clip_mask,
+                            clip_fill,
+                            print_economy,
+                            pw,
+                            ph,
+                            pixels,
+                        );
+                    }
+                    return true;
+                }
+                let rendered = cache.swash.get_image_uncached(font_system, physical.cache_key);
+                if let Some(image) = rendered.as_ref() {
+                    blit_swash_image(
+                        image,
+                        physical,
+                        glyph_color,
+                        ox,
+                        oy,
+                        line_y,
+                        raster_scale,
+                        clip_bounds,
+                        clip_mask,
+                        clip_fill,
+                        print_economy,
+                        pw,
+                        ph,
+                        pixels,
+                    );
+                }
+                let fits = rendered
+                    .as_ref()
+                    .is_none_or(|img| img.data.len() <= MAX_BUNDLED_GLYPH_DATA_BYTES);
+                if fits {
+                    if cache.images.len() >= MAX_BUNDLED_GLYPH_CACHE_ENTRIES {
+                        cache.images.clear();
+                    }
+                    cache.images.insert(key, rendered);
+                }
+                true
+            })
+            .unwrap_or(false);
+        if handled {
+            return;
+        }
+    }
+    if let Some(image) = swash.get_image(font_system, physical.cache_key).as_ref() {
+        blit_swash_image(
+            image,
+            physical,
             glyph_color,
-            &mut draw_pixel,
-        );
-    } else {
-        swash.with_pixels(
-            font_system,
-            physical.cache_key,
-            glyph_color,
-            &mut draw_pixel,
+            ox,
+            oy,
+            line_y,
+            raster_scale,
+            clip_bounds,
+            clip_mask,
+            clip_fill,
+            print_economy,
+            pw,
+            ph,
+            pixels,
         );
     }
 }
@@ -5787,7 +7064,7 @@ mod tests {
             })
             .map(|face| face.id)
             .unwrap();
-        engine.loaded_families.insert(
+        Arc::make_mut(&mut engine.loaded_families).insert(
             "test variable".to_string(),
             LoadedFamily {
                 faces: vec![LoadedFace {
@@ -6790,5 +8067,41 @@ gamma</div>"#,
             colors.len() > 20,
             "the bundled CBDT face must rasterize as color, not a monochrome mask"
         );
+    }
+
+    #[test]
+    fn unwrapped_natural_width_reuse_preserves_narrow_wrapping_and_pooled_shaping() {
+        let tree = obscura_dom::parse_html("<p id='copy'>Service option summary with multiple words</p>");
+        let copy = tree.get_element_by_id("copy").unwrap();
+        let style = LayoutStyle {
+            display: Display::Block,
+            font_size: Some(14.0),
+            line_height: Some(crate::LineHeight::Px(20.0)),
+            ..Default::default()
+        };
+        let styles = HashMap::from([(copy, style)]);
+
+        // Run across two fresh TextEngines to exercise PooledFontSystem + BundledGlyphCache.
+        let mut sizes = Vec::new();
+        for _ in 0..2 {
+            let mut engine = TextEngine::new();
+            let item = engine.try_build(&tree, copy, &styles).unwrap();
+            let natural = engine.measure(item, None);
+            let wide = engine.measure(item, Some(natural.0 + 100.0));
+            let narrow = engine.measure(item, Some(80.0));
+            assert!((wide.0 - natural.0).abs() < 0.01);
+            assert!((wide.1 - natural.1).abs() < 0.01);
+            assert!(
+                narrow.1 > natural.1,
+                "narrow width must still wrap after unwrapped wide probe: narrow={narrow:?} natural={natural:?}"
+            );
+            engine.finalize(item, (0.0, 0.0), 80.0, None);
+            let mut pixmap = tiny_skia::Pixmap::new(120, 120).unwrap();
+            engine.paint_item(item, &mut pixmap, (0.0, 0.0));
+            let inked = pixmap.pixels().iter().filter(|p| p.alpha() > 0).count();
+            assert!(inked > 50, "painted glyphs must produce visible ink");
+            sizes.push((natural, wide, narrow, inked));
+        }
+        assert_eq!(sizes[0], sizes[1], "pooled FontSystem & glyph cache must be deterministic");
     }
 }
