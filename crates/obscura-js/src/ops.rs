@@ -9222,6 +9222,10 @@ fn op_initial_frame(
         registry.borrow_mut().own_frame(frame_id, &parent_state, NodeId::new(owner_node));
         registry.borrow_mut().register(handle.clone(), frame_id, Rc::new(RefCell::new(child)));
         let window = context.global(scope);
+        {
+            let parent_global = parent_context.global(scope);
+            crate::runtime::stash_and_propagate_timezone_override(scope, parent_global, context);
+        }
         let id = v8::Integer::new_from_unsigned(scope, frame_id);
         let receiver = v8::undefined(scope);
         let opaque_value = v8::Boolean::new(scope, opaque);
