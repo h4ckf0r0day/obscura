@@ -1089,11 +1089,37 @@ async fn tool_navigate(args: &Value, state: &mut BrowserState) -> Result<String,
     Ok(summary)
 }
 
+/// Bring the page's recorded URL and title in line with the live document.
+///
+/// Both are recorded when a document loads. A script can change either
+/// afterwards without loading anything: a client-side router moves the URL
+/// with `history.pushState`, and sets `document.title` to match. Reporting the
+/// recorded values then tells the agent it is still on the page it left.
+fn refresh_document_identity(page: &mut Page) {
+    page.sync_history_updates();
+    // The title as the page's own `document.title` computes it, so the two
+    // never disagree: the first title element's text, with ASCII whitespace
+    // stripped and collapsed, or "" when there is none.
+    let title = page.with_dom(|dom| {
+        dom.query_selector("title").ok().flatten()
+            .map(|title| dom.text_content(title)
+                .split(|ch| matches!(ch, '\t' | '\n' | '\u{000C}' | '\r' | ' '))
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "))
+            .unwrap_or_default()
+    });
+    if let Some(title) = title {
+        page.title = title;
+    }
+}
+
 fn tool_snapshot(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let max_chars = args.get("max_chars").and_then(Value::as_u64).map(|n| n as usize)
         .unwrap_or(DEFAULT_TEXT_LIMIT);
     rebuild_interactive_refs(state)?;
     let page = state.page_mut();
+    refresh_document_identity(page);
     let url = truncate(&page.url_string(), 256);
     let title = truncate(&page.title, 256);
     if max_chars == 0 { return Ok(format!("URL: {url}\nTitle: {title}")); }
@@ -2577,6 +2603,59 @@ mod tests {
         assert!(snapshot.lines().any(|line| line.starts_with("ref=") && line.contains("Work email")), "associated labels must name fields: {snapshot}");
         tool_click(&json!({"ref":reference}), &mut state).await.unwrap();
         assert_eq!(state.page_mut().evaluate("window.saved"), json!(true));
+    }
+
+    // A client-side router moves the URL with pushState and retitles the
+    // document without loading anything. The snapshot taken afterwards must
+    // describe the page the agent is now on, not the one it left.
+    #[tokio::test(flavor = "current_thread")]
+    async fn snapshot_reports_the_url_and_title_after_a_client_side_navigation() {
+        use std::io::{Read as _, Write as _};
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let body = "<title>Quick Start</title><a id=go href='/reference'>Reference</a><script>\
+                document.getElementById('go').addEventListener('click', event => {\
+                    event.preventDefault();\
+                    history.pushState({}, '', '/reference?tab=1');\
+                    document.title = '  Reference\\n Overview ';\
+                });</script>";
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = stream.write_all(response.as_bytes());
+        });
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate(&format!("{origin}/learn")).await.unwrap();
+        let before = tool_snapshot(&json!({}), &mut state).unwrap();
+        assert!(before.starts_with(&format!("URL: {origin}/learn\nTitle: Quick Start\n")), "{before}");
+        let reference = before.lines().find(|line| line.contains("Reference")).unwrap()
+            .split_whitespace().next().unwrap().strip_prefix("ref=").unwrap().to_string();
+        tool_click(&json!({"ref":reference}), &mut state).await.unwrap();
+        let after = tool_snapshot(&json!({}), &mut state).unwrap();
+        assert!(after.starts_with(&format!("URL: {origin}/reference?tab=1\nTitle: Reference Overview\n")), "{after}");
+        // The metadata-only form reports the same.
+        assert_eq!(tool_snapshot(&json!({"max_chars":0}), &mut state).unwrap(),
+            format!("URL: {origin}/reference?tab=1\nTitle: Reference Overview"));
+        // A fragment change is a same-document navigation too.
+        state.page_mut().evaluate("location.hash = 'section'");
+        assert_eq!(tool_snapshot(&json!({"max_chars":0}), &mut state).unwrap(),
+            format!("URL: {origin}/reference?tab=1#section\nTitle: Reference Overview"));
+    }
+
+    // The snapshot's title is what the page's own document.title returns,
+    // including for a document that has none and one that gains one later.
+    #[tokio::test(flavor = "current_thread")]
+    async fn snapshot_title_agrees_with_document_title() {
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate("data:text/html,<p>untitled</p>").await.unwrap();
+        assert!(tool_snapshot(&json!({"max_chars":0}), &mut state).unwrap().ends_with("\nTitle: "));
+        state.page_mut().evaluate("document.title = ' Named\\tlater \\n'");
+        let title = state.page_mut().evaluate("document.title");
+        assert_eq!(title, json!("Named later"));
+        assert!(tool_snapshot(&json!({"max_chars":0}), &mut state).unwrap().ends_with("\nTitle: Named later"));
     }
 
     #[tokio::test(flavor = "current_thread")]
