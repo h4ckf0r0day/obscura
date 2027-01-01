@@ -1,4 +1,4 @@
-The `obscura` crate embeds the engine in a Rust program with a `Browser` / `Page` / `Element` API plus a cookie store, no CDP round-trips. It builds V8 from source, so it is a git dependency rather than a crates.io release.
+The `obscura` crate embeds the engine in a Rust program with a `Browser` / `Page` / `Element` API plus a cookie store, no CDP round-trips. Add it as a git dependency.
 
 ## Add the dependency
 
@@ -9,7 +9,8 @@ tokio = { version = "1", features = ["rt", "macros"] }
 anyhow = "1"
 ```
 
-The first build compiles V8 from source, so it is slow and needs the same build tools as [Build from source](Build-from-source.md). Pin the full commit SHA you tested for reproducible builds. Replace the
+See [Build from source](Build-from-source.md) for toolchain and V8 download
+requirements. Pin the full commit SHA you tested for reproducible builds. Replace the
 placeholder below with that SHA:
 
 ```toml

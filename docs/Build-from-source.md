@@ -2,7 +2,14 @@
 
 - Current stable Rust ([rustup.rs](https://rustup.rs))
 - C compiler (gcc or clang)
-- ~5 GB free disk space (V8 compiles from source on first build)
+- ~5 GB free disk space
+
+On supported targets, the `v8` crate downloads a prebuilt static library from
+[rusty_v8 releases](https://github.com/denoland/rusty_v8/releases) unless it
+is already cached. If the download fails, look for `static lib URL` in the
+build output. You can download that exact archive on another machine, copy
+it to the build machine, and set `RUSTY_V8_ARCHIVE` to its local path.
+To compile V8 from source, set `V8_FROM_SOURCE=1`.
 
 Build time depends on the machine and cache state. Cargo reuses unchanged
 dependencies, but a release source edit can still require substantial compilation

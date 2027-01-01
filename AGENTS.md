@@ -23,11 +23,10 @@ CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo build --release -p obscura-cli --bi
 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo build --release -p obscura-cli --bins --no-default-features --features stealth
 ```
 
-- The first build compiles V8 from source: ~5 minutes and a few GB of disk.
-  Incremental builds are seconds.
+- On supported targets, the `v8` crate downloads a prebuilt library by default.
+  See [build requirements](docs/Build-from-source.md#requirements) for local archives.
 - **Iterating on one crate? Scope it:** `cargo build -p obscura-cli`. A bare
-  `cargo build` can re-link the whole workspace; the V8 compile is the cost, so
-  avoid touching it when you don't need to.
+  `cargo build` can re-link the whole workspace.
 - **Stealth:** `--features render,stealth` retains the complete rendering
   surface and adds the wreq/BoringSSL transport, fingerprint protections, and
   tracker blocklist. BoringSSL builds through CMake, so `cmake` must be
@@ -88,7 +87,7 @@ edit instead.
   `OBSCURA_WEBGL_ENABLE=1` and the helper and runtime paths are configured.
 - **obscura-mcp** — stateful MCP automation tools. Render builds expose
   `browser_screenshot` and `browser_pdf`; streaming screencasts remain CDP-only.
-- **obscura** — embeddable Rust library API (git dependency; builds V8 locally, not on crates.io). Public request-interception API on `Page`: `add_preload_script`, `enable_interception` (channel of `InterceptedRequest`, resolved with `InterceptResolution::{Continue, Fulfill, Fail}`), and passive `on_request` / `on_response`. `op_fetch_url` invokes these for JS `fetch()`/XHR, so when touching it keep a `Continue` URL rewrite behind `validate_fetch_url` (the SSRF gate, same as redirects).
+- **obscura** — embeddable Rust library API (git dependency). Public request-interception API on `Page`: `add_preload_script`, `enable_interception` (channel of `InterceptedRequest`, resolved with `InterceptResolution::{Continue, Fulfill, Fail}`), and passive `on_request` / `on_response`. `op_fetch_url` invokes these for JS `fetch()`/XHR, so when touching it keep a `Continue` URL rewrite behind `validate_fetch_url` (the SSRF gate, same as redirects).
 
 ## Conventions
 
