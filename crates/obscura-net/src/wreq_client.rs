@@ -331,6 +331,15 @@ impl StealthHttpClient {
         self.client.as_ref().map_err(Clone::clone)
     }
 
+    /// The underlying client, for the WebSocket upgrade in `websocket.rs`.
+    pub(crate) fn wreq_client(&self) -> Result<&wreq::Client, ObscuraNetError> {
+        self.client()
+    }
+
+    pub(crate) fn allows_private_network(&self) -> bool {
+        self.allow_private_network
+    }
+
     /// The OS family the emulation profile claims.
     pub fn platform(&self) -> StealthPlatform {
         self.platform
