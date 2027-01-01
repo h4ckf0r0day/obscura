@@ -19,6 +19,43 @@ async fn ok(ctx: &mut CdpContext, session: &str, method: &str, params: Value) ->
     response.result.unwrap()
 }
 
+#[cfg(feature = "stealth")]
+#[tokio::test(flavor = "current_thread")]
+async fn navigation_deadline_reports_a_reset_only_when_the_request_was_retried() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let browser = obscura_browser::BrowserContext::with_storage_and_network(
+        "default".into(), None, true, None, None, true,
+    );
+    let mut ctx = CdpContext::new_with_shared_context(Arc::new(browser));
+    let page = ctx.create_page();
+    let session = format!("{page}-session");
+    ctx.sessions.insert(session.clone(), page.clone());
+    ctx.get_page_mut(&page).unwrap().set_navigation_timeout(Duration::from_secs(1));
+
+    for reset_first in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        let fixture = async {
+            if reset_first {
+                let (mut first, _) = listener.accept().await.unwrap();
+                first.read_u8().await.unwrap();
+                first.set_zero_linger().unwrap();
+            }
+            let (mut silent, _) = listener.accept().await.unwrap();
+            silent.read_u8().await.unwrap();
+            silent // Keep the TLS handshake pending until navigation returns.
+        };
+        let (reply, _silent) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(command(&mut ctx, &session, "Page.navigate", json!({"url": url})), fixture)
+        }).await.expect("fixture and navigation should both finish");
+        let message = reply.error.expect("expected a navigation deadline").message;
+        assert!(message.contains("navigation exceeded 1000ms deadline"), "{message}");
+        assert_eq!(message.contains("connection reset by peer"), reset_first, "{message}");
+    }
+}
+
 async fn old_page(url: &str) -> (CdpContext, String, String, i64, u64, String) {
     std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
     let mut ctx = CdpContext::new();
