@@ -110,6 +110,12 @@
     {"name": "max padding uses actual viewport", "color": "#c2255c", "x": 60, "y": 240, "width": 20, "height": 40},
     {"name": "round quantizes nested custom property math", "color": "#2f9e44", "x": 0, "y": 300, "width": 250, "height": 40}
   ],
+  "display-revert-layer": [
+    {"name": "independent reference box paints", "color": "#e8590c", "x": 260, "y": 20, "width": 20, "height": 20},
+    {"name": "rollback keeps unrelated declarations in the current layer", "color": "#087f5b", "x": 20, "y": 20, "width": 100, "height": 40},
+    {"name": "rollback restores the earlier grid display", "color": "#1971c2", "x": 120, "y": 20, "width": 100, "height": 40},
+    {"name": "the unmatched panel stays hidden", "color": "#c2255c", "count": 0}
+  ],
   "display-contents-cascade": [
     {"name": "display contents overrides hidden responsive wrapper", "color": "#087f5b", "x": 0, "y": 0, "width": 200, "height": 80},
     {"name": "flattened sibling remains in parent flex flow", "color": "#1971c2", "x": 200, "y": 0, "width": 200, "height": 80}

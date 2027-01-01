@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Responsive display layer rollback</title>
+  <style>
+    @layer layout, overrides;
+    body { margin: 20px; }
+    @layer layout {
+      .panel { display: grid; grid-template-columns: 100px 100px; }
+    }
+    @layer overrides {
+      .panel { display: none; }
+      .primary { background: #087f5b; }
+      @media (width >= 576px) {
+        .wide { display: revert-layer; }
+      }
+    }
+    .reference { position: absolute; left: 260px; top: 20px; width: 20px; height: 20px; background: #e8590c; }
+    .cell { height: 40px; }
+    .secondary { background: #1971c2; }
+  </style>
+</head>
+<body>
+  <div class="reference"></div>
+  <section class="panel wide" aria-label="Sign in">
+    <div class="cell primary"></div>
+    <div class="cell secondary"></div>
+  </section>
+  <section class="panel" aria-label="Hidden panel">
+    <div class="cell" style="background: #c2255c"></div>
+  </section>
+</body>
+</html>
