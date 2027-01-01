@@ -130,6 +130,13 @@ enum SearchRoot<'a> {
     Shadow(&'a str),
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Persist cookies and localStorage on DELETE /session, idle expiry, and shutdown.
+        self.ctx.default_context.save_storage();
+    }
+}
+
 impl Session {
     fn new(id: String, context: Arc<BrowserContext>) -> Self {
         let mut ctx = CdpContext::new_with_shared_context(context);
@@ -865,6 +872,28 @@ async fn respond(stream: &mut TcpStream, status: u16, value: Value) -> std::io::
     stream.shutdown().await
 }
 
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 pub async fn run(
     port: u16, proxy: Option<String>, stealth: bool, user_agent: Option<String>,
     storage_dir: Option<PathBuf>, allow_private_network: bool,
@@ -875,6 +904,8 @@ pub async fn run(
     let port = listener.local_addr()?.port();
     let mut server = Server { proxy, stealth, user_agent, storage_dir, allow_private_network, platform, session: None };
     let mut pump_armed = false;
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
         if server.session.as_ref().is_some_and(|session| session.last_used.elapsed() >= SESSION_IDLE) {
             server.session.take();
@@ -883,6 +914,10 @@ pub async fn run(
         let accepted = if pump_armed {
             tokio::select! {
                 biased;
+                _ = &mut shutdown => {
+                    tracing::info!("WebDriver shutting down, flushing session storage");
+                    return Ok(());
+                }
                 accepted = listener.accept() => accepted?,
                 turn = async {
                     server.session.as_mut().expect("armed pump has a session")
@@ -907,13 +942,22 @@ pub async fn run(
                 }
             }
         } else {
-            match tokio::time::timeout(Duration::from_secs(60), listener.accept()).await {
-                Ok(result) => result?,
-                Err(_) => {
-                    if server.session.as_ref().is_some_and(|session| session.last_used.elapsed() >= SESSION_IDLE) {
-                        server.session.take();
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => {
+                    tracing::info!("WebDriver shutting down, flushing session storage");
+                    return Ok(());
+                }
+                result = tokio::time::timeout(Duration::from_secs(60), listener.accept()) => {
+                    match result {
+                        Ok(result) => result?,
+                        Err(_) => {
+                            if server.session.as_ref().is_some_and(|session| session.last_used.elapsed() >= SESSION_IDLE) {
+                                server.session.take();
+                            }
+                            continue;
+                        }
                     }
-                    continue;
                 }
             }
         };
@@ -1799,5 +1843,55 @@ mod tests {
             body: json!({"script": "return 1 + 1", "args": []}),
         }).await.unwrap();
         assert_eq!(value.as_f64(), Some(2.0));
+    }
+
+    #[tokio::test]
+    async fn delete_session_persists_local_storage_written_by_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let body = "<html><body>ok</body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let mut server = Server {
+            proxy: None, stealth: false, user_agent: None,
+            storage_dir: Some(dir.path().to_path_buf()),
+            allow_private_network: true, platform: Default::default(), session: None,
+        };
+        server.handle(Request {
+            method: "POST".into(), path: "/session".into(),
+            body: json!({"capabilities": {"alwaysMatch": {"browserName": "obscura"}}}),
+        }).await.unwrap();
+        let id = server.session.as_ref().unwrap().id.clone();
+
+        server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/url"),
+            body: json!({"url": format!("{origin}/")}),
+        }).await.unwrap();
+        server_task.await.unwrap();
+
+        let stored = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{id}/execute/sync"),
+            body: json!({"script": "localStorage.setItem('wd_key', 'wd_value'); return localStorage.getItem('wd_key');", "args": []}),
+        }).await.unwrap();
+        assert_eq!(stored, json!("wd_value"));
+
+        server.handle(Request {
+            method: "DELETE".into(), path: format!("/session/{id}"),
+            body: json!({}),
+        }).await.unwrap();
+
+        let reloaded = BrowserContext::with_storage("reloaded".into(), Some(dir.path().to_path_buf()));
+        assert_eq!(reloaded.local_storage.get(&origin, "wd_key").as_deref(), Some("wd_value"));
     }
 }

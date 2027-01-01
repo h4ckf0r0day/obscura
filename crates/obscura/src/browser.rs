@@ -74,6 +74,18 @@ impl Browser {
     pub fn cookies(&self) -> CookieStore {
         CookieStore::new(self.cookie_jar.clone())
     }
+
+    /// Persist cookies and `localStorage` to `storage_dir`, if configured.
+    /// Also called automatically when the `Browser` is dropped.
+    pub fn save_storage(&self) {
+        self.context.save_storage();
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        self.context.save_storage();
+    }
 }
 
 #[derive(Default)]
@@ -108,5 +120,45 @@ impl BrowserBuilder {
     }
     pub fn build(self) -> Result<Browser, Error> {
         Browser::build_with_platform(self.config, self.stealth_platform)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_storage_dir(label: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!("obscura-api-{label}-{}-{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn save_storage_and_drop_persist_local_storage_and_cookies() {
+        let dir = temp_storage_dir("persist");
+        let origin = "https://example.test";
+
+        {
+            let browser = Browser::builder().storage_dir(&dir).build().unwrap();
+            assert!(browser.context.local_storage.set(origin, "explicit".into(), "saved".into()));
+            browser.cookies().set("sid=one; Path=/", origin).unwrap();
+            browser.save_storage();
+
+            let mid = Browser::builder().storage_dir(&dir).build().unwrap();
+            assert_eq!(mid.context.local_storage.get(origin, "explicit").as_deref(), Some("saved"));
+            assert_eq!(mid.cookies().get_all().len(), 1);
+
+            assert!(browser.context.local_storage.set(origin, "on_drop".into(), "flushed".into()));
+        }
+
+        let reloaded = Browser::builder().storage_dir(&dir).build().unwrap();
+        assert_eq!(reloaded.context.local_storage.get(origin, "explicit").as_deref(), Some("saved"));
+        assert_eq!(reloaded.context.local_storage.get(origin, "on_drop").as_deref(), Some("flushed"));
+        assert_eq!(reloaded.cookies().get_all().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
