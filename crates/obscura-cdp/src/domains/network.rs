@@ -100,6 +100,9 @@ pub async fn handle(
             Ok(json!({}))
         }
         "setCacheDisabled" => Ok(json!({})),
+        // No request goes through a service worker, so there is none to bypass.
+        // Playwright sends this before it writes per-origin storage state.
+        "setBypassServiceWorker" => Ok(json!({})),
         "setRequestInterception" => Ok(json!({})),
         "setBlockedURLs" => {
             let patterns = params
@@ -248,6 +251,17 @@ mod tests {
             .await
             .expect("clearBrowserCookies must succeed");
         assert!(ctx.default_context.cookie_jar.get_all_cookies().is_empty());
+    }
+
+    #[tokio::test]
+    async fn set_bypass_service_worker_is_accepted() {
+        let mut ctx = CdpContext::new();
+        for bypass in [true, false] {
+            let resp = handle("setBypassServiceWorker", &json!({ "bypass": bypass }), &mut ctx, &None)
+                .await
+                .expect("setBypassServiceWorker must be accepted");
+            assert_eq!(resp, json!({}));
+        }
     }
 
     #[tokio::test]
