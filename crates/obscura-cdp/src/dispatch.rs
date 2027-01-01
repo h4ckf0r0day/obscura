@@ -961,6 +961,7 @@ fn is_v8_free_method(method: &str) -> bool {
             | "Network.deleteCookies"
             | "Network.clearBrowserCookies"
             | "Network.getResponseBody"
+            | "Network.getRequestPostData"
             | "Fetch.continueRequest"
             | "Fetch.fulfillRequest"
             | "Fetch.failRequest"

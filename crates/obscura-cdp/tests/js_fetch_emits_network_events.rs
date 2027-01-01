@@ -18,7 +18,7 @@ async fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        for _ in 0..12 {
+        for _ in 0..24 {
             let (mut socket, _) = listener.accept().await.unwrap();
             tokio::spawn(async move {
                 let mut buf = [0u8; 2048];
@@ -26,6 +26,12 @@ async fn serve() -> String {
                 let req = String::from_utf8_lossy(&buf[..]);
                 if req.starts_with("GET /api/start.json") {
                     let resp = "HTTP/1.1 302 Found\r\nLocation: /api/data.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if req.starts_with("POST /api/see-other") || req.starts_with("POST /api/preserve") {
+                    let status = if req.contains("see-other") { "303 See Other" } else { "307 Temporary Redirect" };
+                    let resp = format!("HTTP/1.1 {status}\r\nLocation: /api/data.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     let _ = socket.write_all(resp.as_bytes()).await;
                     return;
                 }
@@ -229,6 +235,94 @@ async fn js_fetch_emits_network_request_and_response() {
         "Network.getResponseBody must return the script-fetched JSON"
     );
     assert_eq!(body.get("base64Encoded"), Some(&json!(false)));
+}
+
+// Issue #2030: requestWillBeSent does not carry the body, so this method is the
+// way for a client to read what a request sent.
+#[tokio::test(flavor = "current_thread")]
+async fn get_request_post_data_returns_the_sent_body() {
+    std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+    let base = serve().await;
+    let mut ctx = CdpContext::new();
+    let page_id = ctx.create_page();
+    let session_id = "session-1";
+    ctx.sessions.insert(session_id.to_string(), page_id.clone());
+    let session = Some(session_id.to_string());
+    cdp(&mut ctx, 1, "Page.navigate", json!({"url": base, "waitUntil": "networkidle0"}), session_id).await;
+
+    let sent = cdp(&mut ctx, 2, "Runtime.evaluate", json!({
+        "expression": r#"(async () => {
+            const post = (url, body) => fetch(url, { method: "POST", body }).then((r) => r.text());
+            await post("/text", "hello=1");
+            await post("/utf8", "h\u00e9");
+            await post("/binary", new Uint8Array([0, 255, 128]));
+            await post("/none");
+            await post("/api/preserve", "kept");
+            await post("/api/see-other", "dropped");
+            return "sent";
+        })()"#,
+        "awaitPromise": true, "returnByValue": true,
+    }), session_id).await;
+    assert_eq!(sent["result"]["value"], "sent");
+    // dispatch() does not run the WebSocket server's post-command drain.
+    let page = ctx.get_session_page_mut(&session).unwrap();
+    page.sync_js_network_events();
+    let ids: Vec<String> = page.network_events.drain(..).map(|event| event.request_id).collect();
+    assert_eq!(ids.len(), 6);
+
+    let expected = [
+        Some(json!({"postData": "hello=1", "base64Encoded": false})),
+        Some(json!({"postData": "h\u{e9}", "base64Encoded": false})),
+        Some(json!({"postData": "AP+A", "base64Encoded": true})),
+        None,
+        Some(json!({"postData": "kept", "base64Encoded": false})),
+        None,
+    ];
+    let mut id = 2;
+    // The second round reads the bodies after the page gave up its JS runtime.
+    for _ in 0..2 {
+        for (request_id, expected) in ids.iter().zip(&expected) {
+            id += 1;
+            let response = dispatch(&CdpRequest { id, method: "Network.getRequestPostData".into(),
+                params: json!({"requestId": request_id}), session_id: session.clone() }, &mut ctx).await;
+            assert_eq!(&response.result, expected, "{:?}", response.error);
+        }
+        ctx.get_session_page_mut(&session).unwrap().suspend_js();
+    }
+
+    cdp(&mut ctx, 100, "Network.disable", json!({}), session_id).await;
+    let cleared = dispatch(&CdpRequest { id: 101, method: "Network.getRequestPostData".into(),
+        params: json!({"requestId": ids[0]}), session_id: session.clone() }, &mut ctx).await;
+    assert!(cleared.error.unwrap().message.contains("No post data available"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn get_request_post_data_resolves_a_form_navigation_by_its_loader_id() {
+    std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+    let base = serve().await;
+    let mut ctx = CdpContext::new();
+    let page_id = ctx.create_page();
+    let session_id = "session-1";
+    ctx.sessions.insert(session_id.to_string(), page_id.clone());
+    cdp(&mut ctx, 1, "Page.navigate", json!({"url": base, "waitUntil": "networkidle0"}), session_id).await;
+
+    // A 303 turns the POST into a GET.
+    let sent = json!({"postData": "user=a+b", "base64Encoded": false});
+    for (action, expected) in [("/login", Some(sent)), ("/api/see-other", None)] {
+        ctx.pending_events.clear();
+        cdp(&mut ctx, 2, "Runtime.evaluate", json!({"expression": format!(r#"(() => {{
+            document.body.innerHTML = '<form method="post" action="{action}"><input name="user" value="a b"></form>';
+            document.forms[0].submit();
+        }})()"#)}), session_id).await;
+        let request = ctx.pending_events.iter()
+            .find(|e| e.method == "Network.requestWillBeSent" && e.params["type"] == "Document")
+            .expect("form navigation request").params.clone();
+        assert_eq!(request["requestId"], request["loaderId"]);
+        assert_eq!(request["request"]["method"], "POST");
+        let response = dispatch(&CdpRequest { id: 3, method: "Network.getRequestPostData".into(),
+            params: json!({"requestId": request["requestId"]}), session_id: Some(session_id.into()) }, &mut ctx).await;
+        assert_eq!(response.result, expected, "{action}: {:?}", response.error);
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
