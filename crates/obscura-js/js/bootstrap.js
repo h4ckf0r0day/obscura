@@ -17244,7 +17244,12 @@ class SVGPolygonElement extends SVGGeometryElement {}
 class SVGTextElement extends SVGTextPositioningElement {}
 class SVGTSpanElement extends SVGTextPositioningElement {}
 class SVGTextPathElement extends SVGTextContentElement {}
-class SVGSVGElement extends SVGGraphicsElement {}
+class SVGSVGElement extends SVGGraphicsElement {
+  createSVGRect() {
+    if (!(this instanceof SVGSVGElement)) throw new TypeError('Illegal invocation');
+    return new DOMRect();
+  }
+}
 class SVGGElement extends SVGGraphicsElement {}
 class SVGDefsElement extends SVGGraphicsElement {}
 class SVGSymbolElement extends SVGGraphicsElement {}
@@ -18784,7 +18789,7 @@ _markNative(globalThis.Selection);
   Element.prototype.before, Element.prototype.after, Element.prototype.replaceWith,
   HTMLFormElement.prototype.reset,
   Element.prototype.getContext, Element.prototype.toDataURL, Element.prototype.toBlob,
-  SVGGraphicsElement.prototype.getBBox,
+  SVGGraphicsElement.prototype.getBBox, SVGSVGElement.prototype.createSVGRect,
   Node.prototype.appendChild, Node.prototype.removeChild,
   Node.prototype.replaceChild, Node.prototype.insertBefore,
   Node.prototype.contains, Node.prototype.hasChildNodes, Node.prototype.cloneNode,
