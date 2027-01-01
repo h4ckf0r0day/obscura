@@ -2,7 +2,7 @@
 
 ```bash
 # The container runs as uid 65532, so a mounted storage dir must be writable
-# by it. Without this the cookie jar silently fails to persist.
+# by it. Without this the cookie jar fails to persist and the flush logs it.
 sudo install -d -o 65532 -g 65532 /srv/obscura/data
 
 export OBSCURA_CDP_TOKEN="$(openssl rand -hex 32)"
@@ -27,12 +27,13 @@ those to be root's.
 
 Storage and privileges:
 
-- **A mounted `--storage-dir` must be writable by uid 65532**, as above. This is
-  the one thing that breaks quietly rather than loudly. Verified: with an
-  unwritable storage dir Obscura completes the run, exits `0`, and prints no
-  warning — the cookie jar simply never persists. Check that
-  `{storage-dir}/cookies.json` exists after your first run rather than assuming
-  it does.
+- **A mounted `--storage-dir` must be writable by uid 65532**, as above. With
+  an unwritable storage dir Obscura still completes the run and exits `0`,
+  but the failure is reported: the persistence flush logs an error when the
+  cookie jar cannot be saved and a warning for each Web Storage origin that
+  fails to persist. `--quiet` silences those logs. The cookie jar simply
+  never persists, so check that `{storage-dir}/cookies.json` exists after
+  your first run rather than assuming it does.
 - **Nothing in the image needs a privileged operation.** It binds an
   unprivileged port, reads the CA bundle, and writes only to the storage dir and
   a temp dir. Verified in the non-root image: an HTTPS fetch succeeds, so the CA
