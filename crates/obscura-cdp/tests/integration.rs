@@ -23,6 +23,7 @@ macro_rules! integration_tests {
 integration_tests!(
     accept_thread_survives_silent_connections,
     accessibility_names,
+    accessibility_tree_queries,
     backspace_surrogate,
     binding_called_session,
     browser_close_reply,
