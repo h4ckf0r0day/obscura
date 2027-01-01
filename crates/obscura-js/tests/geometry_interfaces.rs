@@ -185,3 +185,31 @@ fn bounding_union_does_not_reenter_dom_rect_accessors() {
         .unwrap();
     assert_eq!(result, json!([28, 0]));
 }
+
+// Leaflet treats a missing createSVGRect as "no SVG support" and then has no
+// vector renderer at all.
+#[test]
+fn svg_root_creates_detached_zero_rects() {
+    let mut rt = runtime("<!doctype html><body></body>");
+    let actual = rt
+        .evaluate(
+            r#"(() => {
+        const make = tag => document.createElementNS('http://www.w3.org/2000/svg', tag);
+        const svg = make('svg');
+        const a = svg.createSVGRect();
+        const b = svg.createSVGRect();
+        a.width = 5;
+        let illegal = false;
+        try { SVGSVGElement.prototype.createSVGRect.call(make('g')); }
+        catch (e) { illegal = e instanceof TypeError; }
+        return [a instanceof DOMRect, a !== b, a.width, [b.x, b.y, b.width, b.height],
+            'createSVGRect' in make('g'), illegal,
+            String(SVGSVGElement.prototype.createSVGRect).includes('[native code]')];
+    })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        actual,
+        json!([true, true, 5, [0, 0, 0, 0], false, true, true])
+    );
+}
