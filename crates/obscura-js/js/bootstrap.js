@@ -20119,6 +20119,37 @@ function _canvasAppendRect(path, m, x, y, w, h) {
   _canvasPathPoint(path, m, 'L', x, bottom);
   path.push({t:'Z'});
 }
+function _canvasTransformPoint([a,b,c,d,e,f], x, y) {
+  const px = a*x + c*y + e, py = b*x + d*y + f;
+  return Number.isFinite(px) && Number.isFinite(py) ? [px, py] : null;
+}
+function _canvasRoundRectRadii(value) {
+  let list;
+  if (value !== null && typeof value === 'object' && typeof value[Symbol.iterator] === 'function') {
+    list = Array.from(value);
+  } else {
+    list = [value];
+  }
+  if (list.length === 0) list = [0];
+  if (list.length > 4) return null;
+  const radii = [];
+  for (const entry of list) {
+    let rx, ry;
+    if (entry !== null && (typeof entry === 'object' || typeof entry === 'function')) {
+      rx = entry.x === undefined ? 0 : +entry.x;
+      ry = entry.y === undefined ? 0 : +entry.y;
+    } else {
+      rx = ry = +entry;
+    }
+    if (!Number.isFinite(rx) || !Number.isFinite(ry) || rx < 0 || ry < 0) return null;
+    radii.push([rx, ry]);
+  }
+  const corner = ([x, y]) => [x, y];
+  if (radii.length === 1) return [corner(radii[0]), corner(radii[0]), corner(radii[0]), corner(radii[0])];
+  if (radii.length === 2) return [corner(radii[0]), corner(radii[1]), corner(radii[0]), corner(radii[1])];
+  if (radii.length === 3) return [corner(radii[0]), corner(radii[1]), corner(radii[2]), corner(radii[1])];
+  return radii;
+}
 const _zeroCanvasSpacing = Object.freeze({text:'0px', amount:0, unit:0});
 const _canvasSpacingUnits = Object.freeze({__proto__:null, px:1, in:96, cm:96/2.54, mm:96/25.4, q:96/101.6, pt:96/72, pc:16});
 function _canvasSpacing(value, previous) {
@@ -20214,6 +20245,8 @@ class _Canvas2D {
     this._stateStack = [];
     this._matrix = _canvasIdentity;
     this._path = [];
+    this._current = [0, 0];
+    this._subpathStart = null;
     this._clip = null;
   }
   _resizeFromCanvas() {
@@ -20608,11 +20641,45 @@ class _Canvas2D {
     });
     this._markPaintDamage();
   }
-  beginPath() { this._path = []; }
-  closePath() { if (this._path.length) this._path.push({t:'Z'}); }
-  moveTo(x, y) { _canvasPathPoint(this._path, this._matrix, 'M', +x, +y); }
-  lineTo(x, y) { _canvasPathPoint(this._path, this._matrix, 'L', +x, +y); }
+  beginPath() { this._path = []; this._current = [0, 0]; this._subpathStart = null; }
+  closePath() {
+    if (this._path.length) {
+      this._path.push({t:'Z'});
+      if (this._subpathStart) this._current = this._subpathStart.slice();
+    }
+  }
+  moveTo(x, y) {
+    x = +x; y = +y;
+    _canvasPathPoint(this._path, this._matrix, 'M', x, y);
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      const point = _canvasTransformPoint(this._matrix, x, y);
+      if (point) { this._current = point; this._subpathStart = point; }
+    }
+  }
+  lineTo(x, y) {
+    x = +x; y = +y;
+    _canvasPathPoint(this._path, this._matrix, 'L', x, y);
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      const point = _canvasTransformPoint(this._matrix, x, y);
+      if (point) {
+        if (!this._subpathStart) this._subpathStart = point;
+        this._current = point;
+      }
+    }
+  }
   bezierCurveTo() {} quadraticCurveTo() {}
+  _ellipseArc(x, y, rx, ry, rotation, start, sweep) {
+    const [a,b,c,d] = this._matrix;
+    const radius = Math.max(rx, ry) * Math.hypot(a,b,c,d);
+    const steps = Math.min(4096, Math.max(1, Math.ceil(Math.abs(sweep) * Math.sqrt(radius))));
+    const cosR = Math.cos(rotation), sinR = Math.sin(rotation);
+    for (let i = 0; i <= steps; i++) {
+      const angle = start + sweep * i / steps;
+      const cosA = Math.cos(angle), sinA = Math.sin(angle);
+      this.lineTo(x + rx*cosR*cosA - ry*sinR*sinA,
+                  y + rx*sinR*cosA + ry*cosR*sinA);
+    }
+  }
   arc(x, y, r, s, e, counterclockwise=false) {
     x = +x; y = +y; r = +r; s = +s; e = +e;
     if (![x,y,r,s,e].every(Number.isFinite) || r < 0) return;
@@ -20623,19 +20690,100 @@ class _Canvas2D {
     else if (sweep < 0) sweep = sweep % turn + turn;
     if (sweep === turn && !counterclockwise && a === d && b === -c && !this._path.length) {
       this._path.push({t:'A', x:a*x+c*y+tx, y:b*x+d*y+ty, r:r*Math.hypot(a,b)});
+      const point = _canvasTransformPoint(this._matrix, x + r*Math.cos(s), y + r*Math.sin(s));
+      if (point) { this._current = point; this._subpathStart = point; }
       return;
     }
     // Approximate elliptical arcs in bitmap space with bounded tessellation.
-    const radius = r * Math.hypot(a,b,c,d);
-    const steps = Math.min(4096, Math.max(1, Math.ceil(sweep * Math.sqrt(radius))));
     if (counterclockwise) sweep = -sweep;
-    for (let i = 0; i <= steps; i++) {
-      const angle = s + sweep * i / steps;
-      this.lineTo(x + r*Math.cos(angle), y + r*Math.sin(angle));
+    this._ellipseArc(x, y, r, r, 0, s, sweep);
+  }
+  ellipse(x, y, rx, ry, rotation, start, end, counterclockwise=false) {
+    x = +x; y = +y; rx = +rx; ry = +ry; rotation = +rotation; start = +start; end = +end;
+    if (![x,y,rx,ry,rotation,start,end].every(Number.isFinite) || rx < 0 || ry < 0) return;
+    const turn = 2*Math.PI;
+    let sweep = counterclockwise ? start - end : end - start;
+    if (sweep >= turn) sweep = turn;
+    else if (sweep < 0) sweep = sweep % turn + turn;
+    if (counterclockwise) sweep = -sweep;
+    this._ellipseArc(x, y, rx, ry, rotation, start, sweep);
+  }
+  arcTo(x1, y1, x2, y2, radius) {
+    x1 = +x1; y1 = +y1; x2 = +x2; y2 = +y2; radius = +radius;
+    if (![x1,y1,x2,y2,radius].every(Number.isFinite) || radius < 0) return;
+    if (!this._path.length) this.moveTo(x1, y1);
+    const inverse = _canvasInverse(this._matrix);
+    if (!inverse) return;
+    const start = _canvasTransformPoint(inverse, this._current[0], this._current[1]);
+    if (!start) return;
+    const [x0, y0] = start;
+    const dx1 = x1 - x0, dy1 = y1 - y0;
+    const dx2 = x2 - x1, dy2 = y2 - y1;
+    const len1 = Math.hypot(dx1, dy1), len2 = Math.hypot(dx2, dy2);
+    if (radius === 0 || len1 === 0 || len2 === 0 ||
+        Math.abs(dx1 * dy2 - dy1 * dx2) <= 1e-12 * len1 * len2) {
+      this.lineTo(x1, y1);
+      return;
+    }
+    // Vectors from the corner (x1, y1) toward (x0, y0) and toward (x2, y2).
+    const ax = -dx1 / len1, ay = -dy1 / len1;
+    const bx = dx2 / len2, by = dy2 / len2;
+    const theta = Math.acos(Math.max(-1, Math.min(1, ax * bx + ay * by)));
+    const half = theta / 2, sinHalf = Math.sin(half), tanHalf = Math.tan(half);
+    const bisectorX = ax + bx, bisectorY = ay + by;
+    const bisector = Math.hypot(bisectorX, bisectorY);
+    const distance = radius / tanHalf;
+    if (!(sinHalf > 0) || !(bisector > 0) || !Number.isFinite(distance)) {
+      this.lineTo(x1, y1);
+      return;
+    }
+    const centerX = x1 + bisectorX / bisector * (radius / sinHalf);
+    const centerY = y1 + bisectorY / bisector * (radius / sinHalf);
+    const t1x = x1 + ax * distance, t1y = y1 + ay * distance;
+    const t2x = x1 + bx * distance, t2y = y1 + by * distance;
+    const angle1 = Math.atan2(t1y - centerY, t1x - centerX);
+    const angle2 = Math.atan2(t2y - centerY, t2x - centerX);
+    let sweep = (angle2 - angle1) % (2 * Math.PI);
+    if (sweep > Math.PI) sweep -= 2 * Math.PI;
+    else if (sweep < -Math.PI) sweep += 2 * Math.PI;
+    this.lineTo(t1x, t1y);
+    this._ellipseArc(centerX, centerY, radius, radius, 0, angle1, sweep);
+  }
+  roundRect(x, y, w, h, radii = 0) {
+    x = +x; y = +y; w = +w; h = +h;
+    if (![x, y, w, h].every(Number.isFinite) || w < 0 || h < 0) return;
+    const corners = _canvasRoundRectRadii(radii);
+    if (!corners) return;
+    const [tl, tr, br, bl] = corners;
+    const sides = [w, h, w, h];
+    const sums = [tl[0] + tr[0], tr[1] + br[1], bl[0] + br[0], tl[1] + bl[1]];
+    let scale = 1;
+    for (let i = 0; i < 4; i++) {
+      if (sums[i] > sides[i]) scale = Math.min(scale, sides[i] / sums[i]);
+    }
+    if (scale < 1) {
+      for (const corner of corners) { corner[0] *= scale; corner[1] *= scale; }
+    }
+    this.moveTo(x + tl[0], y);
+    this.lineTo(x + w - tr[0], y);
+    this._ellipseArc(x + w - tr[0], y + tr[1], tr[0], tr[1], 0, -Math.PI / 2, Math.PI / 2);
+    this.lineTo(x + w, y + h - br[1]);
+    this._ellipseArc(x + w - br[0], y + h - br[1], br[0], br[1], 0, 0, Math.PI / 2);
+    this.lineTo(x + bl[0], y + h);
+    this._ellipseArc(x + bl[0], y + h - bl[1], bl[0], bl[1], 0, Math.PI / 2, Math.PI / 2);
+    this.lineTo(x, y + tl[1]);
+    this._ellipseArc(x + tl[0], y + tl[1], tl[0], tl[1], 0, Math.PI, Math.PI / 2);
+    this.closePath();
+    this.moveTo(x, y);
+  }
+  rect(x, y, w, h) {
+    x = +x; y = +y; w = +w; h = +h;
+    _canvasAppendRect(this._path, this._matrix, x, y, w, h);
+    if ([x, y, w, h].every(Number.isFinite)) {
+      const point = _canvasTransformPoint(this._matrix, x, y);
+      if (point) { this._current = point; this._subpathStart = point; }
     }
   }
-  arcTo() {}
-  rect(x, y, w, h) { _canvasAppendRect(this._path, this._matrix, +x, +y, +w, +h); }
   _fillPath(path, style, evenOdd) {
     const rect = path.length === 1 && path[0];
     const paint = this._paintSpan(style);
@@ -20836,8 +20984,6 @@ class _Canvas2D {
   // "is not a function" from a timer each tick, spamming errors (#258).
   setLineDash() {}
   getLineDash() { return []; }
-  ellipse() {}
-  roundRect() {}
   createConicGradient() { return { addColorStop(){} }; }
   getContextAttributes() { return { alpha: true, desynchronized: false, colorSpace: "srgb", willReadFrequently: false }; }
 }
