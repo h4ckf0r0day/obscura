@@ -11,7 +11,7 @@ default = []
 # Rasterize the laid-out tree to a pixmap (tiny-skia) with text (cosmic-text
 # shaping + line breaking, ab_glyph fallback) and images.
 # Off by default; the layout core (getBoundingClientRect etc.) works without it.
-paint = ["dep:obscura-ssrf", "dep:tiny-skia", "dep:ab_glyph", "dep:cosmic-text", "dep:swash", "dep:image", "dep:ureq", "dep:base64", "dep:resvg", "dep:usvg", "dep:url", "dep:wuff"]
+paint = ["dep:obscura-ssrf", "dep:tiny-skia", "dep:ab_glyph", "dep:cosmic-text", "dep:rustybuzz", "dep:swash", "dep:skrifa", "dep:image", "dep:ureq", "dep:base64", "dep:resvg", "dep:usvg", "dep:url", "dep:wuff"]
 
 [dependencies]
 taffy = { workspace = true }
@@ -23,10 +23,13 @@ ab_glyph = { workspace = true, optional = true }
 # breaking, the same algorithms browsers use. Built with only our embedded
 # fonts (no system-font scan) so layout stays deterministic across hosts.
 cosmic-text = { version = "=0.14.2", path = "../../vendor/cosmic-text", default-features = false, features = ["std", "swash", "shape-run-cache"], optional = true }
+rustybuzz = { version = "0.20.1", optional = true }
 # Keep this exactly aligned with cosmic-text 0.14's raster backend. Cosmic
 # and the renderer consume the same canonical variation coordinates for
 # shaping and rasterization.
 swash = { version = "=0.2.0", default-features = false, features = ["std", "scale", "render"], optional = true }
+# Reuse the same pure-Rust outline scaler as swash, with light auto-hinting.
+skrifa = { version = "=0.26.6", default-features = false, features = ["std"], optional = true }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"], optional = true }
 ureq = { version = "2.9", default-features = false, features = ["tls"], optional = true }
 base64 = { workspace = true, optional = true }
@@ -37,6 +40,7 @@ resvg = { version = "0.47", default-features = false, features = ["text", "raste
 usvg = { version = "0.47", default-features = false, optional = true }
 url = { workspace = true, optional = true }
 cssparser = "0.34"
+color = "0.3.3"
 wuff = { version = "0.2.7", optional = true }
 # Same `log` instance usvg emits glyph-fallback warnings through, so tests can
 # install a collector and assert on them.

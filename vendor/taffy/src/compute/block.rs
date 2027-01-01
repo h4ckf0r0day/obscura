@@ -1,6 +1,6 @@
 //! Computes the CSS block layout algorithm in the case that the block container being laid out contains only block-level boxes
 use crate::geometry::{Line, Point, Rect, Size};
-use crate::style::{AvailableSpace, CoreStyle, LengthPercentageAuto, Overflow, Position};
+use crate::style::{AlignItemsKeyword, AlignSelf, AvailableSpace, CoreStyle, LengthPercentageAuto, Overflow, Position};
 use crate::style_helpers::TaffyMaxContent;
 use crate::tree::{CollapsibleMarginSet, Layout, LayoutInput, LayoutOutput, RunMode, SizingMode};
 use crate::tree::{LayoutPartialTree, LayoutPartialTreeExt, NodeId};
@@ -196,6 +196,7 @@ struct BlockItem {
 
     /// Items that are tables don't have stretch sizing applied to them
     is_table: bool,
+    justify_self: AlignSelf,
 
     /// Whether the child is a non-independent block or inline node
     is_in_same_bfc: bool,
@@ -617,6 +618,33 @@ fn compute_inner(
     }
 }
 
+// Work in the authored sizing box, before adding content-box edges.
+// A preferred dimension is clamped on its own axis before it supplies
+// the other one. Only an auto/auto block needs a transferred width range.
+#[inline]
+fn block_ratio_sizes(
+    mut size: Size<Option<f32>>,
+    mut min: Size<Option<f32>>,
+    mut max: Size<Option<f32>>,
+    ratio: f32,
+) -> (Size<Option<f32>>, Size<Option<f32>>, Size<Option<f32>>) {
+    if size.width.is_none() && size.height.is_none() {
+        // A transferred constraint cannot override a bound on the target
+        // axis. Two opposing bounds can determine the width outright.
+        let lower = min.height.map(|height| height * ratio).maybe_clamp(min.width, max.width);
+        let upper = max.height.map(|height| height * ratio).maybe_clamp(min.width, max.width);
+        min.width = lower.or(min.width);
+        max.width = upper.or(max.width);
+        if let (Some(low), Some(high)) = (min.width, max.width) {
+            if low >= high {
+                size.width = Some(low);
+            }
+        }
+    }
+    let preferred = size.maybe_clamp(min, max).maybe_apply_aspect_ratio(Some(ratio)).maybe_clamp(min, max);
+    (preferred, min, max)
+}
+
 /// Create a `Vec` of `BlockItem` structs where each item in the `Vec` represents a child of the current node
 #[inline]
 fn generate_item_list(
@@ -624,6 +652,7 @@ fn generate_item_list(
     node: NodeId,
     node_inner_size: Size<Option<f32>>,
 ) -> Vec<BlockItem> {
+    let justify_items = tree.get_block_container_style(node).block_justify_items();
     tree.child_ids(node)
         .map(|child_node_id| (child_node_id, tree.get_block_child_style(child_node_id)))
         .filter(|(_, style)| style.box_generation_mode() != BoxGenerationMode::None)
@@ -651,33 +680,39 @@ fn generate_item_list(
             let is_table = child_style.is_table();
             let is_scroll_container = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
 
-            let is_in_same_bfc: bool =
-                is_block && !is_table && position != Position::Absolute && is_not_floated && !is_scroll_container;
+            let is_in_same_bfc = is_block
+                && !is_table
+                && !child_style.is_flow_root()
+                && position != Position::Absolute
+                && is_not_floated
+                && !is_scroll_container;
+
+            let size = child_style.size().maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis));
+            let min = child_style.min_size().maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis));
+            let max = child_style.max_size().maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis));
+            let (size, min_size, max_size) = match aspect_ratio {
+                Some(ratio) if is_in_same_bfc && !child_style.is_compressible_replaced()
+                    && ratio.is_finite() && ratio > 0.0 => block_ratio_sizes(size, min, max, ratio),
+                _ => (
+                    size.maybe_apply_aspect_ratio(aspect_ratio),
+                    min.maybe_apply_aspect_ratio(aspect_ratio),
+                    max.maybe_apply_aspect_ratio(aspect_ratio),
+                ),
+            };
 
             BlockItem {
                 node_id: child_node_id,
                 order: order as u32,
                 is_table,
+                justify_self: child_style.block_justify_self().or(justify_items).unwrap_or(AlignSelf::NORMAL),
                 is_in_same_bfc,
                 #[cfg(feature = "float_layout")]
                 float,
                 #[cfg(feature = "float_layout")]
                 clear: child_style.clear(),
-                size: child_style
-                    .size()
-                    .maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))
-                    .maybe_apply_aspect_ratio(aspect_ratio)
-                    .maybe_add(box_sizing_adjustment),
-                min_size: child_style
-                    .min_size()
-                    .maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))
-                    .maybe_apply_aspect_ratio(aspect_ratio)
-                    .maybe_add(box_sizing_adjustment),
-                max_size: child_style
-                    .max_size()
-                    .maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))
-                    .maybe_apply_aspect_ratio(aspect_ratio)
-                    .maybe_add(box_sizing_adjustment),
+                size: size.maybe_add(box_sizing_adjustment),
+                min_size: min_size.maybe_add(box_sizing_adjustment),
+                max_size: max_size.maybe_add(box_sizing_adjustment),
                 overflow,
                 scrollbar_width: child_style.scrollbar_width(),
                 position,
@@ -745,6 +780,50 @@ fn determine_content_based_container_width(
     }
 
     max_child_width
+}
+
+fn uses_intrinsic_alignment(align: AlignSelf) -> bool {
+    !matches!(align.keyword, AlignItemsKeyword::Normal | AlignItemsKeyword::Stretch)
+}
+
+/// Measure fit-content only for auto widths that would otherwise stretch.
+fn aligned_width(
+    tree: &mut impl LayoutPartialTree,
+    node: NodeId,
+    height: Option<f32>,
+    parent_size: Size<Option<f32>>,
+    available: f32,
+) -> f32 {
+    let mut measure = |width| {
+        tree.measure_child_size(
+            node,
+            Size { width: None, height },
+            parent_size,
+            Size { width, height: AvailableSpace::MaxContent },
+            SizingMode::InherentSize,
+            crate::AbsoluteAxis::Horizontal,
+            Line::FALSE,
+        )
+    };
+    let preferred = measure(AvailableSpace::MaxContent);
+    if preferred <= available {
+        preferred
+    } else {
+        f32_max(available, measure(AvailableSpace::MinContent))
+    }
+}
+
+/// Signed displacement from the logical start edge.
+fn block_alignment_offset(align: AlignSelf, free: f32, reverse: bool) -> f32 {
+    if free < 0.0 && align.is_safe() {
+        return 0.0;
+    }
+    let delta = if reverse { -free } else { free };
+    match align.keyword {
+        AlignItemsKeyword::Center => delta * 0.5,
+        AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd => delta,
+        _ => 0.0,
+    }
 }
 
 /// Compute each child's final size and position
@@ -905,7 +984,14 @@ fn perform_final_layout_on_in_flow_children(
 
                     #[cfg(feature = "float_layout")]
                     if has_active_floats {
-                        let slot = block_ctx.find_content_slot(min_y, item.clear, None);
+                        let mut slot = block_ctx.find_content_slot(min_y, item.clear, None);
+                        let needed = tree.get_block_child_style(item.node_id).float_fit_width();
+                        // A wrapping atomic line may fit after only one of
+                        // several floats ends. Advance by exclusion segment.
+                        while needed > 0.0 && slot.width < needed {
+                            let Some(index) = slot.segment_id else { break };
+                            slot = block_ctx.find_content_slot(slot.y + slot.height, item.clear, Some(index));
+                        }
                         has_active_floats = slot.segment_id.is_some();
                         let stretch_width = slot.width - item_non_auto_x_margin_sum;
                         break 'block (stretch_width, Point { x: slot.x, y: slot.y }, slot.width);
@@ -927,12 +1013,14 @@ fn perform_final_layout_on_in_flow_children(
             let known_dimensions = if item.is_table {
                 Size::NONE
             } else {
-                item.size
-                    .map_width(|width| {
-                        // TODO: Allow stretch-sizing to be conditional, as there are exceptions.
-                        // e.g. Table children of blocks do not stretch fit
-                        Some(width.unwrap_or(stretch_width).maybe_clamp(item.min_size.width, item.max_size.width))
-                    })
+                let width = item.size.width.unwrap_or_else(|| {
+                    if uses_intrinsic_alignment(item.justify_self) {
+                        aligned_width(tree, item.node_id, item.size.height, parent_size, stretch_width)
+                    } else {
+                        stretch_width
+                    }
+                });
+                Size { width: Some(width), height: item.size.height }
                     .maybe_clamp(item.min_size, item.max_size)
             };
 
@@ -1079,7 +1167,16 @@ fn perform_final_layout_on_in_flow_children(
 
             // Apply alignment
             let item_outer_width = item_layout.size.width + resolved_margin.horizontal_axis_sum();
-            if item_outer_width < container_inner_width {
+            if uses_intrinsic_alignment(item.justify_self) {
+                // An auto margin takes precedence even when no space remains.
+                if item_margin.left.is_some() && item_margin.right.is_some() {
+                    location.x += block_alignment_offset(
+                        item.justify_self,
+                        stretch_width - final_size.width,
+                        direction.is_rtl(),
+                    );
+                }
+            } else if item_outer_width < container_inner_width {
                 let free_x_space = container_inner_width - item_outer_width;
                 match (text_align, direction) {
                     (TextAlign::Auto, _) => {
@@ -1223,7 +1320,8 @@ fn perform_absolute_layout_on_absolute_children(
             .maybe_apply_aspect_ratio(aspect_ratio)
             .maybe_add(box_sizing_adjustment);
         let mut known_dimensions = style_size.maybe_clamp(min_size, max_size);
-
+        let justify = child_style.block_justify_self().unwrap_or(AlignSelf::NORMAL);
+        let align = child_style.block_align_self().unwrap_or(AlignSelf::NORMAL);
         drop(child_style);
 
         // Fill in width from left/right and reapply aspect ratio if:
@@ -1231,14 +1329,20 @@ fn perform_absolute_layout_on_absolute_children(
         //   - Item has both left and right inset properties set
         if let (None, Some(left), Some(right)) = (known_dimensions.width, left, right) {
             let new_width_raw = area_width.maybe_sub(margin.left).maybe_sub(margin.right) - left - right;
-            known_dimensions.width = Some(f32_max(new_width_raw, 0.0));
+            known_dimensions.width = Some(if uses_intrinsic_alignment(justify) {
+                aligned_width(tree, item.node_id, known_dimensions.height, area_size.map(Some), new_width_raw)
+            } else {
+                f32_max(new_width_raw, 0.0)
+            });
             known_dimensions = known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
         }
 
         // Fill in height from top/bottom and reapply aspect ratio if:
         //   - Height is not already known
         //   - Item has both top and bottom inset properties set
-        if let (None, Some(top), Some(bottom)) = (known_dimensions.height, top, bottom) {
+        if let (None, Some(top), Some(bottom), false) =
+            (known_dimensions.height, top, bottom, uses_intrinsic_alignment(align))
+        {
             let new_height_raw = area_height.maybe_sub(margin.top).maybe_sub(margin.bottom) - top - bottom;
             known_dimensions.height = Some(f32_max(new_height_raw, 0.0));
             known_dimensions = known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
@@ -1304,7 +1408,8 @@ fn perform_absolute_layout_on_absolute_children(
                 width: {
                     let auto_margin_count = margin.left.is_none() as u8 + margin.right.is_none() as u8;
                     if auto_margin_count == 2
-                        && (style_size.width.is_none() || style_size.width.unwrap() >= free_space.width)
+                        && (free_space.width < 0.0 || (!uses_intrinsic_alignment(justify)
+                            && (style_size.width.is_none() || style_size.width.unwrap() >= free_space.width)))
                     {
                         0.0
                     } else if auto_margin_count > 0 {
@@ -1316,7 +1421,8 @@ fn perform_absolute_layout_on_absolute_children(
                 height: {
                     let auto_margin_count = margin.top.is_none() as u8 + margin.bottom.is_none() as u8;
                     if auto_margin_count == 2
-                        && (style_size.height.is_none() || style_size.height.unwrap() >= free_space.height)
+                        && (free_space.height < 0.0 || (!uses_intrinsic_alignment(align)
+                            && (style_size.height.is_none() || style_size.height.unwrap() >= free_space.height)))
                     {
                         0.0
                     } else if auto_margin_count > 0 {
@@ -1360,7 +1466,7 @@ fn perform_absolute_layout_on_absolute_children(
                 }
             }
         };
-        let location = Point {
+        let mut location = Point {
             x: x_offset + area_offset.x,
             y: top
                 .map(|top| top + resolved_margin.top)
@@ -1368,6 +1474,23 @@ fn perform_absolute_layout_on_absolute_children(
                 .maybe_add(area_offset.y)
                 .unwrap_or(item.static_position.y + resolved_margin.top),
         };
+        // Opposing definite insets establish the alignment rectangle. If
+        // even the containing block cannot fit the margin box, keep its
+        // logical start edge reachable instead of centering the overflow.
+        if let (Some(start), Some(end)) = (left, right) {
+            let outer = final_size.width + resolved_margin.horizontal_axis_sum();
+            if outer <= area_width {
+                let free = area_width - start - end - outer;
+                location.x += block_alignment_offset(justify, free, direction.is_rtl());
+            }
+        }
+        if let (Some(start), Some(end)) = (top, bottom) {
+            let outer = final_size.height + resolved_margin.vertical_axis_sum();
+            if outer <= area_height {
+                let free = area_height - start - end - outer;
+                location.y += block_alignment_offset(align, free, false);
+            }
+        }
         // Note: axis intentionally switched here as scrollbars take up space in the opposite axis
         // to the axis in which scrolling is enabled.
         let scrollbar_size = Size {

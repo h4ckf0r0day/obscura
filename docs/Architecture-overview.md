@@ -315,10 +315,10 @@ OS threads. This is not a complete WorkerGlobalScope implementation.
 
 ## CDP session model
 
-Each CDP client connection gets attached to one or more targets.
-Managed sessions use `"{targetId}-session"`. Explicit `Target.attachToTarget`
-calls return distinct session IDs. Treat those IDs as opaque and send the
-returned value as `sessionId` on subsequent commands.
+For an explicit attachment, call `Target.attachToTarget` and use its returned
+`sessionId`. A browser-level `Target.setAutoAttach` subscription also creates
+sessions for matching existing and new pages. Read each opaque ID from
+`Target.attachedToTarget`. A page-level subscription does not attach other tabs.
 
 Targets are created by `Target.createTarget`. Closing the WebSocket ends that connection's sessions and page runtimes.
 The server continues accepting other connections.

@@ -30,6 +30,61 @@ OBSCURA_ALLOW_PRIVATE_NETWORK=1 obscura fetch http://localhost:8080
 
 Per-process equivalent: `--allow-private-network` on any subcommand.
 
+### `OBSCURA_FIRST_OWNER`
+
+Set to `1` to prepare the first CDP connection's JavaScript runtime during server startup. This experimental option requires `OBSCURA_PARALLEL_RUNTIME` to be unset. The server waits for initialization before reporting readiness. The first connection can use that pristine runtime for an HTTP or HTTPS navigation from a single idle blank page. The response supplies the final URL and network client. Interception and pending evaluations use the ordinary navigation path.
+
+The prepared runtime stays on its original thread. Once the connection attaches, the server starts its usual shared-heap keeper. This can increase memory use if the first connection remains idle. Off by default.
+
+### `OBSCURA_PARALLEL_RUNTIME`
+
+Set an integer from 1 to 16 to let up to that many concurrent CDP connections prepare a fresh JavaScript runtime on a second thread. The default is off. A value of zero disables preparation. Larger integers are capped at 16.
+
+```bash
+OBSCURA_PARALLEL_RUNTIME=1 obscura serve
+```
+
+A connection holds its slot until it closes. The first eligible HTTP or HTTPS `Page.navigate` starts preparation. Subsequent cross-document navigations can use a prepared runtime while the previous document stays on its original thread until commit. The new runtime gets the final URL and the target's network client after redirects. A failed provisional request can return to the old document.
+
+The optimization targets repeated navigation of one tab. Multiple targets, intercepted requests, active screencasts, outstanding page requests, documents that have used IndexedDB and pending protocol evaluations use the ordinary path. Busy servers may see higher memory use and lower throughput from extra concurrent initialization. Measure with your expected number of clients.
+
+### `OBSCURA_EARLY_PREPARE`
+
+Set to `1` alongside `OBSCURA_PARALLEL_RUNTIME` to start building the spare while the next request is in flight. Off by default. Speculation skips a busy startup pool and leaves at least one slot for foreground work. With one startup slot, preparation falls back to on-demand construction.
+
+The previous document remains available for rollback. This mode can temporarily hold three runtimes per paired connection, and cancellation can wait for an in-progress restore to finish.
+
+### `OBSCURA_PREPARE_ON_CONNECT`
+
+Set to `1` with parallel runtime and early preparation enabled to restore the first spare after the WebSocket upgrade. The spare has no page or network state. The first eligible blank target can use it once restoration has finished. An idle client can hold an unused spare until it disconnects.
+
+### `OBSCURA_PREPARE_ON_LISTEN`
+
+Experimental, off by default. On a standalone loopback listener, reserve one parallel runtime slot and start the first connection's spare while the server handles discovery. The spare stays on its original thread. The first eligible navigation of the blank target queues on this thread if initialization is still in progress.
+
+```bash
+OBSCURA_PARALLEL_RUNTIME=1 OBSCURA_EARLY_PREPARE=1 OBSCURA_PREPARE_ON_LISTEN=1 obscura serve
+```
+
+In this mode a successful discovery request means that the control endpoint is available. V8 may still be starting. Use `--ready-file` if a supervisor needs confirmation that V8 initialized successfully. A ready file, a forwarded worker, a non-loopback listener, or a single isolate startup slot disables preparation at listen time. The normal startup check also applies when no parallel slot is available.
+
+The first connection consumes the reservation. Later connections follow the usual preparation policy, including `OBSCURA_PREPARE_ON_CONNECT` if enabled. This mode replaces the process-wide idle runtime, so a new connection after all pages close may need to restore the shared heap again.
+
+### `OBSCURA_COMPACT_CDP`
+
+Set to `1` to allow a V8 collection after serializing a successful by-value result of at least 256 KiB. The server runs at most one such collection per five seconds across all connections. It can reduce retained memory after a large extraction but adds a synchronous pause before sending the reply.
+
+#### Experimental configuration for short-lived pages
+
+This Linux configuration pairs the first connection with a spare runtime. It uses a 4 MiB V8 semi-space and caps optimization at tier 2. The allocator setting applies to glibc. These settings can increase idle memory or reduce throughput on heavily loaded hosts. Measure them with your own concurrency and script workloads.
+
+```sh
+MALLOC_ARENA_MAX=4 OBSCURA_PARALLEL_RUNTIME=1 OBSCURA_EARLY_PREPARE=1 \
+OBSCURA_PREPARE_ON_LISTEN=1 OBSCURA_PREPARE_ON_CONNECT=1 \
+OBSCURA_ISOLATE_STARTUP_CONCURRENCY=8 OBSCURA_COMPACT_CDP=1 \
+obscura --v8-flags='--no-optimize-for-size --max-semi-space-size=4 --min-semi-space-size=4 --max-opt=2 --no-short-builtin-calls --invocation-count-for-feedback-allocation=64 --no-memory-reducer' serve
+```
+
 ### `OBSCURA_NAV_TIMEOUT_MS`
 
 Hard ceiling on a single navigation. Default 30000 (30 seconds). Applies to `Page.navigate` and the CLI `fetch` command.

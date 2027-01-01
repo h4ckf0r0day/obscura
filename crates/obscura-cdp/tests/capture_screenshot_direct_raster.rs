@@ -421,3 +421,76 @@ async fn adhoc_viewport_direct_raster_honors_emulated_print_media() {
     assert_eq!(direct, reference);
     assert_eq!(direct.get_pixel(60, 30).0, [0, 180, 42, 255]);
 }
+
+#[tokio::test]
+async fn table_viewport_metrics_and_clip_preserve_live_geometry() {
+    let mut ctx = CdpContext::new();
+    let page_id = ctx.create_page();
+    let session = format!("{page_id}-session");
+    ctx.sessions.insert(session.clone(), page_id);
+    let sid = Some(session.clone());
+    let html = format!(
+        "<!doctype html><table><tbody>{}<tr><td>A wider last cell</td><td>end</td></tr></tbody></table>",
+        "<tr><td>data</td><td>value</td></tr>".repeat(200)
+    );
+    cdp(&mut ctx, 1, "Emulation.setDeviceMetricsOverride",
+        json!({"width":400,"height":160,"deviceScaleFactor":1,"mobile":false}), Some(&session)).await;
+    cdp(&mut ctx, 2, "Page.navigate", json!({"url":data_html_url(&html)}), Some(&session)).await;
+    let metrics = cdp(&mut ctx, 3, "Page.getLayoutMetrics", json!({}), Some(&session)).await;
+    assert_eq!(metrics["cssContentSize"], metrics["contentSize"]);
+    assert_eq!(metrics["layoutViewport"]["pageY"].as_f64(), Some(0.0));
+    let clip = json!({"clip":{"x":0,"y":0,"width":400,"height":160,"scale":1}});
+    let (_, _, first) = decode_screenshot(
+        &cdp(&mut ctx, 4, "Page.captureScreenshot", clip.clone(), Some(&session)).await);
+    assert_eq!(first.dimensions(), (400, 160));
+    let page = ctx.get_session_page(&sid).unwrap();
+    // Neither the metrics request nor the explicit viewport clip should
+    // have populated the live layout. Now force a full layout as a reference.
+    let cold = page.js.as_ref().unwrap().cold_table_document_size().expect("still cold");
+    assert!(cold.1 > 3000.0);
+    assert_eq!(page.prepared_content_size(), Some(cold));
+    let full = cdp(&mut ctx, 5, "Page.getLayoutMetrics", json!({}), Some(&session)).await;
+    assert_eq!(metrics, full);
+    let (_, _, second) = decode_screenshot(
+        &cdp(&mut ctx, 6, "Page.captureScreenshot", clip, Some(&session)).await);
+    assert!(first == second);
+    ctx.get_session_page_mut(&sid).unwrap().evaluate(
+        "document.querySelector('td').style.height = '200px'");
+    let changed = cdp(&mut ctx, 7, "Page.getLayoutMetrics", json!({}), Some(&session)).await;
+    assert!(changed["cssContentSize"]["height"].as_f64().unwrap() > f64::from(cold.1));
+}
+
+#[tokio::test]
+async fn table_geometry_scrolled_metrics_and_document_clips() {
+    let mut ctx = CdpContext::new();
+    let page_id = ctx.create_page();
+    let session = format!("{page_id}-session");
+    ctx.sessions.insert(session.clone(), page_id);
+    let sid = Some(session.clone());
+    let mut html = String::from("<!doctype html><table><tbody>");
+    for i in 0..600 {
+        html.push_str(&format!("<tr><td>item {i}</td></tr>"));
+    }
+    cdp(&mut ctx, 1, "Emulation.setDeviceMetricsOverride",
+        json!({"width":400,"height":160,"deviceScaleFactor":1,"mobile":false}), Some(&session)).await;
+    cdp(&mut ctx, 2, "Page.navigate", json!({"url":data_html_url(&html)}), Some(&session)).await;
+    let capture = |y: u32| json!({"clip":{"x":0,"y":y,"width":400,"height":160,"scale":1}});
+    let (_, _, top) = decode_screenshot(
+        &cdp(&mut ctx, 3, "Page.captureScreenshot", capture(0), Some(&session)).await);
+    ctx.get_session_page_mut(&sid).unwrap().evaluate("window.scrollTo(0, 3300)");
+    let metrics = cdp(&mut ctx, 4, "Page.getLayoutMetrics", json!({}), Some(&session)).await;
+    assert_eq!(metrics["layoutViewport"]["pageY"].as_f64(), Some(3300.0));
+    let (_, _, live) = decode_screenshot(
+        &cdp(&mut ctx, 5, "Page.captureScreenshot", json!({}), Some(&session)).await);
+    let (_, _, clip) = decode_screenshot(
+        &cdp(&mut ctx, 6, "Page.captureScreenshot", capture(3300), Some(&session)).await);
+    assert!(live == clip && live != top);
+    let (_, _, origin) = decode_screenshot(
+        &cdp(&mut ctx, 7, "Page.captureScreenshot", capture(0), Some(&session)).await);
+    assert!(origin == top);
+    let full = cdp(&mut ctx, 8, "Page.getLayoutMetrics", json!({}), Some(&session)).await;
+    assert_eq!(metrics, full);
+    let (_, _, reference) = decode_screenshot(
+        &cdp(&mut ctx, 9, "Page.captureScreenshot", json!({}), Some(&session)).await);
+    assert!(live == reference);
+}

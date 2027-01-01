@@ -55,6 +55,15 @@ async fn http_control_plane_unblocked_during_long_js() {
             let url = format!("ws://127.0.0.1:{}/devtools/browser", port);
             let (mut ws, _) = connect_async(&url).await.unwrap();
 
+            let auto_attach = json!({
+                "id": 100,
+                "method": "Target.setAutoAttach",
+                "params": {"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true},
+            });
+            ws.send(Message::Text(auto_attach.to_string().into()))
+                .await
+                .unwrap();
+
             let create = json!({
                 "id": 1,
                 "method": "Target.createTarget",

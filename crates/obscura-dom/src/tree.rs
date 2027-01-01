@@ -1,3 +1,5 @@
+mod simple_fragment;
+
 use html5ever::{LocalName, Namespace, Prefix, QualName};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -147,6 +149,11 @@ impl Node {
         matches!(self.data, NodeData::Text { .. })
     }
 
+    fn is_detached_root(&self) -> bool {
+        !self.connected && self.parent.is_none()
+            && self.prev_sibling.is_none() && self.next_sibling.is_none()
+    }
+
     pub fn as_element(&self) -> Option<&QualName> {
         match &self.data {
             NodeData::Element { name, .. } => Some(name),
@@ -196,6 +203,7 @@ impl Node {
     }
 
     // Read a namespaced attribute by (namespace, localName).
+    #[inline]
     pub fn get_attribute_ns(&self, ns: &str, local: &str) -> Option<&str> {
         self.attrs()?.iter().find_map(|a| {
             if a.name.ns.as_ref() == ns && a.name.local.as_ref() == local {
@@ -268,6 +276,9 @@ impl FormOwnershipKey {
 }
 
 pub struct DomTree {
+    // Private, immutable parser outputs. No target nodes, wrappers or fetched
+    // responses are shared. The entire cache dies with the owning document.
+    parsed_fragments: RefCell<Vec<(Option<QualName>, String, DomTree)>>,
     inner: RefCell<DomTreeInner>,
     mutation_generation: Cell<u64>,
     last_named_slot: Cell<Option<(u64, NodeId, NodeId)>>,
@@ -363,6 +374,7 @@ impl DomTree {
             data: NodeData::Document,
         };
         DomTree {
+            parsed_fragments: RefCell::new(Vec::new()),
             parser_depth_cache: Cell::new(None),
             mutation_generation: Cell::new(0),
             last_named_slot: Cell::new(None),
@@ -403,8 +415,12 @@ impl DomTree {
 
     fn borrow_inner_mut(&self) -> std::cell::RefMut<'_, DomTreeInner> {
         let inner = self.inner.borrow_mut();
-        self.mutation_generation.set(self.mutation_generation.get().wrapping_add(1));
+        self.note_mutation();
         inner
+    }
+
+    fn note_mutation(&self) {
+        self.mutation_generation.set(self.mutation_generation.get().wrapping_add(1));
     }
 
     pub fn replace_external_stylesheet(
@@ -877,6 +893,28 @@ impl DomTree {
             return;
         }
 
+        // Replacing a list can detach thousands of short subtrees. Validate
+        // and record a bounded preorder before writing. Shadow-including
+        // walks, overflows and invalid links retain the general cycle guard.
+        if inner.shadow_roots_by_host.is_empty() {
+            let mut ids = [root; 16];
+            let mut count = 0;
+            if Self::all_in_subtree_inner(inner, root, |node| {
+                let Some(next) = ids.get_mut(count) else { return false };
+                *next = node.id;
+                count += 1;
+                true
+            }) {
+                for &id in &ids[..count] {
+                    if !connected { Self::clear_cssom_stylesheet_inner(inner, id); }
+                    if let Some(Some(node)) = inner.nodes.get_mut(id.index()) {
+                        node.connected = connected;
+                    }
+                }
+                return;
+            }
+        }
+
         let mut stack = vec![root];
         let mut seen = HashSet::new();
         while let Some(node_id) = stack.pop() {
@@ -1001,7 +1039,12 @@ impl DomTree {
     }
 
     pub fn new_node(&self, data: NodeData) -> NodeId {
-        let mut inner = self.borrow_inner_mut();
+        self.new_node_inner(&mut self.inner.borrow_mut(), data)
+    }
+
+    #[inline]
+    fn new_node_inner(&self, inner: &mut DomTreeInner, data: NodeData) -> NodeId {
+        self.note_mutation();
         let id = if let Some(slot) = inner.free_list.pop() {
             let generations = inner.node_generations
                 .get_or_insert_with(|| Box::new(NodeAllocationGenerations::default()));
@@ -1040,6 +1083,71 @@ impl DomTree {
         id
     }
 
+    /// Allocate independent detached HTML elements in creation order under
+    /// one arena borrow. The caller supplies validated local names and only
+    /// attributes without insertion hooks. Only the last element gets the
+    /// optional text and attribute. IDs can be noncontiguous after removal.
+    pub fn new_element_batch(
+        &self,
+        tags: &[&str],
+        text: String,
+        attr: Option<(&str, String)>,
+        ids: &mut [u32],
+    ) -> bool {
+        let Some((&last, rest)) = tags.split_last() else { return false };
+        if ids.len() < tags.len() { return false; }
+        let mut inner = self.inner.borrow_mut();
+        let additional = (tags.len() + usize::from(!text.is_empty())).saturating_sub(inner.free_list.len());
+        inner.nodes.reserve(additional);
+        let mut allocate = |tag: &str, attrs| self.new_node_inner(&mut inner, NodeData::Element {
+            name: QualName::new(None, ns!(html), LocalName::from(tag)),
+            attrs,
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+        });
+        for (slot, &tag) in ids.iter_mut().zip(rest) {
+            *slot = allocate(tag, Vec::new()).raw();
+        }
+        let attr_name = attr.as_ref().map(|(name, _)| *name);
+        let attrs = match attr {
+            Some((name, value)) => vec![Attribute {
+                name: QualName::new(None, Namespace::default(), LocalName::from(name)),
+                value,
+            }],
+            None => Vec::new(),
+        };
+        let element = allocate(last, attrs);
+        ids[rest.len()] = element.raw();
+        if !text.is_empty() { self.init_text_inner(&mut inner, element, text); }
+        // Preserve the same invalidations as a separate attribute write.
+        if let Some(name) = attr_name {
+            self.parser_depth_cache.set(None);
+            self.note_mutation();
+            if matches!(name, "id" | "form") && self.form_cache_active() {
+                self.invalidate_form_caches();
+            }
+        }
+        true
+    }
+
+    /// Initialize an empty, disconnected element. A parented element in a
+    /// detached subtree is eligible too. Replacement uses the normal DOM path.
+    pub fn try_init_detached_text(&self, parent: NodeId, value: String) -> bool {
+        if value.is_empty() { return false; }
+        let mut inner = self.inner.borrow_mut();
+        let Some(Some(node)) = inner.nodes.get(parent.index()) else { return false };
+        if !node.is_element() || node.connected || node.first_child.is_some() || node.last_child.is_some() {
+            return false;
+        }
+        self.init_text_inner(&mut inner, parent, value);
+        true
+    }
+
+    fn init_text_inner(&self, inner: &mut DomTreeInner, parent: NodeId, contents: String) {
+        let text = self.new_node_inner(inner, NodeData::Text { contents });
+        self.append_fresh_child(inner, parent, text);
+    }
+
     /// Identity of this allocation of an arena slot. Appended slots need no
     /// generation entry; reuse changes only the reused slot's identity.
     pub fn node_allocation_generation(&self, id: NodeId) -> Option<u64> {
@@ -1074,10 +1182,7 @@ impl DomTree {
         F: FnOnce(&mut Node) -> R,
     {
         self.parser_depth_cache.set(None);
-        let form_cache_active = Arc::strong_count(&self.form_cache_generation) > 1
-            || !self.form_cache_observers.borrow().is_empty()
-            || !self.form_id_cache.borrow().is_empty()
-            || !self.form_controls_cache.borrow().is_empty();
+        let form_cache_active = self.form_cache_active();
         let mut inner = self.borrow_inner_mut();
         if inner.nodes.get(id.index()).and_then(Option::as_ref)
             .is_some_and(|node| matches!(node.data, NodeData::Text { .. })) {
@@ -1103,6 +1208,84 @@ impl DomTree {
         result
     }
 
+    /// Connecting a freshly inserted chain of only children needs no stack
+    /// or visited set. Fall back at the first branch or hosted shadow root.
+    fn connect_inserted_subtree(inner: &mut DomTreeInner, mut root: NodeId) {
+        while !inner.shadow_roots_by_host.contains_key(&root) {
+            let Some(Some(node)) = inner.nodes.get_mut(root.index()) else { return };
+            // A repeated node (corrupt cycle) also stops the fast walk.
+            if node.connected || node.first_child != node.last_child { break; }
+            node.connected = true;
+            let Some(child) = node.first_child else { return };
+            root = child;
+        }
+        Self::set_subtree_connected(inner, root, true);
+    }
+
+    /// Append an unparented element with no insertion hooks. The caller tests
+    /// each light-tree node before connection and must not re-enter this tree.
+    /// None leaves the DOM unchanged. Success returns the number of newly
+    /// connected light nodes (zero for a detached parent), with as much of
+    /// their preorder as fits in `ids`. Ignore scratch contents on failure.
+    #[inline]
+    pub fn try_append_detached_element(
+        &self,
+        parent_id: NodeId,
+        child_id: NodeId,
+        allow_connected: bool,
+        ids: &mut [NodeId],
+        mut allow: impl FnMut(&Node) -> bool,
+    ) -> Option<usize> {
+        // Defer the mutation stamp until preflight has succeeded.
+        let mut inner = self.inner.borrow_mut();
+        let parent = inner.nodes.get(parent_id.index())?.as_ref()?;
+        let child = inner.nodes.get(child_id.index())?.as_ref()?;
+        let connected = parent.connected;
+        if parent_id == child_id || !parent.is_element() || !child.is_detached_root()
+            || (connected && !allow_connected)
+            // Links can start loading even under a detached parent.
+            || child.as_element()?.local.as_ref().eq_ignore_ascii_case("link")
+            || inner.shadow_roots.contains_key(&child_id)
+            || (!connected && Self::would_create_host_including_cycle(&inner, parent_id, child_id))
+        {
+            return None;
+        }
+
+        let mut count = 0;
+        if connected && !Self::all_in_subtree_inner(&inner, child_id, |node| {
+            if !allow(node) { return false; }
+            if let Some(slot) = ids.get_mut(count) { *slot = node.id; }
+            count += 1;
+            true
+        }) {
+            return None;
+        }
+
+        self.append_fresh_child(&mut inner, parent_id, child_id);
+        if connected {
+            // For small trees, preflight already located every slot. Hosts
+            // need the shadow-including walk even when their light tree fits.
+            if count <= ids.len() && inner.shadow_roots_by_host.is_empty() {
+                for &id in &ids[..count] {
+                    if let Some(Some(node)) = inner.nodes.get_mut(id.index()) {
+                        node.connected = true;
+                    }
+                }
+            } else {
+                Self::connect_inserted_subtree(&mut inner, child_id);
+            }
+        }
+        Some(count)
+    }
+
+    fn append_fresh_child(&self, inner: &mut DomTreeInner, parent: NodeId, child: NodeId) {
+        self.parser_depth_cache.set(None);
+        self.invalidate_form_caches();
+        self.note_mutation();
+        Self::invalidate_cssom_source(inner, child);
+        Self::link_last_child(inner, parent, child);
+    }
+
     pub fn append_child(&self, parent_id: NodeId, child_id: NodeId) {
         self.parser_depth_cache.set(None);
         // Per DOM spec, appending a node to itself is a HierarchyRequestError;
@@ -1116,52 +1299,38 @@ impl DomTree {
         // A ShadowRoot is never itself an ordinary child, and moving a host
         // below its own root would create a cycle even though the root's parent
         // pointer is null. Follow both ordinary parents and root-to-host edges.
-        let (parent_connected, child_connected) = {
+        let (parent_connected, child_connected, unparented) = {
             let inner = self.inner.borrow();
-            let parent_exists = inner
-                .nodes
-                .get(parent_id.index())
-                .is_some_and(Option::is_some);
-            let child_exists = inner
-                .nodes
-                .get(child_id.index())
-                .is_some_and(Option::is_some);
-            // A leaf which is not a shadow host cannot be an inclusive
-            // ancestor of the destination parent. Detached framework tree
-            // construction appends thousands of freshly-created leaves; doing
-            // a complete parent walk for each one makes a deep chain O(n²).
-            // Non-leaves and shadow hosts retain the full host-including cycle
-            // check, where reparenting really can create a cycle.
-            let child_can_be_ancestor = inner
-                .nodes
-                .get(child_id.index())
-                .and_then(|entry| entry.as_ref())
-                .is_some_and(|child| child.first_child.is_some())
-                || inner.shadow_roots_by_host.contains_key(&child_id);
-            if !parent_exists
-                || !child_exists
-                || inner.shadow_roots.contains_key(&child_id)
-                || (child_can_be_ancestor
+            let Some(Some(parent)) = inner.nodes.get(parent_id.index()) else { return };
+            let Some(Some(child)) = inner.nodes.get(child_id.index()) else { return };
+            // Shadow-including connectivity is uniform along every ancestor
+            // chain. A disconnected child cannot contain a connected parent.
+            if inner.shadow_roots.contains_key(&child_id)
+                || ((!parent.connected || child.connected)
                     && Self::would_create_host_including_cycle(&inner, parent_id, child_id))
             {
                 return;
             }
-            let parent_connected = inner
-                .nodes
-                .get(parent_id.index())
-                .and_then(|entry| entry.as_ref())
-                .is_some_and(|parent| parent.connected);
-            let child_connected = inner
-                .nodes
-                .get(child_id.index())
-                .and_then(|entry| entry.as_ref())
-                .is_some_and(|child| child.connected);
-            (parent_connected, child_connected)
+            (parent.connected, child.connected, child.is_detached_root())
         };
-        self.detach_for_reparent(child_id, child_connected && !parent_connected);
+        if unparented {
+            // Preserve form and stylesheet invalidation even for a subtree
+            // that has no old sibling or parent links to remove.
+            self.invalidate_form_caches();
+        } else {
+            self.detach_for_reparent(child_id, child_connected && !parent_connected);
+        }
 
         let mut inner = self.borrow_inner_mut();
-        Self::invalidate_cssom_source(&mut inner, parent_id);
+        if unparented { Self::invalidate_cssom_source(&mut inner, child_id); }
+        Self::link_last_child(&mut inner, parent_id, child_id);
+        if parent_connected && !child_connected {
+            Self::connect_inserted_subtree(&mut inner, child_id);
+        }
+    }
+
+    fn link_last_child(inner: &mut DomTreeInner, parent_id: NodeId, child_id: NodeId) {
+        Self::invalidate_cssom_source(inner, parent_id);
 
         let old_last = inner.nodes.get(parent_id.index())
             .and_then(|n| n.as_ref())
@@ -1184,9 +1353,6 @@ impl DomTree {
                 parent.first_child = Some(child_id);
             }
             parent.last_child = Some(child_id);
-        }
-        if parent_connected && !child_connected {
-            Self::set_subtree_connected(&mut inner, child_id, true);
         }
     }
 
@@ -1271,7 +1437,7 @@ impl DomTree {
             parent.first_child = Some(new_sibling_id);
         }
         if parent_connected && !child_connected {
-            Self::set_subtree_connected(&mut inner, new_sibling_id, true);
+            Self::connect_inserted_subtree(&mut inner, new_sibling_id);
         }
     }
 
@@ -1631,6 +1797,13 @@ impl DomTree {
         false
     }
 
+    fn form_cache_active(&self) -> bool {
+        Arc::strong_count(&self.form_cache_generation) > 1
+            || !self.form_cache_observers.borrow().is_empty()
+            || !self.form_id_cache.borrow().is_empty()
+            || !self.form_controls_cache.borrow().is_empty()
+    }
+
     fn invalidate_form_caches(&self) {
         let generation = self.form_cache_generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         self.form_cache_observers.borrow_mut().retain(|observer| {
@@ -1844,11 +2017,47 @@ impl DomTree {
         Some(self.children(root))
     }
 
-    /// Internal preorder traversal for synchronous reads such as selectors.
+    /// Test a light subtree in preorder, borrowing the arena once for the
+    /// entire walk. The predicate must not mutate the tree.
+    #[inline]
+    pub fn all_in_subtree(&self, root: NodeId, test: impl FnMut(&Node) -> bool) -> bool {
+        Self::all_in_subtree_inner(&self.inner.borrow(), root, test)
+    }
+
+    #[inline]
+    fn all_in_subtree_inner(inner: &DomTreeInner, root: NodeId, mut test: impl FnMut(&Node) -> bool) -> bool {
+        let mut current = root;
+        // Rows of cells with text need only one deferred sibling at a time.
+        let mut deferred = None;
+        let mut stack = Vec::new();
+        for _ in 0..inner.nodes.len() {
+            let Some(Some(node)) = inner.nodes.get(current.index()) else { return false };
+            if node.id != current || !test(node) { return false; }
+            let sibling = if current == root { None } else { node.next_sibling };
+            if let Some(child) = node.first_child {
+                if let Some(next) = sibling {
+                    if let Some(earlier) = deferred.replace(next) { stack.push(earlier); }
+                }
+                current = child;
+            } else if let Some(next) = sibling {
+                current = next;
+            } else if let Some(next) = deferred {
+                current = next;
+                deferred = stack.pop();
+            } else {
+                return true;
+            }
+        }
+        false // A broken cycle cannot qualify for a fast path.
+    }
+
+    /// Preorder traversal for synchronous reads such as selectors.
     /// Unlike `descendants`, this does not allocate a snapshot of the subtree
     /// before the first result. Only deferred siblings on the current ancestor
     /// path are retained, and no RefCell borrow survives an iterator step.
-    pub(crate) fn descendants_iter(&self, node_id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    /// Callers that can mutate the tree or run callbacks during traversal
+    /// should use `descendants` to snapshot the original order instead.
+    pub fn descendants_iter(&self, node_id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         let mut next = self.with_node(node_id, |node| node.first_child).flatten();
         let mut siblings = Vec::new();
         let mut remaining = self.node_slot_count();
@@ -2196,6 +2405,17 @@ impl DomTree {
     }
 
     pub fn text_content(&self, node_id: NodeId) -> String {
+        self.with_text_content(node_id, |text| text.into_owned())
+    }
+
+    /// Borrow leaf text for the duration of a read. The callback runs
+    /// while the tree is borrowed and must not mutate it.
+    pub fn with_text_content<R>(
+        &self,
+        node_id: NodeId,
+        read: impl FnOnce(std::borrow::Cow<'_, str>) -> R,
+    ) -> R {
+        use std::borrow::Cow;
         let inner = self.inner.borrow();
         // Per DOM spec, calling textContent ON a CharacterData node
         // (Text, Comment, ProcessingInstruction) returns its .data.
@@ -2205,15 +2425,24 @@ impl DomTree {
         // descent helper can keep its element-centric behavior.
         if let Some(Some(node)) = inner.nodes.get(node_id.index()) {
             match &node.data {
-                NodeData::Text { contents } => return contents.clone(),
-                NodeData::Comment { contents } => return contents.clone(),
-                NodeData::ProcessingInstruction { data, .. } => return data.clone(),
+                NodeData::Text { contents } => return read(Cow::Borrowed(contents)),
+                NodeData::Comment { contents } => return read(Cow::Borrowed(contents)),
+                NodeData::ProcessingInstruction { data, .. } => return read(Cow::Borrowed(data)),
                 _ => {}
+            }
+            // Empty elements and a single text child need no traversal stack.
+            let Some(first) = node.first_child else { return read(Cow::Borrowed("")) };
+            if node.last_child == Some(first) {
+                if let Some(Some(Node { data: NodeData::Text { contents }, .. })) =
+                    inner.nodes.get(first.index())
+                {
+                    return read(Cow::Borrowed(contents));
+                }
             }
         }
         let mut result = String::new();
         collect_text_inner(&inner, node_id, &mut result);
-        result
+        read(Cow::Owned(result))
     }
 
     pub fn append_text(&self, parent_id: NodeId, text: &str) {
@@ -2276,6 +2505,109 @@ impl DomTree {
             }
         }
         doc
+    }
+
+    /// Import fresh nodes for an innerHTML setter. The return value is a
+    /// conservative indication that script inerting may be needed.
+    pub fn import_html_fragment(
+        &self, parent: NodeId, html: &str, context: Option<QualName>,
+    ) -> bool {
+        // parse_fragment_with_context uses fixed options and scripting mode.
+        // Key on the entire input and qualified name including the namespace.
+        // Keep tiny, very large and unusually dense inputs out of the cache.
+        const LIMIT: usize = 8;
+        let eligible = (1024..=64 * 1024).contains(&html.len());
+        let hit = if eligible {
+            let mut entries = self.parsed_fragments.borrow_mut();
+            let index = entries.iter().position(|(name, text, _)| {
+                name == &context && text.as_str() == html
+            });
+            index.map(|i| entries.remove(i))
+        } else {
+            None
+        };
+        // Do not hold a RefCell borrow across import or form invalidation.
+        let (key, fragment) = if let Some((_, text, tree)) = hit {
+            (Some(text), tree)
+        } else {
+            let tree = match &context {
+                Some(name) => crate::parse_fragment_with_context(html, name.clone()),
+                None => crate::parse_fragment(html),
+            };
+            (None, tree)
+        };
+        let needs_inerting = fragment.inner.borrow().element_names.iter()
+            .any(|local| local.as_ref().eq_ignore_ascii_case("script"));
+        if eligible && (key.is_some() || fragment.fits_fragment_cache()) {
+            self.import_children_from(parent, &fragment, fragment.fragment_root());
+            let mut entries = self.parsed_fragments.borrow_mut();
+            if entries.len() == LIMIT { entries.remove(0); }
+            entries.push((context, key.unwrap_or_else(|| html.to_owned()), fragment));
+        } else {
+            self.import_owned_fragment(parent, fragment);
+        }
+        needs_inerting
+    }
+
+    fn fits_fragment_cache(&self) -> bool {
+        // The parser may reconstruct formatting elements, duplicating long
+        // attribute values. Bound retained payloads independently of input.
+        let inner = self.inner.borrow();
+        if inner.nodes.len() > 2048 { return false; }
+        let mut remaining = 192 * 1024usize;
+        for node in inner.nodes.iter().flatten() {
+            let size = match &node.data {
+                NodeData::Text { contents } | NodeData::Comment { contents } => contents.capacity(),
+                NodeData::Element { attrs, .. } => {
+                    attrs.capacity() * size_of::<Attribute>()
+                        + attrs.iter().map(|attr| attr.value.capacity()).sum::<usize>()
+                }
+                NodeData::Document => 0,
+                _ => return false,
+            };
+            let Some(left) = remaining.checked_sub(size) else { return false };
+            remaining = left;
+        }
+        true
+    }
+
+    /// Move payloads out of a temporary tree when no cached copy is needed.
+    fn import_owned_fragment(&self, target: NodeId, source: DomTree) {
+        let root = source.fragment_root();
+        // Template documents own a second set of links. Keep the existing
+        // remapping code for them and for parser-started script metadata.
+        if source.has_parser_started_scripts() || source.inner.borrow().nodes.iter().flatten()
+            .any(|node| matches!(&node.data, NodeData::Element { template_contents: Some(_), .. }))
+        {
+            self.import_children_from(target, &source, root);
+            return;
+        }
+
+        let mut source = source.inner.into_inner();
+        let mut inner = self.inner.borrow_mut();
+        let Some(first) = source.nodes.get(root.index()).and_then(Option::as_ref)
+            .and_then(|node| node.first_child) else { return };
+        let Some(Some(parent)) = inner.nodes.get(target.index()) else { return };
+        let connected = parent.connected;
+        let additional = source.nodes.len().saturating_sub(source.free_list.len())
+            .saturating_sub(inner.free_list.len());
+        inner.nodes.reserve(additional);
+
+        // The source and destination are distinct arenas. A source slot
+        // is taken once, bounding even a broken sibling cycle. Only the
+        // data moves: IDs and links belong to the destination allocator.
+        let mut pending = vec![(target, first)];
+        while let Some((parent, current)) = pending.pop() {
+            let Some(node) = source.nodes.get_mut(current.index()).and_then(Option::take)
+                else { continue };
+            let id = self.new_node_inner(&mut inner, node.data);
+            self.append_fresh_child(&mut inner, parent, id);
+            if let Some(Some(imported)) = inner.nodes.get_mut(id.index()) {
+                imported.connected = connected;
+            }
+            if let Some(next) = node.next_sibling { pending.push((parent, next)); }
+            if let Some(child) = node.first_child { pending.push((id, child)); }
+        }
     }
 
     pub fn import_children_from(&self, parent_id: NodeId, source: &DomTree, source_node: NodeId) {
@@ -2526,6 +2858,113 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cached_fragments_preserve_context_and_import_fresh_nodes() {
+        let tree = DomTree::new();
+        let parent = element(&tree, "div");
+        let html = format!("<tr><td>{}</td></tr>", "x".repeat(1024));
+        let table = QualName::new(None, ns!(html), local_name!("table"));
+        let div = QualName::new(None, ns!(html), local_name!("div"));
+        assert!(!tree.import_html_fragment(parent, &html, Some(table.clone())));
+        let first = tree.children(parent)[0];
+        let table_html = tree.inner_html(parent);
+        assert!(table_html.starts_with("<tbody>"));
+        tree.with_node_mut(first, |node| node.set_attribute("id", "changed".into()));
+        tree.detach(first);
+        assert!(!tree.import_html_fragment(parent, &html, Some(div)));
+        assert_eq!(tree.inner_html(parent), "x".repeat(1024));
+        for child in tree.children(parent) { tree.detach(child); }
+        assert!(!tree.import_html_fragment(parent, &html, Some(table)));
+        assert_ne!(tree.children(parent)[0], first);
+        assert_eq!(tree.inner_html(parent), table_html);
+        assert_eq!(tree.parsed_fragments.borrow().len(), 2);
+
+        let script = format!("<template><script>{}</script></template>", "x".repeat(1024));
+        for _ in 0..2 { assert!(tree.import_html_fragment(parent, &script, None)); }
+        for i in 0..16 {
+            tree.import_html_fragment(parent, &format!("<p>{i}{}</p>", "z".repeat(1024)), None);
+        }
+        assert_eq!(tree.parsed_fragments.borrow().len(), 8);
+    }
+
+    #[test]
+    fn owned_fragment_matches_import_with_attached_and_detached_targets() {
+        for connected in [true, false] {
+            for markup in [
+                r#"before<div class='x' data-a='é'><span id='key'>value&amp;more</span></div><!--after-->"#,
+                "<table>foster<tr><td>1<td>2</table><p>trailing",
+                "<svg viewBox='0 0 2 2'><g><title>Ω</title></g></svg><p id='key'>x</p>",
+                "<b>one<i>two</b>three</i><div id='key'></div><div id='key'></div>",
+                "<script>one()</script><section><script type=module>two()</script></section>",
+            ] {
+                let dest = crate::parse_html("<body><div id=target></div><aside></aside>");
+                let target = dest.get_element_by_id("target").unwrap();
+                if !connected { dest.detach(target); }
+                let spare = dest.query_selector("aside").unwrap().unwrap();
+                let old_generation = dest.node_allocation_generation(spare);
+                dest.remove(spare);
+                let fragment = crate::parse_fragment(markup);
+                let expected = DomTree::new();
+                expected.import_children_from(expected.document(), &fragment, fragment.fragment_root());
+                let scripts = dest.import_html_fragment(target, markup, None);
+                assert_ne!(old_generation, dest.node_allocation_generation(spare));
+                assert_eq!(dest.inner_html(target), expected.inner_html(expected.document()), "{markup}");
+                assert_eq!(dest.text_content(target), expected.text_content(expected.document()));
+                let ids = dest.descendants(target);
+                assert!(ids.iter().all(|&node| dest.is_connected(node) == connected));
+                assert_eq!(dest.get_element_by_id("key"), ids.iter().copied().find(|&id|
+                    dest.with_node(id, |n| n.get_attribute("id") == Some("key")) == Some(true)));
+                let expected_scripts: Vec<_> = ids.into_iter().filter(|&id|
+                    dest.with_node(id, |n| n.as_element()
+                        .is_some_and(|name| name.local.as_ref() == "script")) == Some(true)).collect();
+                assert_eq!(scripts, !expected_scripts.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn owned_fragment_remaps_templates_and_preserves_eof_scripts() {
+        for markup in [
+            "<template><template><p>nested</p></template><script>hidden()</script></template>",
+            "<script id=eof>incomplete()",
+        ] {
+            let dest = crate::parse_html("<main><div><p>unrelated</p></div></main><aside></aside>");
+            let target = dest.query_selector("aside").unwrap().unwrap();
+            let fragment = crate::parse_fragment(markup);
+            let expected = fragment.inner_html(fragment.fragment_root());
+            assert!(dest.import_html_fragment(target, markup, None));
+            assert_eq!(dest.inner_html(target), expected);
+            if markup.starts_with("<script") {
+                let eof = dest.get_element_by_id("eof").unwrap();
+                assert!(dest.parser_script_already_started(eof));
+            }
+        }
+    }
+
+    #[test]
+    fn subtree_preflight_stays_inside_the_light_tree_and_stops_early() {
+        let tree = crate::parse_html(
+            "<div id=scope><i>left</i><b id=mid><u>right</u><em>end</em></b><br></div><p>outside</p>",
+        );
+        let root = tree.get_element_by_id("scope").unwrap();
+        let mid = tree.get_element_by_id("mid").unwrap();
+        let shadow = tree.attach_shadow_root(root, ShadowRootMode::Closed).unwrap();
+        tree.append_child(shadow, element(&tree, "span"));
+        let mut ids = Vec::new();
+        assert!(tree.all_in_subtree(root, |node| {
+            ids.push(node.id);
+            true
+        }));
+        assert_eq!(ids, std::iter::once(root).chain(tree.descendants_iter(root)).collect::<Vec<_>>());
+        let mut count = 0;
+        assert!(!tree.all_in_subtree(root, |node| {
+            count += 1;
+            node.id != mid
+        }));
+        assert_eq!(ids[count - 1], mid);
+        assert!(!tree.all_in_subtree(NodeId::new(u32::MAX), |_| true));
+    }
+
+    #[test]
     fn is_descendant_agrees_with_the_collected_subtree() {
         let tree = crate::parse_html(
             "<!doctype html><html><head><title>t</title></head><body><div id=a><p>one<b>two</b></p>\
@@ -2676,6 +3115,161 @@ mod tests {
             template_contents: None,
             mathml_annotation_xml_integration_point: false,
         })
+    }
+
+    #[test]
+    fn element_batch_matches_individual_creation_with_reused_slots() {
+        fn build(batch: bool) -> DomTree {
+            let tree = DomTree::new();
+            let old = element(&tree, "div");
+            let retained = element(&tree, "i");
+            tree.remove(old);
+            let (row, cell) = if batch {
+                let mut ids = [u32::MAX; 3];
+                assert!(tree.new_element_batch(&["tr", "td"], "row é".into(),
+                    Some(("data-i", "5".into())), &mut ids));
+                assert_eq!(ids[2], u32::MAX);
+                (NodeId::new(ids[0]), NodeId::new(ids[1]))
+            } else {
+                let row = element(&tree, "tr");
+                let cell = element(&tree, "td");
+                let text = tree.new_node(NodeData::Text { contents: "row é".into() });
+                tree.append_child(cell, text);
+                tree.with_node_mut(cell, |node| node.set_attribute("data-i", "5".into()));
+                (row, cell)
+            };
+            assert_eq!(row, old);
+            assert_ne!(cell, retained);
+            assert_ne!(tree.node_allocation_generation(row), Some(0));
+            for (id, tag) in [(row, "tr"), (cell, "td")] {
+                let node = tree.get_node(id).unwrap();
+                assert!(node.is_detached_root());
+                assert_eq!(node.as_element().unwrap().local.as_ref(), tag);
+                assert!(tree.may_contain_element_named(&LocalName::from(tag)));
+                assert_eq!(node.get_attribute("data-i"), (id == cell).then_some("5"));
+            }
+            assert!(tree.children(row).is_empty());
+            assert_eq!(tree.text_content(cell), "row é");
+            assert_eq!(tree.children(cell).len(), 1);
+            tree.append_child(row, cell);
+            tree.append_child(tree.document(), row);
+            assert!(tree.is_connected(tree.children(cell)[0]));
+            tree
+        }
+        let checked = build(true);
+        let baseline = build(false);
+        assert_eq!(checked.descendants(checked.document()), baseline.descendants(baseline.document()));
+        assert_eq!(checked.mutation_generation(), baseline.mutation_generation());
+        assert_eq!(checked.form_cache_generation.load(Ordering::Relaxed),
+            baseline.form_cache_generation.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn first_text_and_batch_validate_before_allocating() {
+        let tree = DomTree::new();
+        let mut ids = [0; 2];
+        assert!(tree.new_element_batch(&["div", "span"], String::new(), None, &mut ids));
+        let [parent, child] = ids.map(NodeId::new);
+        tree.append_child(parent, child);
+        assert!(tree.try_init_detached_text(child, "first".into()));
+        let connected = element(&tree, "p");
+        tree.append_child(tree.document(), connected);
+        let before = tree.mutation_generation();
+        let size = tree.len();
+        assert!(!tree.new_element_batch(&[], String::new(), None, &mut ids));
+        assert!(!tree.new_element_batch(&["b", "i", "u"], "x".into(), None, &mut ids));
+        assert!(!tree.try_init_detached_text(child, "second".into()));
+        assert!(!tree.try_init_detached_text(connected, "x".into()));
+        assert!(!tree.try_init_detached_text(tree.document(), "x".into()));
+        assert!(!tree.try_init_detached_text(NodeId::new(u32::MAX), "x".into()));
+        assert_eq!(tree.mutation_generation(), before);
+        assert_eq!(tree.len(), size);
+        assert_eq!(tree.text_content(parent), "first");
+        assert!(tree.children(connected).is_empty());
+    }
+
+    #[test]
+    fn checked_append_matches_native_links_connectivity_and_invalidations() {
+        fn build(capacity: Option<usize>, shadow: bool) -> DomTree {
+            let tree = DomTree::new();
+            let parent = element(&tree, "form");
+            tree.append_child(tree.document(), parent);
+            tree.append_child(parent, element(&tree, "div"));
+            let row = element(&tree, "div");
+            let cell = element(&tree, "span");
+            let style = element(&tree, "style");
+            let input = element(&tree, "input");
+            let text = tree.new_node(NodeData::Text { contents: "hello".into() });
+            tree.append_child(cell, text);
+            tree.append_child(row, cell);
+            tree.append_child(row, input);
+            if shadow {
+                let root = tree.attach_shadow_root(cell, ShadowRootMode::Closed).unwrap();
+                tree.append_child(root, element(&tree, "b"));
+            }
+            assert!(tree.update_cssom_stylesheet(style, 0, 0, vec!["b {}".into()], true));
+            if let Some(size) = capacity {
+                let mut ids = vec![row; size];
+                assert_eq!(tree.try_append_detached_element(cell, style, false, &mut ids,
+                    |_| panic!("detached append ran connection checks")), Some(0));
+                assert!(!tree.has_cssom_stylesheet(style));
+                assert_eq!(tree.form_controls(parent), Some(vec![]));
+                let order = [row, cell, text, style, input];
+                assert_eq!(tree.try_append_detached_element(parent, row, true, &mut ids, |_| true),
+                    Some(order.len()));
+                let prefix = size.min(order.len());
+                assert_eq!(ids[..prefix], order[..prefix]);
+            } else {
+                tree.append_child(cell, style);
+                tree.append_child(parent, row);
+            }
+            assert_eq!(tree.form_controls(parent), Some(vec![input]));
+            tree
+        }
+        let links = |tree: &DomTree| {
+            tree.inner.borrow().nodes.iter().flatten().map(|n| (
+                n.id, n.parent, n.first_child, n.last_child, n.prev_sibling, n.next_sibling, n.connected,
+            )).collect::<Vec<_>>()
+        };
+        for shadow in [false, true] {
+            let baseline = build(None, shadow);
+            for capacity in [0, 2, 5, 8] {
+                let checked = build(Some(capacity), shadow);
+                assert_eq!(links(&checked), links(&baseline));
+                assert_eq!(checked.mutation_generation(), baseline.mutation_generation());
+                assert_eq!(checked.external_stylesheet_generation(), baseline.external_stylesheet_generation());
+                assert_eq!(checked.form_cache_generation.load(Ordering::Relaxed),
+                    baseline.form_cache_generation.load(Ordering::Relaxed));
+            }
+        }
+    }
+
+    #[test]
+    fn checked_append_rejection_does_not_touch_the_tree() {
+        let tree = DomTree::new();
+        let parent = element(&tree, "div");
+        tree.append_child(tree.document(), parent);
+        let child = element(&tree, "span");
+        let script = element(&tree, "script");
+        tree.append_child(child, script);
+        let link = element(&tree, "LINK");
+        let root = tree.attach_shadow_root(child, ShadowRootMode::Open).unwrap();
+        let inside = element(&tree, "i");
+        tree.append_child(root, inside);
+        let before = tree.mutation_generation();
+        let generation = tree.form_cache_generation.load(Ordering::Relaxed);
+        let mut ids = [parent; 8];
+        assert_eq!(tree.try_append_detached_element(parent, child, true, &mut ids, |n| n.id != script), None);
+        assert_eq!(tree.try_append_detached_element(parent, child, false, &mut ids, |_| true), None);
+        for (p, c) in [(child, child), (script, child), (inside, child), (parent, root),
+            (child, link), (parent, script), (tree.document(), child), (parent, NodeId::new(u32::MAX))] {
+            assert_eq!(tree.try_append_detached_element(p, c, true, &mut ids, |_| true), None);
+        }
+        assert_eq!(tree.mutation_generation(), before);
+        assert_eq!(tree.form_cache_generation.load(Ordering::Relaxed), generation);
+        assert!(tree.children(parent).is_empty());
+        assert_eq!(tree.children(child), vec![script]);
+        assert!(!tree.is_connected(script));
     }
 
     #[test]
@@ -3207,6 +3801,29 @@ mod tests {
     }
 
     #[test]
+    fn connectivity_detach_respects_siblings_and_small_tree_boundary() {
+        for size in [2, 5, 15, 16, 17, 32] {
+            let tree = DomTree::new();
+            let root = element(&tree, "ul");
+            let outside = element(&tree, "section");
+            let mut nodes = vec![root];
+            for i in 1..size {
+                let id = element(&tree, "li");
+                tree.append_child(nodes[(i - 1) / 2], id);
+                nodes.push(id);
+            }
+            tree.append_child(tree.document(), root);
+            tree.append_child(tree.document(), outside);
+            assert!(nodes.iter().all(|&id| tree.is_connected(id)));
+            tree.detach(root);
+            assert!(tree.is_connected(outside));
+            assert!(nodes.iter().all(|&id| !tree.is_connected(id)));
+            tree.append_child(outside, root);
+            assert!(nodes.iter().all(|&id| tree.is_connected(id)));
+        }
+    }
+
+    #[test]
     fn connectivity_propagates_across_light_and_shadow_subtrees() {
         let tree = DomTree::new();
         let host = element(&tree, "x-card");
@@ -3391,8 +4008,10 @@ mod tests {
         let t1 = tree.new_node(NodeData::Text { contents: "Hello ".into() });
         let t2 = tree.new_node(NodeData::Text { contents: "World".into() });
         tree.append_child(div, t1);
+        tree.with_text_content(div, |text| {
+            assert!(matches!(text, std::borrow::Cow::Borrowed("Hello ")));
+        });
         tree.append_child(div, t2);
-
         assert_eq!(tree.text_content(div), "Hello World");
     }
 

@@ -32,7 +32,7 @@ This is the complete rendering build with the stealth wreq/BoringSSL transport,
 a consistent browser TLS fingerprint, browser-identity protections, and tracker
 blocklist. See [Configure stealth and proxies](Configure-stealth-and-proxies.md).
 
-## WebGL 1 preview (Linux x86-64)
+## WebGL preview (Linux x86-64)
 
 WebGL is not part of the standard build. Build the CLI and the sandboxed
 helper separately with `native-webgl`, then supply the matching graphics

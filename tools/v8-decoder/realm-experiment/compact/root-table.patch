@@ -1,0 +1,107 @@
+--- a/compact.py
++++ b/compact.py
+@@ -29,5 +29,5 @@
+     "heap/finalization-registry-cleanup-task.cc": "fc74594ed0d0a317c0e56b748d98c3b6cf76f27a1302f274c1e278bad2d91441",
+ }
+-READER_SHA = "6d523a011872e6c49bb61ef5161b1226666fcc595b55f46d93428b48b04fec44"
++READER_SHA = "c7d15617b517ce7b2dc9b8347a0eeb9fa612aafbba3b5c5b68fec2de1332a28a"
+ HEADER = 48
+ MAX_LAYOUT = 256 * 1024
+@@ -134,4 +134,27 @@
+         require(text.count(headers) == 1, "Missing Linux include location")
+         patched = text.replace(headers, headers + "\n#include <sys/auxv.h>\n#include <elf.h>")
++        namespace = "namespace v8::internal {"
++        destructor = "Deserializer<IsolateT>::~Deserializer() {"
++        require(patched.count(namespace) == patched.count(destructor) == 1,
++                "Missing root table lifetime anchors")
++        patched = patched.replace(namespace, namespace + """
++namespace {
++struct LocalSnapshotRoots {
++  const void* owner;
++  Address* cells;
++  size_t size;
++};
++thread_local constinit LocalSnapshotRoots local_snapshot_roots{};
++}
++""")
++        patched = patched.replace(destructor, destructor + """
++  if constexpr (std::is_same_v<IsolateT, Isolate>) {
++    if (local_snapshot_roots.owner == this) {
++      StrongRootAllocator<Address>(isolate()).deallocate(
++          local_snapshot_roots.cells, local_snapshot_roots.size);
++      local_snapshot_roots = {};
++    }
++  }
++""")
+         patched = patched.replace(anchor, anchor + insert)
+         (stage / "deserializer.cc").write_text(patched)
+--- a/read.inc
++++ b/read.inc
+@@ -80,32 +80,33 @@
+         return true;
+       };
+-      if (matches() && validate_pages()) {
++      if (!local_snapshot_roots.owner && matches() && validate_pages()) {
+         // Rebuild every potentially movable reference from this isolate.
+         static_assert(kTaggedSize == 8);
+-        // The verified plan consumes every backreference and contains
+-        // no following embedder fields. Keep only the indirect handles
+-        // already rooted in the active handle scope. No resizable vector.
++        // Root cells stay registered through map logging, weakening and rehash.
++        // A nested decoder keeps the ordinary V8 path. Result must escape via
++        // a conventional HandleScope handle before this decoder is destroyed.
+         struct Slots {
+-          std::unique_ptr<Address*[]> cells{new Address*[kRefCount]};
++          Address* cells;
+           Handle<HeapObject> operator[](int id) const {
+-            return Handle<HeapObject>(cells[id]);
+-          }
+-        } refs;
++            return Handle<HeapObject>(cells + id);
++          }
++        } refs{StrongRootAllocator<Address>(isolate()).allocate(kRefCount)};
++        local_snapshot_roots = {this, refs.cells, kRefCount};
+         js_dispatch_entries_.reserve(kDispatchCount);
+-        auto* slots = refs.cells.get();
++        auto* slots = refs.cells;
+         auto* cursor = slots + kObjectCount;
+         for (auto id : kRoots) {
+-          *cursor++ = Cast<HeapObject>(isolate()->root_handle(static_cast<RootIndex>(id))).location();
++          *cursor++ = isolate()->root(static_cast<RootIndex>(id)).ptr();
+         }
+         auto* startup = isolate()->startup_object_cache();
+         for (auto id : kStartup) {
+-          *cursor++ = FullObjectSlot(&startup->at(id)).location();
++          *cursor++ = startup->at(id).ptr();
+         }
+         auto* shared = isolate()->shared_heap_object_cache();
+         for (auto id : kShared) {
+-          *cursor++ = FullObjectSlot(&shared->at(id)).location();
++          *cursor++ = shared->at(id).ptr();
+         }
+         for (auto id : kAttached) {
+-          *cursor++ = indirect_handle(attached_objects_[id], isolate()).location();
++          *cursor++ = attached_objects_[id]->ptr();
+         }
+         CHECK_EQ(cursor, slots + kRefCount);
+@@ -192,5 +193,5 @@
+               CHECK_EQ(num_unresolved_forward_refs_, 0);
+               CHECK(unresolved_forward_refs_.empty());
+-              return refs[kResult];
++              return handle(*refs[kResult], isolate());
+             case 1: {
+               int count = operand != 0 ? operand : *ip++;
+@@ -232,5 +233,5 @@
+               *++top = {next_object, 1, size, map_index,
+                         action == 2 ? SnapshotSpace::kOld : SnapshotSpace::kTrusted};
+-              slots[next_object++] = handle(raw, isolate()).location();
++              slots[next_object++] = raw.ptr();
+               break;
+             }
+@@ -242,5 +243,5 @@
+               MemsetTagged(raw->RawField(kTaggedSize), Smi::uninitialized_deserialization_value(), size-1);
+               *++top = {next_object, 1, size, next_object, SnapshotSpace::kOld};
+-              slots[next_object++] = handle(raw, isolate()).location();
++              slots[next_object++] = raw.ptr();
+               UncheckedCast<Map>(raw)->set_instance_type(type);
+               break;

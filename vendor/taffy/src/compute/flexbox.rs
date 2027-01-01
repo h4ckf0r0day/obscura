@@ -764,6 +764,40 @@ fn determine_flex_base_size(
             .maybe_resolve(container_width, |val, basis| tree.calc(val, basis))
             .maybe_add(box_sizing_adjustment);
 
+        // In a single line with a definite cross size, stretch supplies a
+        // definite size before flexing. A wrapped line gets its size later.
+        let stretches_ratio = child.aspect_ratio.is_some()
+            && child.cross_size_is_auto
+            && cross_axis_parent_size.is_some()
+            && !constants.is_wrap
+            && child.align_self == AlignSelf::STRETCH
+            && !child.margin_is_auto.cross_start(dir)
+            && !child.margin_is_auto.cross_end(dir)
+            && !child_style.is_compressible_replaced();
+        if stretches_ratio {
+            // Cross-axis bounds constrain the stretch, not the authored main
+            // size or its automatic minimum.
+            if child_style.min_size().main(dir).is_auto() {
+                child.min_size.set_main(dir, None);
+            }
+            if child_style.max_size().main(dir).is_auto() {
+                child.max_size.set_main(dir, None);
+            }
+        }
+        let stretched_main = if stretches_ratio && child.size.main(dir).is_none() {
+            let cross = cross_axis_parent_size.map(|value| {
+                (value - child.margin.cross_axis_sum(dir))
+                    .maybe_clamp(child.min_size.cross(dir), child.max_size.cross(dir))
+                    .max(child.padding.cross_axis_sum(dir) + child.border.cross_axis_sum(dir))
+            });
+            maybe_apply_preferred_aspect_ratio(
+                Size::from_cross(dir, cross),
+                child.aspect_ratio,
+                child.aspect_ratio_adjustment,
+            ).main(dir)
+        } else {
+            None
+        };
         drop(child_style);
 
         // Known dimensions for child sizing
@@ -801,7 +835,7 @@ fn determine_flex_base_size(
             // instead transfer a definite cross size through the aspect ratio.
             if let Some(flex_basis) = flex_basis.or_else(|| {
                 if flex_basis_is_auto {
-                    child.size.main(dir)
+                    child.size.main(dir).or(stretched_main)
                 } else {
                     maybe_apply_preferred_aspect_ratio(
                         child_known_dimensions,
@@ -888,7 +922,7 @@ fn determine_flex_base_size(
         let style_min_main_size =
             child.min_size.or(child.overflow.map(Overflow::maybe_into_automatic_min_size).into()).main(dir);
 
-        child.resolved_minimum_main_size = style_min_main_size.unwrap_or({
+        child.resolved_minimum_main_size = style_min_main_size.unwrap_or_else(|| {
             let min_content_main_size = {
                 let child_available_space = Size::MIN_CONTENT.with_cross(dir, cross_axis_available_space);
 
@@ -907,7 +941,10 @@ fn determine_flex_base_size(
             // 4.5. Automatic Minimum Size of Flex Items
             // https://www.w3.org/TR/css-flexbox-1/#min-size-auto
             let clamped_min_content_size =
-                min_content_main_size.maybe_min(child.size.main(dir)).maybe_min(child.max_size.main(dir));
+                min_content_main_size
+                    .maybe_max(stretched_main)
+                    .maybe_min(child.size.main(dir))
+                    .maybe_min(child.max_size.main(dir));
             clamped_min_content_size.maybe_max(padding_border_axes_sums.main(dir))
         });
 

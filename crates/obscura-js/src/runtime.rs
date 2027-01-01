@@ -105,6 +105,20 @@ impl IsolateCreateSlot {
         *free -= 1;
         Self
     }
+
+    /// Leave one slot for foreground work. Never queue a speculative
+    /// constructor ahead of a pending navigation or its rollback.
+    fn try_spare() -> Option<Self> {
+        if !ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let mut free = Self::pool().0.try_lock().ok()?;
+        if *free < 2 {
+            return None;
+        }
+        *free -= 1;
+        Some(Self)
+    }
 }
 
 impl Drop for IsolateCreateSlot {
@@ -115,8 +129,15 @@ impl Drop for IsolateCreateSlot {
     }
 }
 
-static READ_ONLY_HEAP_RETAINED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+enum HeapStartup {
+    Retained,
+    NoThread,
+    Failed,
+}
+
+// Publish the result only after constructing the entire runtime. The platform
+// flag alone is too early to establish that snapshot restoration succeeded.
+static HEAP_STARTUP: std::sync::OnceLock<HeapStartup> = std::sync::OnceLock::new();
 
 /// Keep V8's read-only heap alive for the rest of the process.
 ///
@@ -124,24 +145,56 @@ static READ_ONLY_HEAP_RETAINED: std::sync::atomic::AtomicBool =
 /// frees it when the last of them is disposed. A page that navigates disposes
 /// its isolate before creating the next, so a process with one page rebuilt
 /// that heap from the snapshot on every navigation. One idle runtime on a
-/// parked thread holds a reference, so every later isolate reuses it.
+/// dedicated thread holds a reference, so every later isolate reuses it.
 ///
 /// Idempotent, and returns at once: the runtime is created on its own thread.
 pub fn retain_read_only_heap() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let spawned = std::thread::Builder::new().name("obscura-v8-keepalive".into()).spawn(|| {
-            let _runtime = ObscuraJsRuntime::new();
-            READ_ONLY_HEAP_RETAINED.store(true, std::sync::atomic::Ordering::Release);
-            // Never dropped: the thread parks until the process exits.
-            loop {
-                std::thread::park();
-            }
-        });
+        let spawned = std::thread::Builder::new()
+            .name("obscura-v8-keepalive".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                // Drive delayed V8 tasks on this thread. Creating the anchor
+                // outside Tokio would start a second, otherwise idle worker.
+                let startup = std::panic::catch_unwind(|| {
+                    let driver = tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .build()
+                        .expect("V8 keepalive runtime");
+                    driver.block_on(async {
+                        let _anchor = ObscuraJsRuntime::new();
+                        let _ = HEAP_STARTUP.set(HeapStartup::Retained);
+                        std::future::pending::<()>().await;
+                    });
+                });
+                if let Err(panic) = startup {
+                    let _ = HEAP_STARTUP.set(HeapStartup::Failed);
+                    std::panic::resume_unwind(panic);
+                }
+            });
         if let Err(error) = spawned {
+            let _ = HEAP_STARTUP.set(HeapStartup::NoThread);
             tracing::debug!("read-only heap keepalive thread did not start: {error}");
         }
     });
+}
+
+/// Wait for a fully initialized, process-wide V8 anchor before publishing
+/// server readiness. Call retain_read_only_heap first to overlap other setup.
+/// No runtime, realm, DOM or client state ever crosses thread boundaries.
+pub fn ensure_v8_initialized() -> Result<(), &'static str> {
+    retain_read_only_heap();
+    match HEAP_STARTUP.wait() {
+        HeapStartup::Retained => Ok(()),
+        HeapStartup::Failed => Err("V8 startup runtime initialization panicked"),
+        HeapStartup::NoThread => {
+            // Thread limits must not make the optional retention policy a
+            // requirement. Preserve the original synchronous startup check.
+            drop(ObscuraJsRuntime::new());
+            Ok(())
+        }
+    }
 }
 
 static ISOLATE_INITIALIZED: std::sync::atomic::AtomicBool =
@@ -169,6 +222,23 @@ const CLASSIC_CODE_CACHE_BYTES: usize = 32 * 1024 * 1024;
 // ponytail: bounded FIFO; only add LRU bookkeeping if eviction profiles justify it.
 static CLASSIC_CODE_CACHE: std::sync::Mutex<std::collections::VecDeque<ClassicCodeCacheEntry>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
+
+// Short external scripts often define callbacks first invoked by a later
+// inline script. Avoid eager compilation and eviction of a useful code entry
+// on a one-off fetch. Each candidate holds at most 8 KiB and no VM handles.
+fn repeated_small_classic(origin: &str, name: &str, source: &str) -> bool {
+    static CANDIDATES: std::sync::Mutex<std::collections::VecDeque<(String, String, String)>> =
+        std::sync::Mutex::new(std::collections::VecDeque::new());
+    if origin.len() + name.len() + source.len() > 8192 { return false; }
+    let mut recent = CANDIDATES.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(index) = recent.iter().position(|(o, n, s)| o == origin && n == name && s == source) {
+        recent.remove(index);
+        return true;
+    }
+    if recent.len() >= 32 { recent.pop_front(); }
+    recent.push_back((origin.into(), name.into(), source.into()));
+    false
+}
 
 fn cached_classic_code(origin: &str, name: &str, source: &str) -> Option<std::sync::Arc<[u8]>> {
     let cache = CLASSIC_CODE_CACHE.lock().unwrap_or_else(|error| error.into_inner());
@@ -369,6 +439,120 @@ struct CdpObjectRecord {
     retrieval: String,
     // The evaluation world can differ from the value's creation realm.
     frame: Option<(u32, v8::Global<v8::Context>)>,
+}
+
+// CDP clients often install the same helper after every navigation. Keep
+// one entry per owner thread, keyed by tab identity, origin and exact source.
+struct CdpHelper {
+    tab: std::sync::Weak<OriginStorage>,
+    origin: url::Origin,
+    expression: String,
+    bytecode: Option<Vec<u8>>,
+}
+
+thread_local! {
+    static CDP_HELPER: RefCell<Option<CdpHelper>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    static CDP_HELPER_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn compile_cdp_helper<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    source: v8::Local<'s, v8::String>,
+    script_origin: &v8::ScriptOrigin<'_>,
+    expression: &str,
+    tab: std::sync::Weak<OriginStorage>,
+    origin: url::Origin,
+) -> Option<v8::Local<'s, v8::Script>> {
+    use v8::script_compiler::{self, CachedData, CompileOptions, NoCacheReason, Source};
+    let entry = CDP_HELPER.take().filter(|entry| {
+        entry.tab.ptr_eq(&tab) && entry.origin == origin && entry.expression == expression
+    });
+    let Some(mut entry) = entry else {
+        // Only pay for eager compilation on the second identical request.
+        let script = v8::Script::compile(scope, source, Some(script_origin))?;
+        CDP_HELPER.set(Some(CdpHelper { tab, origin, expression: expression.into(), bytecode: None }));
+        return Some(script);
+    };
+    let (mut input, options) = match entry.bytecode.as_deref() {
+        Some(bytes) => (Source::new_with_cached_data(source, Some(script_origin), CachedData::new(bytes)),
+            CompileOptions::ConsumeCodeCache),
+        None => (Source::new(source, Some(script_origin)), CompileOptions::EagerCompile),
+    };
+    let script = script_compiler::compile(scope, &mut input, options, NoCacheReason::NoReason)?;
+    let hit = input.get_cached_data().is_some_and(|data| !data.rejected());
+    drop(input);
+    if !hit {
+        entry.bytecode = script.get_unbound_script(scope).create_code_cache()
+            .filter(|data| data.len() <= 256 * 1024).map(|data| data.to_vec());
+    }
+    #[cfg(test)]
+    if hit { CDP_HELPER_HITS.set(CDP_HELPER_HITS.get() + 1); }
+    if entry.bytecode.is_some() { CDP_HELPER.set(Some(entry)); }
+    Some(script)
+}
+
+/// Browser identity for a pristine page, before DOM and frame installation.
+/// Optional values leave the corresponding snapshot defaults untouched.
+pub struct InitialNavigator<'a> {
+    pub user_agent: Option<&'a str>,
+    pub platform: &'a str,
+    pub ua_platform: &'a str,
+    pub ua_platform_version: &'a str,
+    pub stealth: bool,
+    pub locale: Option<&'a str>,
+    pub geolocation: Option<(f64, f64)>,
+}
+
+#[derive(Clone, Copy)]
+enum PageHook {
+    Init { incomplete: bool },
+    RefreshMedia,
+}
+
+/// A fresh, owner-thread-only isolate. No evaluation, frame or state access
+/// is exposed before binding. Drop on cancellation. Never recycle a used page.
+pub struct WaitingJsRuntime {
+    runtime: ObscuraJsRuntime,
+    binding: crate::module_loader::FirstDocument,
+}
+
+impl WaitingJsRuntime {
+    /// Restore on the eventual owner's thread and Tokio runtime.
+    pub fn prepare() -> Self {
+        Self::prepare_with_slot(None)
+    }
+
+    /// Skip speculative work when restoration capacity is scarce.
+    /// An empty result leaves the ordinary on-demand startup path available.
+    pub fn try_prepare() -> Option<Self> {
+        let slot = IsolateCreateSlot::try_spare()?;
+        Some(Self::prepare_with_slot(Some(slot)))
+    }
+
+    fn prepare_with_slot(slot: Option<IsolateCreateSlot>) -> Self {
+        let binding = crate::module_loader::FirstDocument::default();
+        let runtime = ObscuraJsRuntime::construct("", None, Some(binding.clone()), slot);
+        Self { runtime, binding }
+    }
+
+    /// Consume the fresh runtime with the final response URL after redirects.
+    /// The page still installs its other settings before running any script.
+    /// HTML base and import-map URLs remain separate inputs to module APIs.
+    pub fn bind(
+        self,
+        document: &url::Url,
+        client: std::sync::Arc<obscura_net::ObscuraHttpClient>,
+        timing: crate::ops::NavigationTiming,
+    ) -> ObscuraJsRuntime {
+        let Self { runtime, binding } = self;
+        runtime.set_url(document.as_str());
+        runtime.set_navigation_timing(timing);
+        let proxy = client.proxy_url().is_some();
+        runtime.set_http_client(client);
+        assert!(binding.set((document.clone(), proxy)).is_ok());
+        runtime
+    }
 }
 
 pub struct ObscuraJsRuntime {
@@ -787,6 +971,15 @@ impl ObscuraJsRuntime {
     /// through `proxy_url` (#139). `None` is equivalent to `with_base_url`
     /// (direct connection).
     pub fn with_base_url_and_proxy(base_url: &str, proxy_url: Option<String>) -> Self {
+        Self::construct(base_url, proxy_url, None, None)
+    }
+
+    fn construct(
+        base_url: &str,
+        proxy_url: Option<String>,
+        first_document: Option<crate::module_loader::FirstDocument>,
+        reserved_slot: Option<IsolateCreateSlot>,
+    ) -> Self {
         // A runtime is about to initialize the V8 platform; from here on a
         // set_v8_flags call must be refused rather than aborting the process.
         crate::v8_flags::mark_platform_started();
@@ -795,7 +988,7 @@ impl ObscuraJsRuntime {
         let import_map = state.borrow().import_map.clone();
 
         let module_loader =
-            ObscuraModuleLoader::with_page_state(base_url, proxy_url, &state, import_map.clone());
+            ObscuraModuleLoader::with_page_state(base_url, proxy_url, &state, first_document, import_map.clone());
         let module_load_activity = module_loader.activity();
         let loaded_module_specifiers = module_loader.loaded_specifiers();
         let module_loader = Rc::new(module_loader);
@@ -818,7 +1011,9 @@ impl ObscuraJsRuntime {
             } else {
                 None
             };
-            let _create_slot = _first_guard.is_none().then(IsolateCreateSlot::acquire);
+            let _create_slot = reserved_slot.or_else(|| {
+                _first_guard.is_none().then(IsolateCreateSlot::acquire)
+            });
 
             // ICU falls back to the host OS locale when no default is set,
             // so Intl.* formats and resolvedOptions().locale leaked the
@@ -860,13 +1055,6 @@ impl ObscuraJsRuntime {
                 isolate_handle.clone(),
                 heap_limit_state.clone(),
             );
-
-            runtime
-                .execute_script(
-                    "<obscura:init>",
-                    "globalThis.__obscura_objects = {}; globalThis.__obscura_oid = 0; if (typeof _installWasmStreamingFallback === 'function') _installWasmStreamingFallback();".to_string(),
-                )
-                .expect("init should not fail");
 
             ISOLATE_INITIALIZED.store(true, std::sync::atomic::Ordering::Release);
             (runtime, isolate_handle, heap_limit_state)
@@ -971,6 +1159,21 @@ impl ObscuraJsRuntime {
         let bootstrap_key = v8::String::new(scope, "__bootstrap")?;
         let ops_key = v8::String::new(scope, "ops")?;
         let global = context.global(scope);
+
+        // Avoid compiling a tiny initialization script for every document.
+        // These predeclared main-realm slots retain their existing descriptors.
+        let store_key = v8::String::new(scope, "__obscura_objects").unwrap();
+        let oid_key = v8::String::new(scope, "__obscura_oid").unwrap();
+        let store = v8::Object::new(scope);
+        let zero = v8::Integer::new(scope, 0);
+        assert_eq!(global.set(scope, store_key.into(), store.into()), Some(true));
+        assert_eq!(global.set(scope, oid_key.into(), zero.into()), Some(true));
+        let fallback_key = v8::String::new(scope, "_installWasmStreamingFallback").unwrap();
+        let fallback = global.get(scope, fallback_key.into()).unwrap();
+        if let Ok(install) = v8::Local::<v8::Function>::try_from(fallback) {
+            let receiver = v8::undefined(scope);
+            install.call(scope, receiver.into(), &[]).expect("wasm streaming init failed");
+        }
 
         let core = global.get(scope, handoff_key.into())?;
         let core = core.to_object(scope)?;
@@ -1447,6 +1650,16 @@ impl ObscuraJsRuntime {
         self.state.borrow_mut().local_storage = Some(storage);
     }
 
+    /// An old document with outstanding requests could still update cookies
+    /// while its owner retires it. Keep those navigations on this thread.
+    /// Also close any IndexedDB connections before a new realm can upgrade.
+    /// The flags cover child realms, independently of other tabs.
+    pub fn can_park_for_navigation(&self) -> bool {
+        !self.state.borrow().indexed_db_used
+            && !self.has_pending_network_requests()
+            && !self.module_load_activity.is_pending_or_recent(std::time::Duration::ZERO)
+    }
+
     pub fn set_indexed_db(&self, storage: std::sync::Arc<crate::indexed_db::IndexedDbStorage>) {
         let mut state = self.state.borrow_mut();
         state.indexed_db_owner = None;
@@ -1511,7 +1724,6 @@ impl ObscuraJsRuntime {
             gs.pending_style_mutations.clear();
             let render_resources = crate::ops::fresh_render_resources(&gs);
             gs.render_resources = render_resources;
-            #[cfg(feature = "native-webgl")]
             gs.webgl_image_provenance.clear();
             gs.render_image_in_flight.clear();
             for task in gs.render_resource_tasks.drain(..) {
@@ -1609,12 +1821,31 @@ impl ObscuraJsRuntime {
         self.state.borrow_mut().pending_history_traversal.take()
     }
 
+    /// Retire this document and keep only its session URL strings for the page.
+    #[doc(hidden)]
+    pub fn into_session_history_urls(self) -> Vec<String> {
+        let history = std::mem::take(&mut self.state.borrow_mut().session_history);
+        history.urls
+    }
+
     pub fn set_session_history(&self, urls: Vec<String>, document_start: usize, current: usize) {
         self.state.borrow_mut().session_history = crate::ops::SessionHistory {
             urls,
             document_start,
             current,
         };
+    }
+
+    /// Navigation has already installed the predicted session history.
+    /// Preserve that allocation on commit, but account for changes to any
+    /// entry, even a same-length replacement away from the cursor.
+    pub fn sync_session_history(&self, urls: &[String], document_start: usize, current: usize) {
+        let history = &mut self.state.borrow_mut().session_history;
+        if history.urls.as_slice() != urls {
+            urls.clone_into(&mut history.urls);
+        }
+        history.document_start = document_start;
+        history.current = current;
     }
 
     pub fn has_pending_navigation(&self) -> bool {
@@ -1811,6 +2042,44 @@ impl ObscuraJsRuntime {
         self.state.borrow_mut().intercept_block_patterns = patterns;
     }
 
+    /// Seed a fresh snapshot with typed data in one V8 scope. No generated
+    /// source, JSON escaping, or changes to live emulation setters.
+    pub fn set_initial_navigator(&mut self, nav: InitialNavigator<'_>) {
+        debug_assert!(self.state.borrow().dom.is_none());
+        {
+            let mut entered = self.runtime();
+            let context = entered.main_context();
+            v8::scope_with_context!(scope, entered.v8_isolate(), context);
+            v8::tc_scope!(let scope, scope);
+            let global = scope.get_current_context().global(scope);
+            if nav.stealth {
+                let key = v8::String::new(scope, "__obscura_stealth").unwrap();
+                let value = v8::Boolean::new(scope, true);
+                let _ = global.set(scope, key.into(), value.into());
+            }
+            for (name, value) in [
+                ("__obscura_ua", nav.user_agent),
+                ("__obscura_platform", Some(nav.platform)),
+                ("__obscura_ua_platform", Some(nav.ua_platform)),
+                ("__obscura_ua_platform_version", Some(nav.ua_platform_version)),
+                ("__obscura_language", nav.locale),
+            ] {
+                let Some(value) = value else { continue };
+                let key = v8::String::new(scope, name).unwrap();
+                let Some(value) = v8::String::new(scope, value) else { continue };
+                let _ = global.set(scope, key.into(), value.into());
+            }
+            if let Some((lat, lon)) = nav.geolocation {
+                for (name, number) in [("__obscura_geo_lat", lat), ("__obscura_geo_lon", lon)] {
+                    let key = v8::String::new(scope, name).unwrap();
+                    let value = v8::Number::new(scope, number);
+                    let _ = global.set(scope, key.into(), value.into());
+                }
+            }
+        }
+        self.recover_heap_limit();
+    }
+
     pub fn set_user_agent(&mut self, ua: &str) {
         let _ = self.execute_runtime_script(
             "<set-ua>",
@@ -1845,6 +2114,51 @@ impl ObscuraJsRuntime {
             "<set-stealth>",
             format!("globalThis.__obscura_stealth = {};", enabled),
         );
+    }
+
+    /// Seed a newly created main realm before run_page_init. The snapshot's
+    /// __obscura_init applies these slots to screen, orientation, visualViewport
+    /// and the outer dimensions. There are no live observers or child realms
+    /// yet, so avoid compiling and running the two live resize scripts.
+    pub fn set_initial_display_metrics(
+        &mut self,
+        (width, height): (f64, f64),
+        screen: Option<(f64, f64)>,
+        emulated: bool,
+    ) {
+        if self.state.borrow().dom.is_some()
+            || !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0
+        {
+            self.set_viewport(width, height);
+            self.set_screen_size_override(screen, emulated);
+            return;
+        }
+        #[cfg(feature = "render")]
+        self.state.borrow_mut().set_viewport(width, height);
+        let screen = screen.filter(|&(w, h)| w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0);
+        let mut entered = self.runtime();
+        let main = entered.main_context();
+        let isolate = entered.v8_isolate();
+        v8::scope!(let scope, isolate);
+        let context = v8::Local::new(scope, main);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let global = context.global(scope);
+        for (name, value) in [
+            ("__obscura_viewport_w", Some(width)), ("__obscura_viewport_h", Some(height)),
+            ("innerWidth", Some(width)), ("innerHeight", Some(height)),
+            ("__obscura_screen_w", screen.map(|s| s.0)),
+            ("__obscura_screen_h", screen.map(|s| s.1)),
+        ] {
+            let key = v8::String::new(scope, name).unwrap();
+            let value: v8::Local<v8::Value> = match value {
+                Some(value) => v8::Number::new(scope, value).into(),
+                None => v8::undefined(scope).into(),
+            };
+            let _ = global.set(scope, key.into(), value);
+        }
+        let key = v8::String::new(scope, "__obscura_screen_emulated").unwrap();
+        let value = v8::Boolean::new(scope, emulated);
+        let _ = global.set(scope, key.into(), value.into());
     }
 
     /// Set the CSS viewport exposed to page JavaScript. This must run before
@@ -1896,6 +2210,10 @@ impl ObscuraJsRuntime {
     }
 
     pub fn set_device_preferences(&mut self, prefs: crate::ops::DevicePreferences) {
+        self.apply_device_preferences(prefs, false);
+    }
+
+    fn apply_device_preferences(&mut self, prefs: crate::ops::DevicePreferences, initial: bool) {
         if prefs.points == 0 {
             self.touch_frame = None;
         }
@@ -1919,7 +2237,11 @@ impl ObscuraJsRuntime {
             }
         }
         let script = "globalThis.__obscura_update_media_preferences();";
-        let _ = self.execute_runtime_script("<media-preferences>", script.into());
+        if initial {
+            self.invoke_page_hook(PageHook::RefreshMedia);
+        } else {
+            let _ = self.execute_runtime_script("<media-preferences>", script.into());
+        }
         for (context, _) in realms {
             let _ = self.eval_in_realm(&context, script, true);
         }
@@ -1958,6 +2280,18 @@ impl ObscuraJsRuntime {
             let _ = self.eval_in_realm(&context, &script, false);
         }
         let _ = self.execute_runtime_script("<device-metrics>", script);
+    }
+
+    /// Exact document size for an unscrolled, uniform table. This does not
+    /// populate retained geometry, so a subsequent viewport paint stays cheap.
+    #[cfg(feature = "render")]
+    pub fn cold_table_document_size(&self) -> Option<(f32, f32)> {
+        let mut state = self.state.borrow_mut();
+        // Page.getLayoutMetrics infers a zero page offset from this shortcut.
+        if state.scroll_offset != (0.0, 0.0) {
+            return None;
+        }
+        Some(state.cold_table_geometry()?.document_size())
     }
 
     /// Current clamped root scroll offset shared by CSSOM geometry and paint.
@@ -2150,9 +2484,8 @@ impl ObscuraJsRuntime {
             scroll,
             animation_sample_time,
             surface_color,
-        )?
-        .encode_png()
-        .ok()
+        )
+        .and_then(|pixmap| obscura_render::pixmap_into_png(pixmap).ok())
     }
 
     /// Capture an ad-hoc viewport directly as straight 8-bit RGBA pixels while
@@ -2191,6 +2524,9 @@ impl ObscuraJsRuntime {
             return None;
         }
         with_sync_render_loading_disabled(&mut state, |state| {
+            if let Some(pixels) = state.paint_cold_table(surface_color) {
+                return Some(pixels);
+            }
             ensure_resolved_scroll(state)?;
             let ObscuraState {
                 dom,
@@ -2220,9 +2556,8 @@ impl ObscuraJsRuntime {
         base_url: Option<&str>,
         surface_color: [u8; 4],
     ) -> Option<Vec<u8>> {
-        self.paint_prepared_with_surface_color(viewport, base_url, surface_color)?
-            .encode_png()
-            .ok()
+        self.paint_prepared_with_surface_color(viewport, base_url, surface_color)
+            .and_then(|pixmap| obscura_render::pixmap_into_png(pixmap).ok())
     }
 
     #[cfg(feature = "render")]
@@ -2253,9 +2588,8 @@ impl ObscuraJsRuntime {
         region: obscura_render::CaptureRegion,
         surface_color: [u8; 4],
     ) -> Result<Vec<u8>, obscura_render::CaptureError> {
-        self.paint_prepared_region_with_surface_color(region, surface_color)?
-            .encode_png()
-            .map_err(|_| obscura_render::CaptureError::EncodeFailed)
+        self.paint_prepared_region_with_surface_color(region, surface_color)
+            .and_then(obscura_render::pixmap_into_png)
     }
 
     #[cfg(feature = "render")]
@@ -2278,6 +2612,20 @@ impl ObscuraJsRuntime {
         native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
+            // Only a clip at the live scroll position can use viewport pixels.
+            // Recheck the clamp after mutations before comparing origins.
+            let mut relative = region;
+            if state.scroll_offset != (0.0, 0.0) && state.cold_table_geometry().is_some() {
+                let requested = state.scroll_offset;
+                let offset = clamp_scroll_offset(state, requested);
+                relative.x -= offset.0;
+                relative.y -= offset.1;
+            }
+            if relative.matches_unscaled_viewport(state.viewport) {
+                if let Some(pixels) = state.paint_cold_table(surface_color) {
+                    return Ok(pixels);
+                }
+            }
             ensure_resolved_scroll(state).ok_or(obscura_render::CaptureError::PaintFailed)?;
             let ObscuraState {
                 dom,
@@ -3043,6 +3391,73 @@ impl ObscuraJsRuntime {
         self.realm_states().borrow_mut().frame_preload_scripts = scripts.to_vec();
     }
 
+    /// Only for a new main realm. The snapshot already contains both
+    /// functions. Keep the media refresh after the init task and its
+    /// microtasks, including propagation to any newly created frame.
+    pub fn initialize_main_document(&mut self, incomplete: bool, prefs: crate::ops::DevicePreferences) {
+        if !incomplete {
+            self.state.borrow_mut().navigation_timing.record("domLoading");
+        }
+        let watchdog = self.arm_watchdog(std::time::Duration::from_secs(5));
+        self.begin_javascript_task();
+        self.invoke_page_hook(PageHook::Init { incomplete });
+        self.disarm_watchdog(watchdog);
+        self.apply_device_preferences(prefs, true);
+    }
+
+    fn invoke_page_hook(&mut self, hook: PageHook) {
+        let initializing = matches!(hook, PageHook::Init { .. });
+        let error = {
+            let mut entered = self.runtime();
+            let context = entered.main_context();
+            v8::scope_with_context!(scope, entered.v8_isolate(), context);
+            v8::tc_scope!(let scope, scope);
+            let global = scope.get_current_context().global(scope);
+            let invoked = (|| -> Option<()> {
+                let name = match hook {
+                    PageHook::Init { .. } => "__obscura_init",
+                    PageHook::RefreshMedia => "__obscura_update_media_preferences",
+                };
+                let incomplete = matches!(hook, PageHook::Init { incomplete: true });
+                if incomplete {
+                    let key = v8::String::new(scope, "__documentReadyState__")?;
+                    let loading = v8::String::new(scope, "loading")?;
+                    global.set(scope, key.into(), loading.into())?;
+                }
+                let key = v8::String::new(scope, name)?;
+                let function = v8::Local::<v8::Function>::try_from(global.get(scope, key.into())?).ok()?;
+                if incomplete {
+                    let skip_frames = v8::Boolean::new(scope, true);
+                    function.call(scope, global.into(), &[skip_frames.into()])?;
+                } else {
+                    function.call(scope, global.into(), &[])?;
+                }
+                Some(())
+            })();
+            // Only init used a classic script task. The media hook formerly
+            // used execute_runtime_script, without a checkpoint or CDP event.
+            if invoked.is_some() {
+                if initializing {
+                    scope.perform_microtask_checkpoint();
+                }
+                None
+            } else if scope.is_execution_terminating() {
+                scope.cancel_terminate_execution();
+                None
+            } else if initializing {
+                scope.exception().map(|exception| {
+                    deno_core::error::JsError::from_v8_exception(scope, exception)
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(error) = error {
+            self.record_uncaught_exception(&error, "<obscura:page-init>");
+        }
+        self.recover_heap_limit();
+    }
+
     /// Run __obscura_init() after all per-page properties (UA, platform, stealth, etc.)
     /// have been set. Must be called once per page setup, after all set_* methods.
     pub fn run_page_init(&mut self) {
@@ -3192,6 +3607,13 @@ impl ObscuraJsRuntime {
         self.begin_javascript_task();
         let oid = self.make_oid(Some(self.cdp_context_id));
         // Compile the script itself, not a string passed through the page's eval.
+        let cache_key = if frame_id.is_none() && !return_by_value && (4096..=65536).contains(&expression.len()) {
+            let state = self.state.borrow();
+            url::Url::parse(&state.url).ok()
+                .filter(|url| matches!(url.scheme(), "http" | "https"))
+                .and_then(|url| state.session_storage.as_ref()
+                    .map(|tab| (std::sync::Arc::downgrade(tab), url.origin())))
+        } else { None };
         let record = (|| {
             let mut entered = self.runtime();
             v8::scope_with_context!(scope, entered.v8_isolate(), context.clone());
@@ -3201,8 +3623,11 @@ impl ObscuraJsRuntime {
             let origin = v8::ScriptOrigin::new(
                 scope, name.into(), 0, 0, false, 0, None, false, false, false, None,
             );
-            let result = v8::Script::compile(scope, source, Some(&origin))
-                .and_then(|script| script.run(scope));
+            let script = match cache_key {
+                Some((tab, site)) => compile_cdp_helper(scope, source, &origin, expression, tab, site),
+                None => v8::Script::compile(scope, source, Some(&origin)),
+            };
+            let result = script.and_then(|script| script.run(scope));
             if scope.is_execution_terminating() {
                 scope.cancel_terminate_execution();
                 return Err("JS error: Uncaught Error: execution terminated".to_string());
@@ -3874,20 +4299,25 @@ impl ObscuraJsRuntime {
         result
     }
 
-    fn execute_classic_script(&mut self, name: &str, source: &str) -> Result<(), String> {
+    fn execute_classic_script(&mut self, name: &str, source: &str, fetched: bool) -> Result<(), String> {
         self.begin_javascript_task();
         let script_url = name.to_string();
         // Reuse only serialized compilation data, never a context or live value.
         // Exact source matching also protects same-URL, same-length edits that
         // V8's cache validation alone does not identify. Internal/eval snippets
         // and opaque document origins do not enter this process-wide cache.
-        let cache_origin = (source.len() >= 4096 && source.len() <= CLASSIC_CODE_CACHE_BYTES / 2
+        let small = fetched && (1024..4096).contains(&source.len());
+        let cache_origin = ((small || source.len() >= 4096) && source.len() <= CLASSIC_CODE_CACHE_BYTES / 2
             && url::Url::parse(name).is_ok_and(|url| matches!(url.scheme(), "http" | "https")))
             .then(|| url::Url::parse(&self.state.borrow().url).ok())
             .flatten()
             .filter(|url| matches!(url.scheme(), "http" | "https"))
             .map(|url| url.origin().ascii_serialization());
         let cached = cache_origin.as_deref().and_then(|origin| cached_classic_code(origin, name, source));
+        // Keep inline scripts out of the small-script cache even when the
+        // document's base URL happens to match the external script URL.
+        let eager = small && cached.is_none() && cache_origin.as_deref().is_some_and(|origin|
+            repeated_small_classic(origin, name, source));
         let source_text = source;
         // JsRuntime::execute_script in deno_core 0.350 restricts `name` to a
         // &'static str. Browser script URLs are runtime data, and V8 uses this
@@ -3926,6 +4356,7 @@ impl ObscuraJsRuntime {
             let script = v8::script_compiler::compile(
                 tc_scope, &mut compilation,
                 if cached.is_some() { v8::script_compiler::CompileOptions::ConsumeCodeCache }
+                else if eager { v8::script_compiler::CompileOptions::EagerCompile }
                 else { v8::script_compiler::CompileOptions::NoCompileOptions },
                 v8::script_compiler::NoCacheReason::NoReason,
             );
@@ -3978,7 +4409,7 @@ impl ObscuraJsRuntime {
             // queueMicrotask/observer delivery from this script is observable
             // to the caller (canvas damage, resize/intersection bookkeeping).
             tc_scope.perform_microtask_checkpoint();
-            if !cache_accepted {
+            if !cache_accepted && (!small || eager || cached.is_some()) {
                 if let Some(cache_origin) = cache_origin.as_deref() {
                     if let Some(data) = script.get_unbound_script(tc_scope).create_code_cache() {
                         remember_classic_code(cache_origin, &script_url, source_text, &data);
@@ -4000,12 +4431,22 @@ impl ObscuraJsRuntime {
     }
 
     pub fn execute_script(&mut self, name: &str, source: &str) -> Result<(), String> {
-        self.execute_classic_script(name, source)
+        self.execute_classic_script(name, source, false)
     }
 
     pub fn execute_script_guarded(&mut self, name: &str, source: &str) -> Result<(), String> {
+        self.execute_guarded_classic(name, source, false)
+    }
+
+    /// An external classic script with a known response URL. Use the same
+    /// execution budget as inline scripts, including on a cache hit.
+    pub fn execute_fetched_classic_guarded(&mut self, name: &str, source: &str) -> Result<(), String> {
+        self.execute_guarded_classic(name, source, true)
+    }
+
+    fn execute_guarded_classic(&mut self, name: &str, source: &str, fetched: bool) -> Result<(), String> {
         if source.len() < 10_000 {
-            self.execute_script(name, source)
+            self.execute_classic_script(name, source, fetched)
         } else {
             self.execute_script_with_timeout(name, source, std::time::Duration::from_secs(5))
         }
@@ -4018,11 +4459,11 @@ impl ObscuraJsRuntime {
         timeout: std::time::Duration,
     ) -> Result<(), String> {
         if timeout.is_zero() {
-            return self.execute_classic_script(name, source);
+            return self.execute_classic_script(name, source, false);
         }
 
         let watchdog = self.arm_watchdog(timeout);
-        let result = self.execute_classic_script(name, source);
+        let result = self.execute_classic_script(name, source, false);
         self.disarm_watchdog(watchdog);
 
         match result {
@@ -4688,7 +5129,6 @@ impl ObscuraJsRuntime {
             state.pending_style_mutations.clear();
             let render_resources = crate::ops::fresh_render_resources(&state);
             state.render_resources = render_resources;
-            #[cfg(feature = "native-webgl")]
             state.webgl_image_provenance.clear();
             for task in state.render_resource_tasks.drain(..) {
                 task.abort();
@@ -4868,6 +5308,21 @@ impl ObscuraJsRuntime {
     #[doc(hidden)]
     pub fn cdp_nested_frame_owner_id(&self, frame_id: u32) -> Option<i32> {
         self.realm_states().borrow_mut().cdp_nested_frame_owner_id(frame_id)
+    }
+
+    #[doc(hidden)]
+    pub fn cdp_frame_node_id(&self, frame_id: u32, node: NodeId) -> Option<i32> {
+        self.realm_states().borrow_mut().cdp_frame_node_id(frame_id, node)
+    }
+
+    #[doc(hidden)]
+    pub fn with_cdp_frame_node<R>(&self, id: i32,
+        inspect: impl FnOnce(&DomTree, u32, NodeId) -> R) -> Option<R> {
+        let realms = self.realm_states();
+        let realms = realms.borrow();
+        let (owner, node) = realms.cdp_nested_frame_owner(id).or_else(|| realms.cdp_frame_node(id))?;
+        let state = owner.borrow();
+        Some(inspect(state.dom.as_ref()?, state.frame_id, node))
     }
 
     #[doc(hidden)]
@@ -5132,7 +5587,7 @@ impl ObscuraJsRuntime {
                 }}
                 else if (t === 'object') {{
                     cn = (v.constructor && v.constructor.name) || 'Object';
-                    if ((cn === 'NodeList' || cn === 'DOMTokenList') &&
+                    if ((cn === 'NodeList' || cn === 'DOMTokenList' || cn === 'HTMLCollection') &&
                         (v.length | 0) === v.length) {{
                         st = 'array'; desc = cn + '(' + v.length + ')';
                     }} else {{ desc = cn; }}
@@ -5257,23 +5712,12 @@ impl ObscuraJsRuntime {
             return Ok(serde_json::Value::String(s));
         }
 
-        let global = scope.get_current_context().global(scope);
-        let json_obj_str = deno_core::v8::String::new(scope, "JSON").unwrap();
-        if let Some(json_obj) = global.get(scope, json_obj_str.into()) {
-            if let Some(json_obj) = json_obj.to_object(scope) {
-                let stringify_str = deno_core::v8::String::new(scope, "stringify").unwrap();
-                if let Some(stringify_fn) = json_obj.get(scope, stringify_str.into()) {
-                    if let Ok(stringify_fn) =
-                        deno_core::v8::Local::<deno_core::v8::Function>::try_from(stringify_fn)
-                    {
-                        let args = [local];
-                        if let Some(result) = stringify_fn.call(scope, json_obj.into(), &args) {
-                            let json_str = result.to_rust_string_lossy(scope);
-                            if let Ok(val) = serde_json::from_str(&json_str) {
-                                return Ok(val);
-                            }
-                        }
-                    }
+        // The page can replace globalThis.JSON or its stringify method.
+        {
+            v8::tc_scope!(let scope, scope);
+            if let Some(json) = v8::json::stringify(scope, local) {
+                if let Ok(value) = serde_json::from_str(&json.to_rust_string_lossy(scope)) {
+                    return Ok(value);
                 }
             }
         }
@@ -6199,6 +6643,41 @@ mod tests {
     }
 
     #[test]
+    fn cdp_helper_cache_preserves_tab_origin_source_and_fresh_execution() {
+        let tab = std::sync::Arc::new(OriginStorage::default());
+        let source = format!(r#"/*{}*/ (() => {{
+            globalThis.calls = (globalThis.calls || 0) + 1;
+            return {{ value() {{ return 123 + calls; }} }};
+        }})()"#, "x".repeat(4096));
+        let run = |tab: &std::sync::Arc<OriginStorage>, url: &str, expression: &str, expected: f64| {
+            let mut rt = ObscuraJsRuntime::new();
+            rt.set_url(url);
+            rt.set_session_storage(tab.clone());
+            let CdpEvaluation::Complete(handle) = rt.start_cdp_evaluation(expression, false, false).unwrap()
+                else { panic!("expected a handle") };
+            let id = handle.object_id.unwrap();
+            let CdpEvaluation::Complete(result) = rt.start_cdp_call(
+                "function() { return this.value(); }", Some(&id), &[], true, false,
+            ).unwrap() else { panic!("expected a number") };
+            assert_eq!(result.value.unwrap().as_f64(), Some(expected));
+            rt.release_object(&id);
+        };
+        let page = "https://helper.test/";
+        CDP_HELPER_HITS.set(0);
+        for path in ["a", "b", "c"] {
+            run(&tab, &format!("{page}{path}"), &source, 124.0);
+        }
+        assert_eq!(CDP_HELPER_HITS.get(), 1);
+        run(&tab, page, &source.replace("123", "456"), 457.0);
+        for _ in 0..2 { run(&tab, page, &source, 124.0); }
+        run(&tab, "https://other.test/", &source, 124.0);
+        run(&tab, "https://other.test/", &source, 124.0);
+        run(&std::sync::Arc::new(OriginStorage::default()), "https://other.test/", &source, 124.0);
+        for _ in 0..3 { run(&tab, "about:blank", &source, 124.0); }
+        assert_eq!(CDP_HELPER_HITS.get(), 1);
+    }
+
+    #[test]
     fn cdp_suspension_recipes_never_restore_child_handles_in_the_main_world() {
         let mut rt = setup_runtime("<html><body><h1>Main</h1></body></html>");
         let frame = crate::frame::FrameRealm::new(&mut rt, 1, 0,
@@ -6246,6 +6725,30 @@ mod tests {
         assert_eq!(rt.finish_cdp_evaluation(pending, true).unwrap_err(),
             "Execution context was destroyed");
         assert!(rt.pending_cdp_evaluations.is_empty());
+    }
+
+    #[test]
+    fn collection_indices_ignore_page_regexp_hooks() {
+        let mut rt = setup_runtime("<table><tbody><tr></tr></tbody></table>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const rows = document.querySelector('table').rows;
+            const children = document.querySelector('tbody').childNodes;
+            const row = rows[0];
+            const original = RegExp.prototype.test;
+            try {
+                RegExp.prototype.test = () => { throw new Error('unexpected regexp'); };
+                for (const list of [rows, children]) {
+                    if (list[0] !== row || !(0 in list) ||
+                        Object.getOwnPropertyDescriptor(list, '0').value !== row ||
+                        Reflect.set(list, '0', null) || Reflect.deleteProperty(list, '0')) return false;
+                    list['01'] = 'expando';
+                    if (list['01'] !== 'expando' || list[1] !== undefined) return false;
+                }
+                return true;
+            } finally {
+                RegExp.prototype.test = original;
+            }
+        })()"#).unwrap(), serde_json::json!(true));
     }
 
     #[test]
@@ -6532,6 +7035,12 @@ mod tests {
         assert_eq!(rt.evaluate(r#"(() => {
             const methods = [Node, Element, Document, Response, Headers,
                 Node.prototype.appendChild, Document.prototype.createElement,
+                Event, NodeList,
+                HTMLImageElement.prototype._applyImageMetadata, Response.prototype._consumeBody,
+                TextDecoder.prototype.decode, TextEncoder.prototype.encode, Text, setTimeout,
+                Object.getOwnPropertyDescriptor(Document.prototype, 'title').get,
+                Object.getOwnPropertyDescriptor(Document.prototype, 'body').get,
+                Object.getOwnPropertyDescriptor(Element.prototype, 'localName').get,
                 Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').get,
                 Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').set];
             // V8's kInterpreted bit identifies shared bytecode, including
@@ -6557,6 +7066,21 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_accessor_names_survive_renaming_and_repeated_reads() {
+        let mut rt = setup_runtime("<!doctype html><body></body>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const descriptor = Object.getOwnPropertyDescriptor(Node.prototype, "textContent");
+            Object.defineProperty(descriptor.get, "name", {value: "changed"});
+            Object.defineProperty(descriptor.set, "name", {value: "changed"});
+            const pair = () => [descriptor.get.toString(), descriptor.set.toString()];
+            return [pair(), pair()];
+        })()"#).unwrap(), serde_json::json!([
+            ["function get textContent() { [native code] }", "function set textContent() { [native code] }"],
+            ["function get textContent() { [native code] }", "function set textContent() { [native code] }"]
+        ]));
+    }
+
+    #[test]
     fn bootstrap_source_uses_ascii_snapshot_storage() {
         #[cfg(all(feature = "native-webgl", target_os = "linux"))]
         let native_webgl = include_str!("../js/webgl.js");
@@ -6574,6 +7098,177 @@ mod tests {
         }
     }
 
+    // Diagnostic only. These secondary contexts intentionally never run page code.
+    // Keep an idle main runtime alive in both arms, matching the retained V8 heap
+    // used by the CDP server. GC pauses are charged to the measured blocks.
+    #[test]
+    #[ignore = "cost comparison only, run with an idle machine"]
+    fn compare_snapshot_context_restore_with_isolate_turnover() {
+        use deno_core::v8;
+        use std::time::Instant;
+
+        fn restored(host: &mut super::ObscuraJsRuntime) {
+            let ctx = host.create_realm_context().expect("restore browser snapshot");
+            std::hint::black_box(&ctx);
+            drop(ctx);
+        }
+        fn isolated() {
+            let rt = super::ObscuraJsRuntime::new();
+            std::hint::black_box(&rt);
+            drop(rt);
+        }
+
+        let mut host = super::ObscuraJsRuntime::new();
+        // Check raw globals and prototype freshness without invoking JS callbacks.
+        // This deliberately does not claim asynchronous or host-state isolation.
+        for _ in 0..4 {
+            let ctx = host.create_realm_context().unwrap();
+            let mut entered = host.runtime();
+            let isolate = entered.v8_isolate();
+            v8::scope!(let scope, isolate);
+            let ctx = v8::Local::new(scope, &ctx);
+            let scope = &mut v8::ContextScope::new(scope, ctx);
+            let global = ctx.global(scope);
+            let built_in = v8::String::new(scope, "Object").unwrap();
+            let ctor = global.get(scope, built_in.into()).unwrap().to_object(scope).unwrap();
+            let key = v8::String::new(scope, "prototype").unwrap();
+            let prototype = ctor.get(scope, key.into()).unwrap().to_object(scope).unwrap();
+            let marker = v8::String::new(scope, "__obscura_probe_generation_marker").unwrap();
+            let value = v8::Integer::new(scope, 9);
+            for object in [global, prototype] {
+                assert_eq!(object.has_own_property(scope, marker.into()), Some(false));
+                assert_eq!(object.set(scope, marker.into(), value.into()), Some(true));
+                assert_eq!(object.has_own_property(scope, marker.into()), Some(true));
+            }
+        }
+        const BLOCKS: usize = 16;
+        const REPEATS: usize = 16;
+        for _ in 0..4 { isolated(); restored(&mut host); }
+        let mut ns = [0u128; 2];
+        for block in 0..BLOCKS {
+            for arm in [block % 2, 1 - block % 2] {
+                let start = Instant::now();
+                for _ in 0..REPEATS {
+                    if arm == 0 { isolated(); } else { restored(&mut host); }
+                }
+                let elapsed = start.elapsed().as_nanos();
+                ns[arm] += elapsed;
+                println!("block={block} arm={arm} count={REPEATS} elapsed_ns={elapsed}");
+            }
+        }
+        let heap_before = host.heap_statistics().used_heap_size();
+        let collect_start = Instant::now();
+        host.collect_garbage();
+        let collect_ns = collect_start.elapsed().as_nanos();
+        let heap_after = host.heap_statistics().used_heap_size();
+        let n = (BLOCKS * REPEATS) as f64;
+        println!("fresh_us={:.2} context_us={:.2} context_plus_final_gc_us={:.2} heap_before={} heap_after={}",
+            ns[0] as f64 / n / 1000.0, ns[1] as f64 / n / 1000.0,
+            (ns[1] + collect_ns) as f64 / n / 1000.0, heap_before, heap_after);
+    }
+
+    #[test]
+    fn packed_anchors_preserve_all_eight_slots_and_mixed_tags() {
+        let mut rt = setup_runtime("<!doctype html><body><nav></nav>");
+        let result = rt.evaluate_script(r#"(() => {
+            const nav = document.querySelector('nav');
+            // All eight four-bit fields in this packet are zero.
+            const empty = Array.from({length: 8}, () => document.createElement('a'));
+            empty[7].setAttribute('href', 'eighth');
+            const distinct = empty.every((a, i) => a.getAttribute('href') === (i === 7 ? 'eighth' : null));
+            const links = Array.from({length: 8}, (_, i) => {
+                const a = document.createElement(i % 2 ? 'A' : 'a');
+                a.setAttribute('href', 'p' + i + '?x=1&y=2');
+                a.textContent = 'link <' + i + '>';
+                return a;
+            });
+            const mixed = ['pre', 'a', 'span', 'div', 'td', 'h1', 'p', 'a']
+                .map(name => document.createElement(name));
+            mixed[7].href = 'last';
+            mixed[7].textContent = 'last';
+            const earlier = mixed[1].childNodes;
+            mixed[1].appendChild(document.createTextNode('first'));
+            for (const a of links) nav.appendChild(a);
+            for (const node of mixed) nav.appendChild(node);
+            const found = nav.querySelectorAll('a[href]');
+            const intact = distinct && links.every((a, i) => found[i] === a && a instanceof HTMLAnchorElement &&
+                a.getAttribute('href') === 'p' + i + '?x=1&y=2' &&
+                a.firstChild.data === 'link <' + i + '>' && a.firstChild.isConnected);
+            return [intact, found.length, found[8] === mixed[7], earlier[0] === mixed[1].firstChild,
+                mixed.map(n => n.localName).join(','), mixed[1].getAttribute('href'), mixed[7].href];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([
+            true, 9, true, true, "pre,a,span,div,td,h1,p,a", null, "http://example.com/last"
+        ]));
+    }
+
+    #[test]
+    fn packed_anchor_setter_can_read_the_node_during_construction() {
+        let mut rt = setup_runtime("<!doctype html><body>");
+        let result = rt.evaluate_script(r#"(() => {
+            const reads = [];
+            Object.defineProperty(HTMLAnchorElement.prototype, '_tagName', {
+                configurable: true,
+                set(value) {
+                    reads.push(this.getAttribute('href'));
+                    Object.defineProperty(this, '_tagName', {value, writable: true});
+                    this.setAttribute('href', 'nested');
+                    document.createElement('span');
+                }
+            });
+            const a = document.createElement('a');
+            document.body.appendChild(a);
+            return [reads, a.getAttribute('href'), document.body.lastChild === a];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([[null], "nested", true]));
+    }
+
+    #[test]
+    fn packed_anchors_keep_live_url_reflection_and_observer_order() {
+        let mut rt = setup_runtime("<!doctype html><base href='https://links.test/old/'><body>");
+        let result = rt.evaluate_script(r#"(() => {
+            const base = document.querySelector('base');
+            const a = Object.freeze(document.createElement('a'));
+            a.href = 'start';
+            a.textContent = 'old';
+            const observer = new MutationObserver(() => {});
+            observer.observe(a, {childList: true, attributes: true, attributeOldValue: true});
+            const old = a.firstChild;
+            const first = a.href;
+            base.setAttribute('href', 'https://links.test/new/');
+            const rebased = a.href;
+            a.setAttribute('href', 'next');
+            a.textContent = 'new';
+            document.body.appendChild(a);
+            const records = observer.takeRecords();
+            return [first, rebased, a.href, a.getAttribute('href'), document.querySelector('a') === a,
+                records.map(r => r.type), records[0].attributeName, records[0].oldValue,
+                records[1].removedNodes[0] === old, records[1].addedNodes[0] === a.firstChild,
+                old.parentNode === null, a.textContent];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([
+            "https://links.test/old/start", "https://links.test/new/start",
+            "https://links.test/new/next", "next", true,
+            ["attributes", "childList"], "href", "start", true, true, true, "new"
+        ]));
+    }
+
+    #[test]
+    fn snapshot_main_object_store_is_fresh_before_page_init() {
+        for _ in 0..2 {
+            let mut rt = super::ObscuraJsRuntime::new();
+            assert_eq!(rt.evaluate(r#"(() => {
+                const store = globalThis.__obscura_objects;
+                const before = [globalThis.__obscura_oid, Object.hasOwn(store, "prior"),
+                    Object.getPrototypeOf(store) === Object.prototype,
+                    Object.getOwnPropertyDescriptor(globalThis, "__obscura_objects").enumerable];
+                store.prior = true;
+                globalThis.__obscura_oid = 12;
+                return before;
+            })()"#).unwrap(), serde_json::json!([0, false, true, false]));
+        }
+    }
+
     #[test]
     fn custom_element_names_keep_unicode_characters() {
         let mut rt = setup_runtime("<main></main>");
@@ -6581,6 +7276,61 @@ mod tests {
             customElements.define(name, class extends HTMLElement {});
             return typeof customElements.get(name) === 'function';
         })"#).unwrap(), serde_json::json!(true));
+    }
+
+    #[test]
+    fn small_classic_cache_admits_repeats_and_compiles_late_functions() {
+        use std::sync::atomic::Ordering;
+        crate::v8_flags::set_v8_flags("--allow-natives-syntax");
+        let url = "https://cdn.test/lib.js";
+        let origin = "https://repeat.test";
+        let page = "https://repeat.test/app";
+        let source = format!("/*{}*/ function later() {{ return 137; }}
+            globalThis.counter = (globalThis.counter || 0) + 1;", "x".repeat(1100));
+        let fresh = |page: &str| {
+            let rt = super::ObscuraJsRuntime::with_base_url(page);
+            rt.set_url(page);
+            rt
+        };
+        // A matching URL alone, even on the same origin, does not opt in.
+        for _ in 0..2 {
+            fresh(page).execute_script_guarded(url, &source).unwrap();
+        }
+        for turn in 1..=3 {
+            let mut rt = fresh(page);
+            rt.execute_fetched_classic_guarded(url, &source).unwrap();
+            assert_eq!(super::cached_classic_code(origin, url, &source).is_some(), turn >= 2);
+            if turn >= 2 {
+                // Check the restored function before its first invocation.
+                assert_eq!(rt.evaluate("!!(%GetOptimizationStatus(later) & (1 << 6))").unwrap(), true);
+            }
+            assert_eq!(rt.evaluate("[later(),counter]").unwrap(), serde_json::json!([137, 1]));
+            rt.execute_script("<change>", "counter=99; later=()=>0;").unwrap();
+        }
+        assert_eq!(super::CLASSIC_CODE_CACHE_ACCEPTED.load(Ordering::Relaxed), 1);
+        let changed = source.replace("137", "731");
+        let mut rt = fresh(page);
+        rt.execute_fetched_classic_guarded(url, &changed).unwrap();
+        assert_eq!(rt.evaluate("later()").unwrap().as_f64(), Some(731.0));
+        fresh("https://other.test/app").execute_fetched_classic_guarded(url, &source).unwrap();
+        fresh("about:blank").execute_fetched_classic_guarded(url, &source).unwrap();
+        fresh(page).execute_script_guarded(url, &source).unwrap();
+        assert_eq!(super::CLASSIC_CODE_CACHE_ACCEPTED.load(Ordering::Relaxed), 1);
+        assert!(super::cached_classic_code(origin, url, &changed).is_none());
+    }
+
+    #[test]
+    fn small_classic_cache_skips_tiny_sources_and_opaque_documents() {
+        let url = "https://cdn.test/lib.js";
+        let source = format!("/*{}*/ globalThis.loaded = true;", "x".repeat(1100));
+        for _ in 0..3 {
+            let mut rt = super::ObscuraJsRuntime::new();
+            rt.set_url("about:blank");
+            rt.execute_fetched_classic_guarded(url, &source).unwrap();
+            rt.set_url("https://repeat.test/");
+            rt.execute_fetched_classic_guarded(url, "globalThis.loaded = true;").unwrap();
+        }
+        assert!(super::CLASSIC_CODE_CACHE.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -6701,11 +7451,15 @@ mod tests {
     fn retained_read_only_heap_coexists_with_page_runtimes() {
         retain_read_only_heap();
         retain_read_only_heap();
-        for _ in 0..500 {
-            if READ_ONLY_HEAP_RETAINED.load(std::sync::atomic::Ordering::Acquire) { break; }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        // Multiple server instances must all observe the same startup
+        // barrier. No polling, sleeps, or isolate transfer between callers.
+        let waiters: Vec<_> = (0..4)
+            .map(|_| std::thread::spawn(ensure_v8_initialized))
+            .collect();
+        for waiter in waiters {
+            waiter.join().unwrap().unwrap();
         }
-        assert!(READ_ONLY_HEAP_RETAINED.load(std::sync::atomic::Ordering::Acquire));
+        assert!(matches!(HEAP_STARTUP.get(), Some(HeapStartup::Retained)));
         // Create and dispose runtimes one after another, as a navigating page
         // does, on this thread and on others at once.
         let workers = (0..4).map(|id| std::thread::spawn(move || {
@@ -6743,6 +7497,28 @@ mod tests {
         assert!(ISOLATE_CREATE_SLOTS.get().is_none());
         let _runtime = ObscuraJsRuntime::new();
         assert!(ISOLATE_CREATE_SLOTS.get().is_none());
+    }
+
+    #[test]
+    fn waiting_runtime_reserves_capacity_for_foreground_work() {
+        assert!(WaitingJsRuntime::try_prepare().is_none());
+        let mut active = ObscuraJsRuntime::new();
+        active.execute_script("park", "globalThis.marker = 123;").unwrap();
+        let free = || *IsolateCreateSlot::pool().0.lock().unwrap();
+        let slots = free();
+        let mut held: Vec<_> = (1..slots).map(|_| IsolateCreateSlot::acquire()).collect();
+        assert_eq!(free(), 1);
+        assert!(WaitingJsRuntime::try_prepare().is_none());
+        assert_eq!(free(), 1);
+        if slots > 1 {
+            drop(held.pop());
+            let spare = WaitingJsRuntime::try_prepare().expect("two slots free");
+            assert_eq!(free(), 2);
+            drop(spare);
+        }
+        drop(held);
+        assert_eq!(free(), slots);
+        assert_eq!(active.evaluate("marker === 123").unwrap(), serde_json::json!(true));
     }
 
     // The bound is real: with every slot held, a constructor waits, and it
@@ -6797,6 +7573,96 @@ mod tests {
         }
         assert!(armed <= before + 8,
             "bounded operations created unbounded watchdog threads: {before} -> {armed}");
+        assert_eq!(rt.evaluate("1 + 1").unwrap(), serde_json::json!(2.0));
+    }
+
+    #[test]
+    fn native_page_init_matches_scripted_initialization() {
+        for incomplete in [false, true] {
+            for configured in [false, true] {
+                let probe = |native: bool| {
+                    let mut rt = ObscuraJsRuntime::new();
+                    let nav = InitialNavigator {
+                        user_agent: configured.then_some("UA \"\\\n\0🧭"),
+                        platform: "Platform / λ",
+                        ua_platform: "MacOS",
+                        ua_platform_version: "12.1.0",
+                        stealth: configured,
+                        locale: configured.then_some("fr-CA"),
+                        geolocation: configured.then_some((-0.0, 4.25)),
+                    };
+                    if native {
+                        rt.set_initial_navigator(nav);
+                    } else {
+                        if nav.stealth { rt.set_stealth(true); }
+                        if let Some(ua) = nav.user_agent { rt.set_user_agent(ua); }
+                        rt.set_platform(nav.platform, nav.ua_platform, nav.ua_platform_version);
+                        if let Some(locale) = nav.locale { rt.set_locale(locale); }
+                        if let Some((lat, lon)) = nav.geolocation { rt.set_geolocation(lat, lon); }
+                    }
+                    rt.set_initial_display_metrics((640.0, 480.0), Some((800.0, 600.0)), true);
+                    let dom = parse_html("<!doctype html><body><p>ok</p></body>");
+                    dom.mark_document_incomplete(incomplete);
+                    rt.set_dom(dom);
+                    rt.set_url("https://example.test/page");
+                    let mut prefs = crate::ops::DevicePreferences::default();
+                    if configured {
+                        prefs.points = 2;
+                        prefs.reduce = true;
+                        prefs.dark = true;
+                        prefs.scale = 2.0;
+                    }
+                    if native {
+                        rt.initialize_main_document(incomplete, prefs);
+                    } else {
+                        if incomplete { rt.run_incomplete_page_init(); } else { rt.run_page_init(); }
+                        rt.set_device_preferences(prefs);
+                    }
+                    let read = r#"[document.readyState, document.body.textContent,
+                      navigator.userAgent, navigator.platform, navigator.language,
+                      navigator.userAgentData.platform, navigator.maxTouchPoints,
+                      globalThis.__obscura_ua_platform_version,
+                      globalThis.__obscura_stealth, Object.is(globalThis.__obscura_geo_lat, -0),
+                      globalThis.__obscura_geo_lon, screen.width, innerWidth, devicePixelRatio,
+                      matchMedia('(prefers-color-scheme: dark)').matches,
+                      matchMedia('(prefers-reduced-motion: reduce)').matches,
+                      typeof globalThis.__obscura_init]"#;
+                    let first = rt.evaluate(read).unwrap();
+                    rt.set_locale("de-DE");
+                    rt.set_device_preferences(crate::ops::DevicePreferences::default());
+                    (first, rt.evaluate(read).unwrap())
+                };
+                assert_eq!(probe(true), probe(false), "incomplete={incomplete} configured={configured}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_page_init_checkpoints_before_media_and_reports_exceptions() {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<!doctype html><body></body>"));
+        rt.execute_script("test-init", r#"
+            globalThis.initOrder = [];
+            globalThis.__obscura_init = function(skipFrames) {
+                initOrder.push(this === globalThis, skipFrames, globalThis.__documentReadyState__);
+                Promise.resolve().then(() => initOrder.push("microtask"));
+            };
+            globalThis.__obscura_update_media_preferences = () => initOrder.push("media");
+        "#).unwrap();
+        rt.initialize_main_document(true, Default::default());
+        assert_eq!(rt.evaluate("initOrder").unwrap(),
+            serde_json::json!([true, true, "loading", "microtask", "media"]));
+
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<!doctype html><body></body>"));
+        rt.set_runtime_events_enabled(true);
+        rt.execute_script("test-throw", r#"
+            globalThis.__obscura_init = () => { throw new TypeError("failed init"); };
+        "#).unwrap();
+        rt.initialize_main_document(false, Default::default());
+        assert!(rt.take_pending_runtime_events().iter().any(|event| {
+            matches!(event, RuntimeEvent::Exception(e) if e.description.contains("failed init"))
+        }));
         assert_eq!(rt.evaluate("1 + 1").unwrap(), serde_json::json!(2.0));
     }
 
@@ -9705,6 +10571,37 @@ mod tests {
     }
 
     #[test]
+    fn history_sync_retains_predicted_entries_and_detects_same_length_replacement() {
+        let rt = setup_runtime("<!doctype html><body></body>");
+        let mut urls = vec!["http://example.com/a".to_string(), "http://example.com/b".to_string()];
+        rt.set_session_history(urls.clone(), 1, 1);
+        let first_ptr = rt.state.borrow().session_history.urls[0].as_ptr();
+        rt.sync_session_history(&urls, 0, 0);
+        {
+            let state = rt.state.borrow();
+            let history = &state.session_history;
+            assert_eq!(history.urls[0].as_ptr(), first_ptr);
+            assert_eq!((history.document_start, history.current), (0, 0));
+        }
+        urls[0] = "http://example.com/c".into();
+        rt.sync_session_history(&urls, 1, 1);
+        assert_eq!(rt.state.borrow().session_history.urls, urls);
+        rt.sync_session_history(&[], 0, 0);
+        assert!(rt.state.borrow().session_history.urls.is_empty());
+    }
+
+    #[test]
+    fn retiring_document_moves_history_strings_without_copying() {
+        let rt = setup_runtime("<body></body>");
+        let urls = vec!["https://example.com/a".to_string(), "https://example.com/b".to_string()];
+        let first = urls[0].as_ptr();
+        rt.set_session_history(urls, 1, 1);
+        let moved = rt.into_session_history_urls();
+        assert_eq!(moved[0].as_ptr(), first);
+        assert_eq!(moved[1], "https://example.com/b");
+    }
+
+    #[test]
     fn history_reads_host_session_entries_and_queues_cross_document_traversal() {
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.set_session_history(
@@ -9779,6 +10676,35 @@ mod tests {
     }
 
     #[test]
+    fn cssom_orders_length_sums_without_rewriting_custom_properties() {
+        let mut rt = setup_runtime("<!doctype html><div id=d></div>");
+        let values = rt.evaluate(r#"(() => {
+            const d = document.getElementById("d");
+            d.setAttribute("style", "width: calc(4vmin - 2em + 5%)");
+            const s = d.style;
+            const first = [s.width, s.cssText, d.getAttribute("style")];
+            s.height = "calc(2px - 3CQI + 5rem)";
+            const height = s.getPropertyValue("height");
+            s.setProperty("--size", "calc(1px + 1em)");
+            s.marginLeft = "calc(1px + var(--size))";
+            return [...first, height, s.removeProperty("height"),
+                s.getPropertyValue("--size"), s.marginLeft];
+        })()"#).unwrap();
+        assert_eq!(
+            values,
+            serde_json::json!([
+                "calc(5% - 2em + 4vmin)",
+                "width: calc(5% - 2em + 4vmin);",
+                "width: calc(4vmin - 2em + 5%)",
+                "calc(-3cqi + 2px + 5rem)",
+                "calc(-3cqi + 2px + 5rem)",
+                "calc(1px + 1em)",
+                "calc(1px + var(--size))"
+            ])
+        );
+    }
+
+    #[test]
     fn style_attribute_parses_into_style_object() {
         // Inline styles present in the parsed HTML must be visible via el.style.*
         let mut rt = setup_runtime(
@@ -9808,6 +10734,44 @@ mod tests {
     }
 
     #[test]
+    fn invalid_contain_intrinsic_assignment_keeps_the_previous_fallback() {
+        let mut rt = setup_runtime("<!doctype html><div id=d></div>");
+        let result = rt.evaluate(r#"(() => {
+            const d = document.getElementById("d");
+            const s = d.style;
+            const known = "containIntrinsicSize" in s;
+            s.cssText = "contain-intrinsic-size:160px 112px;contain-intrinsic-size:22px -1px";
+            const specified = s.containIntrinsicSize;
+            s.containIntrinsicSize = "auto";
+            s.containIntrinsicHeight = "auto 3em";
+            s.containIntrinsicHeight = "5px 8px";
+            return [known, specified, s.containIntrinsicSize, s.containIntrinsicHeight];
+        })()"#).unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([true, "160px 112px", "160px 112px", "auto 3em"])
+        );
+    }
+
+    #[test]
+    fn intrinsic_size_serializes_zero_lengths_and_identical_axes() {
+        let mut rt = setup_runtime(r#"<div id="d"></div>"#);
+        let result = rt.evaluate(r#"(() => {
+            const s = document.getElementById("d").style;
+            return ["0", "0 0", "auto 0 auto 1em", "auto 2px auto 2px",
+                    "calc(100px + 1em)", "var(--size)"].map(value => {
+                s.containIntrinsicSize = value;
+                return s.containIntrinsicSize;
+            });
+        })()"#).unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!(["0px", "0px", "auto 0px auto 1em", "auto 2px",
+                               "calc(1em + 100px)", "var(--size)"])
+        );
+    }
+
+    #[test]
     fn null_namespace_style_attribute_stays_in_sync() {
         let mut rt = setup_runtime(r#"<html><body><div id="d">hi</div></body></html>"#);
         let result = rt
@@ -9816,6 +10780,82 @@ mod tests {
             )
             .unwrap();
         assert_eq!(result, serde_json::json!("green||null"));
+    }
+
+    #[test]
+    fn cssom_color_read_ignores_replaced_page_intrinsics() {
+        let mut rt = setup_runtime(
+            r#"<!doctype html><body style="color: color(srgb 25% 0 .5 / 2); background-color: rgb(1, 2, 3)"></body>"#,
+        );
+        let values = rt.evaluate(r#"(() => {
+            const style = document.body.style;
+            const number = Number, finite = Number.isFinite;
+            const {min, max} = Math;
+            const every = Array.prototype.every, includes = String.prototype.includes;
+            const fail = () => { throw new Error("page intrinsic called"); };
+            try {
+                Number.isFinite = fail;
+                globalThis.Number = Math.min = Math.max = fail;
+                Array.prototype.every = String.prototype.includes = fail;
+                return [style.color, style.backgroundColor];
+            } finally {
+                globalThis.Number = number;
+                number.isFinite = finite;
+                Math.min = min;
+                Math.max = max;
+                Array.prototype.every = every;
+                String.prototype.includes = includes;
+            }
+        })()"#).unwrap();
+        assert_eq!(values, serde_json::json!(["color(srgb 0.25 0 0.5)", "rgb(1, 2, 3)"]));
+    }
+
+    #[test]
+    fn invalid_color_assignment_preserves_the_previous_declaration() {
+        let mut rt = setup_runtime("<!doctype html><div id=d></div>");
+        let values = rt
+            .evaluate(r#"(() => {
+                const e = document.getElementById("d");
+                e.style.color = "green";
+                for (const bad of [
+                    "rgb(255, 0%, 0)", "rgb(none, 0, 0)", "rgba(1, 2, 3, 45deg)",
+                    "rgb(from red r h b)", "hwb(from blue 10% w b)",
+                    "color(from color(srgb 0 0 0) xyz r y z)",
+                    "color(from blue srgb r g b / 20deg)"
+                ]) {
+                    e.style.setProperty("color", bad);
+                    if (e.style.color !== "green") return bad;
+                }
+                const previous = e.getAttribute("style");
+                e.style.cssText = "color: blue; color: hsl(from red, h, s, l); background-color: rgb(1, 2)";
+                return [previous, e.style.color, e.style.backgroundColor];
+            })()"#)
+            .unwrap();
+        assert_eq!(values, serde_json::json!(["color: green;", "blue", ""]));
+    }
+
+    #[test]
+    fn color_assignment_retains_valid_channels_and_deferred_values() {
+        let mut rt = setup_runtime("<!doctype html>");
+        let accepted = rt
+            .evaluate(r#"(() => {
+                const s = document.createElement("div").style;
+                for (const value of [
+                    "rgb(100%, 0%, 20%, 25%)", "rgb(120 20% none / none)",
+                    "rgb(from rgb(1, 2, 3) b r g / alpha)",
+                    "hsl(from green 0.5turn s l)", "oklch(from red l c 90deg)",
+                    "color(from #cab xyz y z x)", "color(from green display-p3 b r g)",
+                    "rgb(from var(--source) calc(r / 2) g b)", "rgba(var(--channels), 0.5)"
+                ]) {
+                    s.color = "";
+                    s.color = value;
+                    if (!s.color) return value;
+                }
+                s.setProperty("--raw", "rgb(1, 2)");
+                return s.getPropertyValue("--raw");
+            })()"#)
+            .unwrap();
+        assert_eq!(accepted, serde_json::json!("rgb(1, 2)"));
     }
 
     #[test]
@@ -9834,6 +10874,36 @@ mod tests {
             html.as_str().unwrap().contains("color: blue"),
             "outerHTML should carry the style set via el.style: {html}"
         );
+    }
+
+    #[test]
+    fn cssom_serializes_absolute_color_channels_without_gamut_clipping() {
+        let mut rt = setup_runtime("<!doctype html><div id=d></div>");
+        let values = rt.evaluate(r#"(() => {
+            const e = document.getElementById("d");
+            e.style.color = "COLOR(Display-P3 125% -.25 1e-2 / 25%)";
+            const first = e.style.getPropertyValue("color");
+            e.style.color = first;
+            const reflected = e.getAttribute("style");
+            e.style.setProperty("background-color", "color(srgb 20% 50% none/140%)");
+            const surface = e.style.backgroundColor;
+            e.style.cssText = "color: color(xyz .25 0 100% / -1); --theme: color(srgb 80% 0 0)";
+            const text = e.style.color;
+            const custom = e.style.getPropertyValue("--theme");
+            e.setAttribute("style", "color: color(a98-rgb none 25% 1/none)");
+            const missing = e.style.color;
+            e.style.color = "color(srgb var(--r) 25% 0)";
+            return [first, reflected, surface, text, custom, missing, e.style.color];
+        })()"#).unwrap();
+        assert_eq!(values, serde_json::json!([
+            "color(display-p3 1.25 -0.25 0.01 / 0.25)",
+            "color: color(display-p3 1.25 -0.25 0.01 / 0.25);",
+            "color(srgb 0.2 0.5 none)",
+            "color(xyz-d65 0.25 0 1 / 0)",
+            "color(srgb 80% 0 0)",
+            "color(a98-rgb none 0.25 1 / none)",
+            "color(srgb var(--r) 25% 0)"
+        ]));
     }
 
     #[test]
@@ -12158,6 +13228,30 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn initial_display_metrics_match_live_setup_and_resize() {
+        for (screen, emulated) in [(Some((1280.0, 810.0)), true), (Some((1200.0, 780.0)), false)] {
+            let read = "[innerWidth, innerHeight, outerWidth, outerHeight, screen.width, screen.height, \
+                         screen.availHeight, visualViewport.width, visualViewport.height, \
+                         matchMedia('(min-width: 800px)').matches, screen.orientation.type]";
+            let probe = |initial| {
+                let mut rt = ObscuraJsRuntime::new();
+                if initial {
+                    rt.set_initial_display_metrics((960.0, 680.0), screen, emulated);
+                } else {
+                    rt.set_viewport(960.0, 680.0);
+                    rt.set_screen_size_override(screen, emulated);
+                }
+                rt.set_dom(parse_html("<!doctype html><body></body>"));
+                rt.run_page_init();
+                let first = rt.evaluate(read).unwrap();
+                rt.set_viewport(390.0, 844.0);
+                (first, rt.evaluate(read).unwrap())
+            };
+            assert_eq!(probe(true), probe(false));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn explicit_viewport_is_distinct_from_fingerprinted_screen() {
         let dom = parse_html("<html><body></body></html>");
         let mut rt = ObscuraJsRuntime::new();
@@ -13009,6 +14103,40 @@ mod tests {
             document.body.removeAttribute('data-active');
             return [savedStyle.color, savedStyle.width, savedStyle.length > 20];
         })()"#).unwrap(), serde_json::json!(["rgb(0, 0, 255)", "80px", true]));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn computed_font_axes_track_inline_validation_and_shorthand_resets() {
+        let mut rt = setup_runtime("<!doctype html><div id='target'></div>");
+        let values = rt
+            .evaluate(
+                r#"(() => {
+                    const e = document.getElementById("target");
+                    const c = getComputedStyle(e);
+                    const supported = "font-variation-settings" in c;
+                    e.style.fontOpticalSizing = "none";
+                    e.style.fontVariationSettings = '"wght" 300, "wdth" 80, "wght" 500';
+                    const axes = c.getPropertyValue("font-variation-settings");
+                    e.style.fontVariationSettings = '"wght" calc(10px + 2px)';
+                    e.style.fontOpticalSizing = "enabled";
+                    const retained = [c.fontOpticalSizing, c.fontVariationSettings,
+                        e.style.fontOpticalSizing, e.style.fontVariationSettings];
+                    e.style.font = "16px serif";
+                    return [supported, axes, retained, c.fontOpticalSizing, c.fontVariationSettings];
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            values,
+            serde_json::json!([
+                true,
+                r#""wdth" 80, "wght" 500"#,
+                ["none", r#""wdth" 80, "wght" 500"#, "none", r#""wght" 300, "wdth" 80, "wght" 500"#],
+                "auto",
+                "normal"
+            ])
+        );
     }
 
     #[cfg(feature = "render")]
@@ -14440,6 +15568,28 @@ mod tests {
         assert_eq!(count.as_f64().unwrap() as i64, 3);
     }
 
+    #[cfg(feature = "render")]
+    #[test]
+    fn css_gradient_assignment_keeps_the_last_valid_image() {
+        let mut rt = setup_runtime("<html><body><div id='box'></div></body></html>");
+        let result = rt.evaluate(r#"(() => {
+            const box = document.getElementById("box");
+            const good = "linear-gradient(in hsl longer hue 20deg, lime, navy)";
+            const bad = "linear-gradient(in srgb longer hue, lime, navy)";
+            box.style.backgroundImage = good;
+            box.style.setProperty("background-image", bad);
+            if (!CSS.supports("background-image", good) || CSS.supports("background-image", bad)
+                || box.style.backgroundImage !== good) return false;
+            const image = getComputedStyle(box).backgroundImage;
+            if (image !== "linear-gradient(20deg in hsl longer hue, rgb(0, 255, 0), rgb(0, 0, 128))") return false;
+            box.style.cssText = "background-image: " + bad;
+            if (box.style.backgroundImage !== "") return false;
+            box.style.backgroundImage = "linear-gradient(var(--direction), aqua, yellow)";
+            return box.style.backgroundImage.includes("var(--direction)");
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!(true));
+    }
+
     #[test]
     fn css_supports_matches_capabilities_and_boolean_conditions() {
         let mut rt = setup_runtime("<html><body></body></html>");
@@ -15191,6 +16341,31 @@ mod tests {
             result,
             serde_json::json!([expected, expected, 1, "x", false])
         );
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn table_geometry_scroll_reuses_layout_until_style_mutation() {
+        let html = format!("<!doctype html><table><tbody>{}</tbody></table>",
+            "<tr><td>item</td></tr>".repeat(600));
+        let mut rt = setup_runtime(&html);
+        let values = rt.evaluate(r#"(() => {
+            const cell = document.querySelector('td');
+            const top = cell.getBoundingClientRect().top;
+            scrollTo(0, 1200);
+            return [scrollY, top - cell.getBoundingClientRect().top,
+                document.documentElement.scrollHeight > innerHeight + 1200];
+        })()"#).unwrap();
+        assert_eq!(values, serde_json::json!([1200, 1200, true]));
+        assert!(rt.cold_table_document_size().is_none());
+        assert!(rt.state.borrow().prepared_render.is_none());
+        let values = rt.evaluate(r#"(() => {
+            const cell = document.querySelector('td');
+            cell.style.height = '240px';
+            return [cell.getBoundingClientRect().height >= 240, scrollY];
+        })()"#).unwrap();
+        assert_eq!(values, serde_json::json!([true, 1200]));
+        assert!(rt.state.borrow().prepared_render.is_some());
     }
 
     /// Issue #468: window.scrollTo/scrollBy/scroll were no-op stubs, so the
@@ -20716,6 +21891,61 @@ mod tests {
     }
 
     #[test]
+    fn grid_declarations_round_trip_through_longhands_and_priorities() {
+        let mut rt = setup_runtime("<!doctype html><div id='target'></div>");
+        let result = rt
+            .evaluate(
+                r#"(() => {
+                    const style = document.getElementById('target').style;
+                    style.cssText = 'grid: auto-flow 24px / repeat(2, 1fr) !important; grid-auto-rows: 4px';
+                    const important = [style.grid, style.gridAutoRows, style.getPropertyPriority('grid')];
+                    style.gridAutoRows = 'minmax(1fr, 20px)';
+                    const retained = style.gridAutoRows;
+                    style.gridAutoRows = '24px';
+                    const mixed = [style.grid, style.gridTemplate, style.getPropertyPriority('grid')];
+                    style.setProperty('grid-auto-rows', '24px', 'important');
+                    const removed = style.removeProperty('grid');
+                    const empty = style.length;
+                    style.gridTemplate = '[a] "one   one" [b] [c] "two three" 1fr / auto 1fr';
+                    const template = [style.grid, style.gridTemplate, style.gridTemplateRows];
+                    style.gridTemplateAreas = '"one one" "one two"';
+                    return [important, retained, mixed, removed, empty, template, style.gridTemplateAreas];
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                ["auto-flow 24px / repeat(2, 1fr)", "24px", "important"],
+                "24px",
+                ["", "none / repeat(2, 1fr)", ""],
+                "auto-flow 24px / repeat(2, 1fr)",
+                0,
+                ["", "[a] \"one one\" [b c] \"two three\" 1fr / auto 1fr", "[a] auto [b c] 1fr"],
+                "\"one one\" \"two three\""
+            ])
+        );
+    }
+
+    #[test]
+    fn cssom_shadows_and_insets_reject_invalid_literals_without_dropping_valid_css() {
+        let mut rt = setup_runtime("<!doctype html><div id='target'></div>");
+        let values = rt.evaluate(r#"(() => {
+            const s = document.getElementById('target').style;
+            s.boxShadow = '0 1ch hwb(120 0% 0%)';
+            s.boxShadow = '4px red 2px';
+            s.insetInlineStart = 'anchor(--card right)';
+            s.insetInlineStart = 'calc(20deg)';
+            const first = [s.boxShadow, s.insetInlineStart];
+            s.cssText = 'box-shadow:0 0 calc(-1px) red;box-shadow:1px 2px -3px;inset:auto 4px;inset:none';
+            return [...first, s.boxShadow, s.inset];
+        })()"#).unwrap();
+        assert_eq!(values, serde_json::json!([
+            "0 1ch hwb(120 0% 0%)", "anchor(--card right)", "0 0 calc(-1px) red", "auto 4px"
+        ]));
+    }
+
+    #[test]
     fn style_declaration_reflects_and_removes_parsed_attributes() {
         let mut rt = setup_runtime(
             "<html><body><div id='icon' style='font-size: 0px; color: red'></div></body></html>",
@@ -20952,6 +22182,74 @@ mod tests {
                     .replace(char::is_whitespace, ""),
             )
             .unwrap()
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn image_tasks_without_a_reactor_do_not_accumulate_or_block_retry() {
+        let png = two_by_three_png();
+        let mut rt = parser_image_runtime("<body></body>", move |_: &str| Some(png.clone()));
+        rt.execute_script("sync-images", r#"
+            globalThis.seen = [];
+            for (let i = 0; i < 32; i++) {
+                const image = document.createElement("img");
+                document.body.appendChild(image);
+                image.onload = () => seen.push("load:" + i);
+                image.onerror = () => seen.push("error:" + i);
+                image.src = "image-" + i + ".png";
+                if (i === 31) globalThis.retryImage = image;
+            }
+        "#).unwrap();
+        assert_eq!(rt.evaluate("seen").unwrap(), serde_json::json!([]));
+
+        // Only the observed image should start a request when the host
+        // enters Tokio. Its wake must not release a backlog of old tasks.
+        let reactor = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        reactor.block_on(async {
+            rt.execute_script("retry-image", "void retryImage.complete;").unwrap();
+            rt.run_event_loop_bounded(200).await.unwrap();
+        });
+        assert_eq!(rt.evaluate("seen").unwrap(), serde_json::json!(["load:31"]));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn image_tasks_discard_waiters_on_document_replacement() {
+        let mut rt = parser_image_runtime("<body></body>", |_: &str| None);
+        rt.execute_script("old-image", r#"
+            globalThis.seen = [];
+            globalThis.oldImage = document.createElement("img");
+            oldImage.src = "pending.png";
+            oldImage.decode().then(() => seen.push("load"), () => seen.push("error"));
+        "#).unwrap();
+        rt.set_dom(parse_html("<html><body></body></html>"));
+        rt.run_event_loop_bounded(200).await.unwrap();
+        assert_eq!(
+            rt.evaluate("[oldImage._imageQueued, oldImage._imageDecodeWaiters.length, seen]").unwrap(),
+            serde_json::json!([false, 0, []])
+        );
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn image_tasks_ignore_page_timers_and_coalesce_source_changes() {
+        let png = two_by_three_png();
+        let mut rt = parser_image_runtime("<body></body>", move |url: &str| {
+            url.ends_with("/current.png").then(|| png.clone())
+        });
+        rt.execute_script("image-tasks", r#"
+            globalThis.seen = [];
+            const image = document.createElement("img");
+            document.body.appendChild(image);
+            image.onload = () => seen.push(image.naturalWidth);
+            image.onerror = () => seen.push("error");
+            globalThis.setTimeout = () => { throw Error("page timer used"); };
+            image.src = "previous.png";
+            Promise.resolve().then(() => { image.src = "current.png"; seen.push("microtask"); });
+            seen.push("sync");
+        "#).unwrap();
+        rt.run_event_loop_bounded(200).await.unwrap();
+        assert_eq!(rt.evaluate("seen").unwrap(), serde_json::json!(["sync", "microtask", 2]));
     }
 
     #[cfg(feature = "render")]
@@ -22342,11 +23640,12 @@ mod tests {
             });
             return [!Reflect.set(globalThis, '__obscura_activateSummary', () => false),
              !Reflect.deleteProperty(globalThis, '__obscura_activateSummary'),
-             globalThis.__obscura_activateSummary === helper];
+             globalThis.__obscura_activateSummary === helper,
+             Object.getOwnPropertyDescriptor(globalThis, '__obscura_activateSummary').enumerable];
         "#,
             )
             .unwrap();
-        assert_eq!(protected, serde_json::json!([true, true, true]));
+        assert_eq!(protected, serde_json::json!([true, true, true, false]));
 
         rt.evaluate("document.getElementById('panel').open = true")
             .unwrap();
@@ -29497,6 +30796,15 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn cross_origin_module_descendant_does_not_gain_module_origin_cookies() {
+        check_cross_origin_module_document(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn waiting_runtime_cross_origin_module_descendant_does_not_gain_module_origin_cookies() {
+        check_cross_origin_module_document(true).await;
+    }
+
+    async fn check_cross_origin_module_document(waiting: bool) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let module_base = format!("http://{address}");
@@ -29543,8 +30851,14 @@ mod tests {
         let client = std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
             jar, None, true,
         ));
-        let mut rt = ObscuraJsRuntime::with_base_url(document_url);
-        rt.set_http_client(client);
+        let mut rt = if waiting {
+            let url = url::Url::parse(document_url).unwrap();
+            WaitingJsRuntime::prepare().bind(&url, client, Default::default())
+        } else {
+            let rt = ObscuraJsRuntime::with_base_url(document_url);
+            rt.set_http_client(client);
+            rt
+        };
         rt.load_module(&format!("{module_base}/entry.js"), 1_000)
             .await
             .unwrap();
@@ -29581,13 +30895,28 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn descendant_module_follows_page_client_redirects() {
+        check_descendant_redirect(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn waiting_runtime_descendant_module_follows_page_client_redirects() {
+        check_descendant_redirect(true).await;
+    }
+
+    async fn check_descendant_redirect(waiting: bool) {
         let (base, requests) = spawn_module_graph_server(ModuleGraphFixture::RedirectedChild);
         let jar = std::sync::Arc::new(obscura_net::CookieJar::new());
         let client = std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
             jar, None, true,
         ));
-        let mut rt = ObscuraJsRuntime::with_base_url(&format!("{}/", base));
-        rt.set_http_client(client);
+        let mut rt = if waiting {
+            let url = url::Url::parse(&format!("{}/", base)).unwrap();
+            WaitingJsRuntime::prepare().bind(&url, client, Default::default())
+        } else {
+            let rt = ObscuraJsRuntime::with_base_url(&format!("{}/", base));
+            rt.set_http_client(client);
+            rt
+        };
         rt.load_module(&format!("{}/entry.js", base), 1_000)
             .await
             .unwrap();
@@ -29735,6 +31064,83 @@ mod tests {
             paths.contains(&"/vendor/dynamic.js".to_string()),
             "{paths:?}"
         );
+    }
+
+    #[test]
+    fn waiting_runtime_uses_page_client_and_navigation_clock() {
+        let waiting = WaitingJsRuntime::prepare();
+        let document = url::Url::parse("https://final.test/app/").unwrap();
+        let client = std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_options(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), Some("http://proxy.test:8080"),
+        ));
+        let timing = crate::ops::NavigationTiming::default();
+        let origin = timing.time_origin;
+        let binding = waiting.binding.clone();
+        let rt = waiting.bind(&document, client.clone(), timing);
+        assert_eq!(rt.document_url(), document.as_str());
+        assert_eq!(rt.navigation_timing().time_origin, origin);
+        assert!(std::sync::Arc::ptr_eq(rt.state.borrow().http_client.as_ref().unwrap(), &client));
+        rt.set_url("https://final.test/history/new-path");
+        assert_eq!(binding.get(), Some(&(document, true)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn waiting_runtime_fetch_uses_committed_page_after_cancellation() {
+        let (base, requests) = spawn_root_module_import_map_server();
+        let client = std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+        ));
+        // Cancel before the document commits. The loader has no transport
+        // or document yet and its state must retire along with this owner.
+        let cancelled = WaitingJsRuntime::prepare();
+        let retired = Rc::downgrade(&cancelled.runtime.state);
+        assert!(cancelled.runtime.state.borrow().http_client.is_none());
+        assert!(cancelled.binding.get().is_none());
+        drop(cancelled);
+        assert!(retired.upgrade().is_none());
+        assert!(requests.try_recv().is_err());
+
+        let waiting = WaitingJsRuntime::prepare();
+        let document = url::Url::parse(&format!("{base}/committed/index.html")).unwrap();
+        let timing = crate::ops::NavigationTiming::default();
+        let origin = timing.time_origin;
+        let mut rt = waiting.bind(&document, client, timing);
+        rt.set_dom(parse_html("<!doctype html><body></body>"));
+        rt.initialize_main_document(false, Default::default());
+        let result = rt.call_function_on_for_cdp(
+            &format!("async () => [location.href, performance.timeOrigin === {origin}, (await fetch('./value')).ok]"),
+            None, &[], true, true,
+        ).await.unwrap();
+        assert_eq!(result.value.unwrap(), serde_json::json!([document.as_str(), true, true]));
+        assert_eq!(requests.recv_timeout(std::time::Duration::from_secs(1)).unwrap(), "/committed/value");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn waiting_runtime_uses_its_own_import_map_for_static_and_dynamic_graphs() {
+        let (base, requests) = spawn_import_map_server();
+        let client = std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+        ));
+        let document = url::Url::parse(&format!("{base}/committed/index.html")).unwrap();
+        let other = WaitingJsRuntime::prepare();
+        let mut rt = WaitingJsRuntime::prepare().bind(&document, client.clone(), Default::default());
+        rt.add_import_map(
+            r#"{"imports":{"pkg/":"../vendor/pkg/","dyn":"../vendor/dynamic.js"}}"#,
+            &format!("{base}/config/map.json"),
+        ).unwrap();
+        let html_base = format!("{base}/assets/");
+        rt.load_inline_module(
+            "import {value} from 'pkg/feature.js'; globalThis.answer = [value, (await import('dyn')).value, import.meta.url];",
+            &html_base, 1_000,
+        ).await.unwrap();
+        assert_eq!(rt.evaluate("globalThis.answer").unwrap(),
+            serde_json::json!(["prefix-static", "exact-dynamic", html_base]));
+        let mut paths = requests.try_iter().collect::<Vec<_>>();
+        paths.sort();
+        assert_eq!(paths, vec!["/vendor/dynamic.js", "/vendor/pkg/feature.js"]);
+        let mut second = other.bind(&document, client, Default::default());
+        assert_eq!(second.evaluate("typeof globalThis.answer").unwrap(), serde_json::json!("undefined"));
+        assert!(second.import_map.borrow_mut().resolve("dyn", &document).is_err());
     }
 
     #[tokio::test(flavor = "current_thread")]

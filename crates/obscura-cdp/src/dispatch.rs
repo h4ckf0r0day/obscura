@@ -54,9 +54,47 @@ pub(crate) struct ExecutionContextRecord {
 
 pub(crate) type InterruptRoutes = Arc<std::sync::Mutex<HashMap<String, String>>>;
 
-pub struct CdpContext {
-    pub pages: Vec<Page>,
+#[derive(Clone, Debug)]
+pub(crate) struct AutoAttachEntry {
+    pub target_type: Option<String>,
+    pub exclude: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AutoAttachSubscription {
+    pub filter: Option<Vec<AutoAttachEntry>>,
+    pub attached_pages: HashMap<String, String>,
+}
+
+impl AutoAttachSubscription {
+    pub(crate) fn matches(&self, target_type: &str) -> bool {
+        let Some(entries) = &self.filter else {
+            return true;
+        };
+        for entry in entries {
+            if entry.target_type.as_deref().is_none_or(|t| t == target_type) {
+                return !entry.exclude;
+            }
+        }
+        false
+    }
+
+    /// Obscura models tabs directly as `page` targets with no separate `tab`
+    /// target layer. Clients such as Puppeteer subscribe at browser level with
+    /// `filter: [{type: "page", exclude: true}, {}]` expecting `tab` targets
+    /// to carry pages, so admit a page whenever the filter admits `page` or
+    /// `tab`.
+    pub(crate) fn matches_page(&self) -> bool {
+        self.matches("page") || self.matches("tab")
+    }
+}
+
+/// A live connection owns thread-local pages. During a navigation handoff,
+/// the same protocol state can instead carry transfer-safe page seeds.
+pub struct CdpContext<P = Page> {
+    pub pages: Vec<P>,
     pub sessions: HashMap<String, String>, // session_id -> page_id
+    pub(crate) auto_attach: HashMap<Option<String>, AutoAttachSubscription>,
     pub(crate) interrupt_routes: InterruptRoutes,
     /// Current document loader per page. Navigation events and later
     /// script-initiated Network events must share this id; inventing a loader
@@ -71,6 +109,7 @@ pub struct CdpContext {
     /// is announced once and a frame that goes away can be retracted.
     pub announced_frames: HashMap<String, Vec<String>>,
     pub pending_events: Vec<CdpEvent>,
+    pub(crate) dom_sessions: HashMap<Option<String>, domains::dom::DomSession>,
     pub(crate) dom_documents: HashMap<Option<String>, domains::dom::DomDocument>,
     pub(crate) pressed_mouse_frames: HashMap<String, u32>,
     pub(crate) hovered_mouse_frames: HashMap<String, Vec<u32>>,
@@ -143,6 +182,56 @@ pub struct CdpContext {
     pub v8_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
+impl<P> CdpContext<P> {
+    /// Change only the page representation. Preserve session routing, pending
+    /// events, document identifiers and counters across owner changes.
+    pub(crate) fn map_pages<Q>(self, mut f: impl FnMut(P) -> Q) -> CdpContext<Q> {
+        CdpContext {
+            pages: self.pages.into_iter().map(&mut f).collect(),
+            sessions: self.sessions,
+            auto_attach: self.auto_attach,
+            interrupt_routes: self.interrupt_routes,
+            current_loader_ids: self.current_loader_ids,
+            nav_events_emitted: self.nav_events_emitted,
+            announced_frames: self.announced_frames,
+            pending_events: self.pending_events,
+            dom_sessions: self.dom_sessions,
+            dom_documents: self.dom_documents,
+            pressed_mouse_frames: self.pressed_mouse_frames,
+            hovered_mouse_frames: self.hovered_mouse_frames,
+            pending_beforeunload_close: self.pending_beforeunload_close,
+            #[cfg(feature = "render")]
+            screencasts: self.screencasts,
+            #[cfg(feature = "render")]
+            next_screencast_session_id: self.next_screencast_session_id,
+            default_context: self.default_context,
+            browser_contexts: self.browser_contexts,
+            page_counter: self.page_counter,
+            browser_context_counter: self.browser_context_counter,
+            target_session_counter: self.target_session_counter,
+            preload_scripts: self.preload_scripts,
+            preload_script_pages: self.preload_script_pages,
+            preload_counter: self.preload_counter,
+            binding_sessions: self.binding_sessions,
+            runtime_enabled_sessions: self.runtime_enabled_sessions,
+            lifecycle_enabled_sessions: self.lifecycle_enabled_sessions,
+            lifecycle_timestamps: self.lifecycle_timestamps,
+            pending_load_sessions: self.pending_load_sessions,
+            isolated_worlds: self.isolated_worlds,
+            valid_context_ids: self.valid_context_ids,
+            next_isolated_context_id: self.next_isolated_context_id,
+            next_default_context_id: self.next_default_context_id,
+            execution_contexts: self.execution_contexts,
+            page_contexts: self.page_contexts,
+            page_isolated_worlds: self.page_isolated_worlds,
+            fetch_intercept: self.fetch_intercept,
+            intercept_tx: self.intercept_tx,
+            io_streams: self.io_streams,
+            v8_lock: self.v8_lock,
+        }
+    }
+}
+
 impl CdpContext {
     pub fn new() -> Self {
         Self::new_with_options(None, false)
@@ -190,11 +279,13 @@ impl CdpContext {
         CdpContext {
             pages: Vec::new(),
             sessions: HashMap::new(),
+            auto_attach: HashMap::new(),
             interrupt_routes: Default::default(),
             current_loader_ids: HashMap::new(),
             nav_events_emitted: std::collections::HashSet::new(),
             announced_frames: HashMap::new(),
             pending_events: Vec::new(),
+            dom_sessions: HashMap::new(),
             dom_documents: HashMap::new(),
             pressed_mouse_frames: HashMap::new(),
             hovered_mouse_frames: HashMap::new(),
@@ -302,6 +393,8 @@ impl CdpContext {
         self.browser_context_counter += 1;
         let id = format!("context-{}", self.browser_context_counter);
         let context = Arc::new(self.default_context.isolated_copy(id.clone(), false));
+        // Share only the connection's driver. Cookies and HTTP pools stay isolated.
+        context.http_client.inherit_transport_driver(&self.default_context.http_client);
         self.browser_contexts.insert(id.clone(), context);
         id
     }
@@ -344,6 +437,10 @@ impl CdpContext {
     pub(crate) fn detach_session(&mut self, session_id: &str) -> Option<String> {
         self.interrupt_routes.lock().unwrap().remove(session_id);
         let page_id = self.sessions.remove(session_id);
+        self.auto_attach.remove(&Some(session_id.to_string()));
+        for sub in self.auto_attach.values_mut() {
+            sub.attached_pages.retain(|_, sid| sid != session_id);
+        }
         self.fetch_intercept.remove_session(&Some(session_id.to_string()));
         if let Some(page_id) = &page_id {
             if let Some(page) = self.pages.iter_mut().find(|page| &page.id == page_id) {
@@ -383,6 +480,7 @@ impl CdpContext {
         self.preload_scripts.retain(|(script_id, _)|
             self.preload_script_pages.get(script_id).is_none_or(|owner| owner != id));
         self.preload_script_pages.retain(|_, owner| owner != id);
+        self.dom_sessions.retain(|_, session| session.page_id != id);
         self.dom_documents.retain(|_, document| document.page_id != id);
         self.pressed_mouse_frames.remove(id);
         self.hovered_mouse_frames.remove(id);
@@ -421,6 +519,9 @@ impl CdpContext {
             }
         }
         self.page_isolated_worlds.remove(id);
+        for sub in self.auto_attach.values_mut() {
+            sub.attached_pages.remove(id);
+        }
         self.sessions.retain(|_, v| v != id);
         self.interrupt_routes.lock().unwrap().retain(|_, page| page != id);
     }
@@ -485,13 +586,12 @@ impl CdpContext {
         self.announced_frames.remove(page_id);
         self.pressed_mouse_frames.remove(page_id);
         self.hovered_mouse_frames.remove(page_id);
-        self.dom_documents.retain(|session, document| {
-            if document.page_id != page_id { return true; }
-            self.pending_events.push(CdpEvent {
-                method: "DOM.documentUpdated".into(), params: json!({}), session_id: session.clone(),
-            });
-            false
-        });
+        self.dom_documents.retain(|_, document| document.page_id != page_id);
+        // Invalidate the previous document immediately. The navigation
+        // emitter announces the new root after publishing its contexts.
+        for state in self.dom_sessions.values_mut() {
+            if state.page_id == page_id { state.document_replaced(); }
+        }
         if let Some(previous) = self.page_contexts.remove(page_id) {
             for id in previous {
                 self.execution_contexts.remove(&id);
@@ -647,6 +747,50 @@ impl CdpContext {
 mod context_ownership_tests {
     use super::*;
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn auto_attach_routes_survive_page_owner_changes_without_phantom_sessions() {
+        use crate::domains::{page::network_observer_sessions, target::handle};
+
+        // A client attaches explicitly and enables child auto-attach on that
+        // page. It should own a single session, even across an owner change.
+        let mut ctx = CdpContext::new();
+        let created = handle("createTarget", &json!({"url":"about:blank"}), &mut ctx, &None)
+            .await.unwrap();
+        let page = created["targetId"].as_str().unwrap();
+        let attached = handle("attachToTarget", &json!({"targetId":page,"flatten":true}), &mut ctx, &None)
+            .await.unwrap();
+        let driver = Some(attached["sessionId"].as_str().unwrap().to_string());
+        let params = json!({"autoAttach":true,"flatten":true,"waitForDebuggerOnStart":false});
+        handle("setAutoAttach", &params, &mut ctx, &driver).await.unwrap();
+        let mut ctx = ctx.map_pages(Some).map_pages(Option::unwrap);
+        assert!(network_observer_sessions(&ctx, page, &driver).is_empty());
+        ctx.pending_events.clear();
+        ctx.pending_load_sessions.insert(page.into(), driver.clone());
+        ctx.pending_beforeunload_close.insert(page.into(), driver.clone());
+        handle("detachFromTarget", &json!({"sessionId":driver}), &mut ctx, &None).await.unwrap();
+        assert!(!ctx.pending_load_sessions.contains_key(page));
+        assert!(!ctx.pending_beforeunload_close.contains_key(page));
+        handle("closeTarget", &json!({"targetId":page}), &mut ctx, &None).await.unwrap();
+        let detached: Vec<_> = ctx.pending_events.iter()
+            .filter(|event| event.method == "Target.detachedFromTarget")
+            .map(|event| event.params["sessionId"].as_str().unwrap())
+            .collect();
+        assert_eq!(detached, vec![driver.as_deref().unwrap()]);
+        assert!(ctx.sessions.is_empty());
+
+        // A real browser subscriber must retain both its existing page map
+        // and its right to receive new pages when ownership moves.
+        handle("setAutoAttach", &params, &mut ctx, &None).await.unwrap();
+        handle("createTarget", &json!({"url":"about:blank"}), &mut ctx, &None).await.unwrap();
+        assert_eq!(ctx.sessions.len(), 1);
+        let mut ctx = ctx.map_pages(Some).map_pages(Option::unwrap);
+        handle("setAutoAttach", &params, &mut ctx, &None).await.unwrap();
+        assert_eq!(ctx.sessions.len(), 1);
+        let mut ctx = ctx.map_pages(Some).map_pages(Option::unwrap);
+        handle("createTarget", &json!({"url":"about:blank"}), &mut ctx, &None).await.unwrap();
+        assert_eq!(ctx.sessions.len(), 2);
+    }
+
     #[test]
     fn repeated_page_teardown_does_not_grow_context_maps() {
         let mut ctx = CdpContext::new();
@@ -779,6 +923,13 @@ fn is_v8_free_method(method: &str) -> bool {
             | "Page.enable"
             | "Page.disable"
             | "Page.getFrameTree"
+            // These commands inspect the native tree and update only CDP
+            // publication and search state. Even frame owner lookup here
+            // uses Rust realm metadata. DOM.resolveNode still enters JS.
+            | "DOM.getDocument"
+            | "DOM.performSearch"
+            | "DOM.getSearchResults"
+            | "DOM.discardSearchResults"
             | "DOM.getFrameOwner"
             | "Page.setDownloadBehavior"
             | "Page.setLifecycleEventsEnabled"
@@ -1391,6 +1542,50 @@ mod tests {
             params: json!({}),
             session_id: None,
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_dom_search_round_trip_does_not_enter_the_execution_lock() {
+        use futures_util::FutureExt;
+
+        let mut ctx = CdpContext::new();
+        let page = ctx.create_page();
+        let session = Some("reader".to_string());
+        ctx.sessions.insert(session.clone().unwrap(), page);
+        let url = "data:text/html,<main><a href='one'>first</a><a href='two'>second</a></main>";
+        domains::page::handle("navigate", &json!({"url":url}), &mut ctx, &session)
+            .await.unwrap();
+        ctx.pending_events.clear();
+
+        // Hold the same lock used by navigation. Native DOM reads must finish
+        // in one poll, whereas a script command must still wait for the lock.
+        let _held = ctx.v8_lock.clone().lock_owned().await;
+        let command = |method: &str, params| CdpRequest {
+            session_id: session.clone(), params, ..req(method)
+        };
+        let evaluate = command("Runtime.evaluate", json!({"expression":"1"}));
+        assert!(dispatch(&evaluate, &mut ctx).now_or_never().is_none());
+        let resolve = command("DOM.resolveNode", json!({"nodeId":1}));
+        assert!(dispatch(&resolve, &mut ctx).now_or_never().is_none());
+
+        let read = |ctx: &mut CdpContext, method: &str, params| {
+            dispatch(&command(method, params), ctx).now_or_never()
+                .unwrap_or_else(|| panic!("{method} waited for the execution lock"))
+        };
+        let doc = read(&mut ctx, "DOM.getDocument", json!({"depth":0})).result.unwrap();
+        assert_eq!(doc["root"]["nodeType"], 9);
+        let found = read(&mut ctx, "DOM.performSearch", json!({"query":"a[href]"})).result.unwrap();
+        assert_eq!(found["resultCount"], 2);
+        let range = json!({"searchId":found["searchId"], "fromIndex":0, "toIndex":2});
+        let result = read(&mut ctx, "DOM.getSearchResults", range.clone()).result.unwrap();
+        assert_eq!(result["nodeIds"].as_array().unwrap().len(), 2);
+        assert!(ctx.pending_events.iter().any(|event| event.method == "DOM.setChildNodes"
+            && event.session_id == session && event.params["nodes"].as_array().unwrap().iter()
+                .any(|node| node["nodeId"] == result["nodeIds"][1]
+                    && node["attributes"] == json!(["href","two"]))));
+        let discard = json!({"searchId":found["searchId"]});
+        assert_eq!(read(&mut ctx, "DOM.discardSearchResults", discard).result, Some(json!({})));
+        assert!(read(&mut ctx, "DOM.getSearchResults", range).error.is_some());
     }
 
     #[tokio::test(flavor = "current_thread")]

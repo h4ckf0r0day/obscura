@@ -84,6 +84,8 @@ pub(crate) struct Context {
     byte_len: usize,
     clear_color: unsafe extern "C" fn(f32, f32, f32, f32),
     clear_buffer: unsafe extern "C" fn(u32),
+    gl_flush: unsafe extern "C" fn(),
+    gl_finish: unsafe extern "C" fn(),
     read: unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void),
     error: unsafe extern "C" fn() -> u32,
     shaders: HashMap<u32, Shader>,
@@ -98,10 +100,16 @@ pub(crate) struct Context {
     buffer_bytes: usize,
     last_buffer_id: u32,
     vertex_api: VertexApi,
+    instancing: Option<Instancing>,
+    uniform_blocks: Option<uniform_blocks::UniformBlocks>,
+    feedback: Option<feedback::Feedback>,
+    syncs: Option<sync::Syncs>,
+    vertex_arrays: Option<VertexArrays>,
     textures: HashMap<u32, ImageStorage>,
     texture_bytes: usize,
     last_texture_id: u32,
     texture_units: Vec<u32>,
+    cube_units: Vec<u32>,
     texture_api: TextureApi,
     framebuffers: HashMap<u32, Framebuffer>,
     current_framebuffer: u32,
@@ -132,6 +140,7 @@ struct ImageStorage {
     extent: [u32; 2],
     format: u32,
     mip_levels: Option<Box<[u32; 12]>>,
+    cube_sizes: [u32; 6],
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ColorAttachment {
@@ -163,6 +172,11 @@ struct BlendApi {
     color: unsafe extern "C" fn(f32, f32, f32, f32),
 }
 struct RasterApi {
+    depth_range: unsafe extern "C" fn(f32, f32),
+    hint: unsafe extern "C" fn(u32, u32),
+    line_width: unsafe extern "C" fn(f32),
+    polygon_offset: unsafe extern "C" fn(f32, f32),
+    sample_coverage: unsafe extern "C" fn(f32, u8),
     scissor: unsafe extern "C" fn(i32, i32, i32, i32),
     color_mask: unsafe extern "C" fn(u8, u8, u8, u8),
     cull_face: unsafe extern "C" fn(u32),
@@ -183,6 +197,8 @@ struct TextureApi {
     delete: unsafe extern "C" fn(i32, *const u32),
     active: unsafe extern "C" fn(u32),
     bind: unsafe extern "C" fn(u32, u32),
+    copy: unsafe extern "C" fn(u32, i32, u32, i32, i32, i32, i32, i32),
+    copy_sub: unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, i32, i32),
     image: unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
     sub_image: unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
     parameter: unsafe extern "C" fn(u32, u32, i32),
@@ -205,7 +221,29 @@ struct Buffer {
     bytes: usize,
     target: u32,
 }
+#[path = "uniform_blocks.rs"]
+mod uniform_blocks;
+#[path = "feedback.rs"]
+mod feedback;
+#[path = "native_sync.rs"]
+mod sync;
+#[path = "vertex_arrays.rs"]
+mod vertex_arrays;
+use vertex_arrays::VertexArrays;
+
+struct Instancing {
+    divisor: unsafe extern "C" fn(u32, u32),
+    draw_arrays: unsafe extern "C" fn(u32, i32, i32, i32),
+    draw_elements: unsafe extern "C" fn(u32, i32, u32, *const c_void, i32),
+}
+#[derive(Clone, Copy)]
+struct BufferReadback {
+    copy: unsafe extern "C" fn(u32, u32, isize, isize, isize),
+    map_range: unsafe extern "C" fn(u32, isize, isize, u32) -> *mut c_void,
+    unmap: unsafe extern "C" fn(u32) -> u8,
+}
 struct VertexApi {
+    readback: Option<BufferReadback>,
     sub_data: unsafe extern "C" fn(u32, isize, isize, *const c_void),
     value: unsafe extern "C" fn(u32, *const f32),
     current_value: unsafe extern "C" fn(u32, u32, *mut f32),
@@ -224,6 +262,7 @@ struct ProgramApi {
     create: unsafe extern "C" fn() -> u32,
     attach: unsafe extern "C" fn(u32, u32),
     detach: unsafe extern "C" fn(u32, u32),
+    validate: unsafe extern "C" fn(u32),
     link: unsafe extern "C" fn(u32),
     query: unsafe extern "C" fn(u32, u32, *mut i32),
     delete: unsafe extern "C" fn(u32),
@@ -234,6 +273,13 @@ struct ProgramApi {
     uniform1i: unsafe extern "C" fn(i32, i32),
     uniform4f: unsafe extern "C" fn(i32, f32, f32, f32, f32),
     uniform_matrix: [MatrixUpload; 3],
+    webgl2_uniforms: Option<WebGl2Uniforms>,
+}
+
+struct WebGl2Uniforms {
+    matrices: [[MatrixUpload; 3]; 3],
+    unsigned: [unsafe extern "C" fn(i32, i32, *const u32); 4],
+    get_unsigned: unsafe extern "C" fn(u32, i32, *mut u32),
 }
 
 struct QueryApi {
@@ -242,6 +288,8 @@ struct QueryApi {
     booleans: unsafe extern "C" fn(u32, *mut u8),
     string: unsafe extern "C" fn(u32) -> *const u8,
     attrib_location: unsafe extern "C" fn(u32, *const c_char) -> i32,
+    get_uniform_fv: unsafe extern "C" fn(u32, i32, *mut f32),
+    get_uniform_iv: unsafe extern "C" fn(u32, i32, *mut i32),
     active_uniform: unsafe extern "C" fn(u32, u32, i32, *mut i32, *mut i32, *mut u32, *mut c_char),
     active_attrib: unsafe extern "C" fn(u32, u32, i32, *mut i32, *mut i32, *mut u32, *mut c_char),
     precision: unsafe extern "C" fn(u32, u32, *mut i32, *mut i32),
@@ -277,6 +325,12 @@ impl Context {
     }
     pub(crate) fn new_with_stencil(
         directory: &Path, width: u32, height: u32, alpha: bool, depth: bool, stencil: bool,
+    ) -> Result<Self> {
+        Self::new_with_profile(directory, width, height, alpha, depth, stencil, false, false)
+    }
+    pub(crate) fn new_with_profile(
+        directory: &Path, width: u32, height: u32, alpha: bool, depth: bool, stencil: bool, webgl2: bool,
+        radv: bool,
     ) -> Result<Self> {
         ensure!(
             width > 0 && height > 0 && width <= 4096 && height <= 4096,
@@ -315,15 +369,13 @@ impl Context {
             "unexpected software driver path"
         );
         // Set both loader generations before creating any thread or loading a driver.
-        std::env::set_var("VK_DRIVER_FILES", directory.join("vk_swiftshader_icd.json"));
-        std::env::set_var(
-            "VK_ICD_FILENAMES",
-            directory.join("vk_swiftshader_icd.json"),
-        );
+        let driver = directory.join(if radv { "radv.json" } else { "vk_swiftshader_icd.json" });
+        std::env::set_var("VK_DRIVER_FILES", &driver);
+        std::env::set_var("VK_ICD_FILENAMES", &driver);
         std::env::remove_var("VK_INSTANCE_LAYERS");
         std::env::set_var("VK_LOADER_LAYERS_DISABLE", "~all~");
 
-        unsafe { Self::initialize(&directory, width, height, byte_len, lease, obscura_webgl::WebGlAttributes { alpha, depth, stencil }) }
+        unsafe { Self::initialize(&directory, width, height, byte_len, lease, obscura_webgl::WebGlAttributes { alpha, depth, stencil }, webgl2, radv) }
     }
 
     unsafe fn initialize(
@@ -333,6 +385,8 @@ impl Context {
         byte_len: usize,
         lease: Lease,
         attributes: obscura_webgl::WebGlAttributes,
+        webgl2: bool,
+        radv: bool,
     ) -> Result<Self> {
         let obscura_webgl::WebGlAttributes { alpha, depth, stencil } = attributes;
         let stencil_only = stencil && !depth;
@@ -379,8 +433,13 @@ impl Context {
             unsafe extern "C" fn(Handle, Handle) -> u32
         );
         let terminate = proc!("eglTerminate", unsafe extern "C" fn(Handle) -> u32);
-        // ANGLE platform, Vulkan backend, SwiftShader device, headless native platform.
-        let attributes = [0x3203, 0x3450, 0x3209, 0x3487, 0x348f, 0x34a5, NONE];
+        // Headless ANGLE Vulkan. Only request the SwiftShader device for
+        // software sessions. RADV sees one render node and one system ICD.
+        let attributes: &[i32] = if radv {
+            &[0x3203, 0x3450, 0x348f, 0x34a5, NONE]
+        } else {
+            &[0x3203, 0x3450, 0x3209, 0x3487, 0x348f, 0x34a5, NONE]
+        };
         let display = platform(0x3202, ptr::null_mut(), attributes.as_ptr());
         ensure!(
             !display.is_null(),
@@ -432,7 +491,7 @@ impl Context {
             0x3033,
             1,
             0x3040,
-            4,
+            if webgl2 { 0x40 } else { 4 },
             0x3021,
             8,
             0x3024,
@@ -512,10 +571,10 @@ impl Context {
             "eglCreateContext",
             unsafe extern "C" fn(Handle, Handle, Handle, *const i32) -> Handle
         );
-        // ES2, WebGL validation, initialized resources, no client arrays or version upgrade, robust access.
+        // Exact ES version, WebGL validation, initialized resources, no client arrays or version upgrade, robust access.
         let context_attributes = [
             0x3098,
-            2,
+            if webgl2 { 3 } else { 2 },
             0x33ac,
             1,
             ROBUST_INIT,
@@ -595,15 +654,23 @@ impl Context {
         let version = CStr::from_ptr(version).to_str()?;
         let renderer = CStr::from_ptr(renderer).to_str()?;
         ensure!(
-            version.starts_with("OpenGL ES 2.0 "),
+            version.starts_with(if webgl2 { "OpenGL ES 3.0 " } else { "OpenGL ES 2.0 " }),
             "unexpected GL version: {version}"
         );
         ensure!(
-            renderer.contains("SwiftShader"),
+            if radv {
+                renderer.contains("RADV") && renderer.contains("Vulkan")
+            } else {
+                renderer.contains("SwiftShader")
+            },
             "unexpected renderer: {renderer}"
         );
         #[cfg(target_os = "linux")]
-        crate::sandbox::restrict_syscalls()?;
+        if radv {
+            crate::sandbox::restrict_radv_syscalls()?;
+        } else {
+            crate::sandbox::restrict_syscalls()?;
+        }
 
         let clear_color = proc!("glClearColor", unsafe extern "C" fn(f32, f32, f32, f32));
         let clear_buffer = proc!("glClear", unsafe extern "C" fn(u32));
@@ -630,6 +697,7 @@ impl Context {
             create: proc!("glCreateProgram", unsafe extern "C" fn() -> u32),
             attach: proc!("glAttachShader", unsafe extern "C" fn(u32, u32)),
             detach: proc!("glDetachShader", unsafe extern "C" fn(u32, u32)),
+            validate: proc!("glValidateProgram", unsafe extern "C" fn(u32)),
             link: proc!("glLinkProgram", unsafe extern "C" fn(u32)),
             query: proc!("glGetProgramiv", unsafe extern "C" fn(u32, u32, *mut i32)),
             delete: proc!("glDeleteProgram", unsafe extern "C" fn(u32)),
@@ -653,8 +721,60 @@ impl Context {
                 proc!("glUniformMatrix3fv", MatrixUpload),
                 proc!("glUniformMatrix4fv", MatrixUpload),
             ],
+            webgl2_uniforms: if webgl2 {
+                Some(WebGl2Uniforms {
+                    // First index selects columns, second selects rows.
+                    matrices: [
+                        [
+                            proc!("glUniformMatrix2fv", MatrixUpload),
+                            proc!("glUniformMatrix2x3fv", MatrixUpload),
+                            proc!("glUniformMatrix2x4fv", MatrixUpload),
+                        ],
+                        [
+                            proc!("glUniformMatrix3x2fv", MatrixUpload),
+                            proc!("glUniformMatrix3fv", MatrixUpload),
+                            proc!("glUniformMatrix3x4fv", MatrixUpload),
+                        ],
+                        [
+                            proc!("glUniformMatrix4x2fv", MatrixUpload),
+                            proc!("glUniformMatrix4x3fv", MatrixUpload),
+                            proc!("glUniformMatrix4fv", MatrixUpload),
+                        ],
+                    ],
+                    unsigned: [
+                        proc!("glUniform1uiv", unsafe extern "C" fn(i32, i32, *const u32)),
+                        proc!("glUniform2uiv", unsafe extern "C" fn(i32, i32, *const u32)),
+                        proc!("glUniform3uiv", unsafe extern "C" fn(i32, i32, *const u32)),
+                        proc!("glUniform4uiv", unsafe extern "C" fn(i32, i32, *const u32)),
+                    ],
+                    get_unsigned: proc!("glGetUniformuiv", unsafe extern "C" fn(u32, i32, *mut u32)),
+                })
+            } else {
+                None
+            },
+        };
+        let instancing = if webgl2 {
+            Some(Instancing {
+                divisor: proc!("glVertexAttribDivisor", unsafe extern "C" fn(u32, u32)),
+                draw_arrays: proc!("glDrawArraysInstanced", unsafe extern "C" fn(u32, i32, i32, i32)),
+                draw_elements: proc!("glDrawElementsInstanced", unsafe extern "C" fn(u32, i32, u32, *const c_void, i32)),
+            })
+        } else {
+            None
         };
         let vertex_api = VertexApi {
+            readback: if webgl2 {
+                Some(BufferReadback {
+                    copy: proc!("glCopyBufferSubData", unsafe extern "C" fn(u32, u32, isize, isize, isize)),
+                    map_range: proc!(
+                        "glMapBufferRange",
+                        unsafe extern "C" fn(u32, isize, isize, u32) -> *mut c_void
+                    ),
+                    unmap: proc!("glUnmapBuffer", unsafe extern "C" fn(u32) -> u8),
+                })
+            } else {
+                None
+            },
             sub_data: proc!("glBufferSubData", unsafe extern "C" fn(u32, isize, isize, *const c_void)),
             create: proc!("glGenBuffers", unsafe extern "C" fn(i32, *mut u32)),
             delete: proc!("glDeleteBuffers", unsafe extern "C" fn(i32, *const u32)),
@@ -679,6 +799,8 @@ impl Context {
             viewport: proc!("glViewport", unsafe extern "C" fn(i32, i32, i32, i32)),
         };
         let texture_api = TextureApi {
+            copy: proc!("glCopyTexImage2D", unsafe extern "C" fn(u32, i32, u32, i32, i32, i32, i32, i32)),
+            copy_sub: proc!("glCopyTexSubImage2D", unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, i32, i32)),
             create: proc!("glGenTextures", unsafe extern "C" fn(i32, *mut u32)),
             delete: proc!("glDeleteTextures", unsafe extern "C" fn(i32, *const u32)),
             active: proc!("glActiveTexture", unsafe extern "C" fn(u32)),
@@ -762,6 +884,8 @@ impl Context {
             byte_len,
             clear_color,
             clear_buffer,
+            gl_flush: proc!("glFlush", unsafe extern "C" fn()),
+            gl_finish: proc!("glFinish", unsafe extern "C" fn()),
             read,
             error,
             shaders: HashMap::new(),
@@ -776,10 +900,53 @@ impl Context {
             buffer_bytes: 0,
             last_buffer_id: 0,
             vertex_api,
+            instancing,
+            uniform_blocks: if webgl2 {
+                Some(uniform_blocks::UniformBlocks {
+                    indices: proc!("glGetUniformIndices", unsafe extern "C" fn(u32, i32, *const *const c_char, *mut u32)),
+                    properties: proc!("glGetActiveUniformsiv", unsafe extern "C" fn(u32, i32, *const u32, u32, *mut i32)),
+                    bind_range: proc!("glBindBufferRange", unsafe extern "C" fn(u32, u32, u32, isize, isize)),
+                    block_index: proc!("glGetUniformBlockIndex", unsafe extern "C" fn(u32, *const c_char) -> u32),
+                    block_name: proc!("glGetActiveUniformBlockName", unsafe extern "C" fn(u32, u32, i32, *mut i32, *mut c_char)),
+                    block_property: proc!("glGetActiveUniformBlockiv", unsafe extern "C" fn(u32, u32, u32, *mut i32)),
+                    binding: proc!("glUniformBlockBinding", unsafe extern "C" fn(u32, u32, u32)),
+                })
+            } else { None },
+            feedback: if webgl2 {
+                Some(feedback::Feedback {
+                    create: proc!("glGenTransformFeedbacks", unsafe extern "C" fn(i32, *mut u32)),
+                    delete: proc!("glDeleteTransformFeedbacks", unsafe extern "C" fn(i32, *const u32)),
+                    bind: proc!("glBindTransformFeedback", unsafe extern "C" fn(u32, u32)),
+                    bind_base: proc!("glBindBufferBase", unsafe extern "C" fn(u32, u32, u32)),
+                    varyings: proc!("glTransformFeedbackVaryings", unsafe extern "C" fn(u32, i32, *const *const c_char, u32)),
+                    varying: proc!("glGetTransformFeedbackVarying", unsafe extern "C" fn(u32, u32, i32, *mut i32, *mut i32, *mut u32, *mut c_char)),
+                    begin: proc!("glBeginTransformFeedback", unsafe extern "C" fn(u32)),
+                    end: proc!("glEndTransformFeedback", unsafe extern "C" fn()),
+                    pause: proc!("glPauseTransformFeedback", unsafe extern "C" fn()),
+                    resume: proc!("glResumeTransformFeedback", unsafe extern "C" fn()),
+                    pointer: proc!("glVertexAttribIPointer", unsafe extern "C" fn(u32, i32, u32, i32, *const c_void)),
+                    draw_buffers: proc!("glDrawBuffers", unsafe extern "C" fn(i32, *const u32)),
+                    names: HashMap::new(),
+                    last: 0,
+                })
+            } else { None },
+            syncs: if webgl2 { Some(sync::Syncs::new(
+                proc!("glFenceSync", unsafe extern "C" fn(u32, u32) -> Handle),
+                proc!("glDeleteSync", unsafe extern "C" fn(Handle)),
+                proc!("glClientWaitSync", unsafe extern "C" fn(Handle, u32, u64) -> u32),
+                proc!("glWaitSync", unsafe extern "C" fn(Handle, u32, u64)),
+                proc!("glGetSynciv", unsafe extern "C" fn(Handle, u32, i32, *mut i32, *mut i32)),
+            )) } else { None },
+            vertex_arrays: if webgl2 { Some(VertexArrays::new(
+                proc!("glGenVertexArrays", unsafe extern "C" fn(i32, *mut u32)),
+                proc!("glBindVertexArray", unsafe extern "C" fn(u32)),
+                proc!("glDeleteVertexArrays", unsafe extern "C" fn(i32, *const u32)),
+            )) } else { None },
             textures: HashMap::new(),
             texture_bytes: 0,
             last_texture_id: 0,
             texture_units: vec![0; units as usize],
+            cube_units: vec![0; units as usize],
             texture_api,
             framebuffers: HashMap::new(),
             current_framebuffer: 0,
@@ -792,6 +959,11 @@ impl Context {
             depth_api,
             blend_api,
             raster_api: RasterApi {
+                depth_range: proc!("glDepthRangef", unsafe extern "C" fn(f32, f32)),
+                hint: proc!("glHint", unsafe extern "C" fn(u32, u32)),
+                line_width: proc!("glLineWidth", unsafe extern "C" fn(f32)),
+                polygon_offset: proc!("glPolygonOffset", unsafe extern "C" fn(f32, f32)),
+                sample_coverage: proc!("glSampleCoverage", unsafe extern "C" fn(f32, u8)),
                 scissor: proc!("glScissor", unsafe extern "C" fn(i32, i32, i32, i32)),
                 color_mask: proc!("glColorMask", unsafe extern "C" fn(u8, u8, u8, u8)),
                 cull_face: proc!("glCullFace", unsafe extern "C" fn(u32)),
@@ -811,6 +983,8 @@ impl Context {
                     "glGetAttribLocation",
                     unsafe extern "C" fn(u32, *const c_char) -> i32
                 ),
+                get_uniform_fv: proc!("glGetUniformfv", unsafe extern "C" fn(u32, i32, *mut f32)),
+                get_uniform_iv: proc!("glGetUniformiv", unsafe extern "C" fn(u32, i32, *mut i32)),
                 active_uniform: proc!(
                     "glGetActiveUniform",
                     unsafe extern "C" fn(u32, u32, i32, *mut i32, *mut i32, *mut u32, *mut c_char)
@@ -925,6 +1099,18 @@ impl Context {
             (self.clear_color)(color[0], color[1], color[2], color[3]);
             (self.clear_buffer)(0x4000);
         }
+        self.check_error()
+    }
+
+    // Synchronization is independent of framebuffer completeness and does
+    // not require rebinding or reading the default drawing buffer.
+    pub(crate) fn flush(&self) -> Result<()> {
+        unsafe { (self.gl_flush)() };
+        self.check_error()
+    }
+
+    pub(crate) fn finish(&self) -> Result<()> {
+        unsafe { (self.gl_finish)() };
         self.check_error()
     }
 
@@ -1163,6 +1349,12 @@ impl Context {
         Ok(())
     }
 
+    pub(crate) fn validate_program(&self, id: u32) -> Result<()> {
+        let program = self.programs.get(&id).context("unknown program handle")?;
+        unsafe { (self.program_api.validate)(program.native); }
+        self.check_error()
+    }
+
     pub(crate) fn link_program(&mut self, id: u32) -> Result<()> {
         let program = self.programs.get(&id).context("unknown program handle")?;
         unsafe {
@@ -1243,7 +1435,8 @@ impl Context {
 
     pub(crate) fn create_buffer(&mut self, id: u32) -> Result<()> {
         ensure!(id > self.last_buffer_id, "buffer handle is stale or reused");
-        if self.buffers.len() >= 128 {
+        let retained = self.vertex_arrays.as_ref().map_or(0, VertexArrays::retained_count);
+        if self.buffers.len() + retained >= 128 {
             return Err(GlError(0x0505).into());
         }
         self.buffers.try_reserve(1).map_err(|_| GlError(0x0505))?;
@@ -1281,16 +1474,76 @@ impl Context {
         self.upload_buffer(id, 0x8893, data)
     }
 
+    pub(crate) fn buffer_data_target(&mut self, id: u32, target: u32, data: &[u8]) -> Result<()> {
+        if self.vertex_api.readback.is_none() || !matches!(target, 0x8f36 | 0x8f37 | 0x8c8e | 0x8a11) {
+            return Err(GlError(0x0500).into());
+        }
+        self.upload_buffer(id, target, data)
+    }
+
+    // COPY_READ/WRITE can alias either class. They never reclassify an
+    // existing element buffer or change which buffer is attached to a VAO.
+    fn buffer_class(existing: u32, target: u32) -> u32 {
+        match target {
+            0x8f36 | 0x8f37 if existing != 0 => existing,
+            0x8893 => 0x8893,
+            _ => 0x8892,
+        }
+    }
+
+    fn buffer_storage_size(&self, id: u32, target: u32) -> Result<usize> {
+        if let Some(buffer) = self.buffers.get(&id) {
+            if buffer.target == 0 || buffer.target == Self::buffer_class(buffer.target, target) {
+                return Ok(buffer.bytes);
+            }
+        } else if target == 0x8893 {
+            if let Some(size) = self.vertex_arrays.as_ref().and_then(|a| a.retained_element(id)) {
+                return Ok(size);
+            }
+        }
+        Err(GlError(0x0502).into())
+    }
+
+    pub(crate) fn bind_transfer_buffer(&mut self, target: u32, id: u32) -> Result<()> {
+        if self.vertex_api.readback.is_none() || target == 0x8893
+            || !obscura_webgl::protocol::buffer_transfer_target(target)
+        {
+            return Err(GlError(0x0500).into());
+        }
+        if id == 0 {
+            unsafe { (self.vertex_api.bind)(target, 0) };
+            return self.check_error();
+        }
+        self.bind_buffer(id, target)
+    }
+
     fn bind_buffer(&mut self, id: u32, target: u32) -> Result<()> {
+        if target == 0x8893 && self.vertex_arrays.as_ref().is_some_and(|a| a.retained_element(id).is_some()) {
+            // The current VAO already owns the storage. Its deleted name is
+            // unavailable for rebinding and may have been reused by GLES.
+            let mut binding = 0;
+            unsafe { (self.query_api.integers)(0x8895, &mut binding) };
+            self.check_error()?;
+            if binding == 0 {
+                return Err(GlError(0x0502).into());
+            }
+            return Ok(());
+        }
         let buffer = self.buffers.get(&id).context("unknown buffer handle")?;
-        if buffer.target != 0 && buffer.target != target {
+        let class = Self::buffer_class(buffer.target, target);
+        if buffer.target != 0 && buffer.target != class {
             return Err(GlError(0x0502).into());
         }
         unsafe {
             (self.vertex_api.bind)(target, buffer.native);
         }
         self.check_error()?;
-        self.buffers.get_mut(&id).unwrap().target = target;
+        self.buffers.get_mut(&id).unwrap().target = class;
+        if target == 0x8893 {
+            if let Some(arrays) = &mut self.vertex_arrays {
+                arrays.attach(u32::MAX, id, &mut self.buffer_bytes);
+            }
+        }
         Ok(())
     }
 
@@ -1299,8 +1552,11 @@ impl Context {
             data.len() <= obscura_webgl::protocol::MAX_BUFFER_BYTES,
             "buffer upload too large"
         );
-        let buffer = self.buffers.get(&id).context("unknown buffer handle")?;
-        let total = self.buffer_bytes - buffer.bytes + data.len();
+        if self.vertex_arrays.as_ref().is_some_and(|a| a.buffer_conflicts_with_feedback(target, id)) {
+            return Err(GlError(0x0502).into());
+        }
+        let old_size = self.buffer_storage_size(id, target)?;
+        let total = self.buffer_bytes - old_size + data.len();
         if total > 8 * 1024 * 1024 {
             return Err(GlError(0x0505).into());
         }
@@ -1309,21 +1565,32 @@ impl Context {
             (self.vertex_api.data)(target, data.len() as isize, data.as_ptr().cast(), 0x88e4);
         }
         self.check_error()?;
-        self.buffers.get_mut(&id).unwrap().bytes = data.len();
-        self.buffer_bytes = total;
+        if let Some(buffer) = self.buffers.get_mut(&id) {
+            buffer.bytes = data.len();
+        } else {
+            self.vertex_arrays.as_mut().context("missing vertex array state")?
+                .resize_retained_element(id, data.len())?;
+        }
+        // Binding a replacement index buffer may have released retained VAO storage.
+        self.buffer_bytes = self.buffer_bytes - old_size + data.len();
         Ok(())
     }
 
     pub(crate) fn buffer_sub_data(&mut self, id: u32, target: u32, offset: u32, data: &[u8]) -> Result<()> {
         ensure!(data.len() <= obscura_webgl::protocol::MAX_BUFFER_BYTES, "buffer upload too large");
-        if !matches!(target, 0x8892 | 0x8893) {
+        if !matches!(target, 0x8892 | 0x8893)
+            && (self.vertex_api.readback.is_none() || !obscura_webgl::protocol::buffer_transfer_target(target))
+        {
             return Err(GlError(0x0500).into());
         }
-        let buffer = self.buffers.get(&id).context("unknown buffer handle")?;
-        if (buffer.target != 0 && buffer.target != target) || offset > i32::MAX as u32 {
+        if self.vertex_arrays.as_ref().is_some_and(|a| a.buffer_conflicts_with_feedback(target, id)) {
             return Err(GlError(0x0502).into());
         }
-        if u64::from(offset) + data.len() as u64 > buffer.bytes as u64 {
+        let size = self.buffer_storage_size(id, target)?;
+        if offset > i32::MAX as u32 {
+            return Err(GlError(0x0502).into());
+        }
+        if u64::from(offset) + data.len() as u64 > size as u64 {
             return Err(GlError(0x0501).into());
         }
         self.bind_buffer(id, target)?;
@@ -1333,13 +1600,100 @@ impl Context {
         self.check_error()
     }
 
+    pub(crate) fn copy_buffer_sub_data(
+        &mut self, (src, read_target, read_offset): (u32, u32, u32),
+        (dst, write_target, write_offset): (u32, u32, u32), length: u32,
+    ) -> Result<()> {
+        use obscura_webgl::protocol::{MAX_BUFFER_BYTES, buffer_transfer_target};
+        let api = self.vertex_api.readback.ok_or(GlError(0x0502))?;
+        if !buffer_transfer_target(read_target) || !buffer_transfer_target(write_target) {
+            return Err(GlError(0x0500).into());
+        }
+        if self.vertex_arrays.as_ref().is_some_and(|a| {
+            a.read_conflicts_with_feedback(read_target, src)
+                || a.read_conflicts_with_feedback(write_target, dst)
+        }) {
+            return Err(GlError(0x0502).into());
+        }
+        let read_size = self.buffer_storage_size(src, read_target)?;
+        let write_size = self.buffer_storage_size(dst, write_target)?;
+        // A deleted name is accessible only through the retaining VAO's
+        // current element binding, already checked by buffer_storage_size.
+        let class = |id, target| self.buffers.get(&id)
+            .map_or(0x8893, |b| Self::buffer_class(b.target, target));
+        if class(src, read_target) != class(dst, write_target)
+            || (read_target == write_target && src != dst)
+        {
+            return Err(GlError(0x0502).into());
+        }
+        if length as usize > MAX_BUFFER_BYTES
+            || u64::from(read_offset) + u64::from(length) > read_size as u64
+            || u64::from(write_offset) + u64::from(length) > write_size as u64
+            || (src == dst && read_offset.abs_diff(write_offset) < length)
+        {
+            return Err(GlError(0x0501).into());
+        }
+        if length == 0 {
+            return Ok(());
+        }
+        self.bind_buffer(src, read_target)?;
+        self.bind_buffer(dst, write_target)?;
+        unsafe {
+            (api.copy)(read_target, write_target, read_offset as isize, write_offset as isize, length as isize);
+        }
+        self.check_error()
+    }
+
+    pub(crate) fn get_buffer_sub_data(
+        &mut self, id: u32, target: u32, offset: u32, length: u32,
+    ) -> Result<Vec<u8>> {
+        if self.vertex_arrays.as_ref().is_some_and(|a| a.read_conflicts_with_feedback(target, id)) {
+            return Err(GlError(0x0502).into());
+        }
+        let api = self.vertex_api.readback.ok_or(GlError(0x0502))?;
+        if !obscura_webgl::protocol::buffer_transfer_target(target) {
+            return Err(GlError(0x0500).into());
+        }
+        let size = self.buffer_storage_size(id, target)?;
+        let end = u64::from(offset) + u64::from(length);
+        if end > size as u64 || end > obscura_webgl::protocol::MAX_BUFFER_BYTES as u64 {
+            return Err(GlError(0x0501).into());
+        }
+        if length == 0 {
+            return Ok(Vec::new());
+        }
+        self.bind_buffer(id, target)?;
+        let mut data = vec![0u8; length as usize];
+        // GL_MAP_READ_BIT exposes only the validated range. Keep the mapping
+        // local and unmap before returning or attempting any other operation.
+        let source = unsafe { (api.map_range)(target, offset as isize, length as isize, 1) };
+        if source.is_null() {
+            self.check_error()?;
+            return Err(GlError(0x0505).into());
+        }
+        let valid = unsafe {
+            ptr::copy_nonoverlapping(source.cast::<u8>(), data.as_mut_ptr(), data.len());
+            (api.unmap)(target)
+        };
+        // A failed unmap leaves the GL buffer contents undefined. Discard
+        // the result and end the session instead of reusing that storage.
+        ensure!(valid != 0, "graphics buffer readback was invalidated");
+        self.check_error()?;
+        Ok(data)
+    }
+
     pub(crate) fn delete_buffer(&mut self, id: u32) -> Result<()> {
         let buffer = self.buffers.get(&id).context("unknown buffer handle")?;
         unsafe {
             (self.vertex_api.delete)(1, &buffer.native);
         }
         self.check_error()?;
-        self.buffer_bytes -= self.buffers.remove(&id).unwrap().bytes;
+        let bytes = self.buffers.remove(&id).unwrap().bytes;
+        if let Some(arrays) = &mut self.vertex_arrays {
+            arrays.detach_deleted(id, bytes, &mut self.buffer_bytes);
+        } else {
+            self.buffer_bytes -= bytes;
+        }
         Ok(())
     }
 
@@ -1384,7 +1738,11 @@ impl Context {
             (self.vertex_api.pointer)(index, size as i32, kind, u8::from(normalized),
                 stride as i32, offset as usize as *const c_void);
         }
-        self.check_error()
+        self.check_error()?;
+        if let Some(arrays) = &mut self.vertex_arrays {
+            arrays.attach(index, buffer, &mut self.buffer_bytes);
+        }
+        Ok(())
     }
 
     pub(crate) fn vertex_attrib_value(&self, index: u32, value: [f32; 4]) -> Result<()> {
@@ -1414,6 +1772,24 @@ impl Context {
         self.check_error()
     }
 
+    pub(crate) fn vertex_attrib_divisor(&self, index: u32, divisor: u32) -> Result<()> {
+        let api = self.instancing.as_ref().ok_or(GlError(0x0502))?;
+        unsafe { (api.divisor)(index, divisor) };
+        self.check_error()
+    }
+
+    pub(crate) fn draw_arrays_instanced(
+        &mut self, mode: u32, first: u32, count: u32, instances: u32,
+    ) -> Result<()> {
+        if self.current_program == 0 {
+            return Err(GlError(0x0502).into());
+        }
+        self.validate_framebuffer_access()?;
+        let api = self.instancing.as_ref().ok_or(GlError(0x0502))?;
+        unsafe { (api.draw_arrays)(mode, first as i32, count as i32, instances as i32) };
+        self.check_error()
+    }
+
     pub(crate) fn draw_arrays(&mut self, mode: u32, first: u32, count: u32) -> Result<()> {
         ensure!(
             mode <= 6 && first <= i32::MAX as u32 && count <= i32::MAX as u32,
@@ -1437,11 +1813,22 @@ impl Context {
         kind: u32,
         offset: u32,
     ) -> Result<()> {
+        self.draw_indexed(id, mode, count, kind, offset, None)
+    }
+
+    pub(crate) fn draw_indexed(
+        &mut self, id: u32, mode: u32, count: u32, kind: u32, offset: u32, instances: Option<u32>,
+    ) -> Result<()> {
         ensure!(
-            mode <= 6 && count <= i32::MAX as u32 && matches!(kind, 0x1401 | 0x1403),
+            mode <= 6 && count <= i32::MAX as u32 && instances.is_none_or(|n| n <= i32::MAX as u32),
             "invalid indexed draw"
         );
-        let index_bytes = if kind == 0x1401 { 1u64 } else { 2 };
+        let index_bytes = match kind {
+            0x1401 => 1u64,
+            0x1403 => 2,
+            0x1405 if self.instancing.is_some() => 4,
+            _ => return Err(GlError(0x0500).into()),
+        };
         ensure!(
             u64::from(offset).is_multiple_of(index_bytes),
             "unaligned index offset"
@@ -1450,21 +1837,20 @@ impl Context {
             return Err(GlError(0x0502).into());
         }
         self.validate_framebuffer_access()?;
-        let buffer = self.buffers.get(&id).context("unknown buffer handle")?;
+        let size = self.buffer_storage_size(id, 0x8893)?;
         // Robust vertex fetches do not permit reading beyond the index buffer.
         let end = u64::from(offset) + u64::from(count) * index_bytes;
         ensure!(
-            count == 0 || end <= buffer.bytes as u64,
+            count == 0 || end <= size as u64,
             "index range exceeds buffer"
         );
         self.bind_buffer(id, 0x8893)?;
-        unsafe {
-            (self.vertex_api.draw_elements)(
-                mode,
-                count as i32,
-                kind,
-                offset as usize as *const c_void,
-            );
+        let indices = offset as usize as *const c_void;
+        if let Some(instances) = instances {
+            let api = self.instancing.as_ref().ok_or(GlError(0x0502))?;
+            unsafe { (api.draw_elements)(mode, count as i32, kind, indices, instances as i32) };
+        } else {
+            unsafe { (self.vertex_api.draw_elements)(mode, count as i32, kind, indices) };
         }
         self.check_error()
     }
@@ -1534,7 +1920,7 @@ impl Context {
             id > self.last_texture_id,
             "texture handle is stale or reused"
         );
-        if self.textures.len() >= 128 {
+        if self.textures.len() >= obscura_webgl::protocol::MAX_TEXTURES {
             return Err(GlError(0x0505).into());
         }
         self.textures.try_reserve(1).map_err(|_| GlError(0x0505))?;
@@ -1562,6 +1948,7 @@ impl Context {
                 extent: [0; 2],
                 format: 0,
                 mip_levels: None,
+                cube_sizes: [0; 6],
             },
         );
         self.last_texture_id = id;
@@ -1569,6 +1956,10 @@ impl Context {
     }
 
     pub(crate) fn bind_texture_2d(&mut self, unit: u32, id: u32) -> Result<()> {
+        self.bind_texture(unit, id, false)
+    }
+
+    pub(crate) fn bind_texture(&mut self, unit: u32, id: u32, cube: bool) -> Result<()> {
         ensure!(
             (unit as usize) < self.texture_units.len(),
             "invalid texture unit"
@@ -1582,16 +1973,21 @@ impl Context {
         };
         unsafe {
             (self.texture_api.active)(0x84c0 + unit);
-            (self.texture_api.bind)(0x0de1, native);
+            (self.texture_api.bind)(if cube { 0x8513 } else { 0x0de1 }, native);
         }
         self.check_error()?;
-        self.texture_units[unit as usize] = id;
+        let units = if cube { &mut self.cube_units } else { &mut self.texture_units };
+        units[unit as usize] = id;
         Ok(())
     }
 
     fn bound_texture(&self, unit: u32) -> Result<u32> {
-        let id = *self
-            .texture_units
+        self.bound_image(unit, false)
+    }
+
+    fn bound_image(&self, unit: u32, cube: bool) -> Result<u32> {
+        let units = if cube { &self.cube_units } else { &self.texture_units };
+        let id = *units
             .get(unit as usize)
             .context("invalid texture unit")?;
         ensure!(id != 0, "no texture bound");
@@ -1610,6 +2006,44 @@ impl Context {
             "texture byte count mismatch"
         );
         self.texture_storage_2d(unit, width, height, data.as_ptr().cast())
+    }
+
+    pub(crate) fn copy_texture_2d(
+        &mut self, unit: u32, [x, y]: [i32; 2], destination: Option<[u32; 2]>, [w, h]: [u32; 2],
+    ) -> Result<()> {
+        let bytes = obscura_webgl::protocol::texture_storage_bytes(w, h)?;
+        let id = self.bound_texture(unit)?;
+        if self.framebuffer_status()? != 0x8cd5 { return Err(GlError(0x0506).into()); }
+        if self.framebuffers.get(&self.current_framebuffer)
+            .is_some_and(|fb| fb.color == ColorAttachment::Texture(id))
+        {
+            return Err(GlError(0x0502).into());
+        }
+        let [width, height] = self.textures[&id].extent;
+        let old = width as usize * height as usize * 4;
+        if let Some([dx, dy]) = destination {
+            if dx > width || dy > height || w > width - dx || h > height - dy {
+                return Err(GlError(0x0501).into());
+            }
+        } else if self.texture_bytes - old + bytes > 8 * 1024 * 1024 {
+            return Err(GlError(0x0505).into());
+        }
+        unsafe {
+            (self.texture_api.active)(0x84c0 + unit);
+            if let Some([dx, dy]) = destination {
+                (self.texture_api.copy_sub)(0x0de1, 0, dx as i32, dy as i32, x, y, w as i32, h as i32);
+            } else {
+                (self.texture_api.copy)(0x0de1, 0, 0x1908, x, y, w as i32, h as i32, 0);
+            }
+        }
+        self.check_error()?;
+        if destination.is_none() {
+            let texture = self.textures.get_mut(&id).unwrap();
+            texture.bytes = texture.bytes - old + bytes;
+            texture.extent = [w, h];
+            self.texture_bytes = self.texture_bytes - old + bytes;
+        }
+        Ok(())
     }
 
     pub(crate) fn texture_allocate_2d(&mut self, unit: u32, width: u32, height: u32) -> Result<()> {
@@ -1651,6 +2085,35 @@ impl Context {
         // Replacing level zero does not release existing higher mip levels.
         texture.bytes = texture.bytes - old_base + bytes;
         texture.extent = [width, height];
+        self.texture_bytes = total;
+        Ok(())
+    }
+
+    pub(crate) fn cube_image(&mut self, unit: u32, face: u32, size: u32, pixels: Option<&[u8]>) -> Result<()> {
+        ensure!((0x8515..=0x851a).contains(&face), "invalid cube face");
+        let index = (face - 0x8515) as usize;
+        let bytes = obscura_webgl::protocol::texture_storage_bytes(size, size)?;
+        let data = if let Some(pixels) = pixels {
+            ensure!(pixels.len() == obscura_webgl::protocol::texture_upload_bytes(size, size)?, "cube image size mismatch");
+            pixels.as_ptr().cast()
+        } else {
+            ptr::null()
+        };
+        let id = self.bound_image(unit, true)?;
+        let previous = self.textures[&id].cube_sizes[index] as usize;
+        let old_bytes = previous * previous * 4;
+        let total = self.texture_bytes - old_bytes + bytes;
+        if total > 8 * 1024 * 1024 {
+            return Err(GlError(0x0505).into());
+        }
+        unsafe {
+            (self.texture_api.active)(0x84c0 + unit);
+            (self.texture_api.image)(face, 0, 0x1908, size as i32, size as i32, 0, 0x1908, 0x1401, data);
+        }
+        self.check_error()?;
+        let texture = self.textures.get_mut(&id).unwrap();
+        texture.cube_sizes[index] = size;
+        texture.bytes = texture.bytes - old_bytes + bytes;
         self.texture_bytes = total;
         Ok(())
     }
@@ -1703,15 +2166,23 @@ impl Context {
         height: u32,
         data: &[u8],
     ) -> Result<()> {
+        self.texture_patch(unit, 0x0de1, x, y, width, height, data)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn texture_patch(
+        &mut self, unit: u32, target: u32, x: i32, y: i32, width: u32, height: u32, data: &[u8],
+    ) -> Result<()> {
+        ensure!(matches!(target, 0x0de1 | 0x8515..=0x851a), "invalid patch target");
         ensure!(
             data.len() == obscura_webgl::protocol::texture_upload_bytes(width, height)?,
             "texture byte count mismatch"
         );
-        self.bound_texture(unit)?;
+        self.bound_image(unit, target != 0x0de1)?;
         unsafe {
             (self.texture_api.active)(0x84c0 + unit);
             (self.texture_api.sub_image)(
-                0x0de1,
+                target,
                 0,
                 x,
                 y,
@@ -1726,14 +2197,18 @@ impl Context {
     }
 
     pub(crate) fn texture_parameter(&mut self, unit: u32, pname: u32, value: u32) -> Result<()> {
-        self.bound_texture(unit)?;
+        self.set_texture_parameter(unit, pname, value, false)
+    }
+
+    pub(crate) fn set_texture_parameter(&mut self, unit: u32, pname: u32, value: u32, cube: bool) -> Result<()> {
+        self.bound_image(unit, cube)?;
         ensure!(
             matches!(pname, 0x2800..=0x2803),
             "unsupported texture parameter"
         );
         unsafe {
             (self.texture_api.active)(0x84c0 + unit);
-            (self.texture_api.parameter)(0x0de1, pname, value as i32);
+            (self.texture_api.parameter)(if cube { 0x8513 } else { 0x0de1 }, pname, value as i32);
         }
         self.check_error()
     }
@@ -1754,7 +2229,7 @@ impl Context {
                 self.textures.get_mut(&id).unwrap().attachments -= 1;
             }
         }
-        for bound in &mut self.texture_units {
+        for bound in self.texture_units.iter_mut().chain(&mut self.cube_units) {
             if *bound == id {
                 *bound = 0;
             }
@@ -1776,7 +2251,7 @@ impl Context {
             id > self.last_framebuffer_id,
             "framebuffer handle is stale or reused"
         );
-        if self.framebuffers.len() >= 128 {
+        if self.framebuffers.len() >= obscura_webgl::protocol::MAX_FRAMEBUFFERS {
             return Err(GlError(0x0505).into());
         }
         self.framebuffers
@@ -2006,6 +2481,7 @@ impl Context {
                 extent: [0; 2],
                 format: 0,
                 mip_levels: None,
+                cube_sizes: [0; 6],
             },
         );
         self.last_depth_id = id;
@@ -2205,7 +2681,7 @@ impl Context {
     }
 
     pub(crate) fn capability(&self, capability: u32, enabled: bool) -> Result<()> {
-        if !matches!(capability, 0x0be2 | 0x0b44 | 0x0b71 | 0x0bd0 | 0x8037 | 0x809e | 0x80a0 | 0x0c11 | 0x0b90) {
+        if !(capability == 0x8c89 && self.feedback.is_some()) && !matches!(capability, 0x0be2 | 0x0b44 | 0x0b71 | 0x0bd0 | 0x8037 | 0x809e | 0x80a0 | 0x0c11 | 0x0b90) {
             return Err(GlError(0x0500).into());
         }
         unsafe { if enabled { (self.enable)(capability); } else { (self.disable)(capability); } }
@@ -2236,6 +2712,34 @@ impl Context {
                 (self.disable)(0x0b71);
             }
         }
+        self.check_error()
+    }
+
+    pub(crate) fn depth_range(&self, near: f32, far: f32) -> Result<()> {
+        unsafe { (self.raster_api.depth_range)(near, far); }
+        self.check_error()
+    }
+
+    pub(crate) fn hint(&self, target: u32, mode: u32) -> Result<()> {
+        if target == 0x8b8b && self.instancing.is_none() {
+            return Err(GlError(0x0500).into());
+        }
+        unsafe { (self.raster_api.hint)(target, mode); }
+        self.check_error()
+    }
+
+    pub(crate) fn line_width(&self, width: f32) -> Result<()> {
+        unsafe { (self.raster_api.line_width)(width); }
+        self.check_error()
+    }
+
+    pub(crate) fn polygon_offset(&self, factor: f32, units: f32) -> Result<()> {
+        unsafe { (self.raster_api.polygon_offset)(factor, units); }
+        self.check_error()
+    }
+
+    pub(crate) fn sample_coverage(&self, value: f32, invert: bool) -> Result<()> {
+        unsafe { (self.raster_api.sample_coverage)(value, u8::from(invert)); }
         self.check_error()
     }
 
@@ -3673,6 +4177,50 @@ mod tests {
 
     #[test]
     #[ignore = "requires OBSCURA_WEBGL_RUNTIME_DIR and native Linux graphics support"]
+    fn cube_faces_share_storage_budget_and_release_charges_independently() {
+        let runtime = std::env::var_os("OBSCURA_WEBGL_RUNTIME_DIR").unwrap();
+        let mut context = Context::new(Path::new(&runtime), 1, 1).unwrap();
+        context.create_texture(1).unwrap();
+        context.create_texture(2).unwrap();
+        context.bind_texture(0, 1, true).unwrap();
+        context.bind_texture(1, 1, true).unwrap();
+        context.bind_texture_2d(0, 2).unwrap();
+
+        const FACE: u32 = 0x8515;
+        const BYTES: usize = 1024 * 1024 * 4;
+        context.cube_image(0, FACE, 1024, None).unwrap();
+        context.cube_image(1, FACE + 1, 1024, None).unwrap();
+        assert_eq!(context.texture_bytes, 2 * BYTES);
+        for result in [
+            context.cube_image(1, FACE + 2, 1, None),
+            context.texture_allocate_2d(0, 1, 1),
+        ] {
+            assert_eq!(result.unwrap_err().downcast_ref::<GlError>().unwrap().0, 0x0505);
+        }
+        assert_eq!(context.textures[&1].cube_sizes, [1024, 1024, 0, 0, 0, 0]);
+        assert_eq!(context.textures[&2].bytes, 0);
+        assert_eq!(context.texture_bytes, 2 * BYTES);
+
+        // Replace the first face on another unit. A patch changes pixels
+        // without changing the charge, and failed allocations can now retry.
+        context.cube_image(1, FACE, 2, Some(&[99; 16])).unwrap();
+        context.texture_patch(0, FACE, 1, 1, 1, 1, &[255; 4]).unwrap();
+        context.cube_image(0, FACE + 2, 1, None).unwrap();
+        context.texture_allocate_2d(0, 1, 1).unwrap();
+        assert_eq!(context.textures[&1].cube_sizes, [2, 1024, 1, 0, 0, 0]);
+        assert_eq!(context.textures[&1].bytes, BYTES + 20);
+        assert_eq!(context.texture_bytes, BYTES + 24);
+
+        context.delete_texture(1).unwrap();
+        assert_eq!(&context.cube_units[..2], &[0, 0]);
+        assert_eq!(context.texture_units[0], 2);
+        assert_eq!(context.texture_bytes, 4);
+        context.delete_texture(2).unwrap();
+        assert_eq!(context.texture_bytes, 0);
+    }
+
+    #[test]
+    #[ignore = "requires OBSCURA_WEBGL_RUNTIME_DIR and native Linux graphics support"]
     fn texture_budgets_and_bindings_recover_after_replacement_and_deletion() {
         let runtime = std::env::var_os("OBSCURA_WEBGL_RUNTIME_DIR").unwrap();
         let mut context = Context::new(Path::new(&runtime), 1, 1).unwrap();
@@ -3749,11 +4297,24 @@ mod tests {
         }
         assert!(context.uniform4f(1, "tint", [1.; 4]).is_err());
         context.use_program(1).unwrap();
+        // An ES2 helper must reject ES3 uploads even for inactive uniforms.
+        assert!(context.uniform_uint(1, "absent", 1, &[1]).is_err());
+        assert!(context.uniform_matrix_webgl2(1, "absent", 2, 3, false, &[1.; 6]).is_err());
         assert!(context.uniform4f(2, "tint", [1.; 4]).is_err());
         assert!(context.uniform1i(1, "tint", 1).is_err());
         context.uniform4f(1, "tint", [1.; 4]).unwrap();
         context.uniform1i(1, "absent", -1).unwrap();
+        context.use_program(2).unwrap();
+        let read = |context: &Context| {
+            let reply = context.uniform_value(1, "tint").unwrap();
+            assert_eq!(&reply[..8], &[2, 0, 0, 0, 4, 0, 0, 0]);
+            f32::from_le_bytes(reply[8..12].try_into().unwrap())
+        };
+        assert_eq!(read(&context), 1.);
+        assert!(context.uniform_value(1, "absent").is_err());
+        context.use_program(1).unwrap();
         context.link_program(1).unwrap();
+        assert_eq!(read(&context), 0.);
         context.uniform4f(1, "tint", [0.; 4]).unwrap();
         context.delete_program(1).unwrap();
         context.uniform4f(1, "tint", [1.; 4]).unwrap();
@@ -4063,5 +4624,58 @@ mod tests {
         assert_eq!(context.read_pixels().unwrap(), [255, 0, 0, 255].repeat(35));
         context.clear([0.0, 1.0, 0.0, 1.0]).unwrap();
         assert_eq!(context.read_pixels().unwrap(), [0, 255, 0, 255].repeat(35));
+    }
+
+    #[test]
+    #[ignore = "requires OBSCURA_WEBGL_RUNTIME_DIR and native Linux graphics support"]
+    fn webgl2_buffer_copy_checks_handles_classes_ranges_and_overlap() {
+        let runtime = std::env::var_os("OBSCURA_WEBGL_RUNTIME_DIR").unwrap();
+        let mut gl = Context::new_with_profile(
+            Path::new(&runtime), 1, 1, true, false, false, true, false,
+        ).unwrap();
+        for id in 1..=3 {
+            gl.create_buffer(id).unwrap();
+        }
+        gl.buffer_data_target(1, 0x8f36, &[1,2,3,4]).unwrap();
+        gl.buffer_data_target(2, 0x8f37, &[0; 4]).unwrap();
+        gl.index_buffer_data(3, &[5; 4]).unwrap();
+        gl.copy_buffer_sub_data((1,0x8f36,1), (2,0x8f37,0), 2).unwrap();
+        gl.copy_buffer_sub_data((2,0x8892,0), (2,0x8f37,2), 2).unwrap();
+        for (from, to) in [
+            ((1,0x8f36,0), (3,0x8f37,0)),
+            ((3,0x8893,0), (2,0x8f37,0)),
+            ((2,0x8f36,1), (2,0x8f37,2)),
+            ((1,0x8f36,0), (2,0x8f37,3)),
+            ((1,0x8f36,u32::MAX), (2,0x8f37,0)),
+        ] {
+            assert!(gl.copy_buffer_sub_data(from, to, 2).is_err());
+        }
+        gl.delete_buffer(1).unwrap();
+        assert!(gl.copy_buffer_sub_data((1,0x8f36,0), (2,0x8f37,0), 1).is_err());
+        assert_eq!(gl.get_buffer_sub_data(2, 0x8f37, 0, 4).unwrap(), [2,3,2,3]);
+        assert_eq!(gl.get_buffer_sub_data(3, 0x8f36, 0, 4).unwrap(), [5; 4]);
+    }
+
+    #[test]
+    #[ignore = "requires OBSCURA_WEBGL_RUNTIME_DIR and native Linux graphics support"]
+    fn webgl2_buffer_readback_observes_native_updates_and_releases_mappings() {
+        let runtime = std::env::var_os("OBSCURA_WEBGL_RUNTIME_DIR").unwrap();
+        let mut gl = Context::new_with_profile(
+            Path::new(&runtime), 1, 1, true, false, false, true, false,
+        ).unwrap();
+        gl.create_buffer(1).unwrap();
+        gl.buffer_data(1, &[0, 1, 2, 3, 4]).unwrap();
+        assert_eq!(gl.get_buffer_sub_data(1, 0x8892, 1, 3).unwrap(), [1, 2, 3]);
+        gl.buffer_sub_data(1, 0x8892, 2, &[9, 8]).unwrap();
+        assert_eq!(gl.get_buffer_sub_data(1, 0x8892, 0, 5).unwrap(), [0, 1, 9, 8, 4]);
+        assert!(gl.get_buffer_sub_data(1, 0x8892, 5, 0).unwrap().is_empty());
+        assert!(gl.get_buffer_sub_data(1, 0x8892, 3, 3).is_err());
+        assert!(gl.get_buffer_sub_data(1, 0x8892, u32::MAX, 1).is_err());
+        assert!(gl.get_buffer_sub_data(1, 0x8893, 0, 1).is_err());
+        gl.buffer_data(1, &[6]).unwrap();
+        assert!(gl.get_buffer_sub_data(1, 0x8892, 0, 2).is_err());
+        assert_eq!(gl.get_buffer_sub_data(1, 0x8892, 0, 1).unwrap(), [6]);
+        gl.delete_buffer(1).unwrap();
+        assert!(gl.get_buffer_sub_data(1, 0x8892, 0, 1).is_err());
     }
 }

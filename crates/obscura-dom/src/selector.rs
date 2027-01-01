@@ -12,7 +12,7 @@ use selectors::parser::{self, ParseRelative, SelectorParseErrorKind};
 use selectors::visitor::SelectorVisitor;
 use selectors::{Element, OpaqueElement, SelectorList};
 
-use crate::tree::{DomTree, NodeData, NodeId};
+use crate::tree::{DomTree, Node, NodeData, NodeId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObscuraSelector;
@@ -289,6 +289,22 @@ impl<'a> DomElement<'a> {
     }
 }
 
+fn node_has_class(node: &Node, class: &CssString, case_sensitivity: CaseSensitivity) -> bool {
+    node.get_attribute("class").is_some_and(|classes| {
+        classes
+            .split_whitespace()
+            .any(|value| case_sensitivity.eq(value.as_bytes(), class.0.as_bytes()))
+    })
+}
+
+fn node_has_attr_in_no_namespace(node: &Node, local_name: &CssLocalName) -> bool {
+    node.attrs().is_some_and(|attrs| {
+        attrs
+            .iter()
+            .any(|attr| attr.name.ns == ns!() && attr.name.local == local_name.0)
+    })
+}
+
 impl<'a> std::fmt::Debug for DomElement<'a> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "DomElement({:?})", self.node_id)
@@ -470,15 +486,7 @@ impl<'a> Element for DomElement<'a> {
 
     fn has_attr_in_no_namespace(&self, local_name: &CssLocalName) -> bool {
         self.tree
-            .with_node(self.node_id, |node| {
-                node.attrs()
-                    .map(|attrs| {
-                        attrs
-                            .iter()
-                            .any(|a| a.name.ns == html5ever::ns!() && a.name.local == local_name.0)
-                    })
-                    .unwrap_or(false)
-            })
+            .with_node(self.node_id, |node| node_has_attr_in_no_namespace(node, local_name))
             .unwrap_or(false)
     }
 
@@ -559,15 +567,7 @@ impl<'a> Element for DomElement<'a> {
 
     fn has_class(&self, name: &CssString, case_sensitivity: CaseSensitivity) -> bool {
         self.tree
-            .with_node(self.node_id, |n| {
-                n.get_attribute("class")
-                    .map(|class_attr| {
-                        class_attr
-                            .split_whitespace()
-                            .any(|c| case_sensitivity.eq(c.as_bytes(), name.0.as_bytes()))
-                    })
-                    .unwrap_or(false)
-            })
+            .with_node(self.node_id, |node| node_has_class(node, name, case_sensitivity))
             .unwrap_or(false)
     }
 
@@ -731,6 +731,9 @@ impl DomTree {
         if !self.may_match_some_element(&selector_list) {
             return Ok(None);
         }
+        if let Some(mut matches) = self.simple_query_matches(root, &selector_list) {
+            return Ok(matches.next());
+        }
         let mut caches = selectors::context::SelectorCaches::default();
         let mut context = MatchingContext::new(
             MatchingMode::Normal,
@@ -762,6 +765,59 @@ impl DomTree {
             }
         }
         Ok(None)
+    }
+
+    /// Match common compounds such as a[href] and .item.active using one
+    /// node borrow per candidate. Other selectors use the general matcher.
+    fn simple_query_matches<'a>(
+        &'a self,
+        root: NodeId,
+        list: &'a SelectorList<ObscuraSelector>,
+    ) -> Option<impl Iterator<Item = NodeId> + 'a> {
+        use parser::Component;
+
+        let [selector] = list.slice() else {
+            return None;
+        };
+        let components = selector.iter_raw_match_order().as_slice();
+        if components.is_empty()
+            || !components.iter().all(|component| {
+                matches!(
+                    component,
+                    Component::LocalName(_)
+                        | Component::Class(_)
+                        | Component::AttributeInNoNamespaceExists { .. }
+                )
+            })
+        {
+            return None;
+        }
+
+        let case_sensitivity = self.selector_quirks_mode().classes_and_ids_case_sensitivity();
+        Some(self.descendants_iter(root).filter(move |&id| {
+            self.with_node(id, |node| {
+                let Some(name) = node.as_element() else {
+                    return false;
+                };
+                let is_html = name.ns == ns!(html);
+                components.iter().all(|component| match component {
+                    Component::LocalName(local) => {
+                        let local = if is_html { &local.lower_name } else { &local.name };
+                        name.local == local.0
+                    }
+                    Component::Class(class) => node_has_class(node, class, case_sensitivity),
+                    Component::AttributeInNoNamespaceExists {
+                        local_name,
+                        local_name_lower,
+                    } => {
+                        let local = if is_html { local_name_lower } else { local_name };
+                        node_has_attr_in_no_namespace(node, local)
+                    }
+                    _ => unreachable!("simple query components are checked before traversal"),
+                })
+            })
+            .unwrap_or(false)
+        }))
     }
 
     /// Cheap rejection before a full scan. When every selector in the list
@@ -802,6 +858,9 @@ impl DomTree {
         let selector_list = parse_selector(selector)?;
         if !self.may_match_some_element(&selector_list) {
             return Ok(Vec::new());
+        }
+        if let Some(matches) = self.simple_query_matches(root, &selector_list) {
+            return Ok(matches.collect());
         }
         let mut caches = selectors::context::SelectorCaches::default();
         let mut context = MatchingContext::new(
@@ -1346,6 +1405,49 @@ mod tests {
         tree.remove(iframe);
         check("after the iframe was removed");
         assert!(tree.query_selector_all("iframe").unwrap().is_empty());
+    }
+
+    #[test]
+    fn simple_query_compounds_agree_with_general_matching() {
+        for doctype in ["", "<!doctype html>"] {
+            let tree = parse_html(&format!(
+                "{doctype}<main id=root><a id=html-link HREF class='Item active'></a>\
+                 <a id=pending></a><svg><a id=svg-link href=''></a>\
+                 <a id=namespaced xlink:href='only-namespaced'></a>\
+                 <linearGradient id=gradient data-kind=''></linearGradient></svg></main>\
+                 <a href=outside></a>"
+            ));
+            let root = tree.get_element_by_id("root").unwrap();
+            let check = || {
+                for selector in [
+                    "a[href]", "A[HREF]", "a[HREF]", "[href]", "[|href]", "[*|href]",
+                    ".item.active", ".Item.active", "linearGradient[data-kind]",
+                    "lineargradient[data-kind]", "a[href], .Item", "main a[href]",
+                ] {
+                    let expected: Vec<_> = tree
+                        .descendants_iter(root)
+                        .filter(|&id| tree.matches_selector(id, selector).unwrap())
+                        .collect();
+                    assert_eq!(
+                        tree.query_selector_all_from(root, selector).unwrap(),
+                        expected,
+                        "{selector} in {doctype:?}",
+                    );
+                    assert_eq!(
+                        tree.query_selector_from(root, selector).unwrap(),
+                        expected.first().copied(),
+                        "{selector} in {doctype:?}",
+                    );
+                }
+            };
+            check();
+
+            let html_link = tree.get_element_by_id("html-link").unwrap();
+            let pending = tree.get_element_by_id("pending").unwrap();
+            tree.with_node_mut(html_link, |node| node.remove_attribute_ns("", "href"));
+            tree.with_node_mut(pending, |node| node.set_attribute("href", String::new()));
+            check();
+        }
     }
 
     #[test]
