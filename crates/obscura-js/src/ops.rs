@@ -11,6 +11,7 @@ use deno_core::OpState;
 use deno_core::{AsyncResult, CancelFuture, CancelHandle, Resource};
 use deno_core::op2;
 use deno_core::v8;
+use obscura_dom::selector::is_invalid_selector;
 use obscura_dom::tree::{AttachShadowError, ShadowRootMode};
 use obscura_dom::{DomTree, NodeData, NodeId};
 #[cfg(feature = "stealth")]
@@ -3162,7 +3163,12 @@ fn op_dom_element_snapshot(
             ids.retain(|&id| dom.with_node(id, |node| node.is_element()).unwrap_or(false));
             ids
         } else {
-            dom.query_selector_all(selector).unwrap_or_default()
+            match dom.query_selector_all(selector) {
+                Ok(ids) => ids,
+                // A snapshot holds pairs, so a single word can only mean this.
+                Err(_) if is_invalid_selector(selector) => return u32::MAX.to_ne_bytes().to_vec(),
+                Err(_) => Vec::new(),
+            }
         };
         let mut out = Vec::with_capacity(ids.len() * 8);
         for id in &ids {
@@ -3548,6 +3554,25 @@ fn op_dom(
     })
 }
 
+/// The first match, -1 for none, -2 for a selector querySelector() must reject.
+fn first_match(found: Result<Option<NodeId>, String>, selector: &str) -> String {
+    match found {
+        Ok(Some(id)) => id.index().to_string(),
+        Err(_) if is_invalid_selector(selector) => "-2".into(),
+        _ => "-1".into(),
+    }
+}
+
+/// Every match, null for a selector querySelectorAll() must reject.
+fn all_matches(found: Result<Vec<NodeId>, String>, selector: &str) -> String {
+    let ids: Vec<i32> = match found {
+        Ok(ids) => ids.iter().map(|id| id.index() as i32).collect(),
+        Err(_) if is_invalid_selector(selector) => return "null".into(),
+        Err(_) => Vec::new(),
+    };
+    serde_json::to_string(&ids).unwrap_or("[]".into())
+}
+
 fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) -> String {
     if cmd == "media_preferences" {
         let prefs = shared.borrow().media_preferences.get();
@@ -3892,42 +3917,23 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 }).unwrap_or(false))
                 .map_or_else(|| "-1".into(), |id| id.index().to_string())
         }
-        "query_selector" => dom
-            .query_selector(&arg1)
-            .ok()
-            .flatten()
-            .map(|id| id.index().to_string())
-            .unwrap_or("-1".into()),
-        "query_selector_all" => {
-            let ids: Vec<i32> = dom
-                .query_selector_all(&arg1)
-                .ok()
-                .map(|ids| ids.iter().map(|id| id.index() as i32).collect())
-                .unwrap_or_default();
-            serde_json::to_string(&ids).unwrap_or("[]".into())
-        }
+        "query_selector" => first_match(dom.query_selector(&arg1), &arg1),
+        "query_selector_all" => all_matches(dom.query_selector_all(&arg1), &arg1),
         "query_selector_scoped" => {
             let root_nid = arg1.parse::<u32>().unwrap_or(0);
-            dom.query_selector_from(NodeId::new(root_nid), &arg2)
-                .ok()
-                .flatten()
-                .map(|id| id.index().to_string())
-                .unwrap_or("-1".into())
+            first_match(dom.query_selector_from(NodeId::new(root_nid), &arg2), &arg2)
         }
         "query_selector_all_scoped" => {
             let root_nid = arg1.parse::<u32>().unwrap_or(0);
-            let ids: Vec<i32> = dom
-                .query_selector_all_from(NodeId::new(root_nid), &arg2)
-                .ok()
-                .map(|ids| ids.iter().map(|id| id.index() as i32).collect())
-                .unwrap_or_default();
-            serde_json::to_string(&ids).unwrap_or("[]".into())
+            all_matches(dom.query_selector_all_from(NodeId::new(root_nid), &arg2), &arg2)
         }
         "matches_selector" => {
             let nid = NodeId::new(arg1.parse::<u32>().unwrap_or(0));
-            dom.matches_selector(nid, &arg2)
-                .unwrap_or(false)
-                .to_string()
+            match dom.matches_selector(nid, &arg2) {
+                Ok(matched) => matched.to_string(),
+                Err(_) if is_invalid_selector(&arg2) => "invalid".into(),
+                Err(_) => "false".into(),
+            }
         }
         "node_type" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);

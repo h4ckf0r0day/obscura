@@ -908,6 +908,31 @@ function _splitAsciiWhitespace(s) {
   // WebIDL DOMString coercion: null -> "null", undefined -> "undefined".
   return String(s).split(_ASCII_WS).filter(Boolean);
 }
+function _invalidSelector(context, method, selector) {
+  const view = _frameViewOf(context);
+  const name = context.nodeType === 9 ? 'Document' : context.nodeType === 11 ? 'DocumentFragment' : 'Element';
+  return new ((view && view.DOMException) || DOMException)(
+    `Failed to execute '${method}' on '${name}': ` +
+    (selector === '' ? 'The provided selector is empty.' : `'${selector}' is not a valid selector.`),
+    'SyntaxError');
+}
+function _querySelectorScoped(root, selector) {
+  selector = `${selector}`;
+  const nid = +_dom("query_selector_scoped", root._nid, selector);
+  if (nid === -2) throw _invalidSelector(root, 'querySelector', selector);
+  return _wrapEl(nid);
+}
+function _querySelectorAllScoped(root, selector) {
+  selector = `${selector}`;
+  const ids = _domParse("query_selector_all_scoped", root._nid, selector);
+  if (ids === null) throw _invalidSelector(root, 'querySelectorAll', selector);
+  return ids;
+}
+// The getElementsBy*() methods take a plain name, so one that does not parse as
+// a selector ("svg:rect") matches nothing instead of throwing.
+function _querySelectorAllOrNone(root, selector) {
+  try { return root.querySelectorAll(selector); } catch (_) { return _elementNodeList([]); }
+}
 // Shared getElementsByClassName: split the argument into an ordered set of
 // tokens on ASCII whitespace, then return descendants (in tree order) whose
 // class attribute contains every token, as an HTMLCollection (so namedItem and
@@ -919,7 +944,7 @@ function _getElementsByClassName(root, classNames) {
   // selector engine (the common case). Only multi-token sets or exotic class
   // names (NBSP, leading digits, etc.) fall back to the O(n) JS scan below.
   if (tokens.length === 1 && /^[A-Za-z_-][\w-]*$/.test(tokens[0])) {
-    return HTMLCollection._from(root.querySelectorAll("." + tokens[0]));
+    return HTMLCollection._from(_querySelectorAllOrNone(root, "." + tokens[0]));
   }
   const all = root.querySelectorAll("*");
   const matched = [];
@@ -5695,12 +5720,11 @@ class Element extends Node {
     return this._attributes;
   }
   getAttributeNS(ns, n) { return _domParse("get_attribute_ns", this._nid, String(ns == null ? "" : ns) + "\0" + String(n)); }
-  querySelector(s) { return _wrapEl(+_dom("query_selector_scoped", this._nid, s)); }
+  querySelector(s) { return _querySelectorScoped(this, s); }
   querySelectorAll(s) {
-    const ids = _domParse("query_selector_all_scoped", this._nid, s) || [];
-    return _relevantNodeList(this, _elementNodeList(ids));
+    return _relevantNodeList(this, _elementNodeList(_querySelectorAllScoped(this, s)));
   }
-  getElementsByTagName(t) { return HTMLCollection._from(this.querySelectorAll(t)); }
+  getElementsByTagName(t) { return HTMLCollection._from(_querySelectorAllOrNone(this, t)); }
   getElementsByClassName(c) { return _getElementsByClassName(this, c); }
   matches(s) {
     if (arguments.length === 0) {
@@ -5725,7 +5749,9 @@ class Element extends Node {
       if (rest === "") return true;
       return this.matches(rest);
     }
-    return _dom("matches_selector", this._nid, String(s)) === "true";
+    const matched = _dom("matches_selector", this._nid, String(s));
+    if (matched === "invalid") throw _invalidSelector(this, 'matches', String(s));
+    return matched === "true";
   }
   closest(s) {
     let el = this;
@@ -7568,7 +7594,7 @@ function _xpathFindNodes(expression, contextNode) {
     }
   }
   const source = typeof contextNode.querySelectorAll === "function"
-    ? contextNode.querySelectorAll(tag)
+    ? _querySelectorAllOrNone(contextNode, tag)
     : [];
   return Array.prototype.filter.call(source, (node) => {
     for (const pred of predicates) {
@@ -7876,25 +7902,25 @@ class Document extends Node {
   querySelector(s) {
     const method = _documentRealmMember(this, 'querySelector');
     if (method) return Reflect.apply(method, this, [s]);
-    if (this._detached) return _wrapEl(+_dom("query_selector_scoped", this._nid, s));
-    return _wrapEl(+_dom("query_selector", s));
+    if (this._detached) return _querySelectorScoped(this, s);
+    s = `${s}`;
+    const nid = +_dom("query_selector", s);
+    if (nid === -2) throw _invalidSelector(this, 'querySelector', s);
+    return _wrapEl(nid);
   }
   querySelectorAll(s) {
     const method = _documentRealmMember(this, 'querySelectorAll');
     if (method) return Reflect.apply(method, this, [s]);
-    const detached = this._detached;
-    if (!detached && typeof s === "string") {
-      const ids = new _ChildIdBuffer(__obscuraCore.ops.op_dom_element_snapshot(_realmFrameId, 0, false, s));
-      return _elementNodeList(ids, _snapshotLength(ids) / 2);
-    }
-    const ids = (detached
-      ? _domParse("query_selector_all_scoped", this._nid, s)
-      : _domParse("query_selector_all", s)) || [];
-    return _elementNodeList(ids);
+    if (this._detached) return _elementNodeList(_querySelectorAllScoped(this, s));
+    s = `${s}`;
+    const ids = new _ChildIdBuffer(__obscuraCore.ops.op_dom_element_snapshot(_realmFrameId, 0, false, s));
+    const length = _snapshotLength(ids);
+    if (length === 1) throw _invalidSelector(this, 'querySelectorAll', s);
+    return _elementNodeList(ids, length / 2);
   }
-  getElementsByTagName(t) { return HTMLCollection._from(this.querySelectorAll(t)); }
+  getElementsByTagName(t) { return HTMLCollection._from(_querySelectorAllOrNone(this, t)); }
   getElementsByClassName(c) { return _getElementsByClassName(this, c); }
-  getElementsByName(name) { return this.querySelectorAll('[name="' + String(name).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"]'); }
+  getElementsByName(name) { return _querySelectorAllOrNone(this, '[name="' + String(name).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"]'); }
   evaluate(expression, contextNode, namespaceResolver, type, result) {
     return _makeXPathResult(type, _xpathFindNodes(expression, contextNode || this));
   }
@@ -8474,10 +8500,9 @@ class DocumentFragment extends Node {
     _disconnectCustomElements(leavingCustomElements);
     _connectCustomElements(this, false);
   }
-  querySelector(s) { return _wrapEl(+_dom("query_selector_scoped", this._nid, s)); }
+  querySelector(s) { return _querySelectorScoped(this, s); }
   querySelectorAll(s) {
-    const ids = _domParse("query_selector_all_scoped", this._nid, s) || [];
-    return _relevantNodeList(this, _elementNodeList(ids));
+    return _relevantNodeList(this, _elementNodeList(_querySelectorAllScoped(this, s)));
   }
   get children() { return _elementChildren(this); }
   get firstElementChild() { return _elementChildFromEdge(this, false); }
@@ -14755,13 +14780,13 @@ globalThis.DOMParser = class DOMParser {
         return walk(root, n => n.getAttribute && n.getAttribute("id") === id);
       },
       getElementsByTagName(t) {
-        return root.querySelectorAll(t);
+        return _querySelectorAllOrNone(root, t);
       },
       getElementsByClassName(c) {
         return _getElementsByClassName(root, c);
       },
       getElementsByName(n) {
-        return root.querySelectorAll(`[name="${n}"]`);
+        return _querySelectorAllOrNone(root, `[name="${n}"]`);
       },
       createElement: (t) => _stampNodeDocument(document.createElement(t), docNode),
       createElementNS: (ns, t) => _stampNodeDocument(document.createElement(t), docNode),
@@ -18874,7 +18899,7 @@ const _makeIframeDocumentClass = () => class _IframeDocument {
     return this._root.querySelectorAll(sel);
   }
   getElementsByTagName(tag) {
-    return this._root.querySelectorAll(tag);
+    return _querySelectorAllOrNone(this._root, tag);
   }
   getElementsByClassName(cls) {
     return _getElementsByClassName(this._root, cls);
