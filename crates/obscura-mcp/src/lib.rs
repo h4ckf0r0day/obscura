@@ -1100,7 +1100,7 @@ fn tool_snapshot(args: &Value, state: &mut BrowserState) -> Result<String, Strin
     let context = accessibility_context(page);
     let body_text = page.with_dom(|dom| {
         if let Ok(Some(body)) = dom.query_selector("body") {
-            extract_text(dom, body, context.as_ref())
+            extract_text(dom, body, |id| context.as_ref().is_some_and(|context| context.is_hidden(id)))
         } else {
             String::new()
         }
@@ -1508,7 +1508,7 @@ fn interactive_lines(state: &BrowserState, context: &obscura_browser::accessibil
         let tag = node.as_element()?.local.as_ref();
         let preview = |value: &str| value.chars().take(80).collect::<String>();
         let label = ax["name"]["value"].as_str().map(str::to_owned)
-            .unwrap_or_else(|| extract_text(dom, id, Some(context)).trim().to_string());
+            .unwrap_or_else(|| extract_text(dom, id, |id| context.is_hidden(id)).trim().to_string());
         let label = preview(&label);
         let role = ax["role"]["value"].as_str().unwrap_or("generic");
         let mut line = format!("ref={reference} {tag} {label:?} role={role}");
@@ -2075,7 +2075,7 @@ fn append_text_segment(result: &mut String, pending_space: &mut bool, contents: 
     *pending_space = contents.chars().next_back().is_some_and(is_html_whitespace);
 }
 
-fn extract_text(dom: &obscura_dom::DomTree, node_id: obscura_dom::NodeId, context: Option<&obscura_browser::accessibility::AccessibilityContext>) -> String {
+fn extract_text(dom: &obscura_dom::DomTree, node_id: obscura_dom::NodeId, is_hidden: impl Fn(obscura_dom::NodeId) -> bool) -> String {
     use obscura_dom::NodeData;
 
     enum Work {
@@ -2112,7 +2112,7 @@ fn extract_text(dom: &obscura_dom::DomTree, node_id: obscura_dom::NodeId, contex
 
         match &node.data {
             NodeData::Text { contents } => {
-                if context.is_none_or(|context| !context.is_hidden(id)) {
+                if !is_hidden(id) {
                     append_text_segment(&mut result, &mut pending_space, contents);
                 }
             }
@@ -2163,9 +2163,18 @@ fn tool_search(args: &Value, state: &mut BrowserState) -> Result<String, String>
     let context = args.get("context_chars").and_then(Value::as_u64).unwrap_or(80) as usize;
 
     let page = state.page_mut();
+    let visibility = accessibility_context(page);
     let body = page.with_dom(|dom| {
+        // The select paints its options, so they have no box of their own and
+        // are as visible as the select is.
+        let select_of = |id| dom.ancestors(id).into_iter().find(|id| {
+            dom.with_node(*id, |node| node.as_element().is_some_and(|name| name.local.as_ref() == "select")).unwrap_or(false)
+        });
+        let is_hidden = |id| visibility.as_ref().is_some_and(|context| {
+            context.is_hidden(id) && select_of(id).is_none_or(|select| context.is_hidden(select))
+        });
         dom.query_selector("body").ok().flatten()
-            .map(|b| extract_text(dom, b, None))
+            .map(|b| extract_text(dom, b, is_hidden))
             .unwrap_or_default()
     }).unwrap_or_default();
 
@@ -2619,6 +2628,30 @@ mod tests {
             assert!(!content.contains(hidden), "hidden content must not be exposed as visible context: {content}");
         }
         assert!(content.contains("Visible"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn search_finds_visible_text_only() {
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate("data:text/html,<p>Sign in</p><div hidden>Wrong password</div><p aria-hidden=true>Internal note</p><p>Forgot password</p>").await.unwrap();
+        for query in ["Wrong password", "Internal note"] {
+            assert_eq!(tool_search(&json!({"query": query}), &mut state).unwrap(), format!("No matches for {query:?}."));
+        }
+        let found = tool_search(&json!({"query": "password"}), &mut state).unwrap();
+        assert!(found.starts_with("1 match(es).") && found.contains("Forgot password"), "{found}");
+        // The text is found as soon as the page reveals it.
+        state.page_mut().evaluate("document.querySelector('[hidden]').hidden = false");
+        assert!(tool_search(&json!({"query": "Wrong password"}), &mut state).unwrap().starts_with("1 match(es)."));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn search_follows_css_visibility() {
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate("data:text/html,<style>.gone{display:none}.off{visibility:hidden}.on{visibility:visible}</style><p class=gone>Wrong password</p><p class=off>Secret <b class=on>Shown</b></p><select><option>Axe</option><optgroup><option>Saw</option></optgroup></select><div class=gone><select><option>Drill</option></select></div>").await.unwrap();
+        for (query, found) in [("Wrong password", false), ("Secret", false), ("Shown", true), ("Axe", true), ("Saw", true), ("Drill", false)] {
+            assert_eq!(!tool_search(&json!({"query": query}), &mut state).unwrap().starts_with("No matches"), found, "{query}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
