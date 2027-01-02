@@ -225,7 +225,8 @@ impl<'i> parser::Parser<'i> for ObscuraSelectorParser {
         _location: cssparser::SourceLocation,
         name: CowRcStr<'i>,
     ) -> Result<PseudoClass, cssparser::ParseError<'i, Self::Error>> {
-        match name.as_ref() {
+        // Names are ASCII case-insensitive: `A:HOVER` is as valid as `a:hover`.
+        match name.to_ascii_lowercase().as_str() {
             "hover" => Ok(PseudoClass::Hover),
             "active" => Ok(PseudoClass::Active),
             "focus" => Ok(PseudoClass::Focus),
@@ -652,6 +653,52 @@ fn parse_selector_uncached(selector: &str) -> Result<SelectorList<ObscuraSelecto
     let mut parser = cssparser::Parser::new(&mut parser_input);
     SelectorList::parse(&ObscuraSelectorParser, &mut parser, ParseRelative::No)
         .map_err(|e| format!("Failed to parse selector '{}': {:?}", selector, e))
+}
+
+/// Whether a browser rejects `selector` with a SyntaxError. A selector that is
+/// valid in Chromium but not implemented here is not invalid, it only matches
+/// nothing. Called after a failed parse, so the matching path does not pay for it.
+pub fn is_invalid_selector(selector: &str) -> bool {
+    let mut parser_input = cssparser::ParserInput::new(selector);
+    let mut parser = cssparser::Parser::new(&mut parser_input);
+    let Err(error) = SelectorList::parse(&ObscuraSelectorParser, &mut parser, ParseRelative::No)
+    else {
+        return false;
+    };
+    match error.kind {
+        cssparser::ParseErrorKind::Custom(
+            SelectorParseErrorKind::UnsupportedPseudoClassOrElement(name),
+        ) => !is_unimplemented_pseudo(&name),
+        // `:nth-child(2 of .item)`.
+        cssparser::ParseErrorKind::Basic(cssparser::BasicParseErrorKind::UnexpectedToken(
+            cssparser::Token::Ident(name),
+        )) => !name.eq_ignore_ascii_case("of"),
+        _ => true,
+    }
+}
+
+/// Pseudo-classes and pseudo-elements Chromium accepts in querySelector() and
+/// this engine does not implement.
+fn is_unimplemented_pseudo(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "active-view-transition" | "active-view-transition-type" | "after" | "autofill"
+            | "backdrop" | "before" | "buffering" | "checkmark" | "column" | "cue" | "current"
+            | "default" | "defined" | "details-content" | "dir" | "file-selector-button"
+            | "first-letter" | "first-line" | "fullscreen" | "future" | "grammar-error"
+            | "highlight" | "host-context" | "in-range" | "indeterminate" | "interest-source"
+            | "invalid" | "lang" | "marker" | "modal" | "muted" | "open" | "optional"
+            | "out-of-range" | "part" | "past" | "paused" | "picker" | "picker-icon"
+            | "picture-in-picture" | "placeholder" | "placeholder-shown" | "playing"
+            | "popover-open" | "read-only" | "read-write" | "required" | "scroll-button"
+            | "scroll-marker" | "scroll-marker-group" | "search-text" | "seeking" | "selection"
+            | "spelling-error" | "stalled" | "state" | "target" | "target-after"
+            | "target-before" | "target-current" | "target-text" | "user-invalid" | "user-valid"
+            | "valid" | "view-transition" | "view-transition-group"
+            | "view-transition-image-pair" | "view-transition-new" | "view-transition-old"
+            | "volume-locked" | "xr-overlay"
+    ) || name.starts_with("-webkit-")
 }
 
 pub fn parse_selector(selector: &str) -> Result<SelectorList<ObscuraSelector>, String> {

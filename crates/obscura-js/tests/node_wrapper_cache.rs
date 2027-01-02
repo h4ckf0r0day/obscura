@@ -252,10 +252,11 @@ fn bulk_element_reads_preserve_interface_identity_scope_and_iteration_order() {
             Array.from(children).every((n, i) => snapshot[i] === n),
             snapshot[256] instanceof HTMLSpanElement, snapshot[300] instanceof SVGSVGElement,
             last instanceof HTMLInputElement, last === snapshot[301], last.parentNode === null,
-            conversions, matches.length, document.querySelectorAll('[').length
+            conversions, matches.length,
+            (() => { try { return document.querySelectorAll('[').length; } catch (e) { return e.name; } })()
         ];
     })()"#).unwrap();
-    assert_eq!(value, json!([302,301,303,301,true,true,true,true,true,true,1,151,0]));
+    assert_eq!(value, json!([302,301,303,301,true,true,true,true,true,true,1,151,"SyntaxError"]));
 }
 
 #[test]
