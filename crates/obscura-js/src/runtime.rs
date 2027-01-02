@@ -22083,6 +22083,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn option_text_strips_and_collapses_markup_whitespace() {
+        let mut rt = setup_runtime(
+            "<form id='f'><select id='fruit' name='fruit'>\n\
+               <option>\n      Red\n      apple\n    </option>\n\
+               <option value='pear'>\n      Green pear\n    </option>\n\
+               <option label='Plum'>\n      Blue\u{a0} plum\n    </option>\n\
+             </select></form>",
+        );
+        let result = rt
+            .evaluate(
+                r#"(() => {
+                    const select = document.getElementById('fruit');
+                    const options = [...select.options];
+                    const initial = select.value;
+                    select.value = 'Blue\u00a0 plum';
+                    const chosen = select.selectedIndex;
+                    select.value = 'Red apple';
+                    return JSON.stringify({
+                        text: options.map(option => option.text),
+                        value: options.map(option => option.value),
+                        label: options.map(option => option.label),
+                        initial, chosen, index: select.selectedIndex,
+                        submitted: [...new FormData(document.getElementById('f'))],
+                        raw: options[1].textContent
+                    });
+                })()"#,
+            )
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(result.as_str().unwrap()).unwrap();
+        // U+00A0 is not ASCII whitespace, so it stays.
+        assert_eq!(value["text"], serde_json::json!(["Red apple", "Green pear", "Blue\u{a0} plum"]));
+        assert_eq!(value["value"], serde_json::json!(["Red apple", "pear", "Blue\u{a0} plum"]));
+        assert_eq!(value["label"], serde_json::json!(["Red apple", "Green pear", "Plum"]));
+        assert_eq!(value["initial"], "Red apple");
+        assert_eq!(value["chosen"], 2);
+        assert_eq!(value["index"], 0);
+        assert_eq!(value["submitted"], serde_json::json!([["fruit", "Red apple"]]));
+        assert_eq!(value["raw"], "\n      Green pear\n    ");
+    }
+
     /// Regression for #105: `element.querySelector` and `querySelectorAll`
     /// must scope to the receiver's subtree, not the whole document.
     #[test]

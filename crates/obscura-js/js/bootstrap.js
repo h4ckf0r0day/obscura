@@ -6117,19 +6117,16 @@ class Element extends Node {
         ? _selectOptions(this) : this.querySelectorAll('option');
       for (let i = 0; i < opts.length; i++) {
         if (opts[i].selected) {
-          return opts[i].getAttribute('value') !== null ? opts[i].getAttribute('value') : opts[i].textContent;
+          return _optionValue(opts[i]);
         }
       }
-      if (opts.length && !_selectIsExplicitlyEmpty(this, opts)) return opts[0].getAttribute('value') !== null ? opts[0].getAttribute('value') : opts[0].textContent;
+      if (opts.length && !_selectIsExplicitlyEmpty(this, opts)) return _optionValue(opts[0]);
       return '';
     }
     if (_formValues[this._nid] === undefined) _loadFormState(this._nid);
     if (_formValues[this._nid] !== undefined) return _formValues[this._nid];
     if (tag === 'textarea') return this.textContent;
-    if (tag === 'option') {
-      const attr = this.getAttribute('value');
-      return attr !== null ? attr : this.textContent;
-    }
+    if (tag === 'option') return _optionValue(this);
     if (tag === 'input') {
       const itype = (this.getAttribute('type') || '').toLowerCase();
       if (itype === 'checkbox' || itype === 'radio') {
@@ -6171,9 +6168,7 @@ class Element extends Node {
         ? _selectOptions(this) : this.querySelectorAll('option');
       let matched = false;
       for (let i = 0; i < opts.length; i++) {
-        const attrV = opts[i].getAttribute('value');
-        const optVal = attrV !== null ? attrV : opts[i].textContent;
-        const selected = optVal === wanted;
+        const selected = _optionValue(opts[i]) === wanted;
         opts[i].selected = selected;
         matched ||= selected;
       }
@@ -6312,7 +6307,8 @@ class Element extends Node {
     }
   }
   get text() {
-    if (['option', 'script', 'title', 'a'].includes(this.localName)) {
+    if (this.localName === 'option') return _optionText(this);
+    if (['script', 'title', 'a'].includes(this.localName)) {
       return this.textContent;
     }
     return undefined;
@@ -6335,7 +6331,7 @@ class Element extends Node {
   get label() {
     if (this.localName === 'option') {
       const label = this.getAttribute('label');
-      return label !== null ? label : this.textContent;
+      return label !== null ? label : _optionText(this);
     }
     if (this.localName === 'optgroup') return this.getAttribute('label') || '';
     return undefined;
@@ -17008,6 +17004,15 @@ function _selectOptionsMember() {
   const ids = _domParse('select_options', nid);
   return ids === null ? null : ids.map(_wrapEl);
 }
+// HTML option.text: the text content with ASCII whitespace stripped and
+// collapsed. It stands in for a missing value or label attribute, so without
+// this the indentation of the markup would be submitted with the form.
+function _optionText(option) {
+  return _splitAsciiWhitespace(option.textContent).join(' ');
+}
+function _optionValue(option) {
+  return option.getAttribute('value') ?? _optionText(option);
+}
 function _selectOptions(select) {
   const nid = select && select._nid;
   if (!select || _nodeCacheGet(nid) !== select) {
@@ -17044,7 +17049,7 @@ function _successfulSelectValues(select) {
     chosen.push([firstEnabled, false]);
   }
   return chosen.filter(([, disabled]) => !disabled)
-    .map(([opt]) => opt.getAttribute('value') ?? opt.textContent);
+    .map(([opt]) => _optionValue(opt));
 }
 const _selectIndexedSnapshots = new WeakMap();
 function _selectIndexedSnapshot() {
